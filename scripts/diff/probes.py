@@ -1,0 +1,83 @@
+"""Standalone contract probes, separate from the two-master Spark snapshots."""
+
+
+def typed_null(ty):
+    # A cast or a local import would be rejected before the function binds.
+    # Connect supports a typed null even for types without a Python literal.
+    from pyspark.sql.connect.column import Column
+    from pyspark.sql.connect.expressions import Expression
+    from pyspark.sql.connect.types import pyspark_types_to_proto_types
+
+    class Null(Expression):
+        def to_plan(self, session):
+            expr = self._create_proto_expression()
+            expr.literal.null.CopyFrom(pyspark_types_to_proto_types(ty))
+            return expr
+
+    return Column(Null())
+
+
+def binary_substring(s):
+    from pyspark.sql.connect import functions as F
+    from pyspark.sql.types import BinaryType
+
+    return s.range(1).select(F.substring(typed_null(BinaryType()), 1, 2))
+
+
+def map_input(s, expr):
+    from pyspark.sql.types import IntegerType, MapType
+
+    m = typed_null(MapType(IntegerType(), IntegerType()))
+    return s.range(1).select(m.alias("m")).selectExpr(expr)
+
+
+def required_array(s, expr):
+    from pyspark.sql.types import ArrayType, IntegerType, StructField, StructType
+
+    schema = StructType([StructField("a", ArrayType(IntegerType(), False), False)])
+    return s.createDataFrame([([1, 2],)], schema).selectExpr(expr)
+
+
+def legacy_days(s):
+    # runner.py creates a fresh SparkSession per case; keep ANSI off while the lazy DataFrame runs.
+    s.conf.set("spark.sql.ansi.enabled", "false")
+    return s.sql("SELECT date_add(DATE '2024-01-01', CAST(id AS STRING)) FROM range(2)")
+
+
+# Each probe must return its exact numbered refusal. None counts as a Spark pass.
+REJECTIONS = {
+    "U-binary-substring": binary_substring,
+    "U-cast-chain": "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) f FROM "
+                    "(SELECT IF(rand()<0.5e0,16777217L,16777219L) x FROM range(1)) a) b",
+    "U-concat-ws-array": lambda s: required_array(s, "concat_ws(',', a)"),
+    "U-constant-argument": "SELECT to_date('2000-01-01', fmt) FROM VALUES ('yyyy-MM-dd') t(fmt)",
+    "U-date-add-string-days": legacy_days,
+    "U-datetime-pattern": "SELECT to_date('2024/Jan/01', 'yyyy/MMM/dd')",
+    "U-element-at-map": lambda s: map_input(s, "element_at(m, 1)"),
+    "U-element-at-null-index": lambda s: required_array(s, "element_at(a, CAST(NULL AS INT))"),
+    "U-field-extract": "SELECT col.a FROM (SELECT NULL AS col) t",
+    "U-generator": "SELECT col+1 AS col2, explode(array(1,2,3)) AS col",
+    "U-literal": "SELECT DATE '999999-03-18'",
+    "U-named-arg": "SELECT abs(expr => 1)",
+    "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",
+    "U-round-double-range": "SELECT round(1e16, -1)",
+    "U-round-precision": "SELECT round(CAST(1 AS DECIMAL(38,0)), 0)",
+    "U-round-scale": "SELECT round(1.5e0, 19)",
+    "U-size-map": lambda s: map_input(s, "size(m)"),
+    "U-sort-key-lazy": "SELECT id FROM (SELECT id FROM range(3) ORDER BY 1 DIV id) "
+                       "WHERE CAST(CAST(id AS STRING) AS INT) > 0",
+    "U-strict-math": "SELECT ln(3e0)",
+    "U-timestamp-unit": "SELECT timestampdiff(MONTH, DATE '2023-01-01', DATE '2023-02-01')",
+    "U-to-date-input": "SELECT to_date(1, 'yyyy')",
+    "U-try-eval": "SELECT try_add('bad', 1)",
+}
+REASONS = {"c_probe_" + reason[2:].replace("-", "_"): reason for reason in REJECTIONS}
+
+# These small ordered controls check values independently of the refusal inventory.
+CONTROLS = {
+    "c_probe_if_null": ("SELECT IF(NULL, 1, 2)", [[2]]),
+    "c_probe_absorb_or": ("SELECT id FROM range(3) WHERE (10 DIV id>5 AND id<>0) OR id<>0 ORDER BY id", [[1], [2]]),
+    "c_probe_absorb_and": ("SELECT id FROM range(3) WHERE (10 DIV id>5 OR id=0) AND id=0", [[0]]),
+    "c_probe_random_alias": ("SELECT x FROM (SELECT id, (1 DIV id>0 OR r>=0e0) x FROM "
+                          "(SELECT id, rand() r FROM range(2))) WHERE id>0", [[True]]),
+}

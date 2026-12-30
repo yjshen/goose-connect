@@ -1,0 +1,290 @@
+"""JSON observations and HiveResult comparison, independent of the PySpark client."""
+
+from collections import Counter
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+import json
+import math
+import re
+import struct
+
+from extract import ANSI, identifier, tokens
+
+CLASSES = ("equal", "equivalent-error", "plan", "D8", "B-verified", "B-unverifiable", "error-class", "mismatch", "unsupported-type")
+REJECTION = re.compile(r"(?:U|D\d+)-[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
+SCALARS = {"void", "boolean", "tinyint", "smallint", "int", "bigint", "float", "double",
+           "string", "date", "timestamp", "timestamp_ntz"}
+SEEDED_GOLDENS = {
+    "g_random_1": ("rand(0)", "double", False),
+    "g_predicate_functions_82": ("between(rand(123), 0.1, 0.2)", "boolean", False),
+    "g_predicate_functions_88": ("(NOT between(rand(123), 0.1, 0.2))", "boolean", False),
+}
+STRICT_ERROR_PARAMS = {"ansiConfig", "config", "sourceType", "targetType", "inputType", "paramIndex"}
+
+
+def encode(value):
+    if isinstance(value, (list, tuple)):
+        return [encode(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): encode(v) for k, v in value.items()}
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, datetime):
+        stamp = value.isoformat(" ")
+        return stamp.rstrip("0") if value.microsecond else stamp
+    if isinstance(value, (date, time, timedelta)):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return {"binary": value.hex()}
+    return value
+
+
+def order_keys(query, fields):
+    """Resolve top-level projected ORDER BY keys. Unknown expressions require exact order."""
+    depth = 0
+    words = list(tokens(query))
+    for i, word in enumerate(words):
+        if not depth and words[i:i + 2] == ["order", "by"]:
+            break
+        depth += (word == "(") - (word == ")")
+    else:
+        return None
+    names = [field[0].lower() for field in fields]
+    keys = []
+    i += 2
+    while i < len(words):
+        token = identifier(words[i])
+        if token.isdigit() and 0 < int(token) <= len(fields):
+            keys.append(int(token) - 1)
+        elif names.count(token) == 1:
+            keys.append(names.index(token))
+        else:
+            return []
+        i += 1
+        if words[i:i+1] in (["asc"], ["desc"]):
+            i += 1
+        if words[i:i+2] in (["nulls", "first"], ["nulls", "last"]):
+            i += 2
+        if i == len(words) or words[i] in ("limit", "offset", ";"):
+            return keys
+        if words[i] != ",":
+            return []
+        i += 1
+    return []
+
+
+def ordered(query):
+    return order_keys(query, []) is not None
+
+
+def hive(value, typ, nested=False):
+    """Format JSON values as in HiveResult.toHiveString, except floating point spelling."""
+    if value is None:
+        return "null" if nested else "NULL"
+    if typ.startswith("array<"):
+        return "[" + ",".join(hive(v, typ[6:-1], True) for v in value) + "]"
+    if typ == "string" and nested:
+        return '"' + value + '"'
+    if typ == "boolean":
+        return "true" if value else "false"
+    return str(value)
+
+
+def scalar_type(typ):
+    while typ.startswith("array<") and typ.endswith(">"):
+        typ = typ[6:-1]
+    return typ
+
+
+def float_key(value, typ):
+    if isinstance(value, list):
+        return tuple(float_key(v, typ) for v in value)
+    if value is None:
+        return None
+    number = float(value)
+    # Compare IEEE values including signed zero, ignoring only NaN payloads.
+    return "NaN" if math.isnan(number) else struct.pack(">f" if typ == "float" else ">d", number)
+
+
+def cell(value, typ, reference=False):
+    if value is None:
+        return None
+    scalar = scalar_type(typ)
+    if scalar in ("double", "float"):
+        if reference and typ.startswith("array<"):
+            value = json.loads(value)
+        return float_key(value, scalar)
+    if not reference and typ in {"tinyint", "smallint", "int", "bigint"} and type(value) is not int:
+        raise ValueError("non-integral observation")
+    if not reference and typ == "string" and not isinstance(value, str):
+        raise ValueError("non-string observation")
+    if not reference and typ == "boolean" and type(value) is not bool:
+        raise ValueError("non-boolean observation")
+    return value if reference else hive(value, typ)
+
+
+def null_literals(query, width):
+    """Locate explicit 'NULL' literals in a simple SELECT list."""
+    if "NULL" not in query:
+        return set()
+    words = iter(tokens(query, keep_strings=True))
+    if next(words, None) != "select":
+        return set()
+    depth = 0
+    items = [[]]
+    for word in words:
+        if not depth and word in ("from", "where", "order", "limit", "offset", ";"):
+            break
+        if not depth and word == ",":
+            items.append([])
+            continue
+        depth += (word == "(") - (word == ")")
+        items[-1].append(word)
+    if len(items) != width:
+        return set()
+    return {i for i, item in enumerate(items)
+            if item and item[0] in ("'NULL'", '"NULL"') and
+            (len(item) == 1 or len(item) == 2 and re.fullmatch(r"\w+|`.*`", item[1])
+             or len(item) == 3 and item[1] == "as")}
+
+
+def compare_rows(case, actual):
+    fields = actual["fields"]
+    if not fields or any(len(f) != 3 or not isinstance(f[0], str) or not isinstance(f[1], str)
+                         or type(f[2]) is not bool for f in fields):
+        raise ValueError("invalid field metadata")
+    schema = "struct<" + ",".join(f"{name}:{typ}" for name, typ, _ in fields) + ">"
+    if schema != actual["schema"] or "fields" in case and case["fields"] != fields:
+        return "mismatch"
+    if case["schema"] != schema:
+        return "mismatch"
+    types = [f[1] for f in fields]
+    if any(t not in SCALARS and not re.fullmatch(r"decimal\(\d+,-?\d+\)", t)
+           for t in map(scalar_type, types)):
+        return "unsupported-type"
+
+    # Only typed witnesses or explicit string literals can disambiguate
+    # the unquoted HiveResult NULL token. Never stringify observed nulls.
+    strings = null_literals(case["query"], len(fields))
+    expected = []
+    for row in case["expected"]["rows"]:
+        if isinstance(row, list):
+            values = row  # Typed reference, including literal strings and SQL nulls.
+            expected.append(tuple(cell(v, t) for v, t in zip(values, types, strict=True)))
+            continue
+        values = row.split("\t") if len(types) > 1 else [row]
+        if len(values) != len(types):
+            return "unsupported-type"
+        expected.append(tuple(None if v == "NULL" and i not in strings else cell(v, t, True)
+                              for i, (v, t) in enumerate(zip(values, types))))
+    observed = []
+    for row in actual["rows"]:
+        if not isinstance(row, list) or len(row) != len(fields):
+            raise ValueError("invalid row width")
+        if any(v is None and not field[2] for v, field in zip(row, fields)):
+            return "mismatch"
+        observed.append(tuple(cell(v, t) for v, t in zip(row, types)))
+    keys = order_keys(case["query"], fields)
+    same = Counter(expected) == Counter(observed)
+    if keys:
+        def sequence(rows):
+            return [tuple(row[k] for k in keys) for row in rows]
+        same = same and sequence(expected) == sequence(observed)
+    elif keys is not None:
+        same = expected == observed
+    return "equal" if same else "mismatch"
+
+
+def ansi_off(cases):
+    oracles = {}
+    for case in cases:
+        if (case["file"].startswith("nonansi/") and case["conf"][ANSI] == "false"
+                and "rows" in case["expected"]):
+            query = case["query"]
+            prior = oracles.setdefault(query, case)
+            if (prior["schema"], prior["expected"]) != (case["schema"], case["expected"]):
+                raise ValueError(f"Conflicting non-ANSI goldens for {query!r}")
+    return oracles
+
+
+def compare_seeded(case, actual):
+    fields = actual["fields"]
+    if not fields or any(len(f) != 3 or not isinstance(f[0], str) or not isinstance(f[1], str)
+                         or type(f[2]) is not bool for f in fields):
+        raise ValueError("invalid field metadata")
+    expected_field = list(SEEDED_GOLDENS[case["case"]])
+    schema = "struct<" + ",".join(f"{name}:{typ}" for name, typ, _ in fields) + ">"
+    if fields != [expected_field] or schema != actual["schema"] or case["schema"] != schema:
+        return "mismatch", None
+    rows = actual["rows"]
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) != 1:
+        return "mismatch", None
+    val = rows[0][0]
+    if case["case"] == "g_random_1":
+        ok = type(val) is float and 0.0 <= val < 1.0
+    else:
+        ok = type(val) is bool
+    return ("D8", "D8-seeded-random") if ok else ("mismatch", None)
+
+
+def error_params_match(expected, actual):
+    exp_params = expected.get("parameters")
+    if exp_params is None:
+        return True
+    act_params = actual.get("parameters")
+    if not isinstance(act_params, dict) or set(act_params.keys()) != set(exp_params.keys()):
+        return False
+    for key, exp_val in exp_params.items():
+        act_val = act_params[key]
+        if not isinstance(act_val, str):
+            return False
+        if key in STRICT_ERROR_PARAMS and act_val != exp_val:
+            return False
+    return True
+
+
+def classify(case, actual, oracles, witness=None):
+    """Only trusted ANSI-on observations can establish an unneeded failure."""
+    if any(key in actual and actual[key] != case.get(key) for key in ("query", "conf")):
+        raise ValueError("observation query or configuration differs from manifest")
+    if actual.get("grpc_code") == "UNIMPLEMENTED" or actual.get("rejection_id"):
+        reason = actual.get("rejection_id")
+        if (actual.get("grpc_code") != "UNIMPLEMENTED" or not reason or not REJECTION.fullmatch(reason)
+                or actual.get("domain") != "goose-connect" or actual.get("reason") != "UNIMPLEMENTED"
+                or actual.get("condition") or actual.get("sql_state") or "rows" in actual):
+            raise ValueError("unnumbered or inconsistent UNIMPLEMENTED")
+        return "plan", reason
+    expected = case["expected"]
+    failure = "exception" in actual
+    if failure == ("rows" in actual) or failure and not {"condition", "sql_state", "grpc_code"} <= actual.keys():
+        raise ValueError("invalid observation")
+    if actual.get("condition") == "INTERNAL_ERROR":
+        return "invalid", None
+    if "exception" not in expected:
+        if failure:
+            return "mismatch", None
+        if case.get("case") in SEEDED_GOLDENS:
+            return compare_seeded(case, actual)
+        return compare_rows(case, actual), None
+    if failure:
+        same = (actual["grpc_code"] == "INTERNAL" and actual.get("domain") == "org.apache.spark"
+                and actual.get("reason") == expected["exception"]
+                and actual["condition"] == expected["errorClass"]
+                and actual["sql_state"] == expected["sqlState"]
+                and error_params_match(expected, actual))
+        return ("equivalent-error" if same else "error-class"), None
+    if (expected["exception"].endswith(("AnalysisException", "ParseException"))
+            or (expected["errorClass"] or "").startswith(("DATATYPE_MISMATCH", "UNRESOLVED_", "PARSE_"))
+            or case["conf"][ANSI] != "true"):
+        return "mismatch", None
+    if (witness and witness.get("conf", {}).get(ANSI) == "true"
+            and witness.get("query") == case["query"] and "rows" in witness):
+        ref = {"expected": {"rows": witness["rows"]}, "fields": witness["fields"],
+               "schema": witness["schema"], "query": case["query"]}
+        return ("B-verified" if compare_rows(ref, actual) == "equal" else "mismatch"), None
+    other = oracles.get(case["query"])
+    if other and compare_rows(other, actual) == "mismatch":
+        return "mismatch", None
+    return "B-unverifiable", None

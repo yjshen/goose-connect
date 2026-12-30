@@ -1,0 +1,8 @@
+goose-connect
+
+This product includes the Spark Connect protocol definitions
+(proto/spark/connect/*.proto) from Apache Spark 4.3.0, licensed under the
+Apache License, Version 2.0. Their original license headers are kept.
+
+Apache Spark
+Copyright 2014 and onwards The Apache Software Foundation.

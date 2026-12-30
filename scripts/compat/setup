@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+base=$PWD/tmp/compat
+venv=$base/venv-4.3.0
+spark=${SPARK_SRC:-$HOME/code/spark}
+tag=v4.3.0
+
+mkdir -p "$base"
+uv venv --allow-existing --python 3.11 "$venv"
+uv pip install --python "$venv/bin/python" 'pyspark[connect]==4.3.0' pandas==2.3.3 \
+    'pyarrow>=23,<27' protobuf==6.33.5 'python-dateutil<3' 'pytest>=9,<10' \
+    pytest-xdist==3.9.0 pytest-timeout pytest-reportlog pyyaml 'plotly<6' memory-profiler
+
+pkg=$venv/lib/python3.11/site-packages/pyspark
+# Re-extract on every invocation. SQL's memory profiler mixin imports pyspark.tests.
+git -C "$spark" archive "$tag:python/pyspark" tests sql/tests | tar -xf - -C "$pkg"
+git -C "$spark" archive "$tag" python/test_support | tar -xf - -C "$pkg"
+
+git -C "$spark" show "$tag:dev/sparktestsupport/modules.py" |
+    sed -n '/^pyspark_connect = /,/^)/p' |
+    sed -n '/python_test_goals=/,/^    \],/s/^ *"\(pyspark\.sql\.[^"]*\)",.*$/\1/p' |
+    grep -v '\.streaming\.' > "$base/goals"
+[[ $(wc -l < "$base/goals") -eq 95 ]] || { echo "Unexpected Connect goal list" >&2; exit 1; }
+echo "Installed 95 SQL goals from $tag in $venv"

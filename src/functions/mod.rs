@@ -1,0 +1,2068 @@
+//! Spark scalar semantics. Each signature binds the physical template and
+//! argument evaluation order together, before any plan rewrites.
+use crate::ir::{DataType as T, Literal};
+use crate::logical::*;
+use crate::types::implicit_cast as cast;
+use crate::types::{common_type, is_fractional, is_integral, is_numeric};
+use crate::{types, unsupported};
+use Tpl::*;
+use std::sync::Arc;
+use tonic::Status;
+
+use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind as Ex, analysis};
+type Descriptor = (&'static str, Ex);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Func {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Quotient,
+    Rem,
+    Pmod,
+    Negative,
+    Positive,
+    CaseWhen,
+    Operator,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    NullSafe,
+    And,
+    Or,
+    Not,
+    IsNull,
+    IsNotNull,
+    If,
+    Coalesce,
+    Rand,
+    Cast,
+    Abs,
+    Round,
+    Ln,
+    Log,
+    Substring,
+    ConcatWs,
+    ToDate,
+    DateAdd,
+    ElementAt,
+    InvalidArrayIndex,
+    Size,
+    CurrentTimestamp,
+    CurrentDate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateKind {
+    Ordinary,
+    FirstLast,
+    Statistic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuncKind {
+    Scalar,
+    Aggregate(AggregateKind),
+    Window,
+    Generator,
+}
+
+impl FuncKind {
+    pub fn reject(self, name: &str) -> Status {
+        let message = format!("unbound {self:?} {name}");
+        match self {
+            Self::Aggregate(AggregateKind::FirstLast) => unsupported("first-last", message),
+            Self::Aggregate(AggregateKind::Statistic) => unsupported("statistic", message),
+            Self::Aggregate(AggregateKind::Ordinary) => unsupported("aggregate-call", message),
+            Self::Generator => unsupported("generator", message),
+            Self::Window => unsupported("window-call", message),
+            Self::Scalar => unsupported("function-name", message),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    Always,
+    StrictRight,
+    DivisorFirst,
+    RightIf(Test),
+    Branches,
+    Coalesce,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fallibility {
+    Never,
+    AnsiIntegral,
+    AnsiDivision,
+    Conversion,
+    // The binder decides from bound argument types, constants and mode.
+    Bound,
+}
+
+// Who requires a constant argument: Spark's own type check, or only our
+// lowering (Spark accepts a column there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    SparkLiteral,
+    SparkFoldable,
+    LoweringRequired,
+    LoweringOptional,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstRole {
+    Literal(Need),
+    Seed(Need),
+    TargetType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstSpec {
+    None,
+    Positions(&'static [(usize, ConstRole)]),
+    #[allow(dead_code)] // Frozen for alternating key/value signatures.
+    EvenPositions(ConstRole),
+    TailFrom(usize, ConstRole),
+}
+
+impl ConstSpec {
+    fn role(self, pos: usize) -> Option<ConstRole> {
+        match self {
+            Self::Positions(v) => v.iter().find(|(i, _)| *i == pos).map(|(_, r)| *r),
+            Self::EvenPositions(r) if pos % 2 == 0 => Some(r),
+            Self::TailFrom(i, r) if pos >= i => Some(r),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stability {
+    Immutable,
+    Stable,
+    Volatile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateKind {
+    None,
+    #[allow(dead_code)] // Reserved for E1 stateless calls with reusable buffers.
+    Scratch,
+    OrderedStream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputSpec {
+    Custom,
+    Boolean,
+    Double,
+    String,
+}
+
+type Bind = fn(FuncDef, Vec<Expr>, Params, &Ctx) -> Result<Expr>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FuncDef {
+    pub id: Func,
+    pub name: &'static str,
+    pub kind: FuncKind,
+    bind: Bind,
+    arity: (usize, usize),
+    pub aliases: &'static [&'static str],
+    constants: ConstSpec,
+    input: InputSpec,
+    pub positional: bool,
+    pub stability: Stability,
+    pub state: StateKind,
+    pub(crate) can_fold: bool,
+    pub null_intolerant: bool,
+    policy: Policy,
+    failure: Fallibility,
+    pub errors: &'static [Descriptor],
+    rejections: &'static [&'static str],
+}
+
+// IDs are unique for bound calls. Function addresses are not stable identities.
+impl PartialEq for FuncDef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.arity == other.arity
+            && self.constants == other.constants
+            && self.can_fold == other.can_fold
+            && self.aliases == other.aliases
+            && self.input == other.input
+            && self.positional == other.positional
+            && self.null_intolerant == other.null_intolerant
+            && self.policy == other.policy
+            && self.failure == other.failure
+            && self.errors == other.errors
+            && self.rejections == other.rejections
+            && self.stability == other.stability
+            && self.state == other.state
+    }
+}
+
+const OVERFLOW: &[Descriptor] =
+    &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic), ("BINARY_ARITHMETIC_OVERFLOW", Ex::Arithmetic)];
+const INDEX_ERRORS: &[Descriptor] = &[
+    ("INVALID_INDEX_OF_ZERO", Ex::Runtime),
+    ("INVALID_ARRAY_INDEX_IN_ELEMENT_AT", Ex::ArrayIndexOutOfBounds),
+];
+const CAST_ERRORS: &[Descriptor] = &[
+    ("CAST_INVALID_INPUT", Ex::NumberFormat),
+    ("CAST_INVALID_INPUT", Ex::DateTime),
+    ("CAST_INVALID_INPUT", Ex::Runtime),
+    ("CAST_OVERFLOW", Ex::Arithmetic),
+    ("NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION", Ex::Arithmetic),
+];
+
+const fn scalar(
+    bind: Bind,
+    id: Func,
+    name: &'static str,
+    arity: usize,
+    null_intolerant: bool,
+    policy: Policy,
+    failure: Fallibility,
+    errors: &'static [Descriptor],
+) -> FuncDef {
+    FuncDef {
+        id,
+        name,
+        kind: FuncKind::Scalar,
+        bind,
+        arity: match id {
+            Func::CaseWhen | Func::Coalesce | Func::ConcatWs => (arity, usize::MAX),
+            Func::Round | Func::Log | Func::Substring | Func::ToDate => (arity, arity + 1),
+            Func::Rand => (0, 1),
+            _ => (arity, arity),
+        },
+        aliases: match id {
+            Func::Eq => &["="],
+            Func::Ne => &["<>"],
+            Func::Rem => &["mod"],
+            Func::Rand => &["random"],
+            Func::Negative => &["unary_minus"],
+            Func::Substring => &["substr"],
+            Func::CurrentTimestamp => &["now"],
+            _ => &[],
+        },
+        constants: match id {
+            Func::Round => ConstSpec::Positions(&[(1, ConstRole::Literal(Need::SparkFoldable))]),
+            Func::ToDate => ConstSpec::TailFrom(1, ConstRole::Literal(Need::LoweringRequired)),
+            Func::Rand => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
+            Func::Cast => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
+            _ => ConstSpec::None,
+        },
+        input: match id {
+            Func::And | Func::Or | Func::Not => InputSpec::Boolean,
+            Func::Ln | Func::Log => InputSpec::Double,
+            Func::ConcatWs => InputSpec::String,
+            _ => InputSpec::Custom,
+        },
+        stability: match id {
+            Func::Rand => Stability::Volatile,
+            Func::CurrentTimestamp | Func::CurrentDate => Stability::Stable,
+            _ => Stability::Immutable,
+        },
+        state: if matches!(id, Func::Rand) { StateKind::OrderedStream } else { StateKind::None },
+        positional: false,
+        // Opt in only functions with a literal result when all children are literals.
+        can_fold: matches!(
+            id,
+            Func::Add
+                | Func::Sub
+                | Func::Mul
+                | Func::Div
+                | Func::Quotient
+                | Func::Rem
+                | Func::Pmod
+                | Func::Negative
+                | Func::Positive
+                | Func::CaseWhen
+                | Func::Eq
+                | Func::Ne
+                | Func::Lt
+                | Func::Le
+                | Func::Gt
+                | Func::Ge
+                | Func::NullSafe
+                | Func::And
+                | Func::Or
+                | Func::Not
+                | Func::IsNull
+                | Func::IsNotNull
+                | Func::If
+                | Func::Coalesce
+                | Func::Cast
+                | Func::Abs
+                | Func::Round
+                | Func::Ln
+                | Func::Log
+                | Func::Substring
+                | Func::ConcatWs
+                | Func::ToDate
+                | Func::DateAdd
+                | Func::ElementAt
+                | Func::Size
+        ),
+        rejections: match id {
+            Func::Cast => &["U-hex-float"],
+            Func::Round => &["U-round-double-range"],
+            Func::ElementAt => &["U-element-at-null-index"],
+            _ => &[],
+        },
+        null_intolerant,
+        policy,
+        failure,
+        errors,
+    }
+}
+
+const fn operator(name: &'static str, kind: FuncKind) -> FuncDef {
+    FuncDef {
+        kind,
+        ..scalar(reject_operator, Func::Operator, name, 0, false, Policy::Always, Fallibility::Never, &[])
+    }
+}
+
+fn reject_operator(d: FuncDef, _: Vec<Expr>, _: Params, _: &Ctx) -> Result<Expr> {
+    Err(d.kind.reject(d.name))
+}
+
+#[rustfmt::skip]
+const TABLE: &[FuncDef] = {
+    use Fallibility::*;
+    use Func as F;
+    use Policy::*;
+    &[
+        scalar(bind_arithmetic, F::Add, "+", 2, true, StrictRight, AnsiIntegral, OVERFLOW),
+        scalar(bind_arithmetic, F::Sub, "-", 2, true, StrictRight, AnsiIntegral, OVERFLOW),
+        scalar(bind_arithmetic, F::Mul, "*", 2, true, StrictRight, AnsiIntegral, OVERFLOW),
+        scalar(
+            bind_unary,
+            F::Negative,
+            "negative",
+            1,
+            true,
+            Always,
+            AnsiIntegral,
+            &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)],
+        ),
+        scalar(bind_arithmetic, F::Div, "/", 2, true, DivisorFirst, AnsiDivision, &[("DIVIDE_BY_ZERO", Ex::Arithmetic)]),
+        scalar(
+            bind_arithmetic,
+            F::Quotient,
+            "div",
+            2,
+            true,
+            DivisorFirst,
+            AnsiDivision,
+            &[
+                ("DIVIDE_BY_ZERO", Ex::Arithmetic),
+                ("ARITHMETIC_OVERFLOW", Ex::Arithmetic),
+            ],
+        ),
+        scalar(
+            bind_arithmetic,
+            F::Rem,
+            "%",
+            2,
+            true,
+            DivisorFirst,
+            AnsiDivision,
+            &[("REMAINDER_BY_ZERO", Ex::Arithmetic)],
+        ),
+        scalar(
+            bind_arithmetic,
+            F::Pmod,
+            "pmod",
+            2,
+            true,
+            DivisorFirst,
+            AnsiDivision,
+            &[
+                ("REMAINDER_BY_ZERO", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION", Ex::Arithmetic),
+            ],
+        ),
+        scalar(bind_compare, F::Eq, "==", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::Ne, "!=", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::Lt, "<", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::Le, "<=", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::Gt, ">", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::Ge, ">=", 2, true, StrictRight, Never, &[]),
+        scalar(bind_compare, F::NullSafe, "<=>", 2, false, Always, Never, &[]),
+        scalar(bind_logic, F::And, "and", 2, false, RightIf(Test::NotFalse), Never, &[]),
+        scalar(bind_logic, F::Or, "or", 2, false, RightIf(Test::NotTrue), Never, &[]),
+        scalar(bind_logic, F::Not, "not", 1, true, Always, Never, &[]),
+        scalar(bind_test, F::IsNull, "isnull", 1, false, Always, Never, &[]),
+        scalar(bind_test, F::IsNotNull, "isnotnull", 1, false, Always, Never, &[]),
+        scalar(bind_branches, F::If, "if", 3, false, Branches, Never, &[]),
+        scalar(bind_branches, F::Coalesce, "coalesce", 1, false, Coalesce, Never, &[]),
+        scalar(bind_branches, F::CaseWhen, "when", 2, false, Branches, Never, &[]),
+        scalar(bind_unary, F::Positive, "unary_plus", 1, true, Always, Never, &[]),
+        scalar(bind_rand, F::Rand, "rand", 0, false, Always, Never, &[]),
+        scalar(bind_convert, F::Cast, "cast", 1, true, Always, Conversion, CAST_ERRORS),
+        scalar(bind_abs, F::Abs, "abs", 1, true, Always, AnsiIntegral, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
+        scalar(bind_round, F::Round, "round", 1, true, Always, Bound, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
+        scalar(bind_log, F::Ln, "ln", 1, true, Always, Never, &[]),
+        scalar(bind_log, F::Log, "log", 1, true, StrictRight, Never, &[]),
+        scalar(bind_substring, F::Substring, "substring", 2, true, StrictRight, Never, &[]),
+        scalar(bind_concat_ws, F::ConcatWs, "concat_ws", 1, false, Always, Never, &[]),
+        scalar(bind_to_date, F::ToDate, "to_date", 1, true, Always, Bound, &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)]),
+        scalar(bind_date_add, F::DateAdd, "date_add", 2, true, StrictRight, Never, &[]),
+        scalar(bind_element_at, F::ElementAt, "element_at", 2, true, StrictRight, Bound, INDEX_ERRORS),
+        scalar(bind_index_error, F::InvalidArrayIndex, "invalid_array_index", 2, true, StrictRight, Bound,
+            &[("INVALID_ARRAY_INDEX", Ex::ArrayIndexOutOfBounds)]),
+        scalar(bind_size, F::Size, "size", 1, false, Always, Never, &[]),
+        scalar(bind_now, F::CurrentTimestamp, "current_timestamp", 0, false, Always, Never, &[]),
+        scalar(bind_now, F::CurrentDate, "current_date", 0, false, Always, Never, &[]),
+        operator("first", FuncKind::Aggregate(AggregateKind::FirstLast)),
+        operator("last", FuncKind::Aggregate(AggregateKind::FirstLast)),
+        operator("first_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
+        operator("last_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
+        operator("sum", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("count", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("avg", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("mean", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("min", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("max", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("stddev", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("var_pop", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("variance", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("median", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("max_by", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("corr", FuncKind::Aggregate(AggregateKind::Statistic)),
+        operator("rank", FuncKind::Window),
+        operator("dense_rank", FuncKind::Window),
+        operator("row_number", FuncKind::Window),
+        operator("lag", FuncKind::Window),
+        operator("lead", FuncKind::Window),
+        operator("percent_rank", FuncKind::Window),
+        operator("cume_dist", FuncKind::Window),
+        operator("ntile", FuncKind::Window),
+        operator("explode", FuncKind::Generator),
+        operator("posexplode", FuncKind::Generator),
+        operator("inline", FuncKind::Generator),
+        operator("explode_outer", FuncKind::Generator),
+        operator("posexplode_outer", FuncKind::Generator),
+        operator("inline_outer", FuncKind::Generator),
+    ]
+};
+
+impl Func {
+    pub fn comparison(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::NullSafe)
+    }
+    pub fn definition(self) -> FuncDef {
+        *TABLE.iter().find(|d| d.id == self).expect("registered scalar")
+    }
+    pub fn bind(self, args: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+        self.definition().bind(args, ctx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Test {
+    NotNull,
+    Null,
+    NonZero,
+    True,
+    NotTrue,
+    NotFalse,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgEval {
+    pub arg: usize,
+    pub uses: usize,
+    pub when: Vec<(usize, Test)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalContract {
+    pub args: Vec<ArgEval>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Params {
+    pub eval_mode: Option<Mode>,
+    pub target: Option<T>,
+    pub seed: Option<i64>,
+    pub literals: Vec<(usize, Literal)>,
+    pub options: Vec<(String, String)>,
+}
+
+impl Params {
+    pub fn target(t: T) -> Self {
+        Self { target: Some(t), ..Self::default() }
+    }
+    pub fn mode(&self, ctx: &Ctx) -> Mode {
+        self.eval_mode.unwrap_or(ctx.mode)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    pub null_intolerant: bool,
+    pub foldable: bool,
+    pub context_independent_foldable: bool,
+    pub positional: bool,
+    pub occurrence_id: Option<OccurrenceId>,
+    pub state: StateKind,
+    pub fallible: bool,
+    pub def: FuncDef,
+    pub params: Params,
+    pub ctx: Ctx,
+    pub contract: EvalContract,
+    pub inputs: Vec<T>,
+    pub ret: T,
+    pub body: Tpl,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tpl {
+    Arg(usize),
+    Lit(Literal),
+    Op(&'static str, Box<Tpl>, Box<Tpl>),
+    Fn(&'static str, Vec<Tpl>),
+    Neg(Box<Tpl>),
+    Post(Box<Tpl>, &'static str),
+    Cast(Box<Tpl>, T, bool),
+    Case(Box<Tpl>, Box<Tpl>, Box<Tpl>),
+    Raise(SparkErrorSite, Vec<Tpl>),
+    // The default engine has no seed argument for random(). Use a
+    // deterministic sample indexed by seed and source ordinal until E1.
+    Seeded(i64),
+}
+
+impl Tpl {
+    fn op(self, op: &'static str, b: Self) -> Self {
+        Op(op, Box::new(self), Box::new(b))
+    }
+    fn post(self, test: &'static str) -> Self {
+        Post(Box::new(self), test)
+    }
+    fn cast(self, t: &T) -> Self {
+        Cast(Box::new(self), t.clone(), false)
+    }
+    fn branch(self, a: Self, b: Self) -> Self {
+        Case(Box::new(self), Box::new(a), Box::new(b))
+    }
+    fn uses(&self, counts: &mut [usize], def: FuncDef) -> Result<()> {
+        match self {
+            Arg(i) => *counts.get_mut(*i).ok_or_else(|| Status::internal("template argument index"))? += 1,
+            Op(_, a, b) => {
+                a.uses(counts, def)?;
+                b.uses(counts, def)?;
+            }
+            Raise(site, values)
+                if site.param_names.len() != values.len()
+                    || *site != SparkErrorSite::new(site.condition, site.exception_kind)
+                    || if site.condition.starts_with("U-") {
+                        !def.rejections.contains(&site.condition) || site.exception_kind != Ex::Internal
+                    } else {
+                        !def.errors.contains(&(site.condition, site.exception_kind))
+                    } =>
+            {
+                return Err(Status::internal("undeclared Raise"));
+            }
+            Fn(_, a) | Raise(_, a) => {
+                for e in a {
+                    e.uses(counts, def)?;
+                }
+            }
+            Case(c, a, b) => {
+                c.uses(counts, def)?;
+                a.uses(counts, def)?;
+                b.uses(counts, def)?;
+            }
+            Neg(x) | Cast(x, ..) | Post(x, _) => x.uses(counts, def)?,
+            Lit(_) | Seeded(_) => {}
+        }
+        Ok(())
+    }
+}
+
+impl Bound {
+    pub fn rebind(&self, args: Vec<Expr>) -> Result<Expr> {
+        let mut x = self.def.bind_with(args, self.params.clone(), &self.ctx)?;
+        if let Kind::Call(b, _) = &mut x.kind {
+            Arc::make_mut(b).occurrence_id = self.occurrence_id;
+        }
+        Ok(x)
+    }
+
+    pub fn verify(&self, args: &[Expr], ret: &T, nullable: bool) -> Result<()> {
+        let registered = self.def.id.definition();
+        if self.def != registered || self.def.kind != FuncKind::Scalar || self.ctx.mode == Mode::Try {
+            return Err(Status::internal("unregistered evaluation contract"));
+        }
+        let mut counts = vec![0; args.len()];
+        self.body.uses(&mut counts, self.def)?;
+        if self.ret != *ret || !self.inputs.iter().eq(args.iter().map(|e| &e.ty)) {
+            return Err(Status::internal("physical signature mismatch"));
+        }
+        if self.occurrence_id.is_some() != (self.positional || self.state == StateKind::OrderedStream)
+            || self.foldable != (self.def.can_fold && args.iter().all(Expr::foldable))
+            || self.context_independent_foldable != context_free(self.def, args)
+        {
+            return Err(Status::internal("invalid occurrence or foldability"));
+        }
+        // Reconstruct the signature from its registered binder, independently
+        // of the stored template. Stand-ins keep verification linear.
+        let inputs = args
+            .iter()
+            .map(|a| {
+                if a.atom() {
+                    a.clone()
+                } else {
+                    Expr { kind: Kind::Ref(0), ty: a.ty.clone(), nullable: a.nullable }
+                }
+            })
+            .collect();
+        let expected = registered.bind_checked(inputs, self.params.clone(), &self.ctx)?;
+        let Kind::Call(canonical, _) = expected.kind else {
+            return Err(Status::internal("noncanonical call"));
+        };
+        if nullable != expected.nullable
+            || self.body != canonical.body
+            || self.contract != canonical.contract
+            || self.ret != canonical.ret
+            || self.inputs != canonical.inputs
+            || self.fallible != canonical.fallible
+            || self.null_intolerant != canonical.null_intolerant
+            || self.positional != canonical.positional
+            || self.state != canonical.state
+        {
+            return Err(Status::internal("template or evaluation contract mismatch"));
+        }
+        let mut seen = vec![false; args.len()];
+        for a in &self.contract.args {
+            if a.arg >= args.len()
+                || seen[a.arg]
+                || counts[a.arg] == 0
+                || counts[a.arg] != a.uses
+                || a.when.iter().any(|(i, _)| !seen.get(*i).copied().unwrap_or(false))
+            {
+                return Err(Status::internal("invalid evaluation contract"));
+            }
+            seen[a.arg] = true;
+        }
+        if seen.contains(&false) {
+            return Err(Status::internal("incomplete evaluation contract"));
+        }
+        Ok(())
+    }
+}
+
+fn int(n: i32) -> Tpl {
+    Lit(Literal::Int(n))
+}
+fn raise(condition: &'static str, kind: Ex, args: Vec<Tpl>) -> Tpl {
+    Raise(SparkErrorSite::new(condition, kind), args)
+}
+fn rejection(id: &'static str) -> Tpl {
+    raise(id, Ex::Internal, vec![])
+}
+fn overflow(suggested: &str) -> Tpl {
+    overflow_message("overflow", suggested)
+}
+fn overflow_message(message: &str, suggested: &str) -> Tpl {
+    let alternative = if suggested.is_empty() {
+        String::new()
+    } else {
+        format!(" Use '{suggested}' to tolerate overflow and return NULL instead.")
+    };
+    raise("ARITHMETIC_OVERFLOW", Ex::Arithmetic, vec![text(message), text(&alternative), text(ANSI)])
+}
+fn checked(x: Tpl, t: &T, failure: Tpl) -> Tpl {
+    let narrowed = Cast(Box::new(x), t.clone(), true);
+    narrowed.clone().post("IS NULL").branch(failure, narrowed)
+}
+fn context_free(def: FuncDef, args: &[Expr]) -> bool {
+    def.can_fold
+        && !matches!(def.id, Func::Cast | Func::ToDate | Func::Size)
+        && args.iter().all(|a| match &a.kind {
+            Kind::Lit(_) => true,
+            Kind::Call(b, _) => b.context_independent_foldable,
+            _ => false,
+        })
+}
+
+impl FuncDef {
+    fn finish(
+        self,
+        args: Vec<Expr>,
+        params: Params,
+        ty: T,
+        nullable: bool,
+        ctx: &Ctx,
+        body: Tpl,
+        checked_cast: bool,
+    ) -> Result<Expr> {
+        let mut counts = vec![0; args.len()];
+        body.uses(&mut counts, self)?;
+        let mut eval: Vec<_> =
+            counts.into_iter().enumerate().map(|(arg, uses)| ArgEval { arg, uses, when: vec![] }).collect();
+        let mode = params.mode(ctx);
+        match self.policy {
+            Policy::DivisorFirst => {
+                let test = if mode == Mode::Ansi { Test::NotNull } else { Test::NonZero };
+                eval[0].when = vec![(1, test)];
+                eval.swap(0, 1);
+            }
+            Policy::Branches => {
+                let mut prior = vec![];
+                for (i, slot) in eval.iter_mut().enumerate() {
+                    slot.when.clone_from(&prior);
+                    if i % 2 == 1 {
+                        slot.when.push((i - 1, Test::True));
+                        prior.push((i - 1, Test::NotTrue));
+                    }
+                }
+            }
+            Policy::Coalesce => {
+                for (i, slot) in eval.iter_mut().enumerate() {
+                    slot.when = (0..i).map(|j| (j, Test::Null)).collect();
+                }
+            }
+            Policy::RightIf(test) => eval[1].when = vec![(0, test)],
+            // Stop at the first NULL, regardless of arity.
+            Policy::StrictRight => {
+                for k in 1..eval.len() {
+                    eval[k].when = (0..k).filter(|&j| args[j].nullable).map(|j| (j, Test::NotNull)).collect();
+                }
+            }
+            Policy::Always => {}
+        }
+        let fallible = match self.failure {
+            Fallibility::Never => false,
+            Fallibility::AnsiIntegral => mode == Mode::Ansi && is_integral(&ty),
+            Fallibility::AnsiDivision => {
+                mode == Mode::Ansi
+                    && (!proven_divisor(self.id, &args[1])
+                        || matches!(self.id, Func::Div | Func::Pmod) && matches!(ty, T::Decimal(..)))
+            }
+            Fallibility::Conversion => checked_cast || (args[0].ty == T::String && is_fractional(&ty)),
+            Fallibility::Bound => checked_cast,
+        };
+        let bound = Bound {
+            null_intolerant: self.null_intolerant,
+            foldable: self.can_fold && args.iter().all(Expr::foldable),
+            context_independent_foldable: context_free(self, &args),
+            positional: self.positional || params.seed.is_some(),
+            state: self.state,
+            occurrence_id: None,
+            def: self,
+            params,
+            ctx: ctx.clone(),
+            fallible,
+            inputs: args.iter().map(|a| a.ty.clone()).collect(),
+            ret: ty.clone(),
+            contract: EvalContract { args: eval },
+            body,
+        };
+        Ok(Expr { kind: Kind::Call(Arc::new(bound), args), ty, nullable })
+    }
+}
+
+fn proven_divisor(id: Func, rhs: &Expr) -> bool {
+    matches!(id, Func::Div | Func::Rem | Func::Pmod)
+        && match rhs.kind {
+            Kind::Lit(Literal::Double(v)) => v != 0.0,
+            Kind::Lit(Literal::Int(v)) => v != 0,
+            Kind::Lit(Literal::Long(v)) => v != 0,
+            _ => false,
+        }
+}
+
+// Spark DecimalPrecisionTypeCoercion rewrites ordered comparisons before
+// coercion and before the analyzer derives the output name.
+pub fn decimal_threshold(op: &str, a: &[Expr]) -> Result<Option<(usize, i64)>> {
+    if !matches!(op, ">" | "<" | ">=" | "<=") || a.len() != 2 {
+        return Ok(None);
+    }
+    for i in 0..2 {
+        if let Kind::Lit(Literal::Decimal { value, scale, .. }) = a[i].kind
+            && scale >= 0
+            && is_integral(&a[1 - i].ty)
+        {
+            let unit = 10i128.pow(scale as u32);
+            let ceil = (i == 0) == matches!(op, ">" | "<=");
+            let v = value.div_euclid(unit) + i128::from(ceil && value.rem_euclid(unit) != 0);
+            return Ok(Some((
+                i,
+                i64::try_from(v)
+                    .map_err(|_| unsupported("decimal-threshold", "comparison outside bigint range"))?,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn promote_decimal(a: &mut [Expr], ctx: &Ctx) -> Result<()> {
+    for i in 0..2 {
+        if matches!(a[1 - i].ty, T::Decimal(..)) && is_integral(&a[i].ty) {
+            let digits = match &a[i].kind {
+                Kind::Lit(l) if !matches!(l, Literal::Null(_)) => {
+                    crate::types::literal(l)?.name.trim_start_matches('-').len() as u8
+                }
+                _ => crate::types::integral_decimal(&a[i].ty).unwrap().0,
+            };
+            a[i] = cast(std::mem::replace(&mut a[i], Expr::null(T::Null)), &T::Decimal(digits, 0), ctx)?;
+        }
+    }
+    Ok(())
+}
+
+fn sql_type(t: &T) -> String {
+    format!("\"{}\"", types::spark_sql_type(t))
+}
+fn decimal_error(v: Tpl, t: &T) -> Tpl {
+    let T::Decimal(p, s) = t else { unreachable!() };
+    raise(
+        "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+        Ex::Arithmetic,
+        vec![v, text(&p.to_string()), text(&s.to_string()), text(ANSI)],
+    )
+}
+
+fn parse_number(t: &T, legacy: bool) -> Tpl {
+    let pat = |s: &str| Lit(Literal::String(s.into()));
+    let replace = |x, re: &str, to: &str| Fn("regexp_replace", vec![x, pat(re), pat(to)]);
+    // UTF8String trims whitespace or ISO control bytes. Java floating parsers use String.trim.
+    let ws = if is_integral(t) { r"[\x00-\x20\x7f]" } else { r"[\x00-\x20]" };
+    let x = replace(replace(Arg(0), &format!("^{ws}+"), ""), &format!("{ws}+$"), "");
+    let matches = |re| Fn("regexp_matches", vec![x.clone(), pat(re)]);
+    let invalid = Lit(Literal::Null(T::String));
+    if is_integral(t) {
+        if legacy {
+            let digits = matches("^[+-]?[0-9]+([.][0-9]*)?$");
+            let dot = matches("^[+-]?[.][0-9]*$");
+            return dot.branch(pat("0"), digits.branch(replace(x, "[.][0-9]*$", ""), invalid));
+        }
+        return matches("^[+-]?[0-9]+$").branch(x, invalid);
+    }
+    let decimal = matches("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?[dDfF]?$");
+    let special = matches("^([+-]?NaN|(?i:nan|[+-]?inf(inity)?))$");
+    let hex = matches("^[+-]?0[xX]");
+    let valid = decimal.branch(replace(x.clone(), "[dDfF]$", ""), special.branch(x, invalid));
+    hex.branch(rejection("U-hex-float").cast(&T::String), valid)
+}
+
+fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let mode = params.mode(ctx);
+    if matches!(t, T::Array(..) | T::Struct(_) | T::Map(..)) {
+        return Err(unsupported("nested", "nested cast"));
+    }
+    if x.ty == *t {
+        let nullable = x.nullable;
+        return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
+    }
+    if x.ty == T::Null {
+        return Ok(Expr::null(t.clone()));
+    }
+    // A widened literal stays an atom. In particular, deep / 1 chains
+    // must not allocate a separate projection for each converted divisor.
+    if let (Kind::Lit(Literal::Int(i)), T::Double) = (&x.kind, t) {
+        return Expr::lit(Literal::Double(f64::from(*i)));
+    }
+    let ansi = mode == Mode::Ansi;
+    let mut fallible = false;
+    let mut nullable = x.nullable;
+    let mut arg = Arg(0);
+    let mut class = "CAST_OVERFLOW";
+    let needs_check = match (&x.ty, t) {
+        (i, T::Timestamp) if is_integral(i) => {
+            // Spark converts epoch seconds to microseconds with saturation.
+            let micros = arg.clone().cast(&T::Decimal(20, 0)).op("*", int(1_000_000));
+            let clamp = Fn(
+                "least",
+                vec![
+                    Lit(Literal::Long(i64::MAX)),
+                    Fn("greatest", vec![Lit(Literal::Long(i64::MIN)), micros]),
+                ],
+            );
+            arg = arg.post("IS NULL").branch(Lit(Literal::Null(T::Long)), clamp.cast(&T::Long));
+            false
+        }
+        (T::Timestamp, T::Long) => {
+            // Negative microseconds round toward negative infinity, not zero.
+            arg = Fn(
+                "floor",
+                vec![arg.cast(&T::Long).op("*", Lit(Literal::Decimal { value: 1, precision: 6, scale: 6 }))],
+            );
+            false
+        }
+        (T::String, i) if is_integral(i) || is_fractional(i) => {
+            class = "CAST_INVALID_INPUT";
+            nullable = true;
+            arg = parse_number(t, mode == Mode::Legacy);
+            true
+        }
+        (f, i) if (is_fractional(f) || matches!(f, T::Decimal(..))) && is_integral(i) => {
+            nullable = true;
+            if matches!(f, T::Decimal(..)) && *i != T::Long {
+                // Use the decimal text to avoid double rounding the unscaled integer.
+                arg = arg.cast(&T::String).cast(&T::Double);
+            }
+            arg = Fn("trunc", vec![arg]);
+            true
+        }
+        (n, i) if is_integral(n) && is_integral(i) => common_type(n, i, true).as_ref() != Some(i),
+        (n, T::Decimal(p, s)) if is_numeric(n) => {
+            class = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION";
+            if let Some((digits, scale)) = crate::types::integral_decimal(n) {
+                let spare = i16::from(*p) - i16::from(*s) - (i16::from(digits) - i16::from(scale));
+                let unsafe_cast = spare < 0 || (spare == 0 && scale > *s);
+                nullable |= unsafe_cast;
+                unsafe_cast
+            } else {
+                return Err(unsupported("floating-to-decimal", "floating to decimal"));
+            }
+        }
+        (n, f) if is_numeric(n) && is_fractional(f) => false,
+        (n, T::String) if is_integral(n) => false,
+        (T::Date, i) if is_integral(i) && mode == Mode::Legacy => return Ok(Expr::null(t.clone())),
+        (T::Date, i) if is_integral(i) => {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
+                ["CAST".into(), sql_type(&x.ty), sql_type(t), "`UNIX_DATE`".into()],
+            ));
+        }
+        (T::Boolean, T::Timestamp) if mode != Mode::Legacy => {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION",
+                ["CAST".into(), sql_type(&x.ty), sql_type(t), ANSI.into(), r#""false""#.into()],
+            ));
+        }
+        _ => return Err(unsupported("cast-pair", format!("cast {:?} to {t:?}", x.ty))),
+    };
+    if mode == Mode::Try {
+        // Cast.scala:773-782. A decimal can overflow even on an upcast to integral.
+        nullable =
+            x.nullable || (matches!(x.ty, T::Decimal(..)) && is_integral(t)) || !types::can_upcast(&x.ty, t);
+    }
+    if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+        return Ok(Expr::null(t.clone()));
+    }
+    let mut body = arg.clone().cast(t);
+    if needs_check {
+        if ansi {
+            fallible = true;
+            let failure = if matches!(t, T::Decimal(..)) {
+                decimal_error(Arg(0), t)
+            } else {
+                let kind = match (class, t) {
+                    ("CAST_INVALID_INPUT", T::Date | T::Timestamp) => Ex::DateTime,
+                    ("CAST_INVALID_INPUT", T::Boolean) => Ex::Runtime,
+                    ("CAST_INVALID_INPUT", _) => Ex::NumberFormat,
+                    _ => Ex::Arithmetic,
+                };
+                raise(class, kind, vec![Arg(0), text(&sql_type(&x.ty)), text(&sql_type(t)), text(ANSI)])
+            };
+            body = Arg(0).post("IS NULL").branch(Lit(Literal::Null(t.clone())), checked(arg, t, failure));
+        } else {
+            if mode == Mode::Legacy && x.ty != T::String {
+                return Err(unsupported("legacy-narrowing", "legacy narrowing"));
+            }
+            nullable = true;
+            body = Cast(Box::new(arg), t.clone(), true);
+        }
+    }
+    if is_fractional(&x.ty) && *t == T::Long {
+        // Long.MAX_VALUE rounds to 2^63 as both float and double. The JVM
+        // saturates this one accepted endpoint instead of rejecting it.
+        body =
+            Arg(0).op("=", Lit(Literal::Double(i64::MAX as f64))).branch(Lit(Literal::Long(i64::MAX)), body);
+    }
+    Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, fallible)
+}
+
+pub fn is_generator(name: &str) -> bool {
+    TABLE.iter().any(|d| d.kind == FuncKind::Generator && d.name.eq_ignore_ascii_case(name))
+}
+
+pub fn lookup(name: &str) -> Result<FuncDef> {
+    if let Some(def) = TABLE.iter().find(|d| {
+        (d.name == name || d.aliases.contains(&name)) && !matches!(d.id, Func::Cast | Func::InvalidArrayIndex)
+    }) {
+        return Ok(*def);
+    }
+    let message = format!("function {name}");
+    Err(match name {
+        "array" | "map" | "struct" | "named_struct" => unsupported("constructor", message),
+        "array_repeat" | "array_contains" | "map_keys" | "map_values" | "get" => {
+            unsupported("collection-call", message)
+        }
+        _ => FuncKind::Scalar.reject(name),
+    })
+}
+
+impl FuncDef {
+    pub fn folds_argument(self, i: usize) -> bool {
+        matches!(
+            self.constants.role(i),
+            Some(ConstRole::Literal(Need::SparkFoldable | Need::LoweringRequired))
+        )
+    }
+
+    pub fn extract(self, mut args: Vec<Expr>) -> Result<(Vec<Expr>, Params)> {
+        if self.kind != FuncKind::Scalar {
+            return Err(self.kind.reject(self.name));
+        }
+        if !self.accepts(args.len()) {
+            return Err(unsupported("argument-count", "argument count"));
+        }
+        let mut p = Params::default();
+        for i in (0..args.len()).rev() {
+            let Some(role) = self.constants.role(i) else {
+                continue;
+            };
+            let x = &args[i];
+            match role {
+                ConstRole::TargetType => {
+                    return Err(Status::internal("cast target must be supplied by analysis"));
+                }
+                ConstRole::Seed(_) => {
+                    p.seed = Some(match x.kind {
+                        Kind::Lit(Literal::Int(v)) => v.into(),
+                        Kind::Lit(Literal::Long(v)) => v,
+                        _ => return Err(unsupported("seed", "non-literal random seed")),
+                    })
+                }
+                ConstRole::Literal(need) => match &x.kind {
+                    Kind::Lit(l) => p.literals.push((i, l.clone())),
+                    _ if need == Need::LoweringOptional => continue,
+                    _ if x.foldable() => {
+                        return Err(unsupported("constant-fold", "foldable non-literal constant argument"));
+                    }
+                    _ if need == Need::LoweringRequired => {
+                        return Err(unsupported(
+                            "constant-argument",
+                            format!("{} argument {i} is not a literal", self.name),
+                        ));
+                    }
+                    _ => {
+                        return Err(analysis(
+                            "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                            [self.name.into(), "scale".into(), "INT".into(), format!("argument {i}")],
+                        ));
+                    }
+                },
+            }
+            args.remove(i);
+        }
+        p.literals.reverse();
+        Ok((args, p))
+    }
+}
+
+impl FuncDef {
+    fn accepts(self, count: usize) -> bool {
+        (self.arity.0..=self.arity.1).contains(&count)
+    }
+
+    pub fn bind(self, a: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+        self.bind_with(a, Params::default(), ctx)
+    }
+
+    pub fn bind_with(self, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+        // Aggregate and window rows bind only through their operator's entry.
+        if self.kind != FuncKind::Scalar {
+            return Err(self.kind.reject(self.name));
+        }
+        self.bind_checked(a, params, ctx)
+    }
+
+    // Check source positions before dereferencing any physical operand.
+    fn bind_checked(self, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+        let n = a.len() + params.literals.len() + usize::from(params.seed.is_some());
+        if !self.accepts(n) {
+            return Err(unsupported("argument-count", "argument count"));
+        }
+        let mut literals = params.literals.iter().peekable();
+        let mut seed = false;
+        for i in 0..n {
+            match self.constants.role(i) {
+                Some(ConstRole::Seed(_)) => seed = true,
+                Some(ConstRole::Literal(need)) => {
+                    if literals.peek().is_some_and(|(pos, _)| *pos == i) {
+                        literals.next();
+                    } else if need != Need::LoweringOptional {
+                        return Err(Status::internal("missing constant"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if seed != params.seed.is_some()
+            || literals.next().is_some()
+            || params.target.is_some() != (self.constants.role(n) == Some(ConstRole::TargetType))
+            || !params.options.is_empty()
+            || params.eval_mode.is_some()
+                && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
+        {
+            return Err(Status::internal("invalid scalar parameters"));
+        }
+        let a = match self.input {
+            InputSpec::Custom => a,
+            spec => a
+                .into_iter()
+                .map(|x| {
+                    let target = match spec {
+                        InputSpec::Boolean if matches!(x.ty, T::Boolean | T::Null) => T::Boolean,
+                        InputSpec::Boolean => {
+                            return Err(unsupported("non-boolean-predicate", "non-boolean predicate"));
+                        }
+                        InputSpec::Double if is_numeric(&x.ty) || matches!(x.ty, T::String | T::Null) => {
+                            T::Double
+                        }
+                        InputSpec::Double => return Err(mismatch("log", &x, 0, "DOUBLE")),
+                        InputSpec::String if matches!(x.ty, T::Array(..)) => {
+                            return Err(unsupported("concat-ws-array", "array argument to concat_ws"));
+                        }
+                        InputSpec::String => T::String,
+                        InputSpec::Custom => unreachable!(),
+                    };
+                    types::implicit_cast(x, &target, ctx)
+                })
+                .collect::<Result<_>>()?,
+        };
+        (self.bind)(self, a, params, ctx)
+    }
+}
+
+fn bind_convert(_: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let t = params.target.clone().ok_or_else(|| Status::internal("missing cast target"))?;
+    bind_cast(a.remove(0), &t, params, ctx)
+}
+
+fn bind_rand(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let body = match params.seed {
+        Some(s) if cfg!(feature = "e1") => Fn("spark_rand", vec![Lit(Literal::Long(s))]),
+        Some(s) => Seeded(s),
+        None => Fn("random", vec![]),
+    };
+    d.finish(a, params, T::Double, false, ctx, body, false)
+}
+
+fn bind_test(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let body = Arg(0).post(if d.id == Func::IsNull { "IS NULL" } else { "IS NOT NULL" });
+    d.finish(a, params, T::Boolean, false, ctx, body, false)
+}
+
+fn bind_logic(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let nullable = a.iter().any(|x| x.nullable);
+    let body = if d.id == Func::Not {
+        Arg(0).op("=", Lit(Literal::Boolean(false)))
+    } else {
+        Arg(0).op(d.name, Arg(1))
+    };
+    d.finish(a, params, T::Boolean, nullable, ctx, body, false)
+}
+
+fn bind_branches(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Guard lists grow quadratically. Bound their total cost before allocation.
+    if a.len().saturating_mul(a.len()) > 1_048_576 {
+        return Err(unsupported("expansion", "conditional guard budget"));
+    }
+    let coalesce = d.id == Func::Coalesce;
+    if d.id == Func::CaseWhen && a.len() % 2 == 0 {
+        a.push(Expr::null(T::Null));
+    }
+    let last = a.len() - 1;
+    let predicate = |i: usize| !coalesce && i < last && i % 2 == 0;
+    let mut ty = T::Null;
+    for (i, x) in a.iter().enumerate() {
+        if predicate(i) {
+            if d.id == Func::CaseWhen && x.ty != T::Boolean {
+                return Err(mismatch("CASE condition", x, i, "BOOLEAN"));
+            }
+            // IfTypeCoercion casts a NullType predicate to Boolean below.
+            if !matches!(x.ty, T::Boolean | T::Null) {
+                return Err(unsupported("case-predicate", "IF predicate"));
+            }
+        } else {
+            ty = common_type(&ty, &x.ty, ctx.mode == Mode::Ansi)
+                .ok_or_else(|| unsupported("branch-types", "branch types"))?;
+        }
+    }
+    for (i, x) in a.iter_mut().enumerate() {
+        let target = if predicate(i) { &T::Boolean } else { &ty };
+        *x = cast(std::mem::replace(x, Expr::null(T::Null)), target, ctx)?;
+    }
+    let (body, nullable) = if coalesce {
+        (Fn("coalesce", (0..a.len()).map(Arg).collect()), a.iter().all(|x| x.nullable))
+    } else {
+        let mut nullable = a[last].nullable;
+        let mut body = Arg(last);
+        for i in (0..last).step_by(2).rev() {
+            if d.id == Func::CaseWhen && matches!(a[i].kind, Kind::Lit(Literal::Boolean(true))) {
+                nullable = false;
+            }
+            nullable |= a[i + 1].nullable;
+            body = Arg(i).branch(Arg(i + 1), body);
+        }
+        (body, nullable)
+    };
+    d.finish(a, params, ty, nullable, ctx, body, false)
+}
+
+fn bind_unary(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if d.id == Func::Positive {
+        if matches!(a[0].ty, T::String | T::Null) {
+            a = vec![cast(a.remove(0), &T::Double, ctx)?];
+        }
+        if !is_numeric(&a[0].ty) {
+            return Err(mismatch("unary plus", &a[0], 0, "NUMERIC"));
+        }
+        let (ty, nullable) = (a[0].ty.clone(), a[0].nullable);
+        return d.finish(a, params, ty, nullable, ctx, Arg(0), false);
+    }
+
+    if let Kind::Lit(Literal::Long(n)) = a[0].kind
+        && let Some(v) = n.checked_neg()
+    {
+        return Expr::lit(Literal::Long(v));
+    }
+    let ty = a[0].ty.clone();
+    if !is_numeric(&ty) {
+        return Err(unsupported("unary-minus", "unary minus"));
+    }
+    let nullable = a[0].nullable;
+    let body = if is_integral(&ty) {
+        integral("-", int(0), Arg(0), &ty, ctx.mode == Mode::Ansi, false)
+    } else {
+        Neg(Box::new(Arg(0)))
+    };
+    d.finish(a, params, ty, nullable, ctx, body, false)
+}
+
+fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let (n, ansi) = (d.name, ctx.mode == Mode::Ansi);
+    promote_decimal(&mut a, ctx)?;
+
+    let t = types::compare_type(&a[0].ty, &a[1].ty, ansi)
+        .ok_or_else(|| unsupported("comparison", "comparison"))?;
+    if !is_numeric(&t) && !matches!(t, T::Null | T::String | T::Boolean) {
+        return Err(unsupported("comparison-type", "comparison type"));
+    }
+    for x in &mut a {
+        *x = cast(std::mem::replace(x, Expr::null(T::Null)), &t, ctx)?
+    }
+    let nullable = n != "<=>" && a.iter().any(|x| x.nullable);
+    let op = match n {
+        "==" => "=",
+        "<=>" => "IS NOT DISTINCT FROM",
+        _ => n,
+    };
+    d.finish(a, params, T::Boolean, nullable, ctx, Arg(0).op(op, Arg(1)), false)
+}
+
+fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let (n, ansi) = (d.name, ctx.mode == Mode::Ansi);
+    promote_decimal(&mut a, ctx)?;
+    let mode = params.mode(ctx);
+    if n == "/" && a.iter().any(|x| x.ty == T::Null) {
+        for x in &mut a {
+            *x = cast(std::mem::replace(x, Expr::null(T::Null)), &T::Double, ctx)?;
+        }
+    }
+    if a[0].ty == T::Null {
+        a[0] = Expr::null(a[1].ty.clone())
+    }
+    if a[1].ty == T::Null {
+        a[1] = Expr::null(a[0].ty.clone())
+    }
+    if ansi && matches!(n, "+" | "-" | "*") {
+        for i in 0..2 {
+            if a[i].ty == T::String && is_integral(&a[1 - i].ty) {
+                a[i] = cast(a[i].clone(), &T::Long, ctx)?;
+            }
+        }
+    }
+    let (l, r) = (&a[0].ty, &a[1].ty);
+    if n == "div" && (is_fractional(l) || is_fractional(r)) {
+        return Err(if l == r {
+            analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+                ["DIV".into(), "integral or decimal".into(), sql_type(l)],
+            )
+        } else {
+            analysis("DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", ["DIV".into(), sql_type(l), sql_type(r)])
+        });
+    }
+    let decimal = matches!(l, T::Decimal(..)) || matches!(r, T::Decimal(..));
+    let op = match n {
+        "pmod" => "%",
+        "div" => "DIV",
+        _ => n,
+    };
+    let t = if n == "div" && is_numeric(l) && is_numeric(r) {
+        T::Long
+    } else {
+        types::arith_type(op, l, r, ansi)
+            .ok_or_else(|| unsupported("arithmetic-operands", "arithmetic operands"))?
+    };
+    if !decimal || is_fractional(&t) {
+        for x in &mut a {
+            *x = cast(std::mem::replace(x, Expr::null(T::Null)), &t, ctx)?
+        }
+    }
+    let mut nullable = mode == Mode::Try
+        || mode == Mode::Legacy && matches!(t, T::Decimal(..))
+        || a.iter().any(|x| x.nullable);
+    let body = if matches!(n, "/" | "div" | "%" | "pmod") {
+        // Keep proven divisors visible even after repeated operands become slots.
+        if matches!(d.id, Func::Rem | Func::Pmod)
+            && t == T::Long
+            && let Some(arg) = a[1].call(Func::Cast)
+            && let Kind::Lit(Literal::Int(v)) = arg[0].kind
+        {
+            a[1] = Expr::lit(Literal::Long(v.into()))?;
+        }
+        nullable = true;
+        divide(n, &a, &t, mode)?
+    } else if is_integral(&t) {
+        if mode == Mode::Try {
+            nullable = true;
+            let wide = T::Decimal(38, 0);
+            Cast(Box::new(Arg(0).cast(&wide).op(op, Arg(1).cast(&wide))), t.clone(), true)
+        } else {
+            integral(op, Arg(0), Arg(1), &t, mode == Mode::Ansi, true)
+        }
+    } else if matches!(t, T::Decimal(38, _)) {
+        return Err(unsupported("decimal-arithmetic-precision", "decimal arithmetic precision"));
+    } else {
+        Arg(0).op(op, Arg(1))
+    };
+    d.finish(a, params, t, nullable, ctx, body, false)
+}
+
+fn text(x: &str) -> Tpl {
+    Lit(Literal::String(x.into()))
+}
+fn null(t: &T) -> Tpl {
+    Lit(Literal::Null(t.clone()))
+}
+fn any_null(n: usize) -> Tpl {
+    (1..n).fold(Arg(0).post("IS NULL"), |c, i| c.op("OR", Arg(i).post("IS NULL")))
+}
+fn mismatch(what: &str, x: &Expr, index: usize, required: &str) -> Status {
+    let input = match &x.kind {
+        Kind::Ref(id) => format!("_{id}"),
+        Kind::Lit(Literal::Boolean(v)) => v.to_string(),
+        Kind::Lit(Literal::Null(_)) => "NULL".into(),
+        Kind::Call(b, _) => b.def.name.to_string(),
+        _ => types::spark_sql_type(&x.ty),
+    };
+    let ordinal = match index {
+        0 => "first".into(),
+        1 => "second".into(),
+        2 => "third".into(),
+        _ => format!("#{}", index + 1),
+    };
+    analysis(
+        "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+        [
+            format!("\"{what}({input})\""),
+            ordinal,
+            format!("\"{required}\""),
+            format!("\"{input}\""),
+            sql_type(&x.ty),
+        ],
+    )
+}
+fn take(x: &mut Expr) -> Expr {
+    std::mem::replace(x, Expr::null(T::Null))
+}
+fn constant(params: &Params) -> Result<Option<&Literal>> {
+    Ok(params.literals.first().map(|(_, l)| l))
+}
+// Low-order bits of an exact integer, as BigDecimal.intValue and Java
+// narrowing keep them.
+fn wrap(v: Tpl, t: &T) -> Tpl {
+    let bits = match t {
+        T::Byte => 8,
+        T::Short => 16,
+        T::Int => 32,
+        _ => 64,
+    };
+    let num = |value| Lit(Literal::Decimal { value, precision: 20, scale: 0 });
+    let (m, half) = (num(1i128 << bits), num(1i128 << (bits - 1)));
+    v.op("%", m.clone()).op("+", m.clone()).op("+", half.clone()).op("%", m).op("-", half)
+}
+
+fn bind_abs(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Abs.scala: numeric input, same result type; integral MIN overflows
+    // under ANSI and stays MIN otherwise (Math.abs).
+    if matches!(a[0].ty, T::String | T::Null) {
+        a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+    }
+    let ty = a[0].ty.clone();
+    if !is_numeric(&ty) {
+        return Err(mismatch("abs", &a[0], 0, "NUMERIC"));
+    }
+    let min = match ty {
+        T::Byte => Some(i64::from(i8::MIN)),
+        T::Short => Some(i64::from(i16::MIN)),
+        T::Int => Some(i64::from(i32::MIN)),
+        T::Long => Some(i64::MIN),
+        _ => None,
+    };
+    let body = match min {
+        Some(min) => {
+            let at_min = if ctx.mode == Mode::Ansi { overflow("") } else { Arg(0) };
+            Arg(0).op("=", Lit(Literal::Long(min))).branch(at_min, Fn("abs", vec![Arg(0)]))
+        }
+        None => Fn("abs", vec![Arg(0)]),
+    };
+    let nullable = a[0].nullable;
+    d.finish(a, params, ty, nullable, ctx, body, false)
+}
+
+fn bind_round(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // RoundBase (mathExpressions.scala): HALF_UP on the decimal value; a
+    // double rounds BigDecimal.valueOf(d), its shortest decimal text.
+    let scale = match constant(&params)? {
+        None => Some(0),
+        Some(Literal::Null(_)) => None,
+        Some(Literal::Byte(n)) => Some(i32::from(*n)),
+        Some(Literal::Short(n)) => Some(i32::from(*n)),
+        Some(Literal::Int(n)) => Some(*n),
+        Some(Literal::Long(n)) => {
+            Some(i32::try_from(*n).map_err(|_| unsupported("round-scale", "scale outside int range"))?)
+        }
+        Some(_) => return Err(unsupported("round-scale", "non-integral scale")),
+    };
+    if matches!(a[0].ty, T::String | T::Null) {
+        a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+    }
+    let t = a[0].ty.clone();
+    if !is_numeric(&t) {
+        return Err(mismatch("round", &a[0], 0, "NUMERIC"));
+    }
+    let n = scale.unwrap_or(0);
+    let ty = match t {
+        T::Decimal(p, s) => {
+            // i64: 1 - i32::MIN overflows i32.
+            let (n, least) = (i64::from(n), i64::from(p) - i64::from(s) + 1);
+            let (p, s) = if n < 0 {
+                (least.max(1 - n), 0)
+            } else {
+                (least + n.min(i64::from(s)), n.min(i64::from(s)))
+            };
+            if p > 38 {
+                return Err(unsupported("round-precision", "rounded decimal precision exceeds 38"));
+            }
+            T::Decimal(p as u8, s as i8)
+        }
+        _ => t.clone(),
+    };
+    let Some(n) = scale else {
+        return Ok(Expr::null(ty));
+    };
+    let ansi = ctx.mode == Mode::Ansi;
+    let digits = Lit(Literal::Int(n));
+    let mut fallible = false;
+    let body = match &t {
+        i if is_integral(i) && n >= 0 => Arg(0),
+        // Every bigint rounds to zero at 10^20 and beyond.
+        i if is_integral(i) && n <= -20 => Arg(0).post("IS NULL").branch(null(&ty), int(0)),
+        i if is_integral(i) => {
+            let v = Fn("round", vec![Arg(0).cast(&T::Decimal(38, 0)), digits]);
+            fallible = ansi;
+            let narrowed = if ansi { checked(v, &ty, overflow("")) } else { wrap(v, &ty) };
+            Arg(0).post("IS NULL").branch(null(&ty), narrowed)
+        }
+        // toPrecision(..., nullOnOverflow = true): overflow at the precision cap is NULL.
+        // GooseDB keeps the input type, so widen before a carry can overflow it.
+        T::Decimal(_, s) => {
+            let wide = Arg(0).cast(&T::Decimal(38, *s));
+            Cast(Box::new(Fn("round", vec![wide, digits])), ty.clone(), true)
+        }
+        _ => {
+            if !(-15..=18).contains(&n) {
+                return Err(unsupported("round-scale", "floating scale outside the exact decimal window"));
+            }
+            let x = Arg(0).cast(&T::Double);
+            let shortest = x.clone().cast(&T::String);
+            let exact = |scale: i8| {
+                let rounded =
+                    Fn("round", vec![shortest.clone().cast(&T::Decimal(38, scale)), digits.clone()]);
+                rounded.cast(&T::String).cast(&ty)
+            };
+            let magnitude = Fn("abs", vec![x.clone()]);
+            let below = |v: f64| magnitude.clone().op("<", Lit(Literal::Double(v)));
+            if n >= 0 {
+                // |x| >= 1e16 is integral. NaN and infinities fail every bound.
+                // The double nearest 5e-(n+1); 5.0 * 10^-(n+1) can land one ulp above it.
+                let tiny: f64 = format!("5e-{}", n + 1).parse().expect("decimal literal");
+                below(1e16).branch(
+                    below(tiny)
+                        .branch(Lit(Literal::Double(0.0)).cast(&ty), below(1.0).branch(exact(37), exact(21))),
+                    Arg(0),
+                )
+            } else {
+                fallible = true;
+                let special = magnitude
+                    .clone()
+                    .op("=", Lit(Literal::Double(f64::INFINITY)))
+                    .op("OR", x.clone().op("=", Lit(Literal::Double(f64::NAN))));
+                let beyond = special.branch(Arg(0), rejection("U-round-double-range").cast(&ty));
+                Arg(0).post("IS NULL").branch(null(&ty), below(1e15).branch(exact(21), beyond))
+            }
+        }
+    };
+    d.finish(a, params, ty, true, ctx, body, fallible)
+}
+
+fn bind_log(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Logarithm and Log: null for a non-positive input or base; NaN is
+    // positive in both Java and GooseDB ordering.
+    // Spark evaluates StrictMath.log (fdlibm); the engine's ln differs in the
+    // last ulp (log(3.0)), so only the E1 scalar extension can be exact.
+    if !cfg!(feature = "e1") {
+        return Err(unsupported("strict-math", format!("{} needs fdlibm-exact log", d.name)));
+    }
+    let zero = Lit(Literal::Double(0.0));
+    let positive = |i| Arg(i).op(">", zero.clone());
+    let ln = |i| Fn("spark_ln", vec![Arg(i)]);
+    let body = if a.len() == 1 {
+        positive(0).branch(ln(0), null(&T::Double))
+    } else {
+        positive(0).op("AND", positive(1)).branch(ln(1).op("/", ln(0)), null(&T::Double))
+    };
+    d.finish(a, params, T::Double, true, ctx, body, false)
+}
+
+fn bind_substring(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Substring.scala over UTF8String.substringSQL, in bigint arithmetic.
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(i32::MAX))?);
+    }
+    match a[0].ty {
+        T::String => {}
+        T::Binary => return Err(unsupported("binary-substring", "binary substring")),
+        _ => a[0] = cast(take(&mut a[0]), &T::String, ctx)?,
+    }
+    for (i, x) in a[1..].iter_mut().enumerate() {
+        if x.ty != T::Int {
+            if !(is_integral(&x.ty) || x.ty == T::Null) {
+                return Err(mismatch("substring position or length", x, i + 1, "INT"));
+            }
+            *x = cast(take(x), &T::Int, ctx)?;
+        }
+    }
+    let long = |t: Tpl| t.cast(&T::Long);
+    let zero = Lit(Literal::Long(0));
+    let one = Lit(Literal::Long(1));
+    let chars = long(Fn("length", vec![Arg(0)]));
+    let pos = long(Arg(1));
+    let start = pos.clone().op(">", zero.clone()).branch(
+        pos.clone().op("-", one.clone()),
+        pos.clone().op("<", zero.clone()).branch(chars.clone().op("+", pos), zero.clone()),
+    );
+    let end = Fn("least", vec![start.clone().op("+", long(Arg(2))), chars]);
+    let first = Fn("greatest", vec![start, zero]);
+    let slice = first
+        .clone()
+        .op(">=", end.clone())
+        .branch(text(""), Fn("substring", vec![Arg(0), first.clone().op("+", one), end.op("-", first)]));
+    let body = any_null(3).branch(null(&T::String), slice);
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::String, nullable, ctx, body, false)
+}
+
+fn bind_concat_ws(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // ConcatWs evaluates every child; NULL children are skipped and a NULL
+    // separator gives NULL.
+    let nullable = a[0].nullable;
+    let body = Fn("concat_ws", (0..a.len()).map(Arg).collect());
+    d.finish(a, params, T::String, nullable, ctx, body, false)
+}
+
+// The supported DateTimeFormatter subset: fixed-width numeric fields and
+// literal punctuation. The regex enforces Spark's strict widths; strptime
+// validates the calendar.
+fn java_pattern(fmt: &str) -> Result<(String, String, bool)> {
+    let reject = || unsupported("datetime-pattern", "datetime pattern outside the supported subset");
+    let (mut regex, mut strptime) = (String::from("^"), String::new());
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_alphabetic() {
+            let run = chars[i..].iter().take_while(|&&x| x == c).count();
+            let (digits, spec) = match (c, run) {
+                ('y', 4) => (4, "%Y"),
+                ('M', 2) => (2, "%m"),
+                ('d', 2) => (2, "%d"),
+                ('H', 2) => (2, "%H"),
+                ('m', 2) => (2, "%M"),
+                ('s', 2) => (2, "%S"),
+                _ => return Err(reject()),
+            };
+            regex.push_str(&format!("[0-9]{{{digits}}}"));
+            strptime.push_str(spec);
+            i += run;
+        } else if matches!(c, '-' | '/' | ':' | '.' | ' ' | ',' | '_') {
+            regex.push_str(&format!("[{c}]"));
+            strptime.push(c);
+            i += 1;
+        } else {
+            return Err(reject());
+        }
+    }
+    regex.push('$');
+    let year = strptime.contains("%Y");
+    Ok((regex, strptime, year))
+}
+
+fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // ParseToDate: Cast(GetTimestamp(s, fmt), DateType). The local date of a
+    // parsed instant is its parsed wall date, so the session zone cancels.
+    let fmt = match constant(&params)? {
+        None => return cast(a.remove(0), &T::Date, ctx),
+        Some(Literal::String(f)) => f.clone(),
+        Some(Literal::Null(_)) => return Ok(Expr::null(T::Date)),
+        Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
+    };
+    match a[0].ty {
+        T::String => {}
+        T::Null => return Ok(Expr::null(T::Date)),
+        T::Date => return Ok(a.remove(0)),
+        _ => return Err(unsupported("to-date-input", "to_date input type")),
+    }
+    let (regex, strptime, year) = java_pattern(&fmt)?;
+    // A pattern without a year field parses in 1970; month and day default to 1.
+    let (input, strptime) =
+        if year { (Arg(0), strptime) } else { (text("1970 ").op("||", Arg(0)), format!("%Y {strptime}")) };
+    let parsed = Fn("regexp_matches", vec![Arg(0), text(&regex)])
+        .branch(Fn("try_strptime", vec![input, text(&strptime)]).cast(&T::Date), null(&T::Date));
+    let ansi = ctx.mode == Mode::Ansi;
+    let body = if ansi {
+        Arg(0).post("IS NULL").branch(
+            null(&T::Date),
+            parsed.clone().post("IS NULL").branch(
+                raise("CANNOT_PARSE_TIMESTAMP", Ex::DateTime, vec![Arg(0), text("`try_to_date`")]),
+                parsed,
+            ),
+        )
+    } else {
+        parsed
+    };
+    // ToTimestamp.nullable: the children's nullability under ANSI, else true.
+    let nullable = !ansi || a[0].nullable;
+    d.finish(a, params, T::Date, nullable, ctx, body, ansi)
+}
+
+fn bind_date_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // DateAdd: date plus INT/SMALLINT/TINYINT days; a string date is cast.
+    if a[0].ty != T::Date {
+        if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
+            return Err(mismatch("date_add start date", &a[0], 0, "DATE"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    }
+    match a[1].ty {
+        T::Int => {}
+        T::Short | T::Byte | T::Null => a[1] = cast(take(&mut a[1]), &T::Int, ctx)?,
+        // ANSI coerces a string implicitly. Legacy accepts only a string literal
+        // that parses as an int (SECOND_FUNCTION_ARGUMENT_NOT_INTEGER otherwise).
+        T::String if ctx.mode == Mode::Ansi => a[1] = cast(take(&mut a[1]), &T::Int, ctx)?,
+        T::String => match &a[1].kind {
+            Kind::Lit(Literal::String(v)) => match v.trim().parse::<i32>() {
+                Ok(n) => a[1] = Expr::lit(Literal::Int(n))?,
+                Err(_) => {
+                    return Err(analysis("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER", ["date_add".into()]));
+                }
+            },
+            _ => {
+                return Err(unsupported("date-add-string-days", "legacy non-literal string day count"));
+            }
+        },
+        _ => return Err(mismatch("date_add days", &a[1], 1, "INT")),
+    }
+    // Date32 casts expose epoch days. Add in i64, then keep the low 32
+    // bits as in Spark DateAdd, including intermediate out-of-calendar dates.
+    let days = Arg(0).cast(&T::Long).op("+", Arg(1).cast(&T::Long));
+    let body = wrap(days, &T::Int).cast(&T::Int).cast(&T::Date);
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Date, nullable, ctx, body, false)
+}
+
+// Analyzer-only ELSE arm of a checked, one-based string selection.
+fn bind_index_error(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| x.ty != T::Int) {
+        return Err(Status::internal("invalid index error parameters"));
+    }
+    let failure = raise("INVALID_ARRAY_INDEX", Ex::ArrayIndexOutOfBounds, vec![Arg(0), Arg(1)]);
+    let body = Arg(0).post("IS NULL").branch(null(&T::String), failure);
+    d.finish(a, params, T::String, true, ctx, body, true)
+}
+
+fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // ElementAt over arrays: 1-based, negative from the end, zero always
+    // fails, out of bounds fails only under ANSI.
+    let element = match &a[0].ty {
+        T::Array(e, _) => (**e).clone(),
+        T::Map(..) => return Err(unsupported("element-at-map", "element_at over a map")),
+        _ => return Err(mismatch("element_at", &a[0], 0, "ARRAY or MAP")),
+    };
+    // ElementAt.inputTypes: an integral index other than BIGINT widens to INT.
+    match a[1].ty {
+        T::Int => {}
+        T::Byte | T::Short => a[1] = cast(take(&mut a[1]), &T::Int, ctx)?,
+        _ => return Err(mismatch("element_at index", &a[1], 1, "INT")),
+    }
+    let ansi = ctx.mode == Mode::Ansi;
+    let index = Arg(1).cast(&T::Long);
+    let count = Fn("array_length", vec![Arg(0)]).cast(&T::Long);
+    let outside = if ansi {
+        raise("INVALID_ARRAY_INDEX_IN_ELEMENT_AT", Ex::ArrayIndexOutOfBounds, vec![Arg(1), count.clone()])
+    } else {
+        null(&element)
+    };
+    let value = index.clone().op("=", Lit(Literal::Long(0))).branch(
+        raise("INVALID_INDEX_OF_ZERO", Ex::Runtime, vec![]).cast(&element),
+        Fn("abs", vec![index])
+            .op(">", count)
+            .branch(outside, Fn("array_element", vec![Arg(0), Arg(1)]).cast(&element)),
+    );
+    let literal_safe = matches!(a[1].kind, Kind::Lit(Literal::Int(i)) if i != 0) && !ansi;
+    // computeNullabilityFromArray ignores the index's own nullability.
+    let nullable = match &a[0].ty {
+        T::Array(_, contains_null) if ansi && !(a[1].foldable() && !a[1].nullable) => {
+            *contains_null || a[0].nullable
+        }
+        _ => true,
+    };
+    // A non-null result skips Spark's null check: a NULL index then makes
+    // codegen read a stale slot (4.3.0 returns the last element) while
+    // interpreted eval returns NULL. Refuse at runtime rather than pick one.
+    let body = if !nullable && a[1].nullable {
+        let refuse = rejection("U-element-at-null-index").cast(&element);
+        Arg(0).post("IS NULL").branch(null(&element), Arg(1).post("IS NULL").branch(refuse, value))
+    } else {
+        any_null(2).branch(null(&element), value)
+    };
+    d.finish(a, params, element, nullable, ctx, body, !literal_safe)
+}
+
+fn bind_size(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Size: -1 for NULL when spark.sql.legacy.sizeOfNull holds and ANSI is off.
+    match a[0].ty {
+        T::Array(..) => {}
+        T::Map(..) => return Err(unsupported("size-map", "size of a map")),
+        // size(NULL): an untyped null is accepted as an array.
+        T::Null => {}
+        _ => return Err(mismatch("size", &a[0], 0, "ARRAY or MAP")),
+    }
+    let length = Fn("array_length", vec![Arg(0)]);
+    let (body, nullable) = if ctx.legacy_size_of_null {
+        (Fn("coalesce", vec![length, Lit(Literal::Long(-1))]), false)
+    } else {
+        (length, a[0].nullable)
+    };
+    d.finish(a, params, T::Int, nullable, ctx, body, false)
+}
+
+fn bind_now(d: FuncDef, _: Vec<Expr>, _: Params, ctx: &Ctx) -> Result<Expr> {
+    // ComputeCurrentTime replaces every call in a query with one instant.
+    if d.id == Func::CurrentTimestamp {
+        return Expr::lit(Literal::Timestamp(ctx.now));
+    }
+    use chrono::TimeZone;
+    let tz =
+        ctx.tz.parse::<chrono_tz::Tz>().map_err(|_| unsupported("literal-zone", "unknown session zone"))?;
+    let instant = tz.timestamp_micros(ctx.now).single().ok_or_else(|| Status::internal("query instant"))?;
+    let days = instant.date_naive().signed_duration_since(chrono::NaiveDate::default()).num_days();
+    Expr::lit(Literal::Date(i32::try_from(days).map_err(|_| Status::internal("query date"))?))
+}
+
+fn integral(op: &'static str, x: Tpl, y: Tpl, t: &T, ansi: bool, binary: bool) -> Tpl {
+    let wide = T::Decimal(38, 0);
+    let v = x.clone().cast(&wide).op(op, y.clone().cast(&wide));
+    if ansi {
+        let suggestion = match op {
+            "+" => "try_add",
+            "-" => "try_subtract",
+            _ => "try_multiply",
+        };
+        let failure = if binary && matches!(t, T::Byte | T::Short) {
+            raise(
+                "BINARY_ARITHMETIC_OVERFLOW",
+                Ex::Arithmetic,
+                vec![x.clone(), text(op), y.clone(), text(&format!("`{suggestion}`"))],
+            )
+        } else {
+            overflow(if binary { suggestion } else { "" })
+        };
+        return x
+            .post("IS NULL")
+            .op("OR", y.post("IS NULL"))
+            .branch(Lit(Literal::Null(t.clone())), checked(v, t, failure));
+    }
+    let bits = match t {
+        T::Byte => 8,
+        T::Short => 16,
+        T::Int => 32,
+        _ => 64,
+    };
+    let num = |value| Lit(Literal::Decimal { value, precision: 20, scale: 0 });
+    let m = num(1i128 << bits);
+    let half = num(1i128 << (bits - 1));
+    v.op("%", m.clone()).op("+", m.clone()).op("+", half.clone()).op("%", m).op("-", half)
+}
+
+fn divide(n: &str, a: &[Expr], t: &T, mode: Mode) -> Result<Tpl> {
+    let ansi = mode == Mode::Ansi;
+    let zero = Arg(1).op("=", int(0));
+    let null = Lit(Literal::Null(t.clone()));
+    let mut value = match (n, t) {
+        ("/", T::Decimal(p, s)) => {
+            let (_, scale) = crate::types::integral_decimal(&a[1].ty)
+                .ok_or_else(|| unsupported("exact-decimal-guard-digit", "unknown divisor scale"))?;
+            if let Kind::Lit(Literal::Decimal { value, scale, .. }) = &a[1].kind
+                && 10_i128.checked_pow(*scale as u32) == Some(*value)
+                && let Some((digits, frac)) = crate::types::integral_decimal(&a[0].ty)
+                && i16::from(digits) - i16::from(frac) + i16::from(frac > *s) <= i16::from(*p) - i16::from(*s)
+            {
+                // Dividing by one only changes scale. Reserve a carry digit
+                // when rounding, including at the precision-38 boundary.
+                return Ok(Arg(1).post("IS NULL").branch(null, Arg(0).cast(t)));
+            }
+            if *p >= 38 || scale as i16 + *s as i16 >= 38 {
+                return Err(unsupported("exact-decimal-guard-digit", "exact decimal guard digit"));
+            }
+            let unit = Lit(Literal::Decimal { value: 1, precision: *s as u8 + 1, scale: *s + 1 });
+            Arg(0).op("DIV", Arg(1).op("*", unit.clone())).op("*", unit)
+        }
+        ("/", _) => Arg(0).op("/", Arg(1)),
+        ("div", _) => {
+            if let (T::Decimal(p, s), T::Decimal(_, scale)) = (&a[0].ty, &a[1].ty)
+                && i16::from(*p) - i16::from(*s) + i16::from(*scale) > 18
+            {
+                return Err(unsupported("decimal-div-long", "decimal quotient may require wrapping toLong"));
+            }
+            let v = Arg(0).op("DIV", Arg(1));
+            if a[0].ty == T::Long && a[1].ty == T::Long {
+                let overflows =
+                    Arg(0).op("=", Lit(Literal::Long(i64::MIN))).op("AND", Arg(1).op("=", int(-1)));
+                overflows.branch(
+                    if ansi {
+                        overflow_message("Overflow in integral divide", "try_divide")
+                    } else {
+                        Lit(Literal::Long(i64::MIN))
+                    },
+                    v,
+                )
+            } else {
+                v
+            }
+        }
+        _ => {
+            let r = Arg(0).op("%", Arg(1));
+            if n == "pmod" {
+                let sum = match t {
+                    T::Int | T::Long => integral("+", r.clone(), Arg(1), t, false, true).cast(t),
+                    T::Byte | T::Short => r.clone().cast(&T::Int).op("+", Arg(1).cast(&T::Int)),
+                    _ => r.clone().op("+", Arg(1)),
+                };
+                // Pmod adjusts a negative remainder before narrowing to
+                // min(integer digits) + max(scale). The adjusted value can
+                // exceed that precision even with a proven nonzero divisor.
+                let adjusted = sum.op("%", Arg(1));
+                let adjusted = match t {
+                    T::Decimal(..) if ansi => checked(adjusted.clone(), t, decimal_error(adjusted, t)),
+                    T::Decimal(..) => Cast(Box::new(adjusted), t.clone(), true),
+                    _ => adjusted,
+                };
+                r.clone().op("<", int(0)).branch(adjusted, r)
+            } else {
+                r
+            }
+        }
+    };
+    // A literal nonzero divisor makes the zero and null arms unreachable.
+    // Omit them to avoid deep SELECT stacks for left-associated chains.
+    if matches!(n, "/" | "%")
+        && (matches!(a[1].kind,Kind::Lit(Literal::Double(v)) if v!=0.0)
+            || matches!(a[1].kind,Kind::Lit(Literal::Int(v)) if v!=0))
+    {
+        return Ok(value);
+    }
+    let fail = if ansi {
+        raise(
+            if matches!(n, "%" | "pmod") { "REMAINDER_BY_ZERO" } else { "DIVIDE_BY_ZERO" },
+            Ex::Arithmetic,
+            vec![text(ANSI)],
+        )
+    } else {
+        null.clone()
+    };
+    value = zero.branch(fail, value);
+    if ansi {
+        value = Arg(0).post("IS NULL").branch(null.clone(), value);
+    }
+    Ok(Arg(1).post("IS NULL").branch(null, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ctx() -> Ctx {
+        Ctx { mode: Mode::Ansi, tz: "UTC".into(), now: 0, legacy_size_of_null: false }
+    }
+    #[test]
+    fn operator_kind_selects_the_rejection_without_name_dispatch() {
+        for (name, id) in [
+            ("sum", "aggregate-call"),
+            ("first", "first-last"),
+            ("median", "statistic"),
+            ("lag", "window-call"),
+            ("explode", "generator"),
+        ] {
+            let def = TABLE.iter().find(|d| d.name == name).unwrap();
+            let probe = FuncDef { name: "renamed", ..*def };
+            let error = probe.bind(vec![], &ctx()).unwrap_err();
+            assert!(error.message().contains(&format!("[U-{id}]")), "{error}");
+        }
+    }
+    #[test]
+    fn non_argument_parameters_survive_rebinding() {
+        for (id, params, args) in [
+            (Func::Rand, Params { seed: Some(42), ..Params::default() }, vec![]),
+            (Func::Cast, Params::target(T::Int), vec![Expr::lit(Literal::Int(3)).unwrap()]),
+        ] {
+            let mut e = id.definition().bind_with(args, params.clone(), &ctx()).unwrap();
+            if id == Func::Rand
+                && let Kind::Call(b, _) = &mut e.kind
+            {
+                Arc::make_mut(b).occurrence_id = Some(OccurrenceId(1));
+            }
+            let Kind::Call(bound, args) = &e.kind else { panic!() };
+            assert_eq!(bound.params, params);
+            assert_eq!(e, bound.rebind(args.clone()).unwrap());
+            bound.verify(args, &e.ty, e.nullable).unwrap();
+        }
+        let optional = FuncDef { arity: (1, 2), ..Func::Coalesce.definition() };
+        assert!(optional.accepts(1) && optional.accepts(2) && !optional.accepts(3));
+        assert!(optional.can_fold && !Func::Rand.definition().can_fold);
+        assert!(CAST_ERRORS.iter().all(|e| !e.0.starts_with("U-")));
+    }
+    #[test]
+    fn constants_keep_source_positions_and_omitted_arguments_distinct() {
+        let role = ConstRole::Literal(Need::LoweringOptional);
+        assert_eq!(ConstSpec::EvenPositions(role).role(2), Some(role));
+        assert_eq!(ConstSpec::EvenPositions(role).role(1), None);
+        assert_eq!(ConstSpec::TailFrom(1, role).role(0), None);
+        assert_eq!(ConstSpec::TailFrom(1, role).role(2), Some(role));
+        let d = Func::Round.definition();
+        let x = Expr::lit(Literal::Int(1)).unwrap();
+        let (_, omitted) = d.extract(vec![x.clone()]).unwrap();
+        assert!(omitted.literals.is_empty());
+        let (args, explicit) = d.extract(vec![x.clone(), Expr::null(T::Int)]).unwrap();
+        assert_eq!(args, [x.clone()]);
+        assert_eq!(explicit.literals, [(1, Literal::Null(T::Int))]);
+        let (args, params) = d.extract(vec![x.clone(), x]).unwrap();
+        let e = d.bind_with(args, params, &ctx()).unwrap();
+        let Kind::Call(b, a) = e.kind else { panic!() };
+        b.verify(&a, &e.ty, e.nullable).unwrap();
+        let mut bad = (*b).clone();
+        bad.params.literals[0].0 = 0;
+        assert!(bad.verify(&a, &e.ty, e.nullable).is_err());
+        let mut bad = (*b).clone();
+        bad.occurrence_id = Some(OccurrenceId(1));
+        assert!(bad.verify(&a, &e.ty, e.nullable).is_err());
+    }
+
+    #[test]
+    fn null_intolerant_contracts_have_one_first_nullable_input() {
+        for def in TABLE.iter().filter(|d| d.null_intolerant) {
+            // StrictRight guards all inputs after the first nullable one.
+            // DivisorFirst guards the dividend. Always must be unary once
+            // constant arguments have been extracted.
+            match def.policy {
+                Policy::StrictRight | Policy::DivisorFirst => {}
+                Policy::Always => {
+                    assert_eq!(def.arity.0, 1, "{}", def.name);
+                    assert!((1..def.arity.1).all(|i| def.folds_argument(i)), "{}", def.name);
+                }
+                _ => panic!("unverified first input for {}", def.name),
+            }
+        }
+    }
+
+    #[test]
+    fn variadic_prefixes_are_conjunctions_in_source_order() {
+        use Test::*;
+        let c = Expr::null(T::Boolean);
+        let n = Expr::null(T::Long);
+        let case = Func::CaseWhen.bind(vec![c.clone(), n.clone(), c, n.clone(), n.clone()], &ctx()).unwrap();
+        let coal = Func::Coalesce.bind(vec![n; 4], &ctx()).unwrap();
+        let guards = |e: Expr| {
+            let Kind::Call(b, _) = e.kind else { panic!() };
+            b.contract.args.iter().map(|x| (x.arg, x.when.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            guards(case),
+            [
+                (0, vec![]),
+                (1, vec![(0, True)]),
+                (2, vec![(0, NotTrue)]),
+                (3, vec![(0, NotTrue), (2, True)]),
+                (4, vec![(0, NotTrue), (2, NotTrue)]),
+            ]
+        );
+        assert_eq!(guards(coal)[3], (3, vec![(0, Null), (1, Null), (2, Null)]));
+    }
+
+    #[test]
+    fn rejects_bad_argument_or_guard_position() {
+        let x = Expr::lit(Literal::Long(1)).unwrap();
+        let e = Func::Quotient.bind(vec![x.clone(), x], &ctx()).unwrap();
+        let Kind::Call(b, a) = e.kind else { panic!() };
+        let mut invalid = (*b).clone();
+        invalid.body = Arg(2);
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+        invalid = (*b).clone();
+        invalid.contract.args[0].when = vec![(0, Test::NotNull)];
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+        invalid = (*b).clone();
+        invalid.body = raise("INVALID_INDEX_OF_ZERO", Ex::Runtime, vec![]);
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+        invalid = (*b).clone();
+        invalid.body =
+            Cast(Box::new(raise("DIVIDE_BY_ZERO", Ex::Runtime, vec![text(ANSI)])), T::String, true);
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+        invalid = (*b).clone();
+        invalid.body = rejection("U-hex-float");
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+        invalid = (*b).clone();
+        invalid.inputs[0] = T::Double;
+        assert!(invalid.verify(&a, &e.ty, e.nullable).is_err());
+    }
+    #[test]
+    fn ansi_dividend_does_not_depend_on_nullability() {
+        let x = Expr::lit(Literal::Long(1)).unwrap();
+        for (left, test) in [(x.clone(), Test::NotNull), (Expr::null(T::Long), Test::NotNull)] {
+            let e = Func::Quotient.bind(vec![left, x.clone()], &ctx()).unwrap();
+            let Kind::Call(b, _) = e.kind else { panic!() };
+            assert_eq!(b.contract.args[0].arg, 1);
+            assert_eq!(b.contract.args[1].when, vec![(1, test)]);
+        }
+    }
+}

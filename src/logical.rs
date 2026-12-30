@@ -1,0 +1,239 @@
+//! Resolved unary read plans. Operators are in leaf-to-root order. An id denotes
+//! one definition; several output positions can refer to the same definition.
+use crate::ir::{DataType as T, Literal};
+use crate::scalar::{Bound, Test};
+use std::{collections::HashSet, sync::Arc};
+use tonic::Status;
+
+pub type Id = u32;
+pub type Result<A> = std::result::Result<A, Status>;
+pub type Items = Vec<(Id, Expr)>;
+
+#[derive(Clone, Debug)]
+pub struct Attr {
+    pub id: Id,
+    pub name: String,
+    pub ty: T,
+    pub nullable: bool,
+    pub qualifier: Option<String>,
+}
+
+impl Attr {
+    pub fn reference(&self) -> Expr {
+        Expr { kind: Kind::Ref(self.id), ty: self.ty.clone(), nullable: self.nullable }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ansi,
+    Legacy,
+    Try,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ctx {
+    pub mode: Mode,
+    pub tz: Arc<str>,
+    // The query's single current instant (ComputeCurrentTime), in microseconds.
+    pub now: i64,
+    // spark.sql.legacy.sizeOfNull, effective only with ANSI off.
+    pub legacy_size_of_null: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: Kind,
+    pub ty: T,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Ref(Id),
+    Lit(Literal),
+    Call(Arc<Bound>, Vec<Expr>),
+    // Analysis only. The body references the typed definition by its fresh id.
+    With(Id, Box<Expr>, Box<Expr>),
+    // The guard condition is an atom from an earlier evaluation step.
+    Guard(Id, Test, Box<Expr>),
+}
+
+impl Expr {
+    pub fn lit(l: Literal) -> Result<Self> {
+        let value = crate::types::literal(&l)?;
+        Ok(Self { kind: Kind::Lit(l), ty: value.ty, nullable: value.nullable })
+    }
+    pub fn null(ty: T) -> Self {
+        Self { kind: Kind::Lit(Literal::Null(ty.clone())), ty, nullable: true }
+    }
+    pub fn id(&self) -> Option<Id> {
+        if let Kind::Ref(id) = self.kind { Some(id) } else { None }
+    }
+    pub fn atom(&self) -> bool {
+        matches!(self.kind, Kind::Ref(_) | Kind::Lit(_))
+    }
+    pub fn call(&self, id: crate::scalar::Func) -> Option<&[Expr]> {
+        match &self.kind {
+            Kind::Call(f, a) if f.def.id == id => Some(a),
+            _ => None,
+        }
+    }
+    pub fn any(&self, check: fn(&Bound) -> bool) -> bool {
+        match &self.kind {
+            Kind::Call(b, a) => check(b) || a.iter().any(|e| e.any(check)),
+            Kind::With(_, c, x) => c.any(check) || x.any(check),
+            Kind::Guard(_, _, x) => x.any(check),
+            _ => false,
+        }
+    }
+    // A reference can depend on a draw (Fact::volatile) without evaluating one.
+    pub fn produces_draw(&self) -> bool {
+        self.any(|b| b.def.stability == crate::scalar::Stability::Volatile)
+    }
+    pub fn fallible(&self) -> bool {
+        self.any(|b| b.fallible)
+    }
+    pub fn foldable(&self) -> bool {
+        fn scoped(e: &Expr, constants: &mut Vec<Id>) -> bool {
+            match &e.kind {
+                Kind::Lit(_) => true,
+                Kind::Ref(id) => constants.contains(id),
+                Kind::Call(b, _) if constants.is_empty() => b.foldable,
+                Kind::Call(b, args) => b.def.can_fold && args.iter().all(|a| scoped(a, constants)),
+                Kind::With(id, value, body) if scoped(value, constants) => {
+                    constants.push(*id);
+                    let result = scoped(body, constants);
+                    constants.pop();
+                    result
+                }
+                _ => false,
+            }
+        }
+        scoped(self, &mut Vec::new())
+    }
+    pub fn refs(&self, ids: &mut HashSet<Id>) {
+        match &self.kind {
+            Kind::Ref(id) => {
+                ids.insert(*id);
+            }
+            Kind::Call(_, a) => {
+                for e in a {
+                    e.refs(ids)
+                }
+            }
+            Kind::Guard(id, _, x) => {
+                ids.insert(*id);
+                x.refs(ids);
+            }
+            Kind::With(_, c, x) => {
+                c.refs(ids);
+                x.refs(ids);
+            }
+            Kind::Lit(_) => {}
+        }
+    }
+    pub fn size(&self) -> usize {
+        1 + match &self.kind {
+            Kind::Call(_, a) => a.iter().map(Self::size).sum(),
+            Kind::With(_, c, x) => c.size() + x.size(),
+            Kind::Guard(_, _, x) => x.size(),
+            Kind::Lit(Literal::String(s)) => s.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortKey {
+    pub id: Id,
+    pub desc: bool,
+    pub first: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
+    One,
+    Local { columns: Vec<Id>, ord: Id, rows: u64 },
+    Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
+    Project(Items),
+    Filter(Expr),
+    Sort(Vec<SortKey>),
+    Limit { count: Option<u64>, offset: u64, order: Vec<SortKey> },
+    Empty(Vec<(Id, T)>),
+    Let(Id, Expr),
+    Boundary,
+}
+
+impl Op {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Self::Project(items) => items.iter().map(|(_, x)| x).collect(),
+            Self::Filter(e) | Self::Let(_, e) => vec![e],
+            Self::Values { rows, .. } => rows.iter().flatten().collect(),
+            _ => vec![],
+        }
+    }
+    #[cfg(test)]
+    pub fn fallible(&self) -> bool {
+        self.exprs().iter().any(|e| e.fallible())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub ops: Vec<Op>,
+    pub order: Vec<SortKey>,
+}
+
+#[derive(Debug)]
+pub struct Import {
+    pub data: Option<Vec<u8>>,
+    pub fields: Vec<crate::ir::Field>,
+}
+
+pub struct Read {
+    pub plan: Plan,
+    pub output: Vec<Attr>,
+    pub import: Option<Import>,
+    pub rules: Rules,
+    pub budget: Budget,
+}
+
+pub struct Rules {
+    pub ctx: Ctx,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OccurrenceId(pub u32);
+
+#[derive(Default)]
+pub struct Budget {
+    next: Id,
+    occurrence: u32,
+    cost: usize,
+}
+
+impl Budget {
+    pub fn occurrence(&mut self) -> Result<OccurrenceId> {
+        self.charge(1)?;
+        self.occurrence += 1;
+        Ok(OccurrenceId(self.occurrence))
+    }
+
+    pub fn charge(&mut self, n: usize) -> Result<()> {
+        self.cost = self.cost.saturating_add(n);
+        if self.cost > 1_048_576 {
+            return Err(crate::unsupported("expansion", "expansion budget"));
+        }
+        Ok(())
+    }
+    pub fn id(&mut self) -> Result<Id> {
+        if self.next >= 4096 {
+            return Err(crate::unsupported("expansion", "column budget"));
+        }
+        self.next += 1;
+        Ok(self.next)
+    }
+}

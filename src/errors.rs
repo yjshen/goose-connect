@@ -1,0 +1,573 @@
+//! Spark Connect 4.3 error identity. No engine error string is a Spark condition.
+use prost::Message;
+use std::collections::{BTreeMap, HashMap};
+use tonic::{Code, Status};
+
+#[derive(Clone, PartialEq, Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+    #[prost(map = "string, string", tag = "3")]
+    metadata: HashMap<String, String>,
+}
+
+fn status(code: Code, message: String, info: ErrorInfo) -> Status {
+    let inner = RpcStatus {
+        code: code as i32,
+        message: message.clone(),
+        details: vec![prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.ErrorInfo".into(),
+            value: info.encode_to_vec(),
+        }],
+    };
+    Status::with_details(code, message, inner.encode_to_vec().into())
+}
+
+pub fn unsupported_status(id: &str, msg: impl Into<String>) -> Status {
+    status(
+        Code::Unimplemented,
+        format!("UNIMPLEMENTED [U-{id}]: {}", msg.into()),
+        ErrorInfo {
+            domain: "goose-connect".into(),
+            reason: "UNIMPLEMENTED".into(),
+            metadata: HashMap::from([("rejectionId".into(), format!("U-{id}"))]),
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparkExceptionKind {
+    Arithmetic,
+    NumberFormat,
+    DateTime,
+    ArrayIndexOutOfBounds,
+    Analysis,
+    PlainAnalysis,
+    Parse,
+    PlainIllegalArgument,
+    SparkIllegalArgument,
+    Runtime,
+    Internal,
+}
+
+impl SparkExceptionKind {
+    fn classes(self) -> Vec<&'static str> {
+        use SparkExceptionKind::*;
+        let mut classes = match self {
+            Arithmetic => vec!["org.apache.spark.SparkArithmeticException", "java.lang.ArithmeticException"],
+            NumberFormat => vec![
+                "org.apache.spark.SparkNumberFormatException",
+                "java.lang.NumberFormatException",
+                "java.lang.IllegalArgumentException",
+            ],
+            DateTime => vec!["org.apache.spark.SparkDateTimeException", "java.time.DateTimeException"],
+            ArrayIndexOutOfBounds => vec![
+                "org.apache.spark.SparkArrayIndexOutOfBoundsException",
+                "java.lang.ArrayIndexOutOfBoundsException",
+                "java.lang.IndexOutOfBoundsException",
+            ],
+            Analysis => vec![
+                "org.apache.spark.sql.catalyst.ExtendedAnalysisException",
+                "org.apache.spark.sql.AnalysisException",
+            ],
+            PlainAnalysis => vec!["org.apache.spark.sql.AnalysisException"],
+            Parse => vec![
+                "org.apache.spark.sql.catalyst.parser.ParseException",
+                "org.apache.spark.sql.AnalysisException",
+            ],
+            PlainIllegalArgument => vec!["java.lang.IllegalArgumentException"],
+            SparkIllegalArgument => {
+                vec!["org.apache.spark.SparkIllegalArgumentException", "java.lang.IllegalArgumentException"]
+            }
+            Runtime => vec!["org.apache.spark.SparkRuntimeException"],
+            Internal => vec!["org.apache.spark.SparkException"],
+        };
+        if !matches!(self, Analysis | PlainAnalysis | Parse | Internal) {
+            classes.push("java.lang.RuntimeException");
+        }
+        classes.extend(["java.lang.Exception", "java.lang.Throwable", "java.lang.Object"]);
+        classes
+    }
+}
+
+// Range uses Scala require. ErrorUtils adds Spark metadata only for SparkThrowable.
+pub fn zero_range_step() -> Status {
+    let classes = SparkExceptionKind::PlainIllegalArgument.classes();
+    status(
+        Code::Internal,
+        "requirement failed: step (0) cannot be 0".into(),
+        ErrorInfo {
+            reason: classes[0].into(),
+            domain: "org.apache.spark".into(),
+            metadata: HashMap::from([(
+                "classes".into(),
+                serde_json::to_string(&classes).expect("class names"),
+            )]),
+        },
+    )
+}
+
+// Spark tag v4.3.0, common/utils/src/main/resources/error/error-conditions.json.
+// SQLSTATE is the subclass override or the parent's state. Cast exceptions also carry
+// ansiConfig in ExecutionErrors.scala even though the template omits it.
+#[rustfmt::skip]
+fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'static [&'static str])> {
+    Some(match condition {
+        "INTERNAL_ERROR" => (Some("XX000"), "<message>", &["message"]),
+        "DIVIDE_BY_ZERO" => (Some("22012"), "Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
+        "REMAINDER_BY_ZERO" => (Some("22012"), "Remainder by zero. Use `try_mod` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
+        "CAST_INVALID_INPUT" => (Some("22018"), "The value <expression> of the type <sourceType> cannot be cast to <targetType> because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead.", &["expression", "sourceType", "targetType", "ansiConfig"]),
+        "CAST_OVERFLOW" => (Some("22003"), "The value <value> of the type <sourceType> cannot be cast to <targetType> due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.", &["value", "sourceType", "targetType", "ansiConfig"]),
+        "ARITHMETIC_OVERFLOW" => (Some("22003"), "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error.", &["message", "alternative", "config"]),
+        "BINARY_ARITHMETIC_OVERFLOW" => (Some("22003"), "<value1> <symbol> <value2> caused overflow. Use <functionName> to ignore overflow problem and return NULL.", &["value1", "symbol", "value2", "functionName"]),
+        "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION" => (Some("22003"), "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead.", &["value", "precision", "scale", "config"]),
+        "INVALID_INDEX_OF_ZERO" => (Some("22003"), "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).", &[]),
+        "INVALID_ARRAY_INDEX" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
+        "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
+        "CANNOT_PARSE_TIMESTAMP" => (Some("22007"), "<message>. Use <func> to tolerate invalid input string and return NULL instead.", &["message", "func"]),
+        "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Filter expression <filter> of type <type> is not a boolean.", &["sqlExpr", "filter", "type"]),
+        "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <paramIndex> parameter requires the <requiredType> type, however <inputSql> has the type <inputType>.", &["sqlExpr", "paramIndex", "requiredType", "inputSql", "inputType"]),
+        "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the input <inputName> should be a foldable <inputType> expression; however, got <inputExpr>.", &["sqlExpr", "inputName", "inputType", "inputExpr"]),
+        "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the left and right operands of the binary operator have incompatible types (<left> and <right>).", &["sqlExpr", "left", "right"]),
+        "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the binary operator requires the input type <inputType>, not <actualDataType>.", &["sqlExpr", "inputType", "actualDataType"]),
+        "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: cannot cast <srcType> to <targetType>. To convert values from <srcType> to <targetType>, you can use the functions <functionNames> instead.", &["sqlExpr", "srcType", "targetType", "functionNames"]),
+        "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: cannot cast <srcType> to <targetType> with ANSI mode on. If you have to cast <srcType> to <targetType>, you can set <config> as <configVal>.", &["sqlExpr", "srcType", "targetType", "config", "configVal"]),
+        "SECOND_FUNCTION_ARGUMENT_NOT_INTEGER" => (Some("22023"), "The second argument of <functionName> function needs to be an integer.", &["functionName"]),
+        "CANNOT_RESOLVE_DATAFRAME_COLUMN" => (Some("42704"), "Cannot resolve dataframe column <name>. It's probably because of illegal references like `df1.select(df2.col(\"a\"))`.", &["name"]),
+        "FAILED_FUNCTION_CALL" => (Some("38000"), "Failed preparing of the function <funcName> for call. Please, double check function's arguments.", &["funcName"]),
+        "AMBIGUOUS_REFERENCE" => (Some("42704"), "Reference <name> is ambiguous, could be: <referenceNames>.", &["name", "referenceNames"]),
+        "UNRESOLVED_COLUMN.WITH_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved. Did you mean one of the following? [<proposal>].", &["objectName", "proposal"]),
+        "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved.", &["objectName"]),
+        "COLUMN_ALREADY_EXISTS" => (Some("42711"), "The column <columnName> already exists. Choose another name or rename the existing column.", &["columnName"]),
+        "CANNOT_RESOLVE_STAR_EXPAND" => (Some("42704"), "Cannot resolve <targetString>.* given input columns <columns>. Please check that the specified table or struct exists and is accessible in the input columns.", &["targetString", "columns"]),
+        "ORDER_BY_POS_OUT_OF_RANGE" => (Some("42805"), "ORDER BY position <index> is not in select list (valid range is [1, <size>]).", &["index", "size"]),
+        "INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be equal to or greater than 0, but got <v>.", &["expr", "name", "v"]),
+        "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT" => (Some("22003"), "The sum of the LIMIT clause and the OFFSET clause must not be greater than the maximum 32-bit integer value (2,147,483,647) but found limit = <limit>, offset = <offset>.", &["limit", "offset"]),
+        "PARSE_SYNTAX_ERROR" => (Some("42601"), "Syntax error at or near <error><hint>.", &["error", "hint"]),
+        "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION" => (Some("22003"), "Decimal precision <precision> exceeds max precision <maxPrecision>.", &["precision", "maxPrecision"]),
+        "UNSUPPORTED_DATATYPE" => (Some("0A000"), "Unsupported data type <typeName>.", &["typeName"]),
+        "DUPLICATED_CTE_NAMES" => (Some("42602"), "CTE definition can't have duplicate names: <duplicateNames>.", &["duplicateNames"]),
+        "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be integer type, but got <dataType>.", &["expr", "name", "dataType"]),
+        "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Window frame upper bound <upper> does not follow the lower bound <lower>.", &["sqlExpr", "upper", "lower"]),
+        "UNRESOLVED_ROUTINE" => (Some("42883"), "Cannot resolve routine <routineName> on search path <searchPath>.", &["routineName", "searchPath"]),
+        "MISSING_WINDOW_SPECIFICATION" => (Some("42P20"), "Window specification is not defined in the WINDOW clause for <windowName>. For more information about WINDOW clauses, please refer to '<docroot>/sql-ref-syntax-qry-select-window.html'.", &["windowName", "docroot"]),
+        "INVALID_NUMERIC_LITERAL_RANGE" => (Some("22003"), "Numeric literal <rawStrippedQualifier> is outside the valid range for <typeName> with minimum value of <minValue> and maximum value of <maxValue>. Please adjust the value accordingly.", &["rawStrippedQualifier", "typeName", "minValue", "maxValue"]),
+        "INVALID_EXTRACT_BASE_FIELD_TYPE" => (Some("42000"), "Can't extract a value from <base>. Need a complex type [STRUCT, ARRAY, MAP] but got <other>.", &["base", "other"]),
+        "UNCLOSED_BRACKETED_COMMENT" => (Some("42601"), "Found an unclosed bracketed comment. Please, append */ at the end of the comment.", &[]),
+        "INVALID_IDENTIFIER" => (Some("42602"), "The unquoted identifier <ident> is invalid and must be back quoted as: `<ident>`. Unquoted identifiers can only contain ASCII letters ('a' - 'z', 'A' - 'Z'), digits ('0' - '9'), and underbar ('_'). Unquoted identifiers must also not start with a digit. Different data sources and meta stores may impose additional restrictions on valid identifiers.", &["ident"]),
+        "UNSUPPORTED_TYPED_LITERAL" => (Some("0A000"), "Literals of the type <unsupportedType> are not supported. Supported types are <supportedTypes>.", &["unsupportedType", "supportedTypes"]),
+        "INVALID_TYPED_LITERAL" => (Some("42604"), "The value of the typed literal <valueType> is invalid: <value>.", &["valueType", "value"]),
+        _ => {
+            debug_assert!(false, "unregistered Spark condition: {condition}");
+            return None;
+        }
+    })
+}
+
+pub const ANSI: &str = "\"spark.sql.ansi.enabled\"";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparkErrorSite {
+    pub condition: &'static str,
+    pub exception_kind: SparkExceptionKind,
+    pub param_names: &'static [&'static str],
+}
+
+impl SparkErrorSite {
+    pub fn new(condition: &'static str, exception_kind: SparkExceptionKind) -> Self {
+        // A condition-bearing argument error always implements SparkThrowable.
+        let exception_kind = match exception_kind {
+            SparkExceptionKind::PlainIllegalArgument => SparkExceptionKind::SparkIllegalArgument,
+            kind => kind,
+        };
+        let param_names = if condition.starts_with("U-") {
+            &[][..]
+        } else {
+            definition(condition).map_or(&[][..], |d| d.2)
+        };
+        Self { condition, exception_kind, param_names }
+    }
+
+    pub fn error(self, values: Vec<String>) -> SparkError {
+        let Some((sql_state, template, _)) = definition(self.condition) else {
+            return SparkError::internal_error(format!("Unregistered Spark condition: {}", self.condition));
+        };
+        if self.param_names.len() != values.len() {
+            return SparkError::internal_error(format!("Wrong parameter count for {}", self.condition));
+        }
+        let params: Vec<_> = self.param_names.iter().copied().zip(values).collect();
+        // Substitute once. A parameter may itself contain a template token.
+        let mut message = String::new();
+        let mut rest = template;
+        while let Some((before, after)) = rest.split_once('<') {
+            message.push_str(before);
+            if let Some((key, tail)) = after.split_once('>')
+                && let Some((_, value)) = params.iter().find(|(k, _)| *k == key)
+            {
+                message.push_str(value);
+                rest = tail;
+            } else {
+                message.push('<');
+                rest = after;
+            }
+        }
+        message.push_str(rest);
+        SparkError {
+            condition: self.condition,
+            exception_kind: self.exception_kind,
+            sql_state,
+            params,
+            message,
+        }
+    }
+}
+
+pub fn plain_analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
+    SparkErrorSite::new(condition, SparkExceptionKind::PlainAnalysis).error(values.into()).into_status()
+}
+
+pub fn analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
+    SparkErrorSite::new(condition, SparkExceptionKind::Analysis).error(values.into()).into_status()
+}
+
+// Carry the typed parser error to the RPC boundary without parsing a rendered message.
+pub fn frontend(kind: SparkExceptionKind, condition: &'static str, values: impl Into<Vec<String>>) -> Status {
+    let cause = SparkErrorSite::new(condition, kind).error(values.into());
+    let mut s = Status::invalid_argument(cause.to_string());
+    s.set_source(std::sync::Arc::new(cause));
+    s
+}
+
+#[derive(Debug, Clone)]
+pub struct SparkError {
+    pub condition: &'static str,
+    pub exception_kind: SparkExceptionKind,
+    pub sql_state: Option<&'static str>,
+    pub params: Vec<(&'static str, String)>,
+    pub message: String,
+}
+
+impl std::fmt::Display for SparkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.condition, self.message)
+    }
+}
+impl std::error::Error for SparkError {}
+
+impl SparkError {
+    pub fn internal_error(message: impl Into<String>) -> Self {
+        SparkErrorSite::new("INTERNAL_ERROR", SparkExceptionKind::Internal).error(vec![message.into()])
+    }
+
+    pub fn into_status(self) -> Status {
+        let mut message = self.to_string();
+        message.truncate(message.floor_char_boundary(2048));
+        let classes = self.exception_kind.classes();
+        let mut info = ErrorInfo {
+            reason: classes[0].into(),
+            domain: "org.apache.spark".into(),
+            metadata: HashMap::from([
+                ("classes".into(), serde_json::to_string(&classes).expect("class names")),
+                ("errorClass".into(), self.condition.into()),
+            ]),
+        };
+        if let Some(state) = self.sql_state {
+            info.metadata.insert("sqlState".into(), state.into());
+        }
+        // Bound even the encoded ErrorInfo, including escaping and map framing.
+        // Never cut serialized JSON. Retain every registered parameter name.
+        let mut params: BTreeMap<_, _> = self.params.into_iter().collect();
+        loop {
+            info.metadata
+                .insert("messageParameters".into(), serde_json::to_string(&params).expect("string map"));
+            if info.encoded_len() <= 1024 {
+                break;
+            }
+            let Some(value) = params.values_mut().max_by_key(|v| v.len()).filter(|v| !v.is_empty()) else {
+                // Only possible for an unregistered, oversized set of keys.
+                info.metadata.insert("messageParameters".into(), "{}".into());
+                break;
+            };
+            let keep = value.floor_char_boundary(value.len().min(2048) / 2);
+            if keep + 3 < value.len() {
+                value.truncate(keep);
+                value.push_str("...");
+            } else {
+                // Tiny values cannot fit a truncation suffix and still shrink.
+                value.truncate(keep);
+            }
+        }
+        status(Code::Internal, message, info)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use SparkExceptionKind::*;
+    pub(crate) fn assert_plain_argument(error: Status) {
+        let info = decode(error);
+        assert_eq!(info.reason, "java.lang.IllegalArgumentException");
+        assert_eq!(info.metadata.len(), 1);
+        assert!(info.metadata["classes"].ends_with(r#""java.lang.Object"]"#));
+    }
+
+    fn decode(s: Status) -> ErrorInfo {
+        let rpc = RpcStatus::decode(s.details()).unwrap();
+        assert_eq!(rpc.code, s.code() as i32);
+        assert_eq!(rpc.message, s.message());
+        assert_eq!(rpc.details.len(), 1);
+        assert_eq!(rpc.details[0].type_url, "type.googleapis.com/google.rpc.ErrorInfo");
+        ErrorInfo::decode(rpc.details[0].value.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn hierarchy_state_and_utf8_budgets() {
+        for kind in [
+            Arithmetic,
+            NumberFormat,
+            DateTime,
+            ArrayIndexOutOfBounds,
+            Analysis,
+            Parse,
+            PlainAnalysis,
+            SparkIllegalArgument,
+            Runtime,
+            Internal,
+        ] {
+            let s = SparkErrorSite::new("CAST_INVALID_INPUT", kind)
+                .error(vec!["\u{1f340}\\\"".repeat(1800), "STRING".into(), "INT".into(), ANSI.into()])
+                .into_status();
+            assert_eq!(s.code(), Code::Internal);
+            assert!(s.message().starts_with("[CAST_INVALID_INPUT] ") && s.message().len() <= 2048);
+            let info = decode(s);
+            assert!(info.encoded_len() <= 1024);
+            assert_eq!(info.domain, "org.apache.spark");
+            assert_eq!(info.reason, kind.classes()[0]);
+            let m = info.metadata;
+            let classes: Vec<String> = serde_json::from_str(&m["classes"]).unwrap();
+            assert_eq!(classes.last().unwrap(), "java.lang.Object");
+            assert_eq!(classes, kind.classes());
+            assert_eq!(m["sqlState"], "22018");
+            assert_eq!(m["errorClass"], "CAST_INVALID_INPUT");
+            assert!(!m.contains_key("errorId"));
+            let params: HashMap<String, String> = serde_json::from_str(&m["messageParameters"]).unwrap();
+            assert_eq!(params.len(), 4);
+            assert!(params["expression"].len() < 1024);
+            assert!(params["expression"].ends_with("..."));
+        }
+        assert_eq!(definition("UNRESOLVED_COLUMN.WITH_SUGGESTION").unwrap().0, Some("42703"));
+        assert_eq!(definition("DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES").unwrap().0, Some("42K09"));
+        assert_eq!(definition("DIVIDE_BY_ZERO").unwrap().0, Some("22012"));
+        assert_eq!(decode(SparkError::internal_error("kernel").into_status()).metadata["sqlState"], "XX000");
+        let info = decode(zero_range_step());
+        assert_eq!(info.reason, "java.lang.IllegalArgumentException");
+        assert_eq!(info.metadata.len(), 1);
+        assert!(info.metadata.contains_key("classes"));
+    }
+
+    #[test]
+    fn real_markers_and_analysis_errors_survive_the_read_path() {
+        for (sql, kind, condition, state) in [
+            ("SELECT 1 DIV id FROM range(2)", Arithmetic, "DIVIDE_BY_ZERO", "22012"),
+            ("SELECT CAST('a:!|#' AS INT)", NumberFormat, "CAST_INVALID_INPUT", "22018"),
+            ("SELECT bad FROM range(2)", Analysis, "UNRESOLVED_COLUMN.WITH_SUGGESTION", "42703"),
+            ("SELECT abs(true)", Analysis, "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", "42K09"),
+            ("SELECT id+9223372036854775807 FROM range(2)", Arithmetic, "ARITHMETIC_OVERFLOW", "22003"),
+        ] {
+            let status = crate::read::tests::run(sql, &[]).unwrap_err();
+            let info = decode(status);
+            assert_eq!(info.reason, kind.classes()[0], "{sql}");
+            assert_eq!(info.metadata["errorClass"], condition);
+            assert_eq!(info.metadata["sqlState"], state);
+            let params: BTreeMap<String, String> =
+                serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
+            if kind == NumberFormat {
+                assert_eq!(params["expression"], "'a:!|#'");
+                assert_eq!(params["ansiConfig"], ANSI);
+            }
+        }
+        let sql = format!("SELECT CAST('{}' AS INT)", "\u{1f340}".repeat(500));
+        let info = decode(crate::read::tests::run(&sql, &[]).unwrap_err());
+        assert_eq!(info.metadata["errorClass"], "CAST_INVALID_INPUT");
+        let params: BTreeMap<String, String> =
+            serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
+        assert!(params["expression"].contains('\u{1f340}'));
+    }
+
+    #[test]
+    fn frontend_preserves_typed_cause_until_rpc_boundary() {
+        for (sql, condition, state) in [
+            ("SELECT DATE '2023-02-29'", "INVALID_TYPED_LITERAL", "42604"),
+            ("SELECT 1 LIMIT 1L", "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE", "42K0E"),
+            ("SELECT 1 OFFSET 1 LIMIT 1", "PARSE_SYNTAX_ERROR", "42601"),
+        ] {
+            let s = crate::from_sql::parse_query(sql).unwrap_err();
+            assert_eq!(s.code(), Code::InvalidArgument);
+            let info = decode(crate::read::numbered(s));
+            assert_eq!(info.metadata["errorClass"], condition);
+            assert_eq!(info.metadata["sqlState"], state);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unregistered Spark condition")]
+    fn typos_have_no_generic_fallback() {
+        definition("UNREGISTERED_CONDITION");
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn unknown_condition_becomes_internal_error() {
+        let info = decode(analysis("UNREGISTERED_CONDITION", []));
+        assert_eq!(info.metadata["errorClass"], "INTERNAL_ERROR");
+        assert_eq!(info.reason, "org.apache.spark.SparkException");
+    }
+
+    #[test]
+    fn resolution_and_argument_errors_keep_their_jvm_identity() {
+        for (sql, condition) in [
+            (
+                "SELECT col1 AS c, 3 AS col1 FROM (SELECT 1 AS col1, 2 AS col1) ORDER BY col1",
+                "AMBIGUOUS_REFERENCE",
+            ),
+            (
+                "SELECT col1 AS c, 'col1' FROM (SELECT 'a' AS col1, 'b' AS col1) ORDER BY col1",
+                "AMBIGUOUS_REFERENCE",
+            ),
+            ("SELECT * FROM range(0,5,0)", "FAILED_FUNCTION_CALL"),
+        ] {
+            let info = decode(crate::read::tests::run(sql, &[]).unwrap_err());
+            assert_eq!(info.reason, "org.apache.spark.sql.AnalysisException");
+            assert_eq!(info.metadata["errorClass"], condition);
+            let classes: Vec<String> = serde_json::from_str(&info.metadata["classes"]).unwrap();
+            assert_eq!(
+                classes,
+                [
+                    "org.apache.spark.sql.AnalysisException",
+                    "java.lang.Exception",
+                    "java.lang.Throwable",
+                    "java.lang.Object"
+                ]
+            );
+        }
+        let site = SparkErrorSite::new("INVALID_INDEX_OF_ZERO", PlainIllegalArgument);
+        let info = decode(site.error(vec![]).into_status());
+        assert_eq!(info.reason, "org.apache.spark.SparkIllegalArgumentException");
+        assert_eq!(SparkIllegalArgument.classes()[1..], PlainIllegalArgument.classes());
+    }
+
+    #[test]
+    fn all_source_conditions_are_registered() {
+        fn scan(dir: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let production = text
+                    .split("\nmod tests {")
+                    .next()
+                    .unwrap()
+                    .split("\npub(crate) mod tests {")
+                    .next()
+                    .unwrap();
+                for word in production.split('"') {
+                    if !word.contains('_')
+                        || !word
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
+                    {
+                        continue;
+                    }
+                    // SQL names, configuration tokens and legacy subclass fragments.
+                    if matches!(
+                        word,
+                        "TRY_"
+                            | "NO_CODEGEN"
+                            | "TIMESTAMP_NTZ"
+                            | "TIMESTAMP_LTZ"
+                            | "TRY_CAST"
+                            | "BINARY_OP_DIFF_TYPES"
+                            | "BINARY_OP_WRONG_TYPE"
+                    ) || word.starts_with("GOOSE_CONNECT_")
+                    {
+                        continue;
+                    }
+                    assert!(definition(word).is_some(), "{path:?}: {word}");
+                }
+            }
+        }
+        scan(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path());
+    }
+
+    #[test]
+    fn extended_analysis_and_integral_divide_parameters() {
+        for sql in ["SELECT missing FROM range(2)", "SELECT id FROM range(1) WHERE NULL"] {
+            let info = decode(crate::read::tests::run(sql, &[]).unwrap_err());
+            assert_eq!(info.reason, "org.apache.spark.sql.catalyst.ExtendedAnalysisException");
+            let names: Vec<String> = serde_json::from_str(&info.metadata["classes"]).unwrap();
+            assert_eq!(names[1], "org.apache.spark.sql.AnalysisException");
+            assert_eq!(names.last().unwrap(), "java.lang.Object");
+        }
+        let sql = "SELECT CAST('-9223372036854775808' AS BIGINT) DIV -1L";
+        let info = decode(crate::read::tests::run(sql, &[]).unwrap_err());
+        let params: BTreeMap<String, String> =
+            serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
+        assert_eq!(params["message"], "Overflow in integral divide");
+        assert_eq!(params["alternative"], " Use 'try_divide' to tolerate overflow and return NULL instead.");
+    }
+
+    #[test]
+    fn literal_and_dynamic_error_parameters_keep_their_identity() {
+        for (sql, param, expected) in [
+            ("SELECT CAST('00000000000000000000x' AS INT)", "expression", "'00000000000000000000x'"),
+            (
+                "SELECT CAST(IF(id=0,'00000000000000000000x','1') AS INT) FROM range(2)",
+                "expression",
+                "'00000000000000000000...'",
+            ),
+            ("SELECT CAST(IF(id=0,'NULL','1') AS INT) FROM range(2)", "expression", "'NULL'"),
+            (
+                "SELECT CAST(id AS INT) FROM range(-9223372036854775808,-9223372036854775807)",
+                "value",
+                "-9223372036854775808",
+            ),
+        ] {
+            let result = crate::read::tests::run(sql, &[]).unwrap_err();
+            let info = decode(result);
+            let params: BTreeMap<String, String> =
+                serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
+            assert_eq!(params[param], expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn rejection_has_no_spark_identity() {
+        let s = crate::unsupported("local", "bad cell");
+        assert_eq!(s.code(), Code::Unimplemented);
+        assert_eq!(s.message(), "UNIMPLEMENTED [U-local]: bad cell");
+        let info = decode(s);
+        assert_eq!(info.domain, "goose-connect");
+        assert_eq!(info.reason, "UNIMPLEMENTED");
+        assert_eq!(info.metadata, HashMap::from([("rejectionId".into(), "U-local".into())]));
+    }
+}

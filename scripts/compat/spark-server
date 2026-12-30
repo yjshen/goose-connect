@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+port=${1:?usage: spark-server PORT}
+base=$PWD/tmp/compat
+venv=$base/venv-4.3.0
+export SPARK_HOME=$venv/lib/python3.11/site-packages/pyspark
+JAVA_HOME=$(/usr/libexec/java_home -v 17)
+export JAVA_HOME TZ=UTC SPARK_TESTING=1 SPARK_LOCAL_IP=127.0.0.1
+export PATH=$venv/bin:$PATH PYSPARK_PYTHON=$venv/bin/python
+export SPARK_CONNECT_AUTHENTICATE_TOKEN=deadbeef
+unset SPARK_REMOTE SPARK_CONNECT_MODE_ENABLED
+mkdir -p "$base/spark-server"
+cd "$(mktemp -d "$base/spark-server/instance.XXXXXXXX")"
+ln -s "$SPARK_HOME/python" python
+ln -s "$SPARK_HOME/data" data
+exec "$SPARK_HOME/bin/spark-submit" --master "${SPARK_MASTER:-local[4]}" --driver-memory 5g \
+    --class org.apache.spark.sql.connect.service.SparkConnectServer \
+    --conf spark.connect.grpc.binding.address=127.0.0.1 \
+    --conf spark.connect.grpc.binding.port="$port" --conf spark.port.maxRetries=0 \
+    --conf spark.ui.enabled=false --conf spark.sql.warehouse.dir="$PWD/warehouse" \
+    --conf spark.sql.artifact.copyFromLocalToFs.allowDestLocal=true

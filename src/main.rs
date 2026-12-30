@@ -1,0 +1,452 @@
+mod analyze;
+#[cfg(feature = "e1")]
+mod e1;
+mod emit;
+#[cfg(test)]
+mod engine_tests;
+mod errors;
+mod from_proto;
+mod from_sql;
+mod ir;
+mod logical;
+mod read;
+mod reject;
+#[path = "functions/mod.rs"]
+mod scalar;
+mod types;
+
+#[allow(clippy::all)]
+pub mod pb {
+    tonic::include_proto!("spark.connect");
+}
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType as ArrowType, Field, Schema, SchemaRef};
+use goose_dataframe::{Database, DatabaseOptions, SessionOptions};
+use pb::spark_connect_service_server::{SparkConnectService, SparkConnectServiceServer};
+use pb::{analyze_plan_request as areq, analyze_plan_response as aresp, data_type as dt};
+use reject::unsupported;
+use tonic::{Request, Response, Status, Streaming};
+
+const SPARK_VERSION: &str = "4.3.0";
+
+type ResponseStream =
+    Pin<Box<dyn tokio_stream::Stream<Item = Result<pb::ExecutePlanResponse, Status>> + Send>>;
+
+struct Sess {
+    goose: goose_dataframe::Session,
+    conf: Mutex<HashMap<String, String>>,
+    server_id: String,
+}
+
+struct Server {
+    db: Arc<Database>,
+    sessions: Mutex<HashMap<String, Arc<Sess>>>,
+    ids: AtomicU64,
+}
+
+/// Spark confs that read another conf while unset (`fallbackConf` in SQLConf).
+const FALLBACK_CONFS: &[(&str, &str)] = &[
+    ("spark.sql.execution.arrow.pyspark.enabled", "spark.sql.execution.arrow.enabled"),
+    ("spark.sql.execution.arrow.pyspark.fallback.enabled", "spark.sql.execution.arrow.fallback.enabled"),
+];
+
+fn conf_get(conf: &HashMap<String, String>, key: &str) -> Option<String> {
+    conf.get(key).cloned().or_else(|| {
+        let (_, fallback) = FALLBACK_CONFS.iter().find(|(k, _)| *k == key)?;
+        conf.get(*fallback).cloned()
+    })
+}
+
+fn err(e: impl std::fmt::Debug) -> Status {
+    Status::internal(format!("{e:?}"))
+}
+
+fn default_conf() -> HashMap<String, String> {
+    // PySpark reads these settings on collect. Use Spark 4.3.0 defaults unless noted.
+    [
+        // Spark uses the JVM zone; GooseDB timestamps are UTC instants.
+        ("spark.sql.session.timeZone", "UTC"),
+        ("spark.sql.timestampType", "TIMESTAMP_LTZ"),
+        ("spark.sql.ansi.enabled", "true"),
+        ("spark.sql.legacy.sizeOfNull", "true"),
+        ("spark.sql.execution.pandas.structHandlingMode", "legacy"),
+        ("spark.sql.execution.pandas.convertToArrowArraySafely", "true"),
+        ("spark.sql.execution.arrow.enabled", "true"),
+        ("spark.sql.execution.arrow.fallback.enabled", "true"),
+        ("spark.sql.execution.pythonUDF.arrow.enabled", "true"),
+        ("spark.sql.execution.pandas.inferPandasDictAsMap", "false"),
+        ("spark.sql.execution.arrow.useLargeVarTypes", "false"),
+        ("spark.sql.execution.arrow.pyspark.selfDestruct.enabled", "false"),
+        ("spark.sql.execution.pyspark.binaryAsBytes", "true"),
+        ("spark.sql.pyspark.inferNestedDictAsStruct.enabled", "false"),
+        ("spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled", "false"),
+        ("spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled", "false"),
+        ("spark.sql.pyspark.jvmStacktrace.enabled", "false"),
+        ("spark.sql.connect.serverStacktrace.enabled", "false"),
+        ("spark.sql.repl.eagerEval.enabled", "false"),
+        ("spark.sql.repl.eagerEval.maxNumRows", "20"),
+        ("spark.sql.repl.eagerEval.truncate", "20"),
+        // Spark default is 1 MiB; above it the client uploads via AddArtifacts
+        // (CachedLocalRelation), which is not implemented, so inline up to the
+        // gRPC message limit instead.
+        ("spark.sql.session.localRelationCacheThreshold", "268435456"),
+        ("spark.sql.session.localRelationSizeLimit", "3221225472"),
+        ("spark.sql.session.localRelationChunkSizeRows", "10000"),
+        ("spark.sql.session.localRelationChunkSizeBytes", "16777216"),
+        ("spark.sql.session.localRelationBatchOfChunksSizeBytes", "1073741824"),
+        ("spark.sql.artifact.isolation.enabled", "false"),
+        ("spark.sql.artifact.isolation.alwaysApplyClassloader", "false"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+impl Server {
+    fn unavailable_rpc(&self, name: &str) -> Status {
+        unsupported("command", name)
+    }
+
+    fn new_id(&self) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("goose-{nanos:x}-{}", self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn session(&self, id: &str) -> Result<Arc<Sess>, Status> {
+        let mut sessions = self.sessions.lock().map_err(err)?;
+        if let Some(s) = sessions.get(id) {
+            return Ok(s.clone());
+        }
+        let goose = self.db.session(SessionOptions::default()).map_err(err)?;
+        let s = Arc::new(Sess {
+            goose,
+            conf: Mutex::new(default_conf()),
+            server_id: self.new_id(),
+        });
+        sessions.insert(id.to_string(), s.clone());
+        Ok(s)
+    }
+}
+
+impl Sess {
+    fn time_zone(&self) -> String {
+        self.conf
+            .lock()
+            .ok()
+            .and_then(|c| c.get("spark.sql.session.timeZone").cloned())
+            .unwrap_or_else(|| "UTC".into())
+    }
+}
+
+/// Variant travels over the C stream as JSON. Decode using the resolved Spark
+/// field, so even an empty list has the right element type and nullability.
+fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> {
+    if field.data_type() == &ArrowType::Null && col.null_count() == col.len() {
+        return Ok(Arc::new(arrow_array::NullArray::new(col.len())));
+    }
+    if !col.data_type().is_string() || !matches!(field.data_type(), ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..)) {
+        return arrow_cast::cast(col, field.data_type()).map_err(err);
+    }
+    if col.is_empty() {
+        return Ok(arrow_array::new_empty_array(field.data_type()));
+    }
+    let strings = arrow_cast::cast(col, &ArrowType::Utf8).map_err(err)?;
+    let mut decoder = arrow_json::ReaderBuilder::new_with_field(field.clone())
+        .with_batch_size(col.len())
+        .build_decoder().map_err(err)?;
+    for json in strings.as_string::<i32>().iter() {
+        let bytes = json.unwrap_or("null").as_bytes();
+        if decoder.decode(bytes).map_err(err)? != bytes.len() {
+            return Err(Status::internal("extra JSON values in Variant column"));
+        }
+    }
+    let batch = decoder.flush().map_err(err)?.ok_or_else(|| Status::internal("missing Variant rows"))?;
+    if batch.num_rows() != col.len() {
+        return Err(Status::internal("wrong number of decoded Variant rows"));
+    }
+    Ok(batch.column(0).clone())
+}
+
+fn ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, Status> {
+    let mut w = StreamWriter::try_new(Vec::new(), schema).map_err(err)?;
+    for b in batches {
+        w.write(b).map_err(err)?;
+    }
+    w.finish().map_err(err)?;
+    w.into_inner().map_err(err)
+}
+
+fn spark_struct(fields: &arrow_schema::Fields) -> Result<pb::DataType, Status> {
+    let fields = fields
+        .iter()
+        .map(|f| {
+            Ok(dt::StructField {
+                name: f.name().clone(),
+                data_type: Some(spark_type(f.data_type())?),
+                nullable: f.is_nullable(),
+                metadata: None,
+            })
+        })
+        .collect::<Result<_, Status>>()?;
+    Ok(pb::DataType {
+        kind: Some(dt::Kind::Struct(dt::Struct { fields, type_variation_reference: 0 })),
+    })
+}
+
+fn spark_type(t: &ArrowType) -> Result<pb::DataType, Status> {
+    use dt::Kind as K;
+    let kind = match t {
+        ArrowType::Null => K::Null(Default::default()),
+        ArrowType::Boolean => K::Boolean(Default::default()),
+        ArrowType::Int8 => K::Byte(Default::default()),
+        ArrowType::Int16 => K::Short(Default::default()),
+        ArrowType::Int32 => K::Integer(Default::default()),
+        ArrowType::Int64 => K::Long(Default::default()),
+        ArrowType::Float32 => K::Float(Default::default()),
+        ArrowType::Float64 => K::Double(Default::default()),
+        ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Utf8View => K::String(Default::default()),
+        ArrowType::Binary | ArrowType::LargeBinary | ArrowType::BinaryView => {
+            K::Binary(Default::default())
+        }
+        ArrowType::Date32 => K::Date(Default::default()),
+        ArrowType::Timestamp(_, Some(_)) => K::Timestamp(Default::default()),
+        ArrowType::Timestamp(_, None) => K::TimestampNtz(Default::default()),
+        ArrowType::Decimal128(p, s) => K::Decimal(dt::Decimal {
+            precision: Some(*p as i32),
+            scale: Some(*s as i32),
+            type_variation_reference: 0,
+        }),
+        ArrowType::List(f) | ArrowType::LargeList(f) => K::Array(Box::new(dt::Array {
+            element_type: Some(Box::new(spark_type(f.data_type())?)),
+            contains_null: f.is_nullable(),
+            type_variation_reference: 0,
+        })),
+        ArrowType::Struct(fields) => return spark_struct(fields),
+        ArrowType::Map(entries, _) => match entries.data_type() {
+            ArrowType::Struct(kv) if kv.len() == 2 => K::Map(Box::new(dt::Map {
+                key_type: Some(Box::new(spark_type(kv[0].data_type())?)),
+                value_type: Some(Box::new(spark_type(kv[1].data_type())?)),
+                value_contains_null: kv[1].is_nullable(),
+                type_variation_reference: 0,
+            })),
+            other => return Err(Status::internal(format!("malformed map entries {other}"))),
+        },
+        other => return Err(unsupported("output-type", format!("Arrow type {other} in schema"))),
+    };
+    Ok(pb::DataType { kind: Some(kind) })
+}
+
+#[tonic::async_trait]
+impl SparkConnectService for Server {
+    type ExecutePlanStream = ResponseStream;
+    type ReattachExecuteStream = ResponseStream;
+
+    async fn execute_plan(
+        &self,
+        request: Request<pb::ExecutePlanRequest>,
+    ) -> Result<Response<ResponseStream>, Status> {
+        read::execute_plan(self, request).await
+    }
+
+    async fn analyze_plan(
+        &self,
+        request: Request<pb::AnalyzePlanRequest>,
+    ) -> Result<Response<pb::AnalyzePlanResponse>, Status> {
+        read::analyze_plan(self, request).await
+    }
+
+    async fn config(
+        &self,
+        request: Request<pb::ConfigRequest>,
+    ) -> Result<Response<pb::ConfigResponse>, Status> {
+        use pb::config_request::operation::OpType as Op;
+        let req = request.into_inner();
+        let sess = self.session(&req.session_id)?;
+        let mut conf = sess.conf.lock().map_err(err)?;
+        let kv = |key: &str, value: Option<String>| pb::KeyValue { key: key.to_string(), value };
+        let pairs = match req.operation.and_then(|o| o.op_type) {
+            Some(Op::Set(s)) => {
+                for p in s.pairs {
+                    match p.value {
+                        Some(v) => conf.insert(p.key, v),
+                        None => conf.remove(&p.key),
+                    };
+                }
+                vec![]
+            }
+            Some(Op::Get(g)) => g
+                .keys
+                .iter()
+                .map(|k| match conf_get(&conf, k) {
+                    Some(v) => Ok(kv(k, Some(v))),
+                    None => Err(Status::not_found(format!("[SQL_CONF_NOT_FOUND] {k}"))),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(Op::GetWithDefault(g)) => g
+                .pairs
+                .into_iter()
+                .map(|p| kv(&p.key, conf_get(&conf, &p.key).or(p.value)))
+                .collect(),
+            Some(Op::GetOption(g)) => g.keys.iter().map(|k| kv(k, conf_get(&conf, k))).collect(),
+            Some(Op::GetAll(g)) => conf
+                .iter()
+                .filter(|(k, _)| g.prefix.as_deref().is_none_or(|p| k.starts_with(p)))
+                .map(|(k, v)| kv(k, Some(v.clone())))
+                .collect(),
+            Some(Op::Unset(u)) => {
+                for k in &u.keys {
+                    conf.remove(k);
+                }
+                vec![]
+            }
+            Some(Op::IsModifiable(m)) => m.keys.iter().map(|k| kv(k, Some("true".into()))).collect(),
+            None => return Err(Status::invalid_argument("missing config operation")),
+        };
+        Ok(Response::new(pb::ConfigResponse {
+            session_id: req.session_id,
+            server_side_session_id: sess.server_id.clone(),
+            pairs,
+            warnings: vec![],
+        }))
+    }
+
+    async fn add_artifacts(
+        &self,
+        _: Request<Streaming<pb::AddArtifactsRequest>>,
+    ) -> Result<Response<pb::AddArtifactsResponse>, Status> {
+        Err(self.unavailable_rpc("AddArtifacts"))
+    }
+
+    async fn artifact_status(
+        &self,
+        _: Request<pb::ArtifactStatusesRequest>,
+    ) -> Result<Response<pb::ArtifactStatusesResponse>, Status> {
+        Err(self.unavailable_rpc("ArtifactStatus"))
+    }
+
+    // Closing the stream cancels its query. There is no operation registry.
+    async fn interrupt(
+        &self,
+        _: Request<pb::InterruptRequest>,
+    ) -> Result<Response<pb::InterruptResponse>, Status> {
+        Err(unsupported("command", "Interrupt requires the operation registry"))
+    }
+
+    async fn reattach_execute(
+        &self,
+        _: Request<pb::ReattachExecuteRequest>,
+    ) -> Result<Response<ResponseStream>, Status> {
+        Err(unsupported("command", "ReattachExecute"))
+    }
+
+    // Nothing is buffered after an ExecutePlan stream completes, so release is a no-op.
+    async fn release_execute(
+        &self,
+        request: Request<pb::ReleaseExecuteRequest>,
+    ) -> Result<Response<pb::ReleaseExecuteResponse>, Status> {
+        let req = request.into_inner();
+        let sess = self.session(&req.session_id)?;
+        Ok(Response::new(pb::ReleaseExecuteResponse {
+            session_id: req.session_id,
+            server_side_session_id: sess.server_id.clone(),
+            operation_id: Some(req.operation_id),
+        }))
+    }
+
+    async fn release_session(
+        &self,
+        request: Request<pb::ReleaseSessionRequest>,
+    ) -> Result<Response<pb::ReleaseSessionResponse>, Status> {
+        let req = request.into_inner();
+        let removed = self.sessions.lock().map_err(err)?.remove(&req.session_id);
+        Ok(Response::new(pb::ReleaseSessionResponse {
+            session_id: req.session_id,
+            server_side_session_id: removed.map(|s| s.server_id.clone()).unwrap_or_default(),
+        }))
+    }
+
+    async fn fetch_error_details(
+        &self,
+        _: Request<pb::FetchErrorDetailsRequest>,
+    ) -> Result<Response<pb::FetchErrorDetailsResponse>, Status> {
+        Err(self.unavailable_rpc("FetchErrorDetails"))
+    }
+
+    async fn get_status(
+        &self,
+        _: Request<pb::GetStatusRequest>,
+    ) -> Result<Response<pb::GetStatusResponse>, Status> {
+        Err(self.unavailable_rpc("GetStatus"))
+    }
+
+    async fn clone_session(
+        &self,
+        _: Request<pb::CloneSessionRequest>,
+    ) -> Result<Response<pb::CloneSessionResponse>, Status> {
+        Err(self.unavailable_rpc("CloneSession"))
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Proto decoding, IR conversion and analysis all recurse per plan node;
+    // deep DataFrame chains overflow the default 2 MiB thread stacks.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(64 << 20)
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = std::env::var("GOOSE_CONNECT_ADDR").unwrap_or_else(|_| "127.0.0.1:15002".into());
+    let db = Database::open(":memory:", DatabaseOptions::new())
+        .map_err(|e| format!("{e:?}"))?;
+    #[cfg(feature = "e1")]
+    e1::register(&db)?;
+    let server = Server { db, sessions: Mutex::default(), ids: AtomicU64::new(0) };
+    eprintln!("goose-connect listening on {addr}");
+    tonic::transport::Server::builder()
+        .add_service(
+            SparkConnectServiceServer::new(server)
+                .max_decoding_message_size(256 << 20)
+                .max_encoding_message_size(256 << 20),
+        )
+        .serve(addr.parse()?)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn test_server() -> Server {
+        test_server_with_options(DatabaseOptions::new())
+    }
+
+    pub(super) fn test_server_with_options(options: DatabaseOptions) -> Server {
+        let db = Database::open(":memory:", options).unwrap();
+        #[cfg(feature = "e1")]
+        e1::register(&db).unwrap();
+        Server { db, sessions: Mutex::default(), ids: AtomicU64::new(0) }
+    }
+
+    pub(super) fn sql_relation(sql: &str) -> pb::Relation {
+        pb::Relation {
+            rel_type: Some(pb::relation::RelType::Sql(pb::Sql { query: sql.into(), ..Default::default() })),
+            ..Default::default()
+        }
+    }
+}

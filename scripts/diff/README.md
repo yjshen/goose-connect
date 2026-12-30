@@ -1,0 +1,200 @@
+# Spark Connect differential suite
+
+Use the [compat environment](../compat/README.md) with PySpark 4.3.0.
+Run against disposable local servers. Some cases create and drop tables,
+manage views, or access local files on servers that support those operations.
+The client and reference servers must see the same paths.
+
+Build and start Goose from the repository root.
+
+```bash
+cargo +1.101 build
+TZ=UTC GOOSE_CONNECT_ADDR=127.0.0.1:15321 target/debug/goose-connect
+```
+
+In a second terminal, run the full suite and check the results against the
+[divergence ledger](../../docs/divergences.md) and checked-in Spark snapshots.
+
+```bash
+scripts/diff/run sc://localhost:15321 tmp/goose.jsonl
+scripts/diff/compare tmp/goose.jsonl \
+  --ansi-witness scripts/diff/snapshots/ansi-witness.jsonl \
+  --b-mechanisms scripts/diff/snapshots/b-mechanisms.json
+tmp/compat/venv-4.3.0/bin/python -B scripts/diff/test_diff.py
+```
+
+A full run records 6,631 observations. The comparator checks 6,605 cases
+against both Spark masters. It reports the [26 standalone probes](probes.py)
+separately. The default build must produce the exact refusal ID and phase
+for 22 probes and the expected typed rows for four controls.
+
+For a focused repro, append one or more names to the command. Inspect the
+JSONL directly. The comparison gate requires a complete run.
+
+```bash
+scripts/diff/run sc://localhost:15321 tmp/probe.jsonl c_probe_sort_key_lazy
+```
+
+The range probes retain their compact snapshot format. The unbounded iterator
+checks every ID once and reports the minimum. The collection validates the
+complete sorted multiset. Both `take(3)` calls preserve observed order.
+
+The report also shows a [read slice](slice.txt). This fixed list covers
+Range, LocalRelation, VALUES, projection, filters, ordering and limited prefixes,
+scalar arithmetic, casts, conditions and random placement. It includes the
+configuration, iteration, nested-cast and signed-zero refusal probes. An
+unsupported signature stays in the denominator. Cases requiring joins, CTEs,
+grouping, windows, other functions, file sources or writes remain in the
+full run only. Keep the list independent of planner results. The gate rejects
+duplicate or missing case names. Unseeded probes summarize the random column
+and preserve the ordered deterministic columns. Equal-seed identities remain
+strict. D8 records observable seeded draws and their effects on filtering and
+sorting until E1 implements Spark's partition-specific stream. Even a chance
+match stays D8. The comparator checks the schema, value domain, row membership
+and same-seed sharing where applicable.
+
+## Cases and observations
+
+The 222 named rt1 integration cases include all 33 original rt1 cases and the
+rt2 and rt3 additions. Another 173 probes cover the pd1–pd3 and rt1–rt4
+reviews, individual aggregates and the strict translation gates. The CTE and
+DROP fixtures use `saveAsTable` for setup on Spark. Goose can reject the
+setup command first. Dedicated CTAS cases exercise the rejected command.
+The 309 probes from the second code review and 55 focused counterexamples
+are in [review.py](review.py). P1 through P4 retain their zero-based probe numbers.
+Round three adds 230 cases, including controls and rejection repros. See
+[review3.py](review3.py) and the two random-column probes in [cases.py](cases.py).
+The original `c_r3_limits` name covers var_pop and the other four aggregates
+run independently.
+
+[Round four](review4.py) adds 458 cases. Codex names preserve the input
+file and one-based record number. The Fable names keep the probe key. The
+Opus cases include generated and interpreted controls. The 28 declared
+peer queries pair SQL with DataFrame forms. The original third reference
+covers 94 explicit CSE probes, including controls that still raise with CSE disabled.
+
+### Standing matrix and review imports
+
+The Spark comparison covers 6,605 cases. The 1,447 existing cases include the cr4
+differences. [review5.py](review5.py) adds 493 fixtures from cr5 and controls.
+The sources were the 247 and 407 records in the two Codex differences files
+and the Fable and Opus difference logs, including CSE observations. Keep a
+single copy of each SQL text under each configuration. DataFrame cases are
+executable builders. In particular, cr5 frames 197–248 are covered by the
+plan ID matrix, frame 274 has its own row and the repeated DataFrame BETWEEN
+probe is `c_cr4_opus_cse_between_df`. No reviewer directory is needed to run CI.
+
+[review6.py](review6.py) adds 878 cases from the fifth review, including
+734 distinct Codex differences from 735 records, plus controls, CSE candidates
+and the Fable and Opus fixtures. Three unseeded controls in [cases.py](cases.py)
+check the random domain or verify parity order before comparing the complete
+row multiset. The read slice now covers 6,324 cases. The two new catalog and
+session probes, `TABLE range` and `current_user`, remain full-suite only.
+The optional CSE-disabled control has 137 explicit names. The five Opus local
+and DataFrame witnesses have individual entries.
+
+[gen.py](gen.py) contributes 3,784 cases. It enumerates products in
+fixed order, uses a private seed of 43004 for lexer samples, and skips SQL
+already in the fixed corpus. Every case has a stable family and ordinal.
+The source axes include Range, VALUES, bounded subqueries and OFFSET 0.
+Division, invalid casts, overflow and remainder fail at different row positions.
+
+| Family | Cases | Positions and controls |
+| --- | ---: | --- |
+| project | 720 | Direct output, IF, CASE, COALESCE, nested BETWEEN and conditional arguments |
+| filter | 320 | AND, OR, shared input and a null lower bound |
+| sort | 740 | First and later keys, peers, unique Range ids, singletons and Top-K |
+| chain | 967 | Nested LIMIT and OFFSET, intervening Projects and Filters, guards, Range and local inputs |
+| boolean | 240 | Both conjunct orders, complements, arithmetic identities, pmod and decimal remainder |
+| decimal | 80 | Signed thresholds, CAST and TRY_CAST to four integral widths |
+| between | 90 | Decimal coercion, nullability, reversed comparisons and NOT |
+| lexer | 89 | Numeric boundaries, suffixes, quotes, comments, escapes and names |
+| df | 206 | Range and imported DataFrames, including chained limit, head, take and first |
+| planid | 60 | Alias changes, case, qualified columns and stars |
+| singleton | 35 | Empty and single-row sources, propagated constants and slice controls |
+| localrows | 48 | Early and late local filters over VALUES, with an intervening OFFSET or Sort |
+| offsetrows | 36 | Skip below, at or beyond cardinality with and without a count |
+| multiref | 63 | Single and repeated Project inputs under Limit with downstream filters and sorting |
+| shared | 36 | Nested BETWEEN and multiple shared keys in one Sort |
+| scope | 30 | ORDER BY across subqueries, renamed outputs and input columns |
+| unique | 15 | Exact transforms, literal uniqueness and filtered Top-K |
+| page | 9 | Adjacent counts and offsets with bounded and fallible Projects |
+
+To regenerate, inspect the matrix counts with the command below, then run
+the commands under [Refresh the references](#refresh-the-references).
+The runner regenerates the matrix in memory on every run. There is no
+separate generated SQL file. Preserve existing ordinals when adding axes.
+
+```bash
+tmp/compat/venv-4.3.0/bin/python scripts/diff/gen.py
+```
+
+Re-run Goose and review each ledger change against the actual queries and
+Spark witnesses. Keep the read slice in sync. A case ID or a newly different
+result alone grants no exception.
+
+Every case creates and closes a fresh client. The three cross-session view
+cases also open a peer. Clients use PySpark's default execution mode.
+[runner.py](runner.py) requires a single terminal `ResultComplete` on each
+successful Goose `ExecutePlan` stream. Protocol or harness failures stop the run.
+
+Frame observations retain positional names, Spark data types, nullability
+and ordered rows, including duplicates and signed zero. Compact observations
+of random draws and large results preserve the schema alongside the summary.
+Wire-only probes include the writer input schema. Only cases explicitly in
+`UNORDERED` compare outer rows as multisets. The unsorted CTE join is one such case. The read
+slice keeps the full key sequence. Partition-dependent probes always check
+ordered outcomes. D7 is limited to cases in `ERROR_CHOICE` with two
+independent failing sites on different rows and the exact pair of classes.
+A success, a missing class or an unrelated error never qualifies.
+
+The declarations in `review4.peers()` provide a key function, offset, tested
+query and uncut query. For the 16 cuts, run the uncut query on the tested
+planner and on each Spark master. The comparator verifies monotone ranks
+on each Spark result independently, including descending direction and null
+placement. All three uncut results must agree on key sequence and row
+multisets. Compare complete groups as bags. Each boundary group must have
+the expected key and count. Every selected occurrence must be available
+in that key's uncut Spark group on both masters. A missing or failed uncut
+query fails the comparison.
+This is D0 equality, with no requirement for deterministic peer selection.
+
+The gate compares each master independently. A matching ANSI-on local[1]
+result witnesses a local[4] runtime error. Supply an additional trusted
+ANSI-on control with the --ansi-witness option. The no-ansi snapshot can
+corroborate a result but cannot verify B. Analysis and parse failures never
+qualify. A new failure against two successful masters is a C-regression.
+Mismatches, internal errors, error-class differences and unverified B cases
+remain blocking even if listed in the ledger.
+
+The [ledger](../../docs/divergences.md) tracks plan and runtime refusals and
+the closed D7, D8 and D9 sets. The comparator scans every Rust file under
+`src/`. All refusals go through `crate::unsupported` in `src/reject.rs`,
+which calls the structured status constructor in `src/errors.rs`. Every
+rejection ID needs a live snapshot case or an exact standalone probe.
+The comparator then verifies the observed reason and phase of each case.
+
+## Refresh the references
+
+Start each Spark server in a separate terminal, wait for it to report ready
+and stop it after its run.
+
+```bash
+SPARK_MASTER='local[1]' scripts/compat/spark-server 15322
+SPARK_MASTER='local[4]' scripts/compat/spark-server 15325
+SPARK_MASTER='local[1]' scripts/compat/spark-server 15324
+```
+
+Generate all three snapshots from the same case definitions. Set `DIFF_SPARK=1`
+only for reference runs. Spark can split a result across streams. The wrapper
+still rejects responses after a completion marker. Keep the standalone probes
+out of the reference snapshots so they remain independent checks.
+
+```bash
+DIFF_SPARK=1 scripts/diff/run sc://localhost:15322 tmp/local1.jsonl
+DIFF_SPARK=1 DIFF_NO_ANSI=1 scripts/diff/run sc://localhost:15324 tmp/no-ansi.jsonl
+DIFF_SPARK=1 scripts/diff/run sc://localhost:15325 tmp/local4.jsonl
+for name in local1 no-ansi local4; do
+  grep -v '^{"case":"c_probe_' "tmp/$name.jsonl" > "scripts/diff/snapshots/$name.jsonl"
+done
+```

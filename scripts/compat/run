@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+base=$(cd "$here/../../tmp/compat" && pwd -P)
+venv=$base/venv-4.3.0
+: "${COMPAT_REMOTE:?set COMPAT_REMOTE to local or sc://localhost:PORT}"
+: "${COMPAT_RUN:?set COMPAT_RUN to a run name}"
+[[ $COMPAT_RUN =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid run name" >&2; exit 2; }
+if [[ $COMPAT_REMOTE != local ]]; then
+    [[ $COMPAT_REMOTE =~ ^sc://localhost:([1-9][0-9]{0,4})$ && ${BASH_REMATCH[1]} -le 65535 ]] ||
+        { echo "Expected local or sc://localhost:PORT" >&2; exit 2; }
+    nc -z localhost "${BASH_REMATCH[1]}" || { echo "Cannot reach $COMPAT_REMOTE" >&2; exit 2; }
+fi
+out=$base/runs/$COMPAT_RUN
+mkdir -p "$out"
+export SPARK_HOME=$venv/lib/python3.11/site-packages/pyspark
+JAVA_HOME=$(/usr/libexec/java_home -v 17)
+export JAVA_HOME TZ=UTC SPARK_TESTING=1 SPARK_LOCAL_IP=127.0.0.1
+export PATH=$venv/bin:$PATH PYSPARK_PYTHON=$venv/bin/python PYTHONPATH=$here
+export SPARK_CONNECT_AUTHENTICATE_TOKEN=deadbeef SPARK_CONNECT_TESTING_REMOTE='local[4]'
+export PYSPARK_SUBMIT_ARGS='--conf spark.ui.enabled=false --conf spark.sql.artifact.copyFromLocalToFs.allowDestLocal=true pyspark-shell'
+unset SPARK_REMOTE SPARK_CONNECT_MODE_ENABLED SPARK_LOCAL_REMOTE SPARK_LOCAL_CONNECT_REUSE
+version=$("$venv/bin/python" -c 'import pyspark; print(pyspark.__version__)')
+[[ $version == 4.3.0 ]] || { echo "Unexpected PySpark $version" >&2; exit 2; }
+printf 'remote=%s\npyspark=%s\nunordered=%s\n' "$COMPAT_REMOTE" "$version" "${COMPAT_UNORDERED:-0}" > "$out/meta"
+status=0
+suite() {
+    local name=$1 n=$2 rc=0
+    shift 2
+    echo "suite=$name" >> "$out/meta"
+    echo "[$(date +%T)] $name -> $out/$name.log"
+    "$venv/bin/python" -m pytest -p compat_plugin -n "$n" --dist loadfile \
+        --timeout="${COMPAT_TIMEOUT:-180}" --timeout-method=thread \
+        --report-log="$out/$name.jsonl" --report-log-exclude-logs-on-passed-tests \
+        --rootdir="$SPARK_HOME" -q --tb=short --disable-warnings --show-capture=no \
+        "$@" > "$out/$name.log" 2>&1 || rc=$?
+    tail -3 "$out/$name.log"
+    if ((rc > 1)); then status=$rc; fi
+}
+if (($#)); then
+    suite adhoc 1 "$@"
+else
+    docs=() shared=() units=()
+    while read -r goal; do
+        case "$goal" in
+            pyspark.sql.connect.catalog) catalog=$goal ;;
+            pyspark.sql.connect.column|pyspark.sql.connect.dataframe|pyspark.sql.connect.window)
+                docs+=("${goal/.connect/}") ;;
+            pyspark.sql.connect.*) docs+=("$goal") ;;
+            *.test_parity_catalog) catalog_unit=$goal ;;
+            # Keep shared tables serial and classic UDFs away from parity module imports.
+            *.test_connect_basic|*.test_connect_clone_session|*.test_connect_stat|*.test_connect_readwriter|*.test_connect_function)
+                shared+=("$goal") ;;
+            *) units+=("$goal") ;;
+        esac
+    done < "$base/goals"
+    opts=(--doctest-modules -o 'doctest_optionflags=ELLIPSIS NORMALIZE_WHITESPACE IGNORE_EXCEPTION_DETAIL' --pyargs)
+    suite catalog 1 "${opts[@]}" "$catalog"
+    suite docs 3 "${opts[@]}" "${docs[@]}"
+    suite shared 1 --pyargs "$catalog_unit" "${shared[@]}"
+    suite units "${COMPAT_WORKERS:-2}" --pyargs "${units[@]}"
+fi
+exit "$status"

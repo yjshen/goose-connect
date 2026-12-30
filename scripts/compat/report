@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Summarize pytest-reportlog events, keeping one outcome per node ID."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+RUNS = Path(__file__).resolve().parents[2] / "tmp/compat/runs"
+STATES = ("passed", "failed", "skipped", "error")
+
+
+def message(detail):
+    if isinstance(detail, dict):
+        detail = (detail.get("reprcrash") or {}).get("message") or str(detail)
+    text = str(detail).strip()
+    rpc = re.search(r'status = StatusCode\.(\w+).*?details = "([^\n]*)', text, re.S)
+    if rpc:
+        text = rpc[1] + ": " + rpc[2].rstrip('"').split(", at /")[0]
+    elif "UNEXPECTED EXCEPTION:" in text:
+        text = text.split("UNEXPECTED EXCEPTION:", 1)[1].strip()
+    elif text.endswith("DocTestFailure"):
+        return "Doctest output mismatch"
+    text = re.sub(r"\b[\da-fA-F]{8}-(?:[\da-fA-F]{4}-){3}[\da-fA-F]{12}\b", "<uuid>", text)
+    text = re.sub(r"0x[\da-fA-F]+", "<address>", text)
+    return " ".join(text.splitlines()[0].split())[:180] if text else "Unknown failure"
+
+
+def read_suite(path):
+    tests = {}
+    status = None
+    for line in path.open(encoding="utf-8"):
+        event = json.loads(line)
+        kind = event["$report_type"]
+        if kind == "SessionFinish":
+            status = event["exitstatus"]
+        if kind not in ("TestReport", "SubTestReport", "CollectReport"):
+            continue
+        result, phase = event["outcome"], event.get("when")
+        if result == "failed":
+            state = "error" if phase in ("setup", "teardown") or kind == "CollectReport" else "failed"
+            reason = message(event["longrepr"])
+        elif kind == "TestReport" and (phase == "call" or result == "skipped"):
+            state, reason = result, ""
+        else:
+            continue
+        # A failed subtest can precede a passing parent. A fixture error wins over both.
+        node = event["nodeid"]
+        if node not in tests or state == "error" or (state == "failed" and tests[node][0] != "error"):
+            tests[node] = state, reason
+    if status is None:
+        raise SystemExit(f"Incomplete report: {path}")
+    if status not in (0, 1):
+        print(f"Warning: pytest exited {status} for {path}", file=sys.stderr)
+    return tests
+
+
+def load(name):
+    folder = RUNS / name
+    meta = (folder / "meta").read_text().splitlines()
+    suites = [line[6:] for line in meta if line.startswith("suite=")]
+    if not suites:
+        raise SystemExit(f"No recorded suites in {folder}")
+    return {suite: read_suite(folder / f"{suite}.jsonl") for suite in suites}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run")
+    parser.add_argument("baseline", nargs="?")
+    args = parser.parse_args()
+    now = load(args.run)
+    old = load(args.baseline) if args.baseline else {}
+
+    def number(n, b):
+        return f"{n} ({n-b:+})" if args.baseline else str(n)
+
+    def counts(run, suite):
+        return Counter(state for key, tests in run.items() if suite in (None, key)
+                       for state, _ in tests.values())
+
+    print(args.run + (f" vs {args.baseline}" if args.baseline else ""))
+    print(f"{'suite':<14}" + "".join(f"{s:>16}" for s in STATES))
+    for suite in [*dict.fromkeys([*now, *old]), None]:
+        a, b = counts(now, suite), counts(old, suite)
+        print(f"{suite or 'total':<14}" + "".join(f"{number(a[s], b[s]):>16}" for s in STATES))
+
+    def failures(run):
+        return Counter(msg for tests in run.values() for _, msg in tests.values() if msg)
+
+    a, b = failures(now), failures(old)
+    print("\nMost frequent failures and errors")
+    for msg in sorted(a.keys() | b.keys(), key=lambda m: (-max(a[m], b[m]), m))[:15]:
+        print(f"{number(a[msg], b[msg]):>14}  {msg}")
+
+    if args.baseline:
+        def passed(run):
+            return {node for tests in run.values() for node, (state, _) in tests.items()
+                    if state == "passed"}
+
+        left, right = passed(now), passed(old)
+        for name, diff in ((args.run, left - right), (args.baseline, right - left)):
+            print(f"\nPassed only in {name} ({len(diff)})")
+            for node in sorted(diff):
+                print("  " + node)
+
+
+if __name__ == "__main__":
+    main()

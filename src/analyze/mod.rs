@@ -1,0 +1,1015 @@
+//! Bind read plans bottom up without querying the engine or probing expressions.
+mod facts;
+pub mod place;
+mod simplify;
+use crate::errors::{analysis, plain_analysis};
+use crate::scalar::{Func, Params, StateKind};
+use crate::{
+    ir::{self, DataType as T, Expr as E, Literal as L, Node},
+    logical::*,
+    scalar, types, unsupported,
+};
+use arrow_ipc::reader::StreamReader;
+use std::{collections::HashMap, sync::Arc};
+use tonic::Status;
+
+impl Rules {
+    pub fn new(conf: &HashMap<String, String>) -> Result<Self> {
+        let defaults = crate::default_conf();
+        let get = |k: &str| conf.get(k).or_else(|| defaults.get(k)).map(String::as_str);
+        let flag = |k: &str, default: bool| match get(k) {
+            None => Ok(default),
+            Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+            Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+            _ => Err(unsupported("configuration", k)),
+        };
+        for (k, v) in conf {
+            if Some(v) == defaults.get(k) {
+                continue;
+            }
+            match k.as_str() {
+                "spark.sql.ansi.enabled" | "spark.sql.legacy.sizeOfNull" | "spark.sql.session.timeZone" => {}
+                // Accepted for Spark clients. None change logical demand.
+                "spark.sql.optimizer.collapseProjectAlwaysInline"
+                | "spark.sql.optimizer.avoidDoubleFilterEval"
+                | "spark.sql.codegen.maxFields"
+                | "spark.sql.codegen.wholeStage"
+                | "spark.sql.codegen.factoryMode"
+                | "spark.sql.subexpressionElimination.enabled" => {}
+                "spark.sql.optimizer.maxIterations" if v == "100" => {}
+                "spark.sql.optimizer.maxIterations" => return Err(unsupported("max-iterations", k)),
+                "spark.sql.caseSensitive" if v == "false" => {}
+                "spark.sql.execution.arrow.pyspark.enabled"
+                | "spark.sql.execution.arrow.pyspark.fallback.enabled" => {}
+                _ => return Err(unsupported("configuration", k)),
+            }
+        }
+        let mode = if flag("spark.sql.ansi.enabled", true)? { Mode::Ansi } else { Mode::Legacy };
+        Ok(Self {
+            ctx: Ctx {
+                mode,
+                tz: Arc::from(get("spark.sql.session.timeZone").unwrap_or("UTC")),
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| Status::internal("clock before epoch"))?
+                    .as_micros() as i64,
+                legacy_size_of_null: flag("spark.sql.legacy.sizeOfNull", true)? && mode != Mode::Ansi,
+            },
+        })
+    }
+}
+
+pub fn analyze(p: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
+    let mut b = Binder {
+        read: Read {
+            plan: Plan::default(),
+            output: vec![],
+            import: None,
+            rules: Rules::new(conf)?,
+            budget: Budget::default(),
+        },
+        hidden: vec![],
+        order_input: vec![],
+        sql_order: false,
+        plans: HashMap::new(),
+        lateral: vec![],
+        generator_aliases: vec![],
+    };
+    b.node(p)?;
+    Ok(b.read)
+}
+
+struct Binder {
+    read: Read,
+    hidden: Vec<Attr>,
+    order_input: Vec<Attr>,
+    sql_order: bool,
+    plans: HashMap<i64, Vec<Attr>>,
+    lateral: Vec<String>,
+    generator_aliases: Vec<String>,
+}
+
+fn float_name(value: f64, plain: String, scientific: String) -> String {
+    if value.is_infinite() {
+        return if value.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
+    }
+    if value != 0.0
+        && !(1e-3..1e7).contains(&value.abs())
+        && let Some((mantissa, exponent)) = scientific.split_once('e')
+    {
+        // Java 17 prints at least two significant digits and excludes
+        // decimal strings exactly halfway to either neighboring double.
+        if !mantissa.contains('.') && value.abs() == f64::from_bits(1) {
+            return format!("{value:.1E}");
+        }
+        // FloatingDecimal's exact-integer fast path drops insignificant
+        // low decimal digits before formatting the significand.
+        let power = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        if (52..=62).contains(&power) {
+            let unit = 10u64.pow((1u64 << (power - 54).max(0)).ilog10());
+            let digits = (((value.abs() as u64 + unit / 2) / unit) * unit).to_string();
+            let rest = digits[1..].trim_end_matches('0');
+            return format!(
+                "{}{}.{}E{}",
+                if value < 0.0 { "-" } else { "" },
+                &digits[..1],
+                if rest.is_empty() { "0" } else { rest },
+                digits.len() - 1
+            );
+        }
+        if let Ok(n @ 16..=37) = exponent.parse::<u32>()
+            && let Ok(m) = mantissa.replace('.', "").parse::<i128>()
+            && let Some(shift) = n.checked_sub(mantissa.split_once('.').map_or(0, |(_, d)| d.len() as u32))
+            && let Some(decimal) = m.checked_mul(10i128.pow(shift))
+        {
+            let distance = decimal.abs_diff(value as i128);
+            let half_ulp = (value.abs().next_up() - value.abs()) / 2.0;
+            if distance > 0 && distance as f64 == half_ulp {
+                let short = format!("{value:.15E}");
+                let (digits, _) = short.split_once('E').unwrap();
+                if digits.trim_end_matches('0').trim_end_matches('.') != mantissa
+                    && short.parse::<f64>() == Ok(value)
+                {
+                    return short;
+                }
+                return format!("{value:.16E}");
+            }
+        }
+        let suffix = if mantissa.contains('.') { "" } else { ".0" };
+        return format!("{mantissa}{suffix}E{exponent}");
+    }
+    plain
+}
+
+fn unresolved_frame() -> Status {
+    analysis("CANNOT_RESOLVE_DATAFRAME_COLUMN", ["column".into()])
+}
+
+fn number(e: &E) -> Result<i64> {
+    match e {
+        E::Literal(L::Int(v)) => Ok((*v).into()),
+        E::Literal(L::Long(v)) => Ok(*v),
+        _ => Err(unsupported("range-arg", "non-literal Range argument")),
+    }
+}
+
+fn matches_column(c: &Attr, name: &[String]) -> bool {
+    match name {
+        [n] => c.name.eq_ignore_ascii_case(n),
+        [q, n] => {
+            c.name.eq_ignore_ascii_case(n) && c.qualifier.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(q))
+        }
+        _ => false,
+    }
+}
+
+fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
+    let mut it = scope.iter().filter(|c| matches_column(c, name));
+
+    let first = it.next();
+    if let Some(f) = first
+        && it.any(|a| a.id != f.id)
+    {
+        return Err(plain_analysis(
+            "AMBIGUOUS_REFERENCE",
+            [
+                name.join("."),
+                scope
+                    .iter()
+                    .filter(|a| matches_column(a, name))
+                    .map(|a| format!("`{}`", a.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ],
+        ));
+    }
+    Ok(first)
+}
+
+impl Binder {
+    // Resolve names against the node named by Connect. Unary ancestors can
+    // remove an id but cannot recreate it, even with the same alias.
+    fn column(&self, name: &[String], plan: Option<i64>) -> Result<Option<&Attr>> {
+        let Some(id) = plan else {
+            if self.sql_order {
+                // ResolveReferencesInSort tries the output first. A duplicate
+                // alias cannot bind there, so retry on this SELECT's input.
+                let mut candidates = self.read.output.iter().filter(|a| matches_column(a, name));
+                if let Some(first) = candidates.next()
+                    && candidates.all(|a| a.id == first.id)
+                {
+                    return Ok(Some(first));
+                }
+                return lookup(&self.order_input, name);
+            }
+            return lookup(&self.read.output, name);
+        };
+        let original = self.plans.get(&id).ok_or_else(unresolved_frame)?;
+        let attr = lookup(original, name)?.ok_or_else(unresolved_frame)?;
+        if !self.read.output.iter().any(|a| a.id == attr.id) {
+            return Err(unsupported("missing-reference", "pruned DataFrame column"));
+        }
+        Ok(Some(attr))
+    }
+
+    fn attr(&mut self, name: String, ty: T, nullable: bool) -> Result<Attr> {
+        Ok(Attr { id: self.read.budget.id()?, name, ty, nullable, qualifier: None })
+    }
+    fn leaf(&mut self, op: Op, fields: Vec<Attr>) {
+        self.read.plan.ops.push(op);
+        self.read.output = fields;
+    }
+    fn range(&mut self, start: i64, end: i64, step: i64, partitions: Option<i32>) -> Result<()> {
+        if step == 0 {
+            return Err(crate::errors::zero_range_step());
+        }
+        if partitions.is_some_and(|n| n <= 0) {
+            return Err(unsupported("range-arity", "invalid partition count"));
+        }
+        let count = place::range_rows(start, end, step);
+        if (count.min(1000) as i64).checked_mul(step).is_none()
+            || count > i64::MAX as u64
+            || i64::try_from(start as i128 + count as i128 * step as i128).is_err()
+        {
+            return Err(unsupported("range-overflow", "range endpoint or stride exceeds signed long"));
+        }
+        let id = self.attr("id".into(), T::Long, false)?;
+        self.leaf(Op::Range { id: id.id, start, end, step, partitions }, vec![id]);
+        Ok(())
+    }
+    fn local(&mut self, data: Option<Vec<u8>>, schema: Option<Vec<ir::Field>>) -> Result<()> {
+        let mut rows = 0;
+        let physical = data
+            .as_deref()
+            .map(|d| {
+                StreamReader::try_new(d, None).and_then(|mut r| {
+                    let schema = r.schema();
+                    rows = r.try_fold(0, |n, b| b.map(|batch| n + batch.num_rows() as u64))?;
+                    Ok(schema)
+                })
+            })
+            .transpose()
+            .map_err(crate::err)?;
+        let mut fields = schema.unwrap_or_default();
+        if let Some(s) = physical {
+            let inferred = s
+                .fields()
+                .iter()
+                .map(|f| {
+                    Ok(ir::Field {
+                        name: f.name().clone(),
+                        ty: types::from_arrow(f.data_type())?,
+                        nullable: f.is_nullable(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if fields.is_empty() {
+                fields = inferred
+            } else if !fields.iter().map(|f| &f.ty).eq(inferred.iter().map(|f| &f.ty)) {
+                return Err(unsupported("local", "declared schema needs conversion"));
+            }
+        }
+        if fields.is_empty() {
+            return Err(unsupported("local", "empty local schema"));
+        }
+        let mut attrs = vec![];
+        for f in &fields {
+            if !matches!(f.ty, T::Boolean | T::Int | T::Long | T::Float | T::Double | T::String)
+                && !matches!(&f.ty,T::Array(t,_) if matches!(**t,T::Double|T::Float|T::Int|T::Long))
+            {
+                return Err(unsupported("local", "unproved import type"));
+            }
+            attrs.push(self.attr(f.name.clone(), f.ty.clone(), f.nullable)?);
+        }
+        let ord = self.read.budget.id()?;
+        self.leaf(Op::Local { rows, columns: attrs.iter().map(|a| a.id).collect(), ord }, attrs);
+        self.read.import = Some(Import { data, fields });
+        Ok(())
+    }
+    fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
+        let mut rows = rows
+            .iter()
+            .map(|r| r.iter().map(|e| self.expr(e).map(|(_, x)| x)).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        let width = rows.first().map_or(0, Vec::len);
+        if width == 0
+            || rows.iter().any(|r| r.len() != width || r.iter().any(|e| !e.foldable() || e.fallible()))
+        {
+            return Err(unsupported("local", "non-literal VALUES"));
+        }
+        let mut attrs = vec![];
+        for i in 0..width {
+            let t = rows.iter().try_fold(T::Null, |t, r| {
+                types::common_type(&t, &r[i].ty, false).ok_or_else(|| unsupported("local", "VALUES types"))
+            })?;
+            for row in &mut rows {
+                if row[i].ty == T::Null {
+                    row[i] = Expr::null(t.clone())
+                }
+                if row[i].ty != t {
+                    if !types::is_integral(&row[i].ty) || !matches!(t, T::Long | T::Float | T::Double) {
+                        return Err(unsupported("local", "mixed VALUES types"));
+                    }
+                    row[i] = types::implicit_cast(row[i].clone(), &t, &self.read.rules.ctx)?;
+                }
+            }
+            attrs.push(self.attr(format!("col{}", i + 1), t, rows.iter().any(|r| r[i].nullable))?);
+        }
+        let ord = self.read.budget.id()?;
+        self.leaf(Op::Values { columns: attrs.iter().map(|a| a.id).collect(), ord, rows }, attrs);
+        Ok(())
+    }
+    fn node(&mut self, p: ir::Plan) -> Result<()> {
+        self.read.budget.charge(1)?;
+        match p.node {
+            Node::Range { start, end, step, partitions } => self.range(start, end, step, partitions)?,
+            Node::TableFunction { name, args } if name.eq_ignore_ascii_case("range") => {
+                let v = args.iter().map(number).collect::<Result<Vec<_>>>()?;
+                match v.as_slice() {
+                    [_, _, 0, ..] => return Err(plain_analysis("FAILED_FUNCTION_CALL", ["`range`".into()])),
+                    [end] => self.range(0, *end, 1, None)?,
+                    [start, end] => self.range(*start, *end, 1, None)?,
+                    [start, end, step] => self.range(*start, *end, *step, None)?,
+                    [start, end, step, n] => self.range(
+                        *start,
+                        *end,
+                        *step,
+                        Some(
+                            i32::try_from(*n)
+                                .map_err(|_| unsupported("range-arity", "invalid partition count"))?,
+                        ),
+                    )?,
+                    _ => return Err(unsupported("range-arity", "range arguments")),
+                }
+            }
+            Node::LocalRelation { data, schema } => self.local(data, schema)?,
+            Node::Values(rows) => self.values(rows)?,
+            Node::Project { input, exprs } => {
+                if let Some(child) = input {
+                    self.node(*child)?
+                } else {
+                    self.leaf(Op::One, vec![])
+                }
+                self.project(exprs, false)?;
+            }
+            Node::WithColumns { input, exprs } => {
+                self.node(*input)?;
+                self.project(exprs, true)?;
+            }
+            Node::Alias { input, name, columns } => {
+                self.node(*input)?;
+                self.order_input.clear();
+                if !columns.is_empty() {
+                    self.rename(columns)?
+                }
+                for c in &mut self.read.output {
+                    c.qualifier = Some(name.clone())
+                }
+            }
+            Node::ToDf { input, names } => {
+                self.node(*input)?;
+                self.hidden.extend(self.read.output.iter().cloned());
+                self.rename(names)?;
+                let mut items = vec![];
+                for attr in &mut self.read.output {
+                    let id = self.read.budget.id()?;
+                    items.push((id, attr.reference()));
+                    attr.id = id;
+                    attr.qualifier = None;
+                }
+                self.read.plan.ops.push(Op::Project(items));
+            }
+            Node::Filter { input, cond } => {
+                self.node(*input)?;
+                let (name, x) = self.expr(&cond)?;
+                if x.ty != T::Boolean {
+                    let expr = format!(r#""{name}""#);
+                    let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
+                    return Err(analysis("DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", [expr.clone(), expr, ty]));
+                }
+                self.read.plan.ops.push(Op::Filter(x));
+            }
+            Node::Sort { input, order, global, sql_ordinals } => {
+                let direct = matches!(input.node, Node::Project { .. });
+                self.node(*input)?;
+                if !direct && sql_ordinals {
+                    self.order_input.clear();
+                }
+                self.sql_order = sql_ordinals;
+                if !global {
+                    return Err(unsupported("partition-sort", "partition-local sort"));
+                }
+                let mut keys = vec![];
+                let mut lets = vec![];
+                let mut needed = std::collections::HashSet::new();
+                let ordinal_error = |i: i64, size: usize| {
+                    analysis("ORDER_BY_POS_OUT_OF_RANGE", [i.to_string(), size.to_string()])
+                };
+                for k in order {
+                    let ordinal = match k.expr {
+                        E::Literal(L::Int(n)) => Some(
+                            usize::try_from(i64::from(n) - 1)
+                                .map_err(|_| ordinal_error(n.into(), self.read.output.len()))?,
+                        ),
+                        _ => None,
+                    };
+                    let id = if let Some(i) = ordinal {
+                        self.read
+                            .output
+                            .get(i)
+                            .ok_or_else(|| ordinal_error(i as i64 + 1, self.read.output.len()))?
+                            .id
+                    } else {
+                        if let E::Column { name, plan_id: None } = &k.expr
+                            && !self
+                                .read
+                                .output
+                                .iter()
+                                .chain(&self.order_input)
+                                .any(|a| matches_column(a, name))
+                            && !self.hidden.iter().any(|a| matches_column(a, name))
+                        {
+                            return Err(unsupported("sort-key", "unresolved sort key"));
+                        }
+                        // Connect can also order by an unselected input of
+                        // the immediately preceding Project.
+                        let x = if !sql_ordinals
+                            && direct
+                            && let E::Column { name, plan_id: None } = &k.expr
+                            && self.column(name, None)?.is_none()
+                            && let Some(attr) = lookup(&self.order_input, name)?
+                        {
+                            attr.reference()
+                        } else {
+                            self.expr(&k.expr)?.1
+                        };
+                        x.refs(&mut needed);
+                        if let Some(id) = x.id() {
+                            id
+                        } else {
+                            let id = self.read.budget.id()?;
+                            lets.push(Op::Let(id, x));
+                            id
+                        }
+                    };
+                    keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
+                }
+                self.sql_order = false;
+                // Add missing attributes to the child once, before any
+                // private keys. Read.output remains the SELECT list.
+                if let Some(Op::Project(items)) = self.read.plan.ops.last_mut() {
+                    for c in &self.order_input {
+                        if needed.contains(&c.id) && !items.iter().any(|(id, _)| *id == c.id) {
+                            items.push((c.id, c.reference()));
+                        }
+                    }
+                }
+                self.read.plan.ops.extend(lets);
+                self.read.plan.ops.push(Op::Sort(keys));
+            }
+            Node::Limit { input, limit, offset } => {
+                self.node(*input)?;
+                let count =
+                    limit.map(u64::try_from).transpose().map_err(|_| negative("LIMIT", limit.unwrap()))?;
+                let offset =
+                    u64::try_from(offset.unwrap_or(0)).map_err(|_| negative("OFFSET", offset.unwrap()))?;
+                let skip = match self.read.plan.ops.last() {
+                    Some(Op::Limit { count: None, offset: skip, .. }) if offset == 0 => *skip,
+                    _ => offset,
+                };
+                if count.is_some_and(|n| n.saturating_add(skip) > i32::MAX as u64) {
+                    return Err(analysis(
+                        "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT",
+                        [count.unwrap().to_string(), skip.to_string()],
+                    ));
+                }
+                self.read.plan.ops.push(Op::Limit { count, offset, order: vec![] });
+            }
+            Node::Join { .. }
+            | Node::SetOp { .. }
+            | Node::WithCtes { .. }
+            | Node::Aggregate { .. }
+            | Node::Distinct { .. } => return Err(unsupported("multi", "join, set, CTE or aggregate")),
+            Node::Files { .. } | Node::Table { .. } => return Err(unsupported("source", "files or catalog")),
+            Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
+            Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
+            Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
+            Node::RepartitionByColumn { .. } => {
+                return Err(unsupported("partition-columns", "repartition by columns"));
+            }
+            Node::TableFunction { name, .. } => return Err(unsupported("table-function", name)),
+            Node::Empty { .. } => return Err(unsupported("empty-source", "empty leaf")),
+        }
+        if let Some(id) = p.plan_id {
+            self.read.budget.charge(self.read.output.len())?;
+            self.plans.insert(id, self.read.output.clone());
+        }
+        Ok(())
+    }
+    fn rename(&mut self, names: Vec<String>) -> Result<()> {
+        if names.len() != self.read.output.len() {
+            return Err(unsupported("rename-arity", "rename arity"));
+        }
+        for (a, n) in self.read.output.iter_mut().zip(names) {
+            a.name = n
+        }
+        Ok(())
+    }
+    fn project(&mut self, exprs: Vec<E>, extend: bool) -> Result<()> {
+        // Generator output aliases can be visible even to earlier siblings.
+        // Keep normal input-column precedence and reject only unresolved uses.
+        for e in &exprs {
+            let (expr, names) = match e {
+                E::Alias { expr, name } => (expr, std::slice::from_ref(name)),
+                E::MultiAlias { expr, names } => (expr, names.as_slice()),
+                _ => continue,
+            };
+            if let E::Function { name, .. } = expr.as_ref()
+                && scalar::is_generator(name)
+            {
+                self.generator_aliases.extend_from_slice(names);
+            }
+        }
+        let mut out = if extend { self.read.output.clone() } else { vec![] };
+        let mut items = vec![];
+        if extend {
+            let mut names = std::collections::HashSet::new();
+            for e in &exprs {
+                if let E::Alias { name, .. } = e
+                    && !names.insert(name.to_lowercase())
+                {
+                    return Err(analysis("COLUMN_ALREADY_EXISTS", [format!("`{name}`")]));
+                }
+            }
+        }
+        for e in exprs {
+            if let E::Star { target, plan_id } = e {
+                if let Some(plan) = plan_id {
+                    // A DataFrame star denotes the complete original output,
+                    // in its original order, even through a later projection.
+                    let original = self.plans.get(&plan).ok_or_else(unresolved_frame)?;
+                    for attr in original {
+                        if !self.read.output.iter().any(|a| a.id == attr.id) {
+                            return Err(unresolved_frame());
+                        }
+                        out.push(attr.clone());
+                    }
+                    continue;
+                }
+                let mut found = false;
+                for c in &self.read.output {
+                    if target.as_ref().is_none_or(|t| matches!(t.as_slice(), [q] if c.qualifier.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(q)))) {
+                        found=true;
+                        out.push(c.clone());
+                    }
+                }
+                if !found {
+                    if target.is_some() {
+                        return Err(analysis(
+                            "CANNOT_RESOLVE_STAR_EXPAND",
+                            [
+                                target.unwrap().join("."),
+                                self.read
+                                    .output
+                                    .iter()
+                                    .map(|a| a.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ],
+                        ));
+                    }
+                    return Err(unsupported("star", "unresolved star"));
+                }
+                continue;
+            }
+            let (mut name, x) = self.expr(&e)?;
+            // AliasResolution keeps a direct named child's name only at the
+            // root. An explicit cast inside another expression stays visible.
+            if let E::Cast { expr, .. } = &e
+                && let E::Column { name: parts, .. } = &**expr
+                && let Some(last) = parts.last()
+            {
+                name = last.clone();
+            }
+            if matches!(e, E::Alias { .. }) {
+                self.lateral.push(name.clone());
+            }
+            let attr = if let E::Column { name: parts, plan_id } = &e {
+                // A plan-qualified reference carries the original node's qualifier.
+                let mut attr = self.column(parts, *plan_id)?.ok_or_else(unresolved_frame)?.clone();
+                attr.name = name;
+                attr
+            } else {
+                let a = self.attr(name, x.ty.clone(), x.nullable)?;
+                items.push((a.id, x));
+                a
+            };
+            let mut replaced = false;
+            if extend {
+                for c in out.iter_mut().filter(|a| a.name.eq_ignore_ascii_case(&attr.name)) {
+                    *c = attr.clone();
+                    if replaced {
+                        c.id = self.read.budget.id()?;
+                        items.push((c.id, attr.reference()));
+                    }
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                out.push(attr)
+            }
+        }
+        for c in &out {
+            if !items.iter().any(|(i, _)| *i == c.id) {
+                items.push((c.id, c.reference()))
+            }
+        }
+        if out.is_empty() {
+            return Err(unsupported("empty-project", "zero-width projection"));
+        }
+        self.lateral.clear();
+        self.generator_aliases.clear();
+        let previous = std::mem::replace(&mut self.read.output, out);
+        // A derived table exposes only its SELECT list, including when
+        // Spark supplies the implicit subquery alias.
+        self.hidden
+            .extend(previous.iter().filter(|a| !self.read.output.iter().any(|o| o.id == a.id)).cloned());
+        self.order_input = previous;
+        self.read.plan.ops.push(Op::Project(items));
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &E) -> Result<(String, Expr)> {
+        self.read.budget.charge(1)?;
+        match e {
+            E::Column { name, plan_id } => {
+                let found = self.column(name, *plan_id)?;
+                if found.is_none() {
+                    if let [base, .., _] = name.as_slice()
+                        && let Some(attr) = self.column(std::slice::from_ref(base), *plan_id)?
+                        && matches!(attr.ty, T::Null | T::Struct(_) | T::Map(..) | T::Array(..))
+                    {
+                        return Err(unsupported("field-extract", "nested field access"));
+                    }
+                    if !self.sql_order && self.hidden.iter().any(|a| matches_column(a, name)) {
+                        return Err(unsupported(
+                            "missing-reference",
+                            "expression needs a pruned input column",
+                        ));
+                    }
+                    if let [n] = name.as_slice()
+                        && self.generator_aliases.iter().any(|s| s.eq_ignore_ascii_case(n))
+                    {
+                        return Err(scalar::FuncKind::Generator.reject(n));
+                    }
+                    if matches!(name.as_slice(), [n] if self.lateral.iter().any(|s| s.eq_ignore_ascii_case(n)))
+                    {
+                        return Err(unsupported(
+                            "lateral-alias",
+                            "reference to an earlier select-list alias",
+                        ));
+                    }
+                }
+                let a = found.ok_or_else(|| {
+                    let object = format!("`{}`", name.join("`.`"));
+                    if self.read.output.is_empty() {
+                        analysis("UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", [object])
+                    } else {
+                        let suggestions = self
+                            .read
+                            .output
+                            .iter()
+                            .take(5)
+                            .map(|a| format!("`{}`", a.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        analysis("UNRESOLVED_COLUMN.WITH_SUGGESTION", [object, suggestions])
+                    }
+                })?;
+                Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()))
+            }
+            E::Alias { name, expr } => Ok((name.clone(), self.expr(expr)?.1)),
+            E::Literal(L::LocalTimestamp(us)) => {
+                use chrono::TimeZone;
+                let tz =
+                    self.read.rules.ctx.tz.parse::<chrono_tz::Tz>().map_err(|_| {
+                        unsupported("literal-zone", "unknown session zone for timestamp literal")
+                    })?;
+                let local = chrono::DateTime::from_timestamp_micros(*us)
+                    .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?
+                    .naive_utc();
+                let instant = tz
+                    .from_local_datetime(&local)
+                    .earliest()
+                    .ok_or_else(|| unsupported("literal-zone", "timestamp in a daylight saving gap"))?;
+                let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
+                let label = wall.trim_end_matches('0').trim_end_matches('.');
+                Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant.timestamp_micros()))?))
+            }
+            E::Literal(l) => {
+                let name = match l {
+                    L::Timestamp(us) => {
+                        let tz = self
+                            .read
+                            .rules
+                            .ctx
+                            .tz
+                            .parse::<chrono_tz::Tz>()
+                            .map_err(|_| unsupported("literal-zone", "unknown timestamp zone"))?;
+                        let local = chrono::DateTime::from_timestamp_micros(*us)
+                            .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?
+                            .with_timezone(&tz);
+                        let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
+                        format!("TIMESTAMP '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
+                    }
+                    L::Decimal { value, scale, .. } if *scale > 6 => {
+                        let digits = value.unsigned_abs().to_string();
+                        let exponent = digits.len() as i32 - i32::from(*scale) - 1;
+                        if exponent < -6 {
+                            let point = if digits.len() > 1 { "." } else { "" };
+                            format!(
+                                "{}{}{point}{}E{exponent}",
+                                if *value < 0 { "-" } else { "" },
+                                &digits[..1],
+                                &digits[1..]
+                            )
+                        } else {
+                            types::decimal_str(*value, *scale)
+                        }
+                    }
+                    L::Double(v) => float_name(*v, format!("{v:?}"), format!("{v:e}")),
+                    L::Float(v) => float_name(f64::from(*v), format!("{v:?}"), format!("{v:e}")),
+                    _ => types::literal(l)?.name,
+                };
+                Ok((name, Expr::lit(l.clone())?))
+            }
+            E::Cast { expr, to, mode, .. } => {
+                let (label, x) = self.expr(expr)?;
+                let ctx = &self.read.rules.ctx;
+                let mut params = Params::target(to.clone());
+                params.eval_mode = match mode {
+                    ir::EvalMode::Ansi => Some(Mode::Ansi),
+                    ir::EvalMode::Legacy => Some(Mode::Legacy),
+                    ir::EvalMode::Try => Some(Mode::Try),
+                    ir::EvalMode::Unspecified => None,
+                };
+                let op = if params.mode(ctx) == Mode::Try { "TRY_CAST" } else { "CAST" };
+                let name = format!("{op}({label} AS {})", types::spark_sql_type(to));
+                Ok((name, Func::Cast.definition().bind_with(vec![x], params, ctx)?))
+            }
+            E::Function { name, args, distinct: false } => {
+                let name = name.to_ascii_lowercase();
+                // DATEADD(unit, n, ts) and its aliases take a bare unit keyword.
+                if args.len() == 3
+                    && (matches!(
+                        name.as_str(),
+                        "date_add" | "dateadd" | "timestampadd" | "date_diff" | "datediff"
+                    ) || matches!(name.as_str(), "timestampdiff" | "timediff")
+                        && matches!(args[0], E::Column { .. }))
+                {
+                    return Err(unsupported("timestamp-unit", "datetime unit argument"));
+                }
+                let mut names = vec![];
+                let mut args = args
+                    .iter()
+                    .map(|e| {
+                        let (n, x) = self.expr(e)?;
+                        names.push(n);
+                        Ok(x)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let ctx = &self.read.rules.ctx;
+                if let Some((pos, value)) = scalar::decimal_threshold(&name, &args)? {
+                    names[pos] = value.to_string();
+                    args[pos] = Expr::lit(L::Long(value))?;
+                }
+                let label = match (name.as_str(), names.as_slice()) {
+                    ("!=" | "<>", [l, r]) => format!("(NOT ({l} = {r}))"),
+                    ("and" | "or", [l, r]) => format!("({l} {} {r})", name.to_uppercase()),
+                    ("in", [x, rest @ ..]) => format!("({x} IN ({}))", rest.join(", ")),
+                    ("not", [x]) => format!("(NOT {x})"),
+                    ("isnull", [x]) => format!("({x} IS NULL)"),
+                    ("isnotnull", [x]) => format!("({x} IS NOT NULL)"),
+                    ("if", _) => format!("(IF({}))", names.join(", ")),
+                    ("when", _) => {
+                        crate::types::case_name(&names.iter().map(String::as_str).collect::<Vec<_>>())
+                    }
+                    ("random", _) => format!("rand({})", names.join(", ")),
+                    ("div", [l, r]) => format!("({l} div {r})"),
+                    ("==" | "=", [l, r]) => format!("({l} = {r})"),
+                    ("+" | "-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>", [l, r]) => {
+                        format!("({l} {name} {r})")
+                    }
+                    ("unary_plus", [a]) => format!("(+ {a})"),
+                    ("log", [x]) => format!("LOG(E(), {x})"),
+                    ("log", [b, x]) => format!("LOG({b}, {x})"),
+                    ("round", [x]) => format!("round({x}, 0)"),
+                    ("substring" | "substr", [s, p]) => format!("{name}({s}, {p}, 2147483647)"),
+                    ("unary_minus", [a]) => format!("(- {a})"),
+                    _ => format!("{name}({})", names.join(", ")),
+                };
+                let x = expand(&name, args, ctx, &mut self.read.budget)?;
+                Ok((label, x))
+            }
+            E::Window { .. } => Err(scalar::FuncKind::Window.reject("expression")),
+            E::Function { .. } => Err(unsupported("distinct-call", "distinct function")),
+            E::MultiAlias { .. } => Err(unsupported("multi-alias", "multiple aliases")),
+            E::Star { .. } => Err(unsupported("star", "unexpanded star argument")),
+        }
+    }
+}
+
+fn negative(name: &str, v: impl ToString) -> Status {
+    analysis("INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE", [v.to_string(), name.into(), v.to_string()])
+}
+
+// Balance the OR tree without reordering its leaves. Any earlier TRUE
+// suppresses every later comparison, including its right-hand operand.
+fn membership(key: &Expr, mut list: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+    if list.len() == 1 {
+        return Func::Eq.bind(vec![key.clone(), list.remove(0)], ctx);
+    }
+    let right = list.split_off(list.len() / 2);
+    Func::Or.bind(vec![membership(key, list, ctx)?, membership(key, right, ctx)?], ctx)
+}
+
+fn select_string(index: Expr, values: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+    let count = Expr::lit(L::Int(values.len() as i32))?;
+    let mut branches = vec![];
+    for (i, value) in values.into_iter().enumerate() {
+        let pos = Expr::lit(L::Int(i as i32 + 1))?;
+        branches.push(Func::Eq.bind(vec![index.clone(), pos], ctx)?);
+        branches.push(types::implicit_cast(value, &T::String, ctx)?);
+    }
+    branches.push(if ctx.mode == Mode::Ansi {
+        Func::InvalidArrayIndex.bind(vec![index, count], ctx)?
+    } else {
+        Expr::null(T::String)
+    });
+    Func::CaseWhen.bind(branches, ctx)
+}
+
+// Runtime replacements belong to analysis. A binder never allocates a
+// column or occurrence id and only sees a canonical operation.
+fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Result<Expr> {
+    if matches!(name, "between" | "nullif" | "nvl" | "ifnull" | "in" | "elt") {
+        let valid = match name {
+            "between" => a.len() == 3,
+            "in" | "elt" => a.len() >= 2,
+            _ => a.len() == 2,
+        };
+        if !valid {
+            return Err(unsupported("argument-count", name));
+        }
+        if matches!(name, "nvl" | "ifnull") {
+            return Func::Coalesce.bind(a, ctx);
+        }
+        budget.charge(a.len())?;
+        if name == "in" {
+            // IN coerces the whole list together before sharing its search key.
+            let ty = a.iter().try_fold(T::Null, |t, x| {
+                types::common_type(&t, &x.ty, ctx.mode == Mode::Ansi)
+                    .ok_or_else(|| unsupported("comparison", "IN list types"))
+            })?;
+            a = a.into_iter().map(|x| types::implicit_cast(x, &ty, ctx)).collect::<Result<_>>()?;
+        }
+        let id = budget.id()?;
+        let mut value = a.remove(0);
+        if name == "elt" {
+            if !matches!(value.ty, T::Int | T::Byte | T::Short | T::Null)
+                || a.iter().any(|v| v.ty == T::Binary)
+            {
+                return Err(unsupported("cast-pair", "elt index or binary result"));
+            }
+            value = types::implicit_cast(value, &T::Int, ctx)?;
+        }
+        let atom = Expr { kind: Kind::Ref(id), ty: value.ty.clone(), nullable: value.nullable };
+        let body = if name == "in" {
+            membership(&atom, a, ctx)?
+        } else if name == "elt" {
+            select_string(atom, a, ctx)?
+        } else if name == "between" {
+            let compare = |f: Func, r: Expr| {
+                let mut pair = vec![atom.clone(), r];
+                if let Some((i, v)) = scalar::decimal_threshold(f.definition().name, &pair)? {
+                    pair[i] = Expr::lit(L::Long(v))?;
+                }
+                f.bind(pair, ctx)
+            };
+            let lo = compare(Func::Ge, a.remove(0))?;
+            let hi = compare(Func::Le, a.remove(0))?;
+            Func::And.bind(vec![lo, hi], ctx)?
+        } else {
+            let eq = Func::Eq.bind(vec![atom.clone(), a.remove(0)], ctx)?;
+            Func::If.bind(vec![eq, Expr::null(atom.ty.clone()), atom], ctx)?
+        };
+        return Ok(Expr {
+            ty: body.ty.clone(),
+            nullable: body.nullable,
+            kind: Kind::With(id, Box::new(value), Box::new(body)),
+        });
+    }
+    let canonical = match name {
+        "try_add" => "+",
+        "try_subtract" => "-",
+        "try_multiply" => "*",
+        "try_divide" => "/",
+        "try_mod" => "%",
+        _ => name,
+    };
+    let def = scalar::lookup(canonical)?;
+    for (i, x) in a.iter_mut().enumerate() {
+        if def.folds_argument(i) && x.foldable() && !x.atom() {
+            *x = simplify::simplify(
+                std::mem::replace(x, Expr::null(T::Null)),
+                false,
+                &HashMap::new(),
+                budget,
+            )?;
+        }
+    }
+    let (args, mut params) = def.extract(a)?;
+    if canonical != name {
+        if args.iter().any(|x| !types::is_numeric(&x.ty)) {
+            return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+        }
+        params.eval_mode = Some(Mode::Try);
+    }
+    let mut x = def.bind_with(args, params, ctx)?;
+    if let Kind::Call(b, _) = &mut x.kind
+        && (b.state == StateKind::OrderedStream || b.positional)
+    {
+        Arc::make_mut(b).occurrence_id = Some(budget.occurrence()?);
+    }
+    Ok(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn seeded_occurrences_and_per_call_modes_are_independent() {
+        let r = analyze(
+            crate::from_sql::parse_query("SELECT rand(7),rand(7),try_add(CAST('x' AS INT),1)").unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+        let call = |i: usize| match &items[i].1.kind {
+            Kind::Call(b, _) => b,
+            _ => panic!(),
+        };
+        assert_ne!(call(0).occurrence_id, call(1).occurrence_id);
+        for i in 0..2 {
+            assert_eq!(call(i).params.seed, Some(7));
+            assert!(call(i).positional && !call(i).foldable);
+            assert_eq!(call(i).state, StateKind::OrderedStream);
+        }
+        assert_eq!(call(0).body, call(1).body);
+        assert_eq!(call(2).params.eval_mode, Some(Mode::Try));
+        let unsupported = crate::from_sql::parse_query("SELECT try_add('bad',1)").unwrap();
+        let Err(err) = analyze(unsupported, &HashMap::new()) else { panic!() };
+        assert!(err.message().contains("[U-try-eval]"));
+        assert_eq!(call(2).ctx.mode, Mode::Ansi);
+        assert!(!call(2).fallible && items[2].1.fallible());
+    }
+
+    #[test]
+    fn star_ordinal_and_duplicate_outputs() {
+        let read = analyze(
+            crate::from_sql::parse_query("SELECT *, id FROM range(2) ORDER BY 2").unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(read.output[0].id, read.output[1].id);
+        assert!(matches!(read.plan.ops.last(),Some(Op::Sort(keys)) if keys[0].id==read.output[1].id));
+    }
+    #[test]
+    fn sort_name_resolution_stops_at_the_current_select() {
+        let bind = |sql| analyze(crate::from_sql::parse_query(sql).unwrap(), &HashMap::new());
+        for sql in [
+            "SELECT x FROM (SELECT id x FROM range(4)) ORDER BY id DESC",
+            "SELECT x FROM (SELECT id x FROM range(4)) q ORDER BY q.id+1",
+            "SELECT 1 AS x, 2 AS x ORDER BY x",
+        ] {
+            assert!(bind(sql).err().unwrap().message().contains("UNRESOLVED_COLUMN"));
+        }
+        for sql in [
+            "SELECT y FROM (SELECT id y, id%2 id FROM range(5)) ORDER BY id",
+            "SELECT id%2 id, id FROM range(5) ORDER BY id",
+            "SELECT id*2 b FROM range(3) ORDER BY id%2, id",
+        ] {
+            let r = bind(sql).unwrap();
+            let Some(Op::Sort(keys)) = r.plan.ops.last() else { panic!() };
+            assert_eq!(keys.last().unwrap().id, if sql.starts_with("SELECT y") { 3 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn unmodeled_conf_is_not_ignored() {
+        for key in ["spark.sql.caseSensitive", "spark.sql.codegen.unmodeled"] {
+            let conf = HashMap::from([(key.into(), "true".into())]);
+            assert!(Rules::new(&conf).is_err());
+        }
+    }
+}

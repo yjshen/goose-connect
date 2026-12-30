@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Compare a complete Goose run with both Spark masters and the divergence ledger."""
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import re
+import sys
+from itertools import groupby
+
+import review4
+import probes
+
+PEERS = dict(review4.peers())
+
+HERE = Path(__file__).resolve().parent
+CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
+# These guards inspect values at execution or during Arrow import.
+RUNTIME = {"U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
+# Only these cases test partition-dependent legal answers. In particular, an
+# intermediate SUM overflow is never excused by a different partitioning.
+PARTITIONED = {
+    # Exchange forces skipped rows or additional partitions under GlobalLimit.
+    "c_cr5_fable_l117",
+    "c_cr6_controls_20",
+    "c_cr6_focused_0011",
+    "c_cr6_focused_0012",
+    "c_cr6_focused_0014",
+    "c_cr6_focused_0015",
+    "c_cr6_focused_0016",
+    "c_cr6_hidden_0288",
+    "c_cr6_hidden_0298",
+    "c_cr6_shape_0081",
+    "c_cr6_shape_0085",
+    "c_cr6_shape_0087",
+    "c_cr6_shape_0088",
+    "c_cr6_shape_0089",
+    "c_cr6_shape_0091",
+    "c_cr6_shape_0092",
+    "c_cr6_shape_0093",
+    "c_cr6_shape_0764",
+    "c_cr6_shape_0765",
+    "c_cr6_shape_0768",
+    "c_cr6_shape_0769",
+    "c_cr6_shape_0778",
+    "c_cr6_shape_0779",
+    "c_cr6_shape_0782",
+    "c_cr6_shape_0783",
+    "c_cr6_shape_0932",
+    "c_cr6_shape_0933",
+    "c_cr6_shape_0937",
+    "c_cr6_shape_0946",
+    "c_cr6_shape_0947",
+    "c_cr6_shape_0951",
+    "c_cr6_shape_1100",
+    "c_cr6_shape_1101",
+    "c_cr6_shape_1114",
+    "c_cr6_shape_1115",
+    "c_cr6_shape_1268",
+    "c_cr6_shape_1269",
+    "c_cr6_shape_1273",
+    "c_cr6_shape_1282",
+    "c_cr6_shape_1283",
+    "c_cr6_shape_1287",
+    "c_cr6_shape_1436",
+    "c_cr6_shape_1437",
+    "c_cr6_shape_1441",
+    "c_cr6_shape_1450",
+    "c_cr6_shape_1451",
+    "c_cr6_shape_1455",
+    "c_cr6_wide_0004",
+    "c_cr6_wide_0006",
+    "c_cr6_wide_0008",
+    "c_cr6_wide_0009",
+    "c_cr6_wide_0010",
+    "c_cr6_wide_0011",
+    "c_cr6_wide_0012",
+    "c_cr6_wide_0013",
+    "c_cr6_wide_0014",
+    "c_cr6_wide_0019",
+    "c_gen_multiref_0002",
+    "c_gen_multiref_0006",
+    "c_gen_multiref_0010",
+    "c_gen_multiref_0014",
+    "c_gen_multiref_0018",
+    "c_gen_multiref_0022",
+    "c_gen_multiref_0026",
+    "c_gen_multiref_0030",
+    "c_gen_multiref_0033",
+    "c_gen_multiref_0034",
+    "c_gen_multiref_0037",
+    "c_gen_multiref_0038",
+    "c_gen_multiref_0040",
+    "c_gen_multiref_0041",
+    "c_gen_multiref_0042",
+    "c_gen_multiref_0045",
+    "c_gen_multiref_0046",
+    "c_gen_multiref_0049",
+    "c_gen_multiref_0050",
+    "c_gen_multiref_0053",
+    "c_gen_multiref_0054",
+    "c_gen_multiref_0056",
+    "c_gen_multiref_0057",
+    "c_gen_multiref_0058",
+    "c_gen_multiref_0061",
+    "c_gen_multiref_0062",
+    # A local[4] exchange below an inner GlobalLimit can force extra Range rows.
+    "c_gen_chain_0803", "c_gen_chain_0805", "c_gen_chain_0806", "c_gen_chain_0807",
+    "c_gen_chain_0821", "c_gen_chain_0824", "c_gen_chain_0825", "c_gen_chain_0826",
+    "c_gen_chain_0827", "c_gen_chain_0831", "c_gen_chain_0835", "c_gen_chain_0836",
+    "c_gen_chain_0837", "c_gen_chain_0838", "c_gen_chain_0841", "c_gen_chain_0847",
+    "c_gen_chain_0848", "c_gen_chain_0849", "c_gen_chain_0850", "c_gen_chain_0851",
+    "c_gen_chain_0852", "c_gen_chain_0853", "c_gen_chain_0854", "c_gen_chain_0855",
+    "c_gen_chain_0916", "c_gen_chain_0919", "c_gen_chain_0922", "c_gen_df_0170",
+    "c_gen_df_0173", "c_gen_df_0174", "c_gen_df_0175", "c_gen_df_0177",
+    "c_gen_df_0178", "c_gen_df_0181", "c_gen_df_0182", "c_gen_df_0183",
+    "c_gen_chain_0926", "c_gen_chain_0928", "c_gen_chain_0929", "c_gen_chain_0930",
+    "c_gen_chain_0931", "c_gen_chain_0932", "c_gen_chain_0934", "c_gen_chain_0935",
+    "c_gen_chain_0936", "c_gen_chain_0937", "c_gen_chain_0938", "c_gen_chain_0939",
+    "c_gen_chain_0940", "c_gen_chain_0941", "c_gen_chain_0943", "c_gen_chain_0944",
+    "c_gen_chain_0947", "c_gen_chain_0952", "c_gen_chain_0953", "c_gen_chain_0954",
+    "c_gen_chain_0956", "c_gen_chain_0957", "c_gen_chain_0961", "c_gen_chain_0963",
+    "c_gen_chain_0966",
+    # Binding Range limits can force extra rows after a local[4] exchange.
+    "c_gen_chain_0033",
+    "c_gen_chain_0045",
+    # executeTake fetches another batch of partitions after the first row.
+    "c_gen_chain_0173",
+    "c_gen_chain_0175",
+    "c_gen_chain_0177",
+    "c_gen_chain_0179",
+    "c_gen_chain_0193",
+    "c_gen_chain_0269",
+    "c_gen_chain_0271",
+    "c_gen_chain_0273",
+    "c_gen_chain_0285",
+    "c_gen_chain_0349",
+    "c_gen_chain_0351",
+    "c_gen_chain_0353",
+    "c_gen_chain_0365",
+    "c_gen_df_0043",
+    "c_gen_df_0051",
+    "c_gen_df_0055",
+    "c_gen_df_0059",
+    "c_gen_df_0063",
+    "c_gen_df_0067",
+    "c_gen_df_0071",
+    "c_gen_df_0079",
+    "c_gen_filter_0163",
+    "c_gen_filter_0167",
+    "c_gen_filter_0175",
+    "c_gen_filter_0179",
+    "c_gen_filter_0183",
+    "c_gen_filter_0191",
+    "c_gen_filter_0195",
+    "c_gen_filter_0199",
+    "c_gen_filter_0207",
+    "c_gen_filter_0211",
+    "c_gen_filter_0215",
+    "c_gen_filter_0223",
+    "c_gen_filter_0227",
+    "c_gen_filter_0231",
+    "c_gen_filter_0235",
+    "c_gen_filter_0239",
+    "c_gen_project_0523",
+    "c_gen_project_0524",
+    "c_gen_project_0525",
+    "c_gen_project_0526",
+    "c_gen_project_0527",
+    "c_gen_project_0528",
+    "c_gen_project_0529",
+    "c_gen_project_0530",
+    "c_gen_project_0531",
+    "c_gen_sort_0529",
+    "c_gen_sort_0530",
+    "c_cr4_fable_l27", "c_cr4_opus_cse_lazy_proj_one",
+    "c_cr4_cross_008", "c_cr4_prefix_033", "c_cr4_prefix_055", "c_cr4_prefix_057", "c_cr4_prefix_225",
+    "c_np_offset", "c_pd_limit", "c_pd_limit_parts", "c_pd_limit_extra", "c_pd_dedup",
+    "c_pd_first", "c_pd_local_first", "c_cr2_p4_28", "c_cr2_p4_29", "c_cr2_prefix_filter",
+    "c_cr3_lim7", "c_cr3_lim7f", "c_cr3_root_limit_proj_ok", "c_cr3_lazy_limit_sort_root",
+    # An Exchange between the partial and global limits forces the Project.
+    "c_cr3_codex_d25", "c_cr3_codex_d26", "c_cr3_codex_d27", "c_cr3_codex_d28",
+    "c_cr3_lazy_filter_partial_ref", "c_cr3_lazy_limit_filter", "c_cr3_lazy_limit_filter_df",
+    "c_cr3_lazy_limit_filter_limit", "c_cr3_lazy_limit_filter_sorted", "c_cr3_lazy_limoff_filter",
+    "c_cr3_lazy_offset_df", "c_cr3_lazy_offset_filter", "c_cr3_offset_proj_filter",
+    "c_cr3_proj_over_offset_filter",
+    # Signed RangeExec batch length, partition-local order, and group output order.
+    "c_cr2_p3_45", "c_cr2_p5_df_sortWithin", "c_cr3_codex_a39", "c_r3_group", "c_r3_groupmod",
+    "c_repartition",
+}
+
+# These probes actually expose the stream. Domain identities and equal-seed
+# sharing stay strict. Never waive an exception, schema, or deterministic column.
+SEEDED = {
+    "c_cr6_fable_x_160", "c_cr6_fable_x_164",
+    "c_cr5_fable_b1",
+    "c_cr5_fable_s26",
+    "c_cr5_fable_s27",
+    "c_cr5_fable_s28",
+    "c_cr5_fable_s30",
+    "c_cr5_fable_s31",
+    "c_cr5_fable_s32",
+    "c_cr5_fable_s33",
+    "c_cr5_opus_btw_rand",
+    "c_cr5_opus_rand_btw_local",
+    "c_cr5_opus_rand_btw_sub",
+    "c_cr5_opus_rand_btw_with_val",
+    "c_cr5_opus_rand_plain",
+    "c_cr3_rand_seed_val", "c_cr3_rand_seed_cmp", "c_cr3_seed_twice",
+    "c_cr3_seed_df", "c_cr3_seed_filter_out", "c_cr3_seed_sort",
+}
+
+
+def seeded_result(name, actual, reference):
+    if actual["schema"] != reference["schema"]:
+        return False
+    rows = actual["rows"]
+    if any(len(row) != len(actual["schema"]) for row in rows):
+        return False
+    if name in {"c_cr3_seed_df", "c_cr3_seed_filter_out", "c_cr3_seed_sort"}:
+        ids = [row[0] for row in rows]
+        if any(type(i) is not int or i not in range(6) for i in ids):
+            return False
+        if name == "c_cr3_seed_sort":
+            return sorted(ids) == list(range(6))
+        return ids == sorted(set(ids))
+    if len(rows) != len(reference["rows"]):
+        return False
+    if name.startswith("c_cr5_"):
+        def draw(x):
+            return type(x) is float and 0 <= x < 1
+
+        if name in {"c_cr5_fable_b1", "c_cr5_fable_s32"}:
+            return all(x is True and type(y) is bool for x, y in rows)
+        if name == "c_cr5_fable_s30":
+            return all(x is True and draw(y) for x, y in rows)
+        if name == "c_cr5_fable_s31":
+            return all(draw(x) and draw(y) and x == y for x, y in rows)
+        if name == "c_cr5_fable_s33":
+            return all(type(x) is type(y) is bool and x != y for x, y in rows)
+        if name == "c_cr5_opus_rand_plain":
+            return all(draw(x) for x, in rows)
+        if name in {"c_cr5_fable_s26", "c_cr5_opus_rand_btw_with_val", "c_cr5_opus_rand_btw_sub"}:
+            lo, hi = (0.2, 0.3) if name == "c_cr5_fable_s26" else (0.3, 0.6)
+            return all(draw(x) and y is (lo <= x <= hi) for x, y in rows)
+        return all(type(x) is bool for x, in rows)
+    if name in {"c_cr3_rand_seed_val", "c_cr6_fable_x_160", "c_cr6_fable_x_164"}:
+        return all(type(x) is float and 0 <= x < 1 for x, in rows) and len({x for x, in rows}) == len(rows)
+    if name == "c_cr3_rand_seed_cmp":
+        return all(x is True and type(y) is bool and z is True for x, y, z in rows)
+    return all(type(x) is bool for x, in rows)
+
+
+# Each pair is independently reachable on different rows. Restrict D7 to
+# those two classes, so INTERNAL, a single failure or a new class cannot pass.
+ERROR_CHOICE = {
+    "c_cr2_choice_rows": {"DIVIDE_BY_ZERO", "ARITHMETIC_OVERFLOW"},  # id=1 vs id=2
+    "c_cr2_choice_cols": {"ARITHMETIC_OVERFLOW", "DIVIDE_BY_ZERO"},  # id=0 vs id=1
+    "c_cr2_choice_cast": {"DIVIDE_BY_ZERO", "CAST_INVALID_INPUT"},  # id=0 vs id=2
+}
+
+# Option A contextual equivalence (to_bits) for S6 IF/CASE equal-branch folding:
+# Spark SimplifyConditionals uses Scala boxed Literal.equals (-0.0 == 0.0),
+# arbitrarily folding IF to [-0.0, -0.0] and CASE to [0.0, 0.0]. Check exact
+# schema, nullability, and bit-exact IEEE signed-zero rows via canonical().
+SIGNED_ZERO_FOLD = {
+    "c_cr3_negative_zero": {
+        "result": {"schema": [["(IF(((id % 2) = 0), CAST(-0 AS DOUBLE), 0.0))", "double", True]], "rows": [[-0.0], [0.0]]},
+        "ordered": True,
+    },
+    "c_cr3_negzero_df": {
+        "result": {"schema": [["x", "double", False]], "rows": [[-0.0], [0.0]]},
+        "ordered": True,
+    },
+    "c_cr3_negzero_if": {
+        "result": {"schema": [["x", "double", True]], "rows": [[-0.0], [0.0]]},
+        "ordered": True,
+    },
+    "c_cr3_sort_neg_zero": {
+        "result": {"schema": [["x", "double", True], ["id", "bigint", False]], "rows": [[0.0, 3], [-0.0, 2], [0.0, 1], [-0.0, 0]]},
+        "ordered": True,
+    },
+    "c_cr4_opus_case_nested_else_negz": {
+        "result": {"schema": [["x", "double", False]], "rows": [[5.0], [-0.0], [0.0]]},
+        "ordered": True,
+    },
+}
+
+# Closed enum of audited Spark over-evaluation mechanisms that have no Spark
+# runtime config toggle (each case must still match its Spark-corroborated
+# schema, nullability, ordering, and rows bit-for-bit).
+B_MECHANISMS = {
+    "eager-project-slice",
+    "between-with-hoist",
+    "conditional-equal-branch",
+    "boolean-annihilator",
+    "lazy-sort-and-filter-order",
+}
+
+
+def read(path):
+    data = {}
+    with open(path) as f:
+        for line in f:
+            record = json.loads(line)
+            name = record["case"]
+            if name in data or ("error" in record) == ("result" in record):
+                raise ValueError(f"{path}: duplicate or malformed case {name}")
+            data[name] = record
+    return data
+
+
+def ledger(path):
+    by_case = {}
+    ids = set()
+    for line in path.read_text().splitlines():
+        if not line.startswith("| ") or line.startswith(("| ID ", "| ---")):
+            continue
+        fields = [field.strip() for field in line.strip("|").split("|")]
+        reason, kind, shape, why, removal, cases = fields
+        if not all(fields) or reason in ids or not re.fullmatch(r"(U|M|D5|D6|D7|D8|D9)-[a-z0-9]+(-[a-z0-9]+)*", reason):
+            raise ValueError(f"Invalid or duplicate ledger entry: {line}")
+        ids.add(reason)
+        for name in cases.split():
+            if name.startswith("g_"):
+                # The golden comparator owns cases from the SQLQueryTestSuite manifest.
+                continue
+            if name in by_case:
+                raise ValueError(f"Duplicate ledger case {name}")
+            by_case[name] = (kind, reason)
+    return by_case
+
+
+def source_reasons(root):
+    # Reason ids must remain literals at the rejection site, including match
+    # arms. Reject dynamic ids so new paths cannot escape this inventory.
+    for path in root.rglob("*.rs"):
+        source = path.read_text()
+        # Scan the whole file. A test module is not an end-of-file marker.
+        production = re.sub(
+            r"(assert_eq!\([^;]*?\.code\(\),\s*)(?:tonic::)?Code::Unimplemented\b", r"\1", source
+        )
+        # Ignore Rust literals and comments only for dependency/dispatch checks.
+        code = re.sub(r'(?s)//[^\n]*|/\*.*?\*/|r(\#*)".*?"\1|"(?:\\.|[^"\\])*"', '""', production)
+        if path == root / "reject.rs":
+            exit_call = "crate::errors::unsupported_status(id, what.to_string())"
+            if code.count(exit_call) != 1:
+                raise ValueError(f"{path}: missing numbered rejection constructor")
+            code = code.replace(exit_call, "")
+        if path == root / "errors.rs":
+            constructor = re.search(r"pub fn unsupported_status\([^{}]+\{\s*status\(\s*Code::Unimplemented,", code)
+            if (not constructor or 'format!("U-{id}")' not in production
+                    or '"rejectionId".into()' not in production):
+                raise ValueError(f"{path}: missing structured rejection constructor")
+            code = code[:constructor.start()] + code[constructor.end():]
+        if re.search(r"\bunsupported_status\b", code):
+            raise ValueError(f"{path}: direct structured rejection bypass")
+        if re.search(r"\bunsupported\s+as\b|(?:=|return)\s*(?:\w+::)*unsupported\s*[;,)]", code):
+            raise ValueError(f"{path}: aliased rejection constructor")
+        if re.search(r"\b(?:unimplemented|Unimplemented|from_i32)\b|\bStatus\s*::\s*new\b", code):
+            raise ValueError(f"{path}: raw unnumbered rejection")
+        if re.search(r"\b(?:resolve|functions|text|show)\s*::|\b(?:mod\s+|use\s+[^;]*\b)(?:resolve|functions|text|show)\b", code):
+            raise ValueError(f"{path}: dependency on removed module")
+        if re.search(r"\bSess\s*::\s*(?:execute|analyze)\b|\.\s*(?:execute|analyze)\s*\(", code):
+            raise ValueError(f"{path}: direct session dispatch")
+        if path == root / "emit.rs":
+            # The only dynamic id comes from the verified runtime registry.
+            source = source.replace('c if c.starts_with("U-") => unsupported(&c[2..], "runtime rejection")', '')
+        for call in re.finditer(r'(?<!fn )\bunsupported\s*\(\s*([^,()]*)(?=[,(])', source):
+            literal = re.fullmatch(r'"([a-z0-9-]+|D6-fold)"\s*', call[1])
+            if not literal:
+                raise ValueError(f"{path}: nonliteral rejection id {call[1]}")
+            yield path, literal[1] if literal[1] == "D6-fold" else "U-" + literal[1]
+        for reason in re.findall(r'(?:"|\[)((?:U|D6)-[a-z0-9-]+)(?:"|\])', source):
+            yield path, reason
+
+
+def check_reasons(root, expected, names):
+    covered = {reason for case, (_, reason) in expected.items() if case in names}
+    # A standalone probe counts only for the ID and phase it actually tests.
+    for name, reason in probes.REASONS.items():
+        if name in names:
+            raise ValueError(f"{name}: probe overlaps the Spark snapshots")
+        if expected.get(name) == refusal(reason):
+            covered.add(reason)
+    missing = {f"{path}: {reason}" for path, reason in source_reasons(root) if reason not in covered}
+    if missing:
+        raise ValueError("Missing ledger repro for " + ", ".join(sorted(missing)))
+
+
+def canonical(value):
+    # JSON retains the sign of zero and distinguishes booleans from numbers.
+    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def outcome(record):
+    if "error" in record:
+        return record["error"]
+
+    def normalize(value):
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        if isinstance(value, dict) and "rows" in value and not record["ordered"]:
+            # Only sort the outer rows. Preserve duplicates and nested array order.
+            return {**value, "rows": sorted(value["rows"], key=canonical)}
+        return value
+
+    return canonical(normalize(record["result"]))
+
+
+def peer_match(key, offset, cut, goose, spark):
+    if any("result" not in r or not r["ordered"] for r in (goose, spark)):
+        return False
+    frame, reference = goose["result"], spark["result"]
+    if frame["schema"] != reference["schema"]:
+        return False
+    actual, expected = frame["rows"], reference["rows"]
+
+    def keys(rows):
+        return [canonical(key(row)) for row in rows]
+
+    sequence = keys(expected)
+    if keys(actual) != sequence:
+        return False
+    uncut = goose.get("uncut", {}) if cut else goose
+    source = spark.get("uncut", {}) if cut else spark
+    for record in (uncut, source):
+        if not record.get("ordered") or record.get("result", {}).get("schema") != frame["schema"]:
+            return False
+    pool_rows = source["result"]["rows"]
+    full_rows = uncut["result"]["rows"]
+    all_keys = keys(pool_rows)
+    if keys(full_rows) != all_keys or Counter(map(canonical, full_rows)) != Counter(map(canonical, pool_rows)):
+        return False
+    if Counter(map(canonical, expected)) - Counter(map(canonical, pool_rows)):
+        return False
+    # Key functions return ascending ranks, with None last. Validate both
+    # the cut and uncut reference independently of the other master.
+    for rows in (expected, pool_rows):
+        ranks = [(k is None, k) for k in map(key, rows)]
+        if ranks != sorted(ranks):
+            return False
+    end = offset + len(actual)
+    if all_keys[offset:end] != sequence:
+        return False
+    # Only a cut inside a group licenses a different subset. Count duplicates.
+    start = 0
+    for k, group in groupby(sequence):
+        stop = start + len(list(group))
+        bag = Counter(map(canonical, actual[start:stop]))
+        left = start == 0 and offset > 0 and all_keys[offset - 1] == k
+        right = stop == len(actual) and end < len(all_keys) and all_keys[end] == k
+        if left or right:
+            pool = Counter(canonical(row) for row, value in zip(pool_rows, all_keys) if value == k)
+            if bag - pool:
+                return False
+        elif bag != Counter(map(canonical, expected[start:stop])):
+            return False
+        start = stop
+    return True
+
+
+# Only execution failures can be caused by excess row demand. New or
+# unrecognized conditions (especially analysis errors) fail closed.
+RUNTIME_ERRORS = {
+    "DIVIDE_BY_ZERO", "REMAINDER_BY_ZERO", "ARITHMETIC_OVERFLOW", "BINARY_ARITHMETIC_OVERFLOW",
+    "CAST_INVALID_INPUT", "CAST_OVERFLOW", "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+    "INVALID_ARRAY_INDEX", "INVALID_ARRAY_INDEX_IN_ELEMENT_AT", "INVALID_INDEX_OF_ZERO",
+    "CANNOT_PARSE_TIMESTAMP",
+}
+BLOCKING = {"mismatch", "error-class", "C-regression", "B-unverifiable"}
+
+
+def normalize_zero(value):
+    if isinstance(value, list):
+        return [normalize_zero(v) for v in value]
+    if isinstance(value, dict):
+        return {k: normalize_zero(v) for k, v in value.items()}
+    if type(value) is float and value == 0.0:
+        return 0.0
+    return value
+
+
+def per_master(name, goose, reference, witnesses, mechanism=None):
+    def result(record):
+        return outcome(dict(record, ordered=True) if name in PARTITIONED else record)
+
+    actual, expected = result(goose), result(reference)
+    if actual == expected:
+        if expected == "INTERNAL" and goose.get("message") != reference.get("message"):
+            return "error-class"
+        return "equivalent-error" if "error" in reference else "equal"
+    if "result" in reference:
+        return "mismatch"
+    spark_idempotence = (
+        expected == "_LEGACY_ERROR_TEMP_2172"
+        and "Once strategy's idempotence is broken" in reference.get("message", "")
+    )
+    if not spark_idempotence and (expected not in RUNTIME_ERRORS or "error" in goose and actual not in RUNTIME_ERRORS):
+        return "error-class" if "error" in goose else "mismatch"
+    for record in witnesses:
+        if not record or record.get("ordered") != goose.get("ordered"):
+            continue
+        if record.get("ansi") is False:
+            continue
+        if result(record) == actual:
+            return "B-verified"
+    if spark_idempotence:
+        return "mismatch"
+    if mechanism and "result" in goose:
+        exp = mechanism["expected"]
+        if exp.get("ordered") == goose.get("ordered") and result(exp) == actual:
+            return "B-mechanism"
+        return "mismatch"
+    if ERROR_CHOICE.get(name) == {actual, expected}:
+        return "D7"
+    return "B-unverifiable"
+
+
+def refusal(reason):
+    return ("runtime" if reason in RUNTIME else "plan"), reason
+
+
+def rejection(name, goose):
+    if goose.get("error") != "UNIMPLEMENTED":
+        return None
+    match = re.match(r"UNIMPLEMENTED \[((?:U|D6)-[a-z0-9-]+)\]: .+", goose["message"])
+    if not match:
+        raise ValueError(f"{name}: unnumbered UNIMPLEMENTED: {goose['message']}")
+    return refusal(match[1])
+
+
+def classify(name, goose, one, four, ansi_off=None, *, witness=None, mechanism=None):
+    if any(r.get("error") == "INTERNAL_ERROR" for r in (goose, one, four)):
+        return "mismatch", None
+    if name in PEERS:
+        key, offset, query, full = PEERS[name]
+        for ref in (one, four):
+            if not peer_match(key, offset, query != full, ref, ref):
+                raise ValueError(f"{name}: invalid Spark peer witness")
+    if rejected := rejection(name, goose):
+        return rejected
+    if len({r["ordered"] for r in (one, four, goose) if "result" in r}) > 1:
+        raise ValueError(f"{name}: ordering metadata differs between runs")
+    if "error" in goose and "result" in one and "result" in four:
+        return "C-regression", None
+    if name in PEERS:
+        if all(peer_match(key, offset, query != full, goose, ref) for ref in (one, four)):
+            return "equal", None
+        return "mismatch", None
+    if name in SEEDED and all("result" in r for r in (goose, one, four)):
+        if all(seeded_result(name, goose["result"], ref["result"]) for ref in (one, four)):
+            return "D8", "D8-seeded-random"
+        return "mismatch", None
+    if name in SIGNED_ZERO_FOLD and "result" in goose and all("result" in r for r in (one, four)):
+        exp = SIGNED_ZERO_FOLD[name]
+        if (goose.get("ordered") == exp["ordered"] and outcome(goose) == outcome(exp)
+                and all(
+                    r["result"].get("schema") == exp["result"]["schema"]
+                    and r.get("ordered") == exp["ordered"]
+                    and canonical(normalize_zero(r["result"])) == canonical(normalize_zero(exp["result"]))
+                    for r in (one, four)
+                )):
+            if all(outcome(r) == outcome(goose) for r in (one, four)):
+                return "equal", None
+            return "D9", "D9-signed-zero-fold"
+        return "mismatch", None
+
+    # local[1] is a default ANSI-on witness for local[4]. A separate
+    # control must explicitly record ANSI on. Legacy outcomes never prove B.
+    control = witness if witness and witness.get("ansi") is True else None
+    first = per_master(name, goose, one, [control], mechanism)
+    second = per_master(name, goose, four, [one, control], mechanism)
+    pair = {first, second}
+    for blocking in ("mismatch", "error-class", "B-unverifiable"):
+        if blocking in pair:
+            return blocking, None
+    if "D7" in pair:
+        return "D7", "D7-error-choice"
+    if "B-mechanism" in pair or "B-verified" in pair:
+        # The off-mode result is corroborating only where its schema and
+        # order agree. Different coercions and nullability are common.
+        if (ansi_off and "result" in goose and isinstance(goose["result"], dict)
+                and isinstance(ansi_off.get("result"), dict)
+                and goose["result"].get("schema") == ansi_off["result"].get("schema")
+                and goose["ordered"] == ansi_off["ordered"] and outcome(goose) != outcome(ansi_off)):
+            return "mismatch", None
+        return ("B-mechanism" if "B-mechanism" in pair else "B-verified"), None
+    return first, None
+
+
+def check_probes(goose, expected):
+    for name, reason in probes.REASONS.items():
+        required = refusal(reason)
+        if expected.get(name) != required:
+            raise ValueError(f"{name}: ledger must declare {required}")
+        if name not in goose or rejection(name, goose[name]) != required:
+            raise ValueError(f"{name}: missing or incorrect {reason} refusal")
+    for name, (_, rows) in probes.CONTROLS.items():
+        result = goose.get(name, {}).get("result", {})
+        if not isinstance(result, dict) or canonical(result.get("rows")) != canonical(rows):
+            raise ValueError(f"{name}: missing or incorrect control rows, expected {rows}")
+
+
+B_PROVENANCES = {"no-ansi.jsonl", "spark-4.3.0-no-testing-no-ansi"}
+
+
+def read_mechanisms(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected JSON object")
+    for name, entry in data.items():
+        if (not isinstance(entry, dict) or entry.get("mechanism") not in B_MECHANISMS
+                or entry.get("provenance") not in B_PROVENANCES
+                or not isinstance(entry.get("expected"), dict)
+                or "result" not in entry["expected"] or "ordered" not in entry["expected"]):
+            raise ValueError(f"{path}: invalid mechanism entry for {name}")
+    return data
+
+
+def compare(goose, one, four, expected, slice_cases=(), ansi_off=None, witnesses=None, mechanisms=None):
+    ansi_off = ansi_off or {}
+    witnesses = witnesses or {}
+    mechanisms = mechanisms or {}
+    if witnesses.keys() - one.keys() or any(r.get("ansi") is not True for r in witnesses.values()):
+        raise ValueError("Unexpected or non-ANSI witness")
+    if mechanisms.keys() - one.keys():
+        raise ValueError("Unexpected mechanism case")
+    if ansi_off and ansi_off.keys() != one.keys():
+        raise ValueError("Missing or stale ANSI-off Spark cases")
+    if expected.keys() & probes.REASONS.keys():
+        check_probes(goose, expected)
+        extra = probes.REASONS.keys() | probes.CONTROLS.keys()
+        if extra & one.keys():
+            raise ValueError("Standalone probes overlap the Spark snapshots")
+        goose = {k: v for k, v in goose.items() if k not in extra}
+        expected = {k: v for k, v in expected.items() if k not in probes.REASONS}
+        print(f"Standalone probes: {len(probes.REASONS)} exact refusals, {len(probes.CONTROLS)} value controls")
+    for source, data in [("Goose", goose), ("local[4]", four)]:
+        delta = data.keys() ^ one.keys()
+        if delta:
+            raise ValueError(f"{source} case set differs from local[1]: {sorted(delta)}")
+    if not one:
+        raise ValueError("Empty reference snapshot")
+    if len(set(slice_cases)) != len(slice_cases) or set(slice_cases) - one.keys():
+        raise ValueError("Duplicate or stale read slice case")
+    counts = Counter()
+    subset = Counter()
+    groups = defaultdict(list)
+    issues = []
+    for name in sorted(one):
+        g, a, b = goose[name], one[name], four[name]
+        kind, reason = classify(
+            name, g, a, b, ansi_off.get(name),
+            witness=witnesses.get(name), mechanism=mechanisms.get(name),
+        )
+        counts[kind] += 1
+        if name in slice_cases:
+            subset[kind] += 1
+        entry = expected.get(name)
+        if name in witnesses and kind != "B-verified":
+            issues.append(f"{name}: stale ansi-witness (observed {kind})")
+        if name in mechanisms and kind != "B-mechanism":
+            issues.append(f"{name}: stale b-mechanism (observed {kind})")
+        if kind in ("equal", "equivalent-error", "B-verified", "B-mechanism"):
+            if entry:
+                issues.append(f"{name}: stale {entry[1]} ({kind})")
+            continue
+        if kind in BLOCKING or entry != (kind, reason):
+            issues.append(f"{name}: observed {kind} {reason}, ledger {entry}")
+        detail = name
+        if kind in BLOCKING or kind == "D7":
+            detail += f"  Goose={outcome(g)}  local[1]={outcome(a)}  local[4]={outcome(b)}"
+        groups[kind, reason or "UNTRACKED"].append(detail)
+    for name in sorted(expected.keys() - one.keys()):
+        issues.append(f"{name}: absent repro for {expected[name][1]}")
+
+    print(f"{len(one)} cases against Spark 4.3.0 local[1] and local[4]")
+    for kind in CLASSES:
+        print(f"{kind:20} {counts[kind]:4}")
+    print(f"ledger ids           {len(groups):4}")
+    if slice_cases:
+        print(f"read slice ({len(slice_cases)}): " + " ".join(f"{k}={subset[k]}" for k in CLASSES))
+    for (kind, reason), details in sorted(groups.items()):
+        print(f"\n{reason}  {kind}  ({len(details)})")
+        for detail in details:
+            print(f"  {detail}")
+    if issues:
+        raise ValueError("\n".join(issues))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("goose", type=Path)
+    parser.add_argument("--ledger", type=Path, default=HERE.parents[1] / "docs/divergences.md")
+    parser.add_argument("--ansi-witness", type=Path, help="trusted Spark control run with ANSI enabled")
+    parser.add_argument("--b-mechanisms", type=Path, help="closed-enum audited Spark over-evaluation manifest")
+    args = parser.parse_args()
+    try:
+        one = read(HERE / "snapshots/local1.jsonl")
+        if missing := (review4.CSE | PEERS.keys()) - one.keys():
+            raise ValueError(f"Missing declared Spark witnesses: {sorted(missing)}")
+        expected = ledger(args.ledger)
+        try:
+            check_reasons(HERE.parents[1] / "src", expected, one)
+        except ValueError as problem:
+            # Still report correctness failures even if the inventory is stale.
+            print(problem, file=sys.stderr)
+            inventory_failed = True
+        else:
+            inventory_failed = False
+        compare(
+            read(args.goose),
+            one,
+            read(HERE / "snapshots/local4.jsonl"),
+            expected,
+            (HERE / "slice.txt").read_text().split(),
+            read(HERE / "snapshots/no-ansi.jsonl"),
+            read(args.ansi_witness) if args.ansi_witness else {},
+            read_mechanisms(args.b_mechanisms) if args.b_mechanisms else {},
+        )
+        if inventory_failed:
+            sys.exit(1)
+    except (KeyError, ValueError, OSError) as error:
+        sys.exit(str(error))

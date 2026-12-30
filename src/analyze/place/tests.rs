@@ -1,0 +1,291 @@
+use super::*;
+
+fn bind(sql: &str) -> Read {
+    super::super::analyze(crate::from_sql::parse_query(sql).unwrap(), &Default::default()).unwrap()
+}
+
+#[test]
+fn normalization_is_idempotent_and_preserves_schema() {
+    for sql in [
+        "SELECT x FROM (SELECT id x,rand() r,1 DIV id bad FROM range(10) ORDER BY id) WHERE x>0 LIMIT 2",
+        "SELECT id FROM (SELECT id FROM range(10) ORDER BY id DESC) ORDER BY id",
+        "SELECT IF(id>0,1,1),coalesce(NULL,id,10 DIV id) FROM range(3)",
+        "SELECT id FROM range(4) WHERE false OR NULL",
+        "SELECT * FROM (SELECT 1 DIV id x FROM range(3) LIMIT 2) OFFSET 2",
+        "SELECT id FROM (SELECT id FROM range(4) LIMIT 3 OFFSET 1) LIMIT 1 OFFSET 1",
+        "SELECT (id+9223372036854775807)*0, (id+1)=(id+1) FROM range(2)",
+    ] {
+        let mut r = bind(sql);
+        let schema = crate::emit::schema(&r).unwrap();
+        normalize(&mut r).unwrap();
+        let once = r.plan.clone();
+        normalize(&mut r).unwrap();
+        assert_eq!(r.plan, once, "{sql}");
+        assert_eq!(crate::emit::schema(&r).unwrap(), schema);
+        schedule(&mut r).unwrap();
+        verify_placed(&r).unwrap();
+    }
+}
+
+#[test]
+fn admission_rejects_only_surviving_unproved_demand() {
+    for (sql, id) in [
+        ("SELECT id FROM range(5) WHERE id>=0 ORDER BY 10 DIV id", "sort-key-lazy"),
+        (
+            "SELECT id FROM range(3) WHERE (10 DIV id > 5 AND id <> 0) OR (10 DIV id < 3 AND id <> 0)",
+            "boolean-factor",
+        ),
+        ("SELECT id FROM range(3) WHERE 1 DIV id>0 AND ((1.0/2.0)=1.0)", "constant-fold"),
+        (
+            "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(id AS FLOAT) f FROM range(16777217,16777218))",
+            "cast-chain",
+        ),
+        ("SELECT x+(-1) FROM (SELECT id+9223372036854775807 x FROM range(1,2))", "reassociate"),
+        ("SELECT x+2e0 FROM (SELECT id+1e0 x FROM range(3))", "float-reassoc"),
+        (
+            "SELECT id FROM (SELECT id,CAST('bad' AS INT) x FROM range(1)) WHERE IF(id=0,NULL,1)=x",
+            "notnull-guard",
+        ),
+        ("SELECT id FROM range(5) ORDER BY id%2,10 DIV id", "sort-key-lazy"),
+        ("SELECT 10 DIV id FROM range(4) ORDER BY id%2 LIMIT 1", "peer-limit"),
+        ("SELECT id FROM range(100) WHERE 100 DIV (id-50)<>0 LIMIT 1", "limit-prefix"),
+        (
+            "SELECT id FROM (SELECT id FROM range(3) ORDER BY id DESC) WHERE 10 DIV id>0 LIMIT 1",
+            "limit-prefix",
+        ),
+        ("SELECT * FROM VALUES (0),(1/0) t(i)", "local"),
+        ("SELECT CAST(CAST(9007199254740993L AS DOUBLE) AS BIGINT)", "cast-chain"),
+        ("SELECT IF(rand()<0.5,10 DIV id,0) FROM range(2)", "random-guard"),
+        ("SELECT IF(r>0.5e0,1 DIV id,0) FROM (SELECT id,rand() r FROM range(2))", "random-guard"),
+        ("SELECT CAST(r AS INT) FROM (SELECT rand() r FROM range(1))", "random-guard"),
+        (
+            "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) AS f FROM \
+             (SELECT IF(rand()<0.5e0,16777217L,16777219L) AS x FROM range(1)) a) b",
+            "cast-chain",
+        ),
+        ("SELECT x+1e0 FROM (SELECT r+2e0 x FROM (SELECT rand() r FROM range(2)))", "float-reassoc"),
+        (
+            "SELECT x+1 FROM (SELECT y+1 x FROM (SELECT IF(rand()<0.5e0,1L,2L) y FROM range(2)))",
+            "reassociate",
+        ),
+        ("SELECT id FROM range(3) WHERE (10 DIV id > 5 OR id = 0) AND (id < 2 OR id = 0)", "boolean-factor"),
+        (
+            "SELECT id FROM (SELECT id FROM range(3) ORDER BY 1 DIV id) \
+             WHERE CAST(CAST(id AS STRING) AS INT) > 0",
+            "sort-key-lazy",
+        ),
+        ("SELECT 1 DIV id FROM (SELECT id,rand() r FROM range(4)) WHERE r>0.2", "random-guard"),
+        ("SELECT IF(id=0,rand(7),0) FROM range(2)", "seed-guard"),
+        ("SELECT id FROM range(3) WHERE rand(1)>0.3", "seed-position"),
+        ("SELECT IF(id=0,x,0),IF(id=1,x,0) FROM (SELECT id,1 DIV id x FROM range(2))", "shared-guard"),
+        ("SELECT id FROM (SELECT id,1 DIV id x FROM range(3)) WHERE id>0 AND x>0", "notnull-guard"),
+        ("SELECT (id+9223372036854775807)+(-1) FROM range(3)", "reassociate"),
+        ("SELECT (id+1e0)+2e0 FROM range(3)", "float-reassoc"),
+        ("SELECT CAST(CAST(id AS DOUBLE) AS BIGINT) FROM range(2)", "cast-chain"),
+    ] {
+        let result = super::super::analyze(crate::from_sql::parse_query(sql).unwrap(), &Default::default())
+            .and_then(|mut r| place(&mut r));
+        let err = result.expect_err(sql);
+        assert!(err.message().contains(&format!("[U-{id}]")), "{sql}: {err}");
+    }
+}
+
+#[test]
+fn sort_and_prefix_are_one_statement() {
+    for sql in [
+        "SELECT id FROM range(5) ORDER BY 10 DIV id",
+        "SELECT id FROM range(5) ORDER BY id,10 DIV id",
+        "SELECT id FROM range(1) ORDER BY 10 DIV id",
+        "SELECT id FROM range(5) WHERE id+1>2 LIMIT 1",
+        "SELECT id FROM range(5) WHERE 10 DIV id>0 ORDER BY id LIMIT 1",
+        "SELECT id FROM range(5) WHERE 10 DIV id>0 LIMIT 5",
+        "SELECT 10 DIV id FROM range(5) LIMIT 2 OFFSET 1",
+    ] {
+        let q = crate::emit::emit(bind(sql), "n".into()).unwrap();
+        assert_eq!(q.sql.matches("FROM range(").count(), 1);
+        assert!(!q.sql.contains("MATERIALIZED") && !q.sql.contains(" OVER ") && !q.sql.contains(';'));
+    }
+}
+
+#[test]
+fn verifier_checks_scope_sources_and_duplicated_effects() {
+    let mut r = bind("SELECT 10 DIV id FROM range(2)");
+    place(&mut r).unwrap();
+    let Some(Op::Let(_, x)) = r.plan.ops.last().cloned() else { panic!() };
+    r.plan.ops.push(Op::Let(999, x));
+    assert!(verify_placed(&r).is_err());
+    r.plan.ops.pop();
+    r.plan.ops.push(Op::One);
+    assert!(verify_placed(&r).is_err());
+    r.plan.ops.pop();
+    r.output[0].id = 0;
+    assert!(verify_placed(&r).is_err());
+    r.output[0].id = 999;
+    assert!(verify_placed(&r).is_err());
+}
+
+#[test]
+fn annihilators_prune_live_failures_without_changing_null_semantics() {
+    let mut r = bind(
+        "SELECT IF(1 DIV id>0,4,4), (id+9223372036854775807)*0, \
+                       (id+1)=(id+1), NULL AND TRUE, 1 BETWEEN 0 AND 2 FROM range(2)",
+    );
+    normalize(&mut r).unwrap();
+    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    let values = items
+        .iter()
+        .map(|(_, x)| match &x.kind {
+            Kind::Lit(v) => v.clone(),
+            _ => panic!("unfolded expression {x:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![L::Int(4), L::Long(0), L::Boolean(true), L::Null(T::Boolean), L::Boolean(true)]);
+    let mut empty = bind("SELECT 1 DIV id FROM range(2) WHERE NULL AND TRUE");
+    normalize(&mut empty).unwrap();
+    assert!(matches!(empty.plan.ops.as_slice(), [Op::Empty(_)]));
+    let mut live = bind("SELECT (1 DIV id)*0 FROM range(2)");
+    normalize(&mut live).unwrap();
+    assert!(live.plan.ops.iter().flat_map(Op::exprs).any(Expr::fallible));
+}
+
+#[test]
+fn nullable_index_keeps_the_nonnullable_ansi_rejection() {
+    let column = Expr { kind: Kind::Ref(1), ty: T::Array(Box::new(T::Long), false), nullable: false };
+    let e = F::ElementAt
+        .bind(vec![column, Expr::null(T::Int)], &Rules::new(&HashMap::new()).unwrap().ctx)
+        .unwrap();
+    assert!(!e.nullable);
+    let e = simplify(e, false, &HashMap::new(), &mut Budget::default()).unwrap();
+    assert!(e.call(F::ElementAt).is_some() && e.fallible());
+}
+
+#[test]
+fn output_demand_precedes_conditional_consumers_in_both_orders() {
+    for outputs in ["IF(id=0,x,0),x", "x,IF(id=0,x,0)"] {
+        let sql = format!("SELECT {outputs} FROM (SELECT id,1 DIV id x FROM range(2))");
+        let err = crate::read::tests::run(&sql, &[]).unwrap_err();
+        assert!(err.message().starts_with("[DIVIDE_BY_ZERO]"), "{err}");
+    }
+}
+
+#[test]
+fn verifier_checks_guard_dominance_and_canonical_nullability() {
+    let mut r = bind("SELECT IF(id=0,0,1 DIV id) FROM range(2)");
+    place(&mut r).unwrap();
+    let leaked = r
+        .plan
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Let(id, x) if matches!(x.kind, Kind::Guard(..)) => Some(reference(*id, x)),
+            _ => None,
+        })
+        .unwrap();
+    r.plan.ops.push(Op::Let(999, leaked));
+    assert!(verify_placed(&r).unwrap_err().message().contains("dominate"));
+    r.plan.ops.pop();
+    let Some(Op::Let(_, x)) = r.plan.ops.last_mut() else { panic!() };
+    x.nullable = !x.nullable;
+    assert!(verify_placed(&r).is_err());
+}
+
+#[test]
+fn decimal_divisor_nonzero_is_insufficient_for_totality() {
+    let r = bind("SELECT 1.5/2.25");
+    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    assert!(infer(&items[0].1, &Columns::new()).risk);
+    let r = bind("SELECT 1e0/2e0");
+    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    assert!(!infer(&items[0].1, &Columns::new()).risk);
+}
+
+#[test]
+fn simple_case_rebinds_each_key_like_case_key_when() {
+    let r = bind("SELECT CASE (rand()<0.5) WHEN true THEN 1 WHEN false THEN 2 ELSE 3 END FROM range(5)");
+    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    let branches = items[0].1.call(F::CaseWhen).unwrap();
+    let occurrence = |i: usize| {
+        let key = &branches[i].call(F::Eq).unwrap()[0];
+        let Kind::Call(rand, _) = &key.call(F::Lt).unwrap()[0].kind else { panic!() };
+        rand.occurrence_id.unwrap()
+    };
+    assert_ne!(occurrence(0), occurrence(2));
+}
+
+#[test]
+fn sort_commutation_respects_demand_and_partial_keys() {
+    for (tail, key, commute) in
+        [("", "id", true), ("LIMIT 1", "id", false), ("OFFSET 1", "id", false), ("", "1 DIV id", true)]
+    {
+        let mut r = bind(&format!(
+            "SELECT id FROM (SELECT id FROM range(4) ORDER BY {key}) WHERE 10 DIV id>0 {tail}"
+        ));
+        normalize(&mut r).unwrap();
+        let filter = r.plan.ops.iter().position(|op| matches!(op, Op::Filter(_))).unwrap();
+        let sort = r.plan.ops.iter().position(|op| matches!(op, Op::Sort(_))).unwrap();
+        assert_eq!(filter < sort, commute);
+    }
+}
+
+#[test]
+fn unknown_sort_key_fails_closed() {
+    let mut r = bind("SELECT id FROM range(2) ORDER BY id");
+    let Some(Op::Sort(keys)) = r.plan.ops.last_mut() else { panic!() };
+    keys[0].id = 999;
+    assert_eq!(normalize(&mut r).unwrap_err().message(), "unknown sort key");
+}
+
+#[test]
+fn commutative_boolean_absorption() {
+    let batches = crate::read::tests::run(
+        "SELECT id FROM range(3) WHERE (10 DIV id > 5 OR id = 0L) AND 0L = id",
+        &[],
+    )
+    .unwrap();
+    let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total, 1);
+}
+
+#[test]
+fn nested_fallible_filter_order_preserved() {
+    for sql in [
+        "SELECT id FROM (SELECT id FROM range(4) WHERE 10 DIV id > 3) WHERE id > 0",
+        "SELECT id FROM (SELECT id FROM range(4) WHERE 10 DIV id > 3 ORDER BY id) WHERE id > 0",
+    ] {
+        let err = crate::read::tests::run(sql, &[]).unwrap_err();
+        assert!(err.message().contains("[DIVIDE_BY_ZERO]"), "{sql}: {err}");
+    }
+}
+
+#[test]
+fn legacy_float_div_neg_zero_is_null() {
+    use arrow_array::Array;
+    let batches =
+        crate::read::tests::run("SELECT 1e0 / -0e0", &[("spark.sql.ansi.enabled", "false")]).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].column(0).is_null(0));
+}
+
+#[test]
+fn s6_signed_zero_not_folded() {
+    use arrow_array::Float64Array;
+    for sql in [
+        "SELECT IF(id = 0, -0e0, 0e0) FROM range(2)",
+        "SELECT CASE WHEN id = 0 THEN -0e0 ELSE 0e0 END FROM range(2)",
+    ] {
+        let batches = crate::read::tests::run(sql, &[]).unwrap();
+        let bits: Vec<u64> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_any().downcast_ref::<Float64Array>().unwrap().values().iter())
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(bits, vec![(-0.0f64).to_bits(), (0.0f64).to_bits()], "{sql}");
+    }
+}
+
+#[test]
+fn reverse_order_random_guard_rejected() {
+    let mut r = bind("SELECT (r >= 0.5e0 OR 1 DIV id > 0) FROM (SELECT id, rand() r FROM range(2))");
+    let err = place(&mut r).unwrap_err();
+    assert!(err.message().contains("[U-random-guard]"), "{err}");
+}

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
+export TZ=UTC SPARK_CONNECT_MODE_ENABLED=1 SPARK_CONNECT_AUTHENTICATE_TOKEN=${SPARK_CONNECT_AUTHENTICATE_TOKEN:-deadbeef}
+exec "$here/../../tmp/compat/venv-4.3.0/bin/python" "$here/runner.py" "$@"
