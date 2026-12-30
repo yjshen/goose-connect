@@ -28,7 +28,7 @@ Prior art: `tmp/lead/prior-art-eval-semantics.md`, `tmp/lead/prior-art-eval-loca
 
 The [server](compatibility.md) uses the same analyzer and emitter for all reads.
 
-- Sources: `Range`, `One`, `VALUES`, `LocalRelation`.
+- Sources include `Range`, `One`, `VALUES`, `LocalRelation`, local Parquet `Scan` and typed `Empty`.
 - Unary operators: `Project`, `Filter`, `Sort`, `Limit`, `Offset`.
 - Expressions: scalar functions bound in `src/functions/`.
 - Out-of-scope operators, types and functions stop at binding with numbered `UNIMPLEMENTED` errors. The [divergence ledger](divergences.md) lists the active IDs and their executable repros.
@@ -104,9 +104,28 @@ Every evaluation of an expression on a row produces either a Spark value or `⊥
 - **Sort**: If any needed sort key yields `⊥(c)`, the Sort outputs **no rows**, so nothing above the Sort is needed.
 - **Rule E & `N ∪ R` precedence**: Let `N` be the needed Spark error descriptors and `R` be the needed runtime rejection IDs (`U-...`). If `N ∪ R` is non-empty, **any element of `N ∪ R` is admissible** (matching fail-fast batch execution; never infer a runtime rejection from an unevaluated arm). If `N ∪ R` is empty, Goose returns the exact rows of Rule V.
 
-### 4.2 Stable Internal Order & Row Demand
-- Every source row carries a 0-based internal **source ordinal `p`** (`Range` in step direction; `VALUES` and `LocalRelation` in input order; `One` is `0`).
-- Stream order is the nearest `Sort` below with `p` appended as tie-breaker (or `p` if unsorted). If a counted `Limit`/`Offset` sits above a `Sort` whose user keys are not provably unique AND an operator above the `Limit` contains a fallible expression (so legal peer selection could change whether a failure is reached), reject cleanly with **`U-peer-limit`**.
+### 4.2 Source Order and Row Demand
+
+- `Range`, `VALUES`, `LocalRelation` and `One` have exact cardinality and a private
+  zero-based ordinal in step or input order. Slicing uses this ordinal when
+  unsorted or to break ties after a non-unique sort.
+- `Scan` starts with bounds `[0, u64::MAX]` and no ordinal, uniqueness or
+  non-null guarantees. Its slices use only the nearest explicit sort keys.
+  Without a sort, any input rows can be peers. A binding limit or positive
+  offset makes peer selection observable across all subsequent operators.
+  Reject a failure that depends on this selection with `U-peer-limit` and a
+  partial filter before an unproved stopping row with `U-limit-prefix`.
+- `Empty` registers its typed columns with zero rows and no ordinal. Rule S
+  eliminates undemanded work before scheduling. A sort supplies no ordinal
+  for seeded draws (`U-seed-source`). Live volatile scan projections would
+  require unbounded materialization and give `U-draw-scan`.
+- Only a surviving `Raise` needs a row anchor. Prefer a live conversion-safe
+  physical scalar present in every file, keeping one hidden if necessary.
+  Reject with `U-scan-raise-anchor` if none exists. A zero-input-column
+  projection can otherwise use `SELECT 1 AS _row` to preserve multiplicity.
+- For unordered `LIMIT n`, check cardinality `min(n, full_len)` and multiset
+  inclusion in the full result. With ties, also compare the ordered key prefix
+  against Spark, allowing different rows with equal keys.
 - Top-down row demand: Root = `all`; `Project` = `d`; `Filter` = `none` / `all` / child rows up to the `K`-th passing row; `Limit n Offset m` = `none` if `d = none` or `n = 0`, else `first (m + min(n, d))`; `Sort` = `all` if `d != none`, else `none`.
 
 ### 4.3 Operator Value Need & Decisions D1 / D2
@@ -162,7 +181,7 @@ Coupled directly to `Policy` in `src/functions/mod.rs` (zero drift between spec 
    - `metadata["messageParameters"]`: JSON object matching Spark's parameter key set, rendered via Spark 4.3.0 `error-conditions.json` templates
 3. **Operation-keyed error descriptors**: `SparkError { condition, exception_kind, sql_state, params }` (NOT condition-only lookup, since `CAST_INVALID_INPUT` maps to three JVM exception classes). Resolution emits plain `AnalysisException` for `AMBIGUOUS_REFERENCE` and `FAILED_FUNCTION_CALL`. CheckAnalysis uses `ExtendedAnalysisException`. A protobuf Range with step zero retains plain JVM `IllegalArgumentException` without Spark metadata. A condition-bearing argument exception uses `SparkIllegalArgumentException`.
 4. **Size limits & `FetchErrorDetails`**: Omit `errorId` in step 2 (no `FetchErrorDetails` RPC). Enforce safe UTF-8 truncation on message (2048 B) and parameter values (1024 B metadata budget) while ALWAYS preserving valid JSON, `classes`, `errorClass`, and `sqlState`.
-5. **Interim runtime marker (until K3 lands)**: Per-query `SparkErrorSite` table indexed by `site_id`; emitted marker carries `(nonce, site_id)` plus bounded dynamic values, failing closed on corruption. Kernel-native fallthrough surfaces as Spark `INTERNAL_ERROR` (`XX000`, `SparkException`) and fails the gate. Both emission and decoding enforce a 200-byte budget for the site ID and encoded dynamic fields. A NULL source ordinal cannot null out a marker.
+5. **Interim runtime marker (until K3 lands)**: Per-query `SparkErrorSite` table indexed by `site_id`; emitted marker carries `(nonce, site_id)` plus bounded dynamic values, failing closed on corruption. Unclassified scan failures give `U-scan-runtime`. Other kernel-native fallthrough surfaces as Spark `INTERNAL_ERROR` (`XX000`, `SparkException`) and fails the gate. Both emission and decoding enforce a 200-byte budget for the site ID and encoded dynamic fields. A NULL source ordinal cannot null out a marker.
 6. **`UNIMPLEMENTED` (`U-...`) separation**: `tonic::Code::Unimplemented` with `[U-<id>]` message + `ErrorInfo { domain: "goose-connect", reason: "UNIMPLEMENTED", metadata: { "rejectionId": "U-<id>" } }`, strictly outside Spark's exception hierarchy.
 
 ---

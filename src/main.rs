@@ -5,6 +5,7 @@ mod emit;
 #[cfg(test)]
 mod engine_tests;
 mod errors;
+mod files;
 mod from_proto;
 mod from_sql;
 mod ir;
@@ -77,6 +78,12 @@ fn default_conf() -> HashMap<String, String> {
         ("spark.sql.session.timeZone", "UTC"),
         ("spark.sql.timestampType", "TIMESTAMP_LTZ"),
         ("spark.sql.ansi.enabled", "true"),
+        ("spark.sql.sources.default", "parquet"),
+        ("spark.sql.caseSensitive", "false"),
+        ("spark.sql.parquet.binaryAsString", "false"),
+        ("spark.sql.parquet.int96AsTimestamp", "true"),
+        ("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED"),
+        ("spark.sql.parquet.int96RebaseModeInRead", "CORRECTED"),
         ("spark.sql.legacy.sizeOfNull", "true"),
         ("spark.sql.execution.pandas.structHandlingMode", "legacy"),
         ("spark.sql.execution.pandas.convertToArrowArraySafely", "true"),
@@ -306,8 +313,13 @@ impl SparkConnectService for Server {
                 .map(|(k, v)| kv(k, Some(v.clone())))
                 .collect(),
             Some(Op::Unset(u)) => {
-                for k in &u.keys {
-                    conf.remove(k);
+                let defaults = default_conf();
+                for k in u.keys {
+                    if let Some(value) = defaults.get(&k) {
+                        conf.insert(k, value.clone());
+                    } else {
+                        conf.remove(&k);
+                    }
                 }
                 vec![]
             }
@@ -431,6 +443,37 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unset_restores_rebase_defaults_and_removes_custom_settings() {
+        use pb::config_request::{Get, Operation, Set, Unset, operation::OpType};
+        let server = test_server();
+        let request = |op| {
+            Request::new(pb::ConfigRequest {
+                session_id: "unset".into(),
+                operation: Some(Operation { op_type: Some(op) }),
+                ..Default::default()
+            })
+        };
+        let defaults = vec![
+            "spark.sql.parquet.datetimeRebaseModeInRead".to_string(),
+            "spark.sql.parquet.int96RebaseModeInRead".to_string(),
+        ];
+        let mut keys = defaults.clone();
+        keys.push("custom.key".into());
+        let pairs = keys
+            .iter()
+            .map(|key| pb::KeyValue { key: key.clone(), value: Some("EXCEPTION".into()) })
+            .collect();
+        server.config(request(OpType::Set(Set { pairs, ..Default::default() }))).await.unwrap();
+        server.config(request(OpType::Unset(Unset { keys }))).await.unwrap();
+        let response = server.config(request(OpType::Get(Get { keys: defaults }))).await.unwrap();
+        let pairs = response.into_inner().pairs;
+        assert_eq!(pairs[0].value.as_deref(), Some("CORRECTED"));
+        assert_eq!(pairs[1].value.as_deref(), Some("CORRECTED"));
+        let custom = request(OpType::Get(Get { keys: vec!["custom.key".into()] }));
+        assert_eq!(server.config(custom).await.unwrap_err().code(), tonic::Code::NotFound);
+    }
 
     pub(super) fn test_server() -> Server {
         test_server_with_options(DatabaseOptions::new())

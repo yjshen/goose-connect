@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 import cases
 import probes
+from parquet_scan import check_limit
 import runner
 
 diff = runpy.run_path(str(Path(__file__).with_name("compare")))
@@ -28,6 +29,53 @@ def error(code, message="example"):
 class Gate(unittest.TestCase):
     def classify(self, goose, spark, other=None, name="test"):
         return diff["classify"](name, goose, spark, other or spark)
+
+    def test_scan_limit_preserves_multiplicity_and_ordered_keys(self):
+        a, b, c = (1, "a"), (1, "b"), (2, "c")
+        full = [a, a, b, c]
+        check_limit(full, [c, a], 2)
+        check_limit(full, [a, b], 2, [a, a])
+        check_limit(full, full, 10)
+        for actual in [[a], [b, b], [a, (3, "x")]]:
+            with self.assertRaises(AssertionError):
+                check_limit(full, actual, 2)
+        with self.assertRaises(AssertionError):
+            check_limit(full, [a, c], 2, [a, b])
+        with self.assertRaises(AssertionError):
+            check_limit(full, [c, a], 2, [a, c])
+
+    def test_parquet_scan_distinguishes_signed_zero_and_boolean(self):
+        for before, after in [(-0.0, 0.0), (True, 1), (1, 1.0)]:
+            with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                check_limit([(before,)], [(after,)], 1)
+        check_limit([(-0.0,), (0.0,)], [(0.0,)], 1, [(-0.0,)])
+
+    def test_parquet_scan_independent_nan_values_and_null_prefix(self):
+        full = [(None,), (1.0,), (float("nan"),)]
+        check_limit(full, [(None,), (1.0,), (float("nan"),)], 3, full)
+        check_limit(full, [(None,), (1.0,)], 2, full[:2])
+        with self.assertRaises(AssertionError):
+            check_limit(full, [(1.0,), (None,)], 2, full[:2])
+
+    def test_observed_refusal_phase_is_independent_of_reason(self):
+        rpc = Mock()
+        rpc.details.return_value = "UNIMPLEMENTED [U-scan-runtime]: before execution"
+        rpc.code.return_value.name = "UNIMPLEMENTED"
+        rpc.trailing_metadata.return_value = [("goose-phase", "plan")]
+        exc = Mock()
+        exc.__context__ = rpc
+        exc.getCondition.return_value = None
+        exc.getMessage.return_value = ""
+        with patch.object(cases, "out", "/tmp"):
+            observed = runner.error(exc)
+        self.assertEqual(diff["rejection"]("scan", observed), ("plan", "U-scan-runtime"))
+        with self.assertRaisesRegex(ValueError, "ledger"):
+            with redirect_stdout(io.StringIO()):
+                diff["compare"]({"scan": observed}, {"scan": rows(1)}, {"scan": rows(1)},
+                                {"scan": ("runtime", "U-scan-runtime")})
+        del observed["phase"]
+        with self.assertRaisesRegex(ValueError, "phase"):
+            diff["rejection"]("scan", observed)
 
     def test_client_uses_utc(self):
         self.assertEqual(time.localtime(0)[:6], (1970, 1, 1, 0, 0, 0))
@@ -54,7 +102,7 @@ class Gate(unittest.TestCase):
             self.classify(error("UNIMPLEMENTED"), e)
         for reason, phase in [("U-function", "plan"), ("U-round-double-range", "runtime"),
                               ("U-element-at-null-index", "runtime"), ("U-nested-nonfinite", "runtime"), ("U-signed-zero", "runtime"), ("D6-eager", "plan")]:
-            u = error("UNIMPLEMENTED", f"UNIMPLEMENTED [{reason}]: example")
+            u = dict(error("UNIMPLEMENTED", f"UNIMPLEMENTED [{reason}]: example"), phase=phase)
             self.assertEqual(self.classify(u, e), (phase, reason))
 
     def test_per_master_success_requires_exact_ansi_on_witness(self):
@@ -313,7 +361,8 @@ class Gate(unittest.TestCase):
     def test_runner_includes_standalone_probes_by_default_and_by_name(self):
         reference = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         standalone = probes.REASONS.keys() | probes.CONTROLS.keys()
-        self.assertEqual(len(standalone), 26)
+        self.assertEqual(len(standalone), 46)
+        self.assertNotIn("c_probe_source_root", standalone)
         with TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):
             out = Path(folder) / "observations.jsonl"
             for names in ([], ["c_probe_peer_limit"], ["c_probe_random_alias"]):
@@ -324,7 +373,7 @@ class Gate(unittest.TestCase):
 
     def test_probes_require_fresh_exact_observations(self):
         expected = {name: diff["refusal"](reason) for name, reason in probes.REASONS.items()}
-        actual = {name: error("UNIMPLEMENTED", f"UNIMPLEMENTED [{reason}]: probe")
+        actual = {name: dict(error("UNIMPLEMENTED", f"UNIMPLEMENTED [{reason}]: probe"), phase=expected[name][0])
                   for name, reason in probes.REASONS.items()}
         actual.update({name: {"result": {"rows": values}} for name, (_, values) in probes.CONTROLS.items()})
         check = diff["check_probes"]
@@ -334,7 +383,9 @@ class Gate(unittest.TestCase):
             diff["compare"]({**reference, **actual}, reference, reference, expected)
             with self.assertRaisesRegex(ValueError, "missing or incorrect"):
                 diff["compare"](reference, reference, reference, expected)
-        for bad in [rows(1), error("UNIMPLEMENTED", "UNIMPLEMENTED [U-type]: changed")]:
+        with self.assertRaisesRegex(ValueError, "U-scan-runtime"):
+            check(dict(actual, c_probe_scan_runtime=dict(actual["c_probe_scan_runtime"], phase="plan")), expected)
+        for bad in [rows(1), dict(error("UNIMPLEMENTED", "UNIMPLEMENTED [U-type]: changed"), phase="plan")]:
             with self.assertRaisesRegex(ValueError, "U-peer-limit"):
                 check(dict(actual, c_probe_peer_limit=bad), expected)
         with self.assertRaisesRegex(ValueError, "incorrect control"):
@@ -358,7 +409,7 @@ class Gate(unittest.TestCase):
 
     def test_slice_counts_include_rejections_and_reject_stale_names(self):
         ref = {"example": rows(1), "outside": rows(2)}
-        actual = dict(ref, example=error("UNIMPLEMENTED", "UNIMPLEMENTED [D6-fold]: removed"))
+        actual = dict(ref, example=dict(error("UNIMPLEMENTED", "UNIMPLEMENTED [D6-fold]: removed"), phase="plan"))
         entry = {"example": ("plan", "D6-fold")}
         with redirect_stdout(io.StringIO()) as report:
             diff["compare"](actual, ref, ref, entry, ["example"])
@@ -371,7 +422,7 @@ class Gate(unittest.TestCase):
         ref = {"case": rows(1)}
         actual = {"case": rows(2)}
         entry = {"case": ("mismatch", "M-example")}
-        u = {"case": error("UNIMPLEMENTED", "UNIMPLEMENTED [U-new]: changed")}
+        u = {"case": dict(error("UNIMPLEMENTED", "UNIMPLEMENTED [U-new]: changed"), phase="plan")}
         with redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 diff["compare"](actual, ref, ref, entry)

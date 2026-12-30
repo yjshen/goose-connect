@@ -1,5 +1,6 @@
 //! Serialize only resolved ids, typed literals and bound templates.
 use crate::errors::{SparkError, SparkErrorSite};
+use crate::files::{FileScan, LocalFile};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
 use crate::scalar::{Test, Tpl};
@@ -16,6 +17,7 @@ pub struct Executable {
     pub physical: Vec<Phys>,
     pub import: Option<Import>,
     pub nonce: String,
+    files: Arc<[LocalFile]>,
     sites: Vec<Site>,
 }
 
@@ -39,6 +41,7 @@ fn physical(t: &T) -> Result<Phys> {
         T::Double => Phys::Float64,
         T::Decimal(p, s) => Phys::Decimal(*p, *s),
         T::String => Phys::Utf8,
+        T::Binary => Phys::Binary,
         T::Timestamp => Phys::TimestampMicros,
         T::Date => Phys::Date32,
         T::Array(..) => Phys::Variant,
@@ -115,6 +118,22 @@ impl Executable {
         })
     }
 
+    pub fn check_files(&self) -> Result<()> {
+        for file in self.files.iter() {
+            file.check()?;
+        }
+        Ok(())
+    }
+
+    pub fn runtime_error(&self, detail: impl AsRef<str>) -> Status {
+        if self.files.is_empty() {
+            return SparkError::internal_error(detail.as_ref()).into_status();
+        }
+        // A path may disappear during engine binding or streaming. Do not
+        // infer a Spark error class from arbitrary engine diagnostics.
+        self.check_files().err().unwrap_or_else(|| unsupported("scan-runtime", detail.as_ref()))
+    }
+
     pub fn failure(&self, error: &goose_dataframe::DataFrameError) -> Status {
         if error.code == goose_dataframe::internal::ErrorCode::TypeMismatch
             && let Some(status) = self.decode(&error.message)
@@ -124,7 +143,7 @@ impl Executable {
         if error.message.starts_with("SQL parse error: SQL nesting limit exceeded") {
             return unsupported("expansion", "emitted SQL exceeds parser depth");
         }
-        SparkError::internal_error(&error.message).into_status()
+        self.runtime_error(&error.message)
     }
 
     pub fn arrow_failure(&self, error: arrow_schema::ArrowError) -> Status {
@@ -142,7 +161,7 @@ impl Executable {
         {
             return status;
         }
-        SparkError::internal_error(error.to_string()).into_status()
+        self.runtime_error(error.to_string())
     }
 }
 
@@ -150,7 +169,11 @@ pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
     crate::analyze::place::place(&mut r)?;
     let schema = schema(&r)?;
     let physical = r.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
-    let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![] };
+    let (files, anchor) = match r.plan.ops.first() {
+        Some(Op::Scan(scan)) => (scan.files.clone(), scan.row_anchor),
+        _ => (Arc::default(), Some(0)),
+    };
+    let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor };
     let inner = writer.pipeline(&r.plan.ops)?;
     let mut seen = std::collections::HashSet::new();
     let columns = r
@@ -165,7 +188,7 @@ pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
         .join(", ");
     let sql = format!("SELECT {columns} FROM ({inner}) q{}", order(&r.plan.order));
     writer.budget.charge(sql.len())?;
-    Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce })
+    Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce, files })
 }
 
 fn order(keys: &[SortKey]) -> String {
@@ -189,8 +212,51 @@ fn order(keys: &[SortKey]) -> String {
 
 struct Writer<'a> {
     nonce: &'a str,
+    anchor: Option<Id>,
     budget: &'a mut Budget,
     sites: Vec<Site>,
+}
+
+fn quote_ident(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(unsupported("parquet-type", "empty column name or embedded NUL"));
+    }
+    Ok(format!(r#""{}""#, name.replace('"', r#""""#)))
+}
+
+fn scan_sql(scan: &FileScan) -> Result<String> {
+    let mut sql = String::new();
+    for (i, file) in scan.files.iter().enumerate() {
+        if i != 0 {
+            sql.push_str(" UNION ALL ");
+        }
+        sql.push_str("SELECT ");
+        if scan.columns.is_empty() {
+            sql.push_str("1 AS _row");
+        }
+        for (j, c) in scan.columns.iter().enumerate() {
+            if j != 0 {
+                sql.push_str(", ");
+            }
+            let value = match &c.names[i] {
+                Some(name) if !file.empty_groups => quote_ident(name)?,
+                _ => format!("CAST(NULL AS {})", goose_type(&c.ty)?),
+            };
+            sql.push_str(&format!("{value} AS _{}", c.id));
+            if sql.len() > Budget::LIMIT {
+                return Err(unsupported("expansion", "SQL byte budget"));
+            }
+        }
+        if file.empty_groups {
+            sql.push_str(" WHERE FALSE");
+        } else {
+            sql.push_str(&format!(" FROM read_parquet({})", quote_str(&file.path)));
+        }
+        if sql.len() > Budget::LIMIT {
+            return Err(unsupported("expansion", "SQL byte budget"));
+        }
+    }
+    Ok(sql)
 }
 
 impl Writer<'_> {
@@ -206,6 +272,7 @@ impl Writer<'_> {
                     };
                     format!("SELECT id AS _{id}, {p} AS _0 FROM range({start},{end},{step}) r(id)")
                 }
+                Op::Scan(scan) => scan_sql(scan)?,
                 Op::One => "SELECT 0 AS _0".to_string(),
                 Op::Local { columns, ord, .. } => {
                     let cols = columns
@@ -249,7 +316,7 @@ impl Writer<'_> {
                 }
                 Op::Boundary => format!("WITH e{index} AS MATERIALIZED ({q}) SELECT * FROM e{index}"),
             };
-            if q.len() > 1_048_576 {
+            if q.len() > Budget::LIMIT {
                 return Err(unsupported("expansion", "SQL byte budget"));
             }
         }
@@ -349,9 +416,10 @@ impl Writer<'_> {
                     self.sites[index].values.push(constant);
                 }
                 // Keep even parameter-free failures row-dependent without
-                // letting a NULL ordinal turn the whole marker into NULL.
+                // letting a NULL anchor turn the whole marker into NULL.
+                let anchor = self.anchor.ok_or_else(|| Status::internal("missing row anchor"))?;
                 format!(
-                    "CAST(CAST(({msg} || '!' || substring(coalesce(CAST(_0 AS VARCHAR), ''),1,0)) AS INTEGER) AS {ret})"
+                    "CAST(CAST(({msg} || '!' || substring(coalesce(CAST(_{anchor} AS VARCHAR), ''),1,0)) AS INTEGER) AS {ret})"
                 )
             }
         })
@@ -365,10 +433,31 @@ mod tests {
     fn compile(sql: &str) -> Result<Executable> {
         emit(analyze::analyze(from_sql::parse_query(sql)?, &Default::default())?, "test_nonce".into())
     }
+
+    #[test]
+    fn scan_identifiers_and_union_expansion_are_bounded() {
+        assert!(quote_ident("").unwrap_err().message().contains("[U-parquet-type]"));
+        assert!(quote_ident("a\0b").unwrap_err().message().contains("[U-parquet-type]"));
+        let scan = FileScan {
+            files: vec![LocalFile::fixture(); 2].into(),
+            columns: vec![crate::files::ScanColumn {
+                id: 1,
+                ty: T::Int,
+                names: vec![Some("x".repeat(524_288)); 2].into(),
+            }],
+            row_anchor: None,
+        };
+        assert!(scan_sql(&scan).unwrap_err().message().contains("[U-expansion]"));
+        let mut file = LocalFile::fixture();
+        file.path = "x".repeat(Budget::LIMIT);
+        let scan = FileScan { files: vec![file].into(), columns: vec![], row_anchor: None };
+        assert!(scan_sql(&scan).unwrap_err().message().contains("[U-expansion]"));
+    }
+
     #[test]
     fn raise_fails_even_for_string_output_and_null_parameters() {
         let mut budget = Budget::default();
-        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![] };
+        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![], anchor: Some(0) };
         let tpl = Tpl::Raise(
             SparkErrorSite::new("INTERNAL_ERROR", crate::errors::SparkExceptionKind::Internal),
             vec![Tpl::Arg(0)],
@@ -397,7 +486,7 @@ mod tests {
     #[test]
     fn reject_oversized_raise_before_execution() {
         let mut budget = Budget::default();
-        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![] };
+        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![], anchor: Some(0) };
         let tpl = Tpl::Raise(
             SparkErrorSite::new(
                 "INVALID_ARRAY_INDEX",

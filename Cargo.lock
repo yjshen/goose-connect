@@ -1199,6 +1199,7 @@ dependencies = [
  "chrono-tz",
  "goose-dataframe",
  "goose-io",
+ "parquet",
  "prost",
  "prost-types",
  "serde_json",

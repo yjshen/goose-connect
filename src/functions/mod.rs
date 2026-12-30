@@ -48,6 +48,7 @@ pub enum Func {
     Substring,
     ConcatWs,
     ToDate,
+    Hour,
     DateAdd,
     ElementAt,
     InvalidArrayIndex,
@@ -310,6 +311,7 @@ const fn scalar(
                 | Func::Substring
                 | Func::ConcatWs
                 | Func::ToDate
+                | Func::Hour
                 | Func::DateAdd
                 | Func::ElementAt
                 | Func::Size
@@ -419,6 +421,7 @@ const TABLE: &[FuncDef] = {
         scalar(bind_substring, F::Substring, "substring", 2, true, StrictRight, Never, &[]),
         scalar(bind_concat_ws, F::ConcatWs, "concat_ws", 1, false, Always, Never, &[]),
         scalar(bind_to_date, F::ToDate, "to_date", 1, true, Always, Bound, &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)]),
+        scalar(bind_hour, F::Hour, "hour", 1, true, Always, Never, &[]),
         scalar(bind_date_add, F::DateAdd, "date_add", 2, true, StrictRight, Never, &[]),
         scalar(bind_element_at, F::ElementAt, "element_at", 2, true, StrictRight, Bound, INDEX_ERRORS),
         scalar(bind_index_error, F::InvalidArrayIndex, "invalid_array_index", 2, true, StrictRight, Bound,
@@ -546,6 +549,17 @@ pub enum Tpl {
 }
 
 impl Tpl {
+    pub fn any(&self, check: fn(&Self) -> bool) -> bool {
+        check(self)
+            || match self {
+                Op(_, a, b) => a.any(check) || b.any(check),
+                Fn(_, a) | Raise(_, a) => a.iter().any(|x| x.any(check)),
+                Case(c, a, b) => c.any(check) || a.any(check) || b.any(check),
+                Neg(x) | Cast(x, ..) | Post(x, _) => x.any(check),
+                Lit(_) | Seeded(_) | Arg(_) => false,
+            }
+    }
+
     fn op(self, op: &'static str, b: Self) -> Self {
         Op(op, Box::new(self), Box::new(b))
     }
@@ -894,6 +908,10 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 ],
             );
             arg = arg.post("IS NULL").branch(Lit(Literal::Null(T::Long)), clamp.cast(&T::Long));
+            false
+        }
+        (T::Timestamp, T::Date) => {
+            arg = local_timestamp(ctx);
             false
         }
         (T::Timestamp, T::Long) => {
@@ -1628,6 +1646,25 @@ fn java_pattern(fmt: &str) -> Result<(String, String, bool)> {
     regex.push('$');
     let year = strptime.contains("%Y");
     Ok((regex, strptime, year))
+}
+
+// GooseDB TimestampMicros stores the instant in UTC. Apply the session
+// zone before extracting any local calendar component.
+fn local_timestamp(ctx: &Ctx) -> Tpl {
+    match ctx.tz.as_ref() {
+        "UTC" | "Z" => Arg(0),
+        zone => Fn("convert_timezone", vec![text(zone), Arg(0)]),
+    }
+}
+
+fn bind_hour(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Only bind instant inputs. Other temporal coercions need their own rules.
+    if a[0].ty != T::Timestamp {
+        return Err(unsupported("cast-pair", "hour requires a timestamp"));
+    }
+    let nullable = a[0].nullable;
+    let body = Fn("date_part", vec![text("hour"), local_timestamp(ctx)]).cast(&T::Int);
+    d.finish(a, params, T::Int, nullable, ctx, body, false)
 }
 
 fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {

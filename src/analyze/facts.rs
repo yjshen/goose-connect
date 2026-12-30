@@ -1,5 +1,5 @@
 //! Conservative integral domains and column provenance for the unary slice.
-use super::place::range_rows;
+use super::place::{Rows, range_rows};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
 use crate::scalar::{Func as F, Stability};
@@ -42,10 +42,25 @@ pub(super) fn fits(t: &T, (lo, hi): Interval) -> bool {
     lo >= -half && hi < half
 }
 
-pub(super) fn source(op: &Op, cols: &mut Columns) -> u64 {
-    match op {
+pub(super) struct SourceProperties {
+    pub rows: Rows,
+    pub has_ordinal: bool,
+}
+
+pub(super) fn source(op: &Op, cols: &mut Columns) -> SourceProperties {
+    let n = match op {
         Op::One => 1,
-        Op::Empty(_) => 0,
+        Op::Empty(columns) => {
+            cols.extend(columns.iter().map(|(id, _)| (*id, Fact::default())));
+            return SourceProperties { rows: Rows::exact(0), has_ordinal: false };
+        }
+        Op::Scan(scan) => {
+            cols.extend(scan.columns.iter().map(|c| (c.id, Fact::default())));
+            return SourceProperties {
+                rows: Rows { static_min_rows: 0, static_max_rows: u64::MAX },
+                has_ordinal: false,
+            };
+        }
         Op::Range { id, start, end, step, .. } => {
             let n = range_rows(*start, *end, *step);
             let first = *start as i128;
@@ -85,7 +100,8 @@ pub(super) fn source(op: &Op, cols: &mut Columns) -> u64 {
             *rows
         }
         _ => unreachable!("not a source"),
-    }
+    };
+    SourceProperties { rows: Rows::exact(n), has_ordinal: true }
 }
 
 // A comparison contributes facts only on rows that passed the filter.
@@ -100,6 +116,29 @@ pub(super) fn refine(e: &Expr, cols: &mut Columns) {
     }
     let op = b.def.id;
     if !op.comparison() || op == F::NullSafe {
+        return;
+    }
+    // Both signed zeros compare equal. NaN may survive != 0, but it cannot
+    // trigger a divide-by-zero error. This proves neither finiteness nor order.
+    if op == F::Ne && types::is_fractional(&a[0].ty) {
+        for (input, rhs) in [(&a[0], &a[1]), (&a[1], &a[0])] {
+            let zero = match &rhs.kind {
+                Kind::Lit(L::Float(v)) => *v == 0.0,
+                Kind::Lit(L::Double(v)) => *v == 0.0,
+                Kind::Call(b, args) if b.def.id == F::Cast => {
+                    matches!(&args[0].kind, Kind::Lit(L::Decimal { value: 0, .. } | L::Int(0) | L::Long(0)))
+                }
+                _ => false,
+            };
+            let input = match input.call(F::Cast) {
+                Some([x]) if x.ty == T::Float && input.ty == T::Double => x,
+                _ => input,
+            };
+            if zero && let Some(f) = input.id().and_then(|id| cols.get_mut(&id)) {
+                f.nonzero = true;
+                f.nonnull = true;
+            }
+        }
         return;
     }
     let (id, lit, op) = match (&a[0].kind, &a[1].kind) {
@@ -200,7 +239,10 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f.constant = b.foldable;
             // Intermediates fit i128 because child domains always fit i64.
             f.range = interval(op, &a).filter(|r| fits(&e.ty, *r));
-            if op == F::Cast && types::is_fractional(&e.ty) && types::is_integral(&args[0].ty) {
+            if op == F::Cast
+                && types::is_fractional(&e.ty)
+                && (types::is_integral(&args[0].ty) || args[0].ty == T::Float && e.ty == T::Double)
+            {
                 f.nonzero = a[0].nonzero;
             }
             let safe = match op {

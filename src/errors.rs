@@ -59,6 +59,7 @@ pub enum SparkExceptionKind {
     PlainIllegalArgument,
     SparkIllegalArgument,
     Runtime,
+    SparkException,
     Internal,
 }
 
@@ -92,9 +93,9 @@ impl SparkExceptionKind {
                 vec!["org.apache.spark.SparkIllegalArgumentException", "java.lang.IllegalArgumentException"]
             }
             Runtime => vec!["org.apache.spark.SparkRuntimeException"],
-            Internal => vec!["org.apache.spark.SparkException"],
+            SparkException | Internal => vec!["org.apache.spark.SparkException"],
         };
-        if !matches!(self, Analysis | PlainAnalysis | Parse | Internal) {
+        if !matches!(self, Analysis | PlainAnalysis | Parse | SparkException | Internal) {
             classes.push("java.lang.RuntimeException");
         }
         classes.extend(["java.lang.Exception", "java.lang.Throwable", "java.lang.Object"]);
@@ -125,6 +126,10 @@ pub fn zero_range_step() -> Status {
 #[rustfmt::skip]
 fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'static [&'static str])> {
     Some(match condition {
+        "PATH_NOT_FOUND" => (Some("42K03"), "Path does not exist: <path>.", &["path"]),
+        "UNABLE_TO_INFER_SCHEMA" => (Some("42KD9"), "Unable to infer schema for <format>. It must be specified manually.", &["format"]),
+        "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER" => (Some("KD001"), "Encountered error while reading file <path>. Could not read footer. Please ensure that the file is in either ORC or Parquet format. If not, please convert it to a valid format. If the file is in the valid format, please check if it is corrupt. If it is, you can choose to either ignore it or fix the corruption.", &["path"]),
+        "FAILED_READ_FILE.FILE_NOT_EXIST" => (Some("KD001"), "Encountered error while reading file <path>. File does not exist. It is possible the underlying files have been updated. You can explicitly invalidate the cache in Spark by running 'REFRESH TABLE tableName' command in SQL or by recreating the Dataset/DataFrame involved.", &["path"]),
         "INTERNAL_ERROR" => (Some("XX000"), "<message>", &["message"]),
         "DIVIDE_BY_ZERO" => (Some("22012"), "Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
         "REMAINDER_BY_ZERO" => (Some("22012"), "Remainder by zero. Use `try_mod` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
@@ -334,6 +339,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn file_errors_preserve_spark_43_wire_identity() {
+        for (condition, kind, state, param) in [
+            ("PATH_NOT_FOUND", PlainAnalysis, "42K03", "path"),
+            ("UNABLE_TO_INFER_SCHEMA", PlainAnalysis, "42KD9", "format"),
+            ("FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER", SparkException, "KD001", "path"),
+            ("FAILED_READ_FILE.FILE_NOT_EXIST", SparkException, "KD001", "path"),
+        ] {
+            let value = if param == "format" { "Parquet" } else { "file:/a%20b" };
+            let info = decode(SparkErrorSite::new(condition, kind).error(vec![value.into()]).into_status());
+            let class = if kind == SparkException {
+                "org.apache.spark.SparkException"
+            } else {
+                "org.apache.spark.sql.AnalysisException"
+            };
+            assert_eq!(info.reason, class);
+            let m = info.metadata;
+            assert_eq!(m["errorClass"], condition);
+            assert_eq!(m["sqlState"], state);
+            assert_eq!(
+                m["classes"],
+                serde_json::json!([class, "java.lang.Exception", "java.lang.Throwable", "java.lang.Object"])
+                    .to_string()
+            );
+            assert_eq!(m["messageParameters"], serde_json::json!({(param): value}).to_string());
+        }
+        let d = crate::pb::read::DataSource {
+            paths: vec!["Cargo.toml".into()],
+            schema: Some("z int, Z int, a int, A int".into()),
+            ..Default::default()
+        };
+        let rel = crate::pb::Relation {
+            rel_type: Some(crate::pb::relation::RelType::Read(crate::pb::Read {
+                read_type: Some(crate::pb::read::ReadType::DataSource(d)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let plan = crate::from_proto::plan_with_default(&rel, "parquet").unwrap();
+        let err = crate::analyze::analyze(plan, &HashMap::new()).err().unwrap();
+        let info = decode(crate::read::numbered(err));
+        assert_eq!(info.reason, "org.apache.spark.sql.AnalysisException");
+        assert_eq!(info.metadata["errorClass"], "COLUMN_ALREADY_EXISTS");
+        assert_eq!(info.metadata["messageParameters"], r#"{"columnName":"`a`"}"#);
+    }
+
+    #[test]
     fn hierarchy_state_and_utf8_budgets() {
         for kind in [
             Arithmetic,
@@ -479,7 +530,8 @@ pub(crate) mod tests {
                     scan(&path);
                     continue;
                 }
-                if path.extension().is_none_or(|e| e != "rs") {
+                // Standalone test modules contain fixture metadata, not production error sites.
+                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("tests.rs") {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
@@ -501,7 +553,8 @@ pub(crate) mod tests {
                     // SQL names, configuration tokens and legacy subclass fragments.
                     if matches!(
                         word,
-                        "TRY_"
+                        "._COPYING_"
+                            | "TRY_"
                             | "NO_CODEGEN"
                             | "TIMESTAMP_NTZ"
                             | "TIMESTAMP_LTZ"

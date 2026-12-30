@@ -155,6 +155,7 @@ pub struct SortKey {
 pub enum Op {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
+    Scan(crate::files::FileScan),
     Local { columns: Vec<Id>, ord: Id, rows: u64 },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Project(Items),
@@ -216,6 +217,8 @@ pub struct Budget {
 }
 
 impl Budget {
+    pub const LIMIT: usize = 1_048_576;
+
     pub fn occurrence(&mut self) -> Result<OccurrenceId> {
         self.charge(1)?;
         self.occurrence += 1;
@@ -224,7 +227,7 @@ impl Budget {
 
     pub fn charge(&mut self, n: usize) -> Result<()> {
         self.cost = self.cost.saturating_add(n);
-        if self.cost > 1_048_576 {
+        if self.cost > Self::LIMIT {
             return Err(crate::unsupported("expansion", "expansion budget"));
         }
         Ok(())

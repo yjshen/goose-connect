@@ -13,11 +13,12 @@ import review4
 import probes
 
 PEERS = dict(review4.peers())
+ROOT_TEST = "files::tests::configured_root_is_enforced_during_binding"
 
 HERE = Path(__file__).resolve().parent
 CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
 # These guards inspect values at execution or during Arrow import.
-RUNTIME = {"U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
+RUNTIME = {"U-scan-runtime", "U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
 # Only these cases test partition-dependent legal answers. In particular, an
 # intermediate SUM overflow is never excused by a different partitioning.
 PARTITIONED = {
@@ -378,6 +379,13 @@ def source_reasons(root):
 
 def check_reasons(root, expected, names):
     covered = {reason for case, (_, reason) in expected.items() if case in names}
+    # The default server has no filesystem allowlist. This one environment-
+    # dependent refusal has a dedicated Rust process test under a real root.
+    if expected.get(ROOT_TEST) == ("plan", "U-source-root"):
+        test_source = root / "files" / "tests.rs"
+        if not test_source.exists() or "fn configured_root_is_enforced_during_binding()" not in test_source.read_text():
+            raise ValueError("Missing configured-root Rust test")
+        covered.add("U-source-root")
     # A standalone probe counts only for the ID and phase it actually tests.
     for name, reason in probes.REASONS.items():
         if name in names:
@@ -528,7 +536,10 @@ def rejection(name, goose):
     match = re.match(r"UNIMPLEMENTED \[((?:U|D6)-[a-z0-9-]+)\]: .+", goose["message"])
     if not match:
         raise ValueError(f"{name}: unnumbered UNIMPLEMENTED: {goose['message']}")
-    return refusal(match[1])
+    phase = goose.get("phase")
+    if phase not in ("plan", "runtime"):
+        raise ValueError(f"{name}: missing or invalid observed refusal phase")
+    return phase, match[1]
 
 
 def classify(name, goose, one, four, ansi_off=None, *, witness=None, mechanism=None):
@@ -629,6 +640,7 @@ def compare(goose, one, four, expected, slice_cases=(), ansi_off=None, witnesses
         raise ValueError("Unexpected mechanism case")
     if ansi_off and ansi_off.keys() != one.keys():
         raise ValueError("Missing or stale ANSI-off Spark cases")
+    expected = {k: v for k, v in expected.items() if k != ROOT_TEST}
     if expected.keys() & probes.REASONS.keys():
         check_probes(goose, expected)
         extra = probes.REASONS.keys() | probes.CONTROLS.keys()

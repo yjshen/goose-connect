@@ -1,5 +1,6 @@
 //! Each read owns one query, a bounded response channel and, for local
 //! imports, a private session dropped on every exit path.
+mod preview;
 use super::*;
 use crate::logical::{Import, Read};
 use arrow_array::{Int64Array, RecordBatchIterator};
@@ -45,7 +46,12 @@ pub async fn analyze_plan(
                 return Err(unsupported("command", "non-read schema"));
             };
             let read = self::analyze(&s, &rel).map_err(numbered)?;
-            let schema = emit::schema(&read).map_err(numbered)?;
+            let schema = if let Some(pb::relation::RelType::ShowString(s)) = &rel.rel_type {
+                preview::Preview::new(s, emit::schema(&read).map_err(numbered)?.as_ref())?;
+                preview::schema()
+            } else {
+                emit::schema(&read).map_err(numbered)?
+            };
             Ok(aresp::Result::Schema(aresp::Schema {
                 schema: Some(spark_struct(schema.fields()).map_err(numbered)?),
             }))
@@ -119,8 +125,23 @@ pub fn metadata(sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, St
 }
 
 pub fn analyze(sess: &Sess, rel: &pb::Relation) -> Result<Read, Status> {
-    let ir = from_proto::plan(rel)?;
-    let conf = sess.conf.lock().map_err(err)?;
+    let conf = sess.conf.lock().map_err(err)?.clone();
+    let format = conf.get("spark.sql.sources.default").map_or("parquet", String::as_str);
+    if let Some(pb::relation::RelType::ShowString(s)) = &rel.rel_type {
+        let input = s.input.as_deref().ok_or_else(|| Status::invalid_argument("missing preview input"))?;
+        let mut read = analyze::analyze(from_proto::plan_with_default(input, format)?, &conf)?;
+        if !matches!(read.plan.ops.first(), Some(logical::Op::Scan(_) | logical::Op::Empty(_))) {
+            return Err(unsupported("show", "relation ShowString"));
+        }
+        // Spark takes one extra row to decide whether to print a footer.
+        read.plan.ops.push(logical::Op::Limit {
+            count: Some(preview::count(s) as u64 + 1),
+            offset: 0,
+            order: vec![],
+        });
+        return Ok(read);
+    }
+    let ir = from_proto::plan_with_default(rel, format)?;
     analyze::analyze(ir, &conf)
 }
 
@@ -222,18 +243,53 @@ fn execute(
         }
         _ => return Err(unsupported("command", "compressed operation")),
     };
-    let mut q = emit::emit(analyze(sess, &rel)?, nonce)?;
+    let read = analyze(sess, &rel)?;
+    let preview = match &rel.rel_type {
+        Some(pb::relation::RelType::ShowString(s)) => {
+            Some(preview::Preview::new(s, emit::schema(&read)?.as_ref())?)
+        }
+        _ => None,
+    };
+    let q = emit::emit(read, nonce)?;
+    execute_query(sess, db, q, preview, on_start, send)
+}
+
+pub(crate) fn execute_query(
+    sess: &Sess,
+    db: &Arc<Database>,
+    mut q: emit::Executable,
+    preview: Option<preview::Preview<'_>>,
+    on_start: impl FnOnce(goose_dataframe::QueryCancelHandle) -> Result<(), Status>,
+    send: impl FnMut(ResponseType) -> Result<(), Status>,
+) -> Result<(), Status> {
+    use crate::reject::runtime;
+    q.check_files().map_err(runtime)?;
     let private;
     let engine = if let Some(local) = q.import.take() {
         private = db.session(SessionOptions::default()).map_err(err)?;
-        import(&private, local)?;
+        import(&private, local).map_err(runtime)?;
         &private
     } else {
         &sess.goose
     };
-    let stream = engine.query(&q.sql, &[]).map_err(|e| q.failure(&e))?;
+    let stream = engine.query(&q.sql, &[]).map_err(|e| {
+        // GooseDB parses the emitted SQL inside query(). A native parser
+        // refusal still precedes execution, even on the ExecutePlan RPC.
+        let status = q.failure(&e);
+        if e.code == goose_dataframe::internal::ErrorCode::InvalidSql { status } else { runtime(status) }
+    })?;
+    stream_batches(stream, q, preview, on_start, send).map_err(runtime)
+}
+
+fn stream_batches(
+    stream: goose_dataframe::QueryStream,
+    q: emit::Executable,
+    mut preview: Option<preview::Preview<'_>>,
+    on_start: impl FnOnce(goose_dataframe::QueryCancelHandle) -> Result<(), Status>,
+    mut send: impl FnMut(ResponseType) -> Result<(), Status>,
+) -> Result<(), Status> {
     if !stream.schema().fields.iter().map(|f| &f.data_type).eq(&q.physical) {
-        return Err(Status::internal(format!(
+        return Err(q.runtime_error(format!(
             "unexpected physical types {:?}, expected {:?}",
             stream.schema().fields.iter().map(|f| &f.data_type).collect::<Vec<_>>(),
             q.physical
@@ -247,7 +303,7 @@ fn execute(
     let reader = RecordBatchStreamReader::try_new(ffi).map_err(|e| q.arrow_failure(e))?;
     let mut sent = false;
     let mut batch = |b: RecordBatch| -> Result<(), Status> {
-        let data = ipc(&q.schema, std::slice::from_ref(&b))?;
+        let data = ipc(&b.schema(), std::slice::from_ref(&b))?;
         send(ResponseType::ArrowBatch(ArrowBatch {
             row_count: b.num_rows() as i64,
             data,
@@ -260,16 +316,26 @@ fn execute(
             .columns()
             .iter()
             .zip(q.schema.fields())
-            .map(|(col, field)| spark_column(col, field))
+            .map(|(col, field)| {
+                spark_column(col, field).map_err(|e| {
+                    if e.code() == tonic::Code::Internal { q.runtime_error(e.message()) } else { e }
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let b = RecordBatch::try_new(q.schema.clone(), cols).map_err(err)?;
-        if let Err(e) = batch(b) {
+        let b = RecordBatch::try_new(q.schema.clone(), cols).map_err(|e| q.runtime_error(e.to_string()))?;
+        let delivered = match &mut preview {
+            Some(table) => table.push(b),
+            None => batch(b),
+        };
+        if let Err(e) = delivered {
             cancel.cancel();
             return Err(e);
         }
         sent = true;
     }
-    if !sent {
+    if let Some(table) = preview {
+        batch(table.finish()?)?;
+    } else if !sent {
         batch(RecordBatch::new_empty(q.schema.clone()))?
     }
     Ok(())

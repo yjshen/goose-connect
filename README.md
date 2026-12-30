@@ -36,12 +36,16 @@ with `ReattachExecute`. Closing the stream cancels the running query.
 
 ## Query support
 
-The server reads ranges, literal `VALUES`, single-row queries and inline
-Arrow data. It supports projection, filtering, sorting, limits, offsets and
-a subset of Spark scalar functions. File and catalog reads, writes, DDL,
-joins, grouping, windows and `show()` are unsupported. Use `collect()`
-for the examples above. Unsupported features return a numbered gRPC
-`UNIMPLEMENTED` error.
+The server reads ranges, literal `VALUES`, single-row queries, inline Arrow
+data and local Parquet. It supports projection, filtering, sorting, limits,
+offsets and a subset of Spark scalar functions. Catalog reads, writes, DDL,
+joins, grouping and windows return numbered gRPC `UNIMPLEMENTED` errors.
+
+`spark.read.parquet(path)` resolves paths on the server. Set
+`GOOSE_CONNECT_ROOT` to restrict reads to one directory tree after symlink
+resolution. A read can include up to 128 non-empty files with flat scalar
+schemas. Parquet supports `show()`. An unordered limit or preview can reject
+a projection that might fail on a selected row with `U-peer-limit`.
 
 DataFrames and SQL share one planner. The Connect and SQL front ends build
 the same unresolved representation. The analyzer resolves names, types and

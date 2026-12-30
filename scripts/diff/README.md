@@ -23,10 +23,27 @@ scripts/diff/compare tmp/goose.jsonl \
 tmp/compat/venv-4.3.0/bin/python -B scripts/diff/test_diff.py
 ```
 
-A full run records 6,631 observations. The comparator checks 6,605 cases
-against both Spark masters. It reports the [26 standalone probes](probes.py)
+A full run records 6,651 observations. The comparator checks 6,605 cases
+against both Spark masters. It reports the [46 standalone probes](probes.py)
 separately. The default build must produce the exact refusal ID and phase
-for 22 probes and the expected typed rows for four controls.
+for 42 probes and the expected typed rows for four controls.
+
+The file probes write temporary fixtures under the client temp directory.
+The default server can leave `GOOSE_CONNECT_ROOT` unset. The Rust test
+`files::tests::configured_root_is_enforced_during_binding` sets the variable
+in an isolated process and checks a symlink pointing outside the root.
+
+Run the [live Parquet comparison](parquet_scan.py) against a Spark 4.3.0
+reference and Goose on the same filesystem. Use the authentication environment
+of the reference server. The comparison checks schema and row multiplicity,
+including repeated paths, overlapping globs, hidden files, zero-byte inputs,
+empty projections, unordered limits and ordered limits that split a tie.
+The comparator preserves exact row types and signed zeros. Sort-key ties
+include both signs of zero. It compares ordered NULL and NaN keys with Spark.
+
+```bash
+tmp/compat/venv-4.3.0/bin/python -B scripts/diff/parquet_scan.py sc://localhost:15322 sc://localhost:15321
+```
 
 For a focused repro, append one or more names to the command. Inspect the
 JSONL directly. The comparison gate requires a complete run.
@@ -171,8 +188,12 @@ The [ledger](../../docs/divergences.md) tracks plan and runtime refusals and
 the closed D7, D8 and D9 sets. The comparator scans every Rust file under
 `src/`. All refusals go through `crate::unsupported` in `src/reject.rs`,
 which calls the structured status constructor in `src/errors.rs`. Every
-rejection ID needs a live snapshot case or an exact standalone probe.
-The comparator then verifies the observed reason and phase of each case.
+rejection ID needs a live snapshot case or an exact standalone probe, with
+the configured-root Rust test covering `U-source-root`. The runner records
+the `goose-phase` gRPC trailer independently of the refusal ID. The gate
+rejects missing or incorrect phases. Regenerate old Goose observations
+without this trailer before comparing them. Native SQL parsing belongs to
+planning. Arrow import, file rechecks and stream processing occur at runtime.
 
 ## Refresh the references
 

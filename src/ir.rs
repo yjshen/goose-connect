@@ -174,8 +174,7 @@ pub struct Plan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FileFormat {
-    Parquet,
-    Iceberg,
+    Parquet { options: std::collections::HashMap<String, String> },
     Json,
     Csv { header: bool, infer: bool, sep: String, quote: String, escape: String, null_value: String },
     Text { whole: bool, line_sep: Option<String> },
@@ -271,24 +270,44 @@ pub fn split_name(s: &str) -> Vec<String> {
 /// Parses a Spark DDL type string: a type (`int`, `array<struct<a:int>>`) or a table
 /// schema (`a INT, b STRING NOT NULL`), as Spark's `DataType.fromDDL` accepts.
 pub fn parse_ddl(s: &str) -> Result<DataType, Status> {
+    parse_ddl_type(s, false)
+}
+
+pub(crate) fn parse_ddl_type(s: &str, parquet: bool) -> Result<DataType, Status> {
     let toks = tokenize(s)?;
     if toks.windows(2).any(|w| matches!(w, [Tok::Word(a), Tok::Word(b)]
         if a.eq_ignore_ascii_case("interval") && matches!(b.to_ascii_lowercase().as_str(), "year" | "month" | "day" | "hour" | "minute" | "second"))) {
         return Err(crate::unsupported("type", "interval DDL requires interval storage"));
     }
-    let schema = {
-        let mut p = DdlParser { toks: &toks, i: 0 };
-        p.fields().ok().filter(|_| p.i == toks.len())
+    let mut p = DdlParser { toks: &toks, i: 0, has_annotations: false };
+    // A field starts with a name followed by ':' or its type. Once that
+    // prefix is present, report errors in the field type at their source.
+    let ty = match toks.as_slice() {
+        // Multi-word standalone Spark types (TIME/TIMESTAMP WITH|WITHOUT TIME ZONE,
+        // STRING/CHAR/VARCHAR/CHARACTER COLLATE ..., CHARACTER VARYING, DOUBLE PRECISION).
+        [Tok::Word(t), Tok::Word(w), ..]
+            if ((t.eq_ignore_ascii_case("time") || t.eq_ignore_ascii_case("timestamp"))
+                && (w.eq_ignore_ascii_case("with") || w.eq_ignore_ascii_case("without")))
+                || ((t.eq_ignore_ascii_case("string")
+                    || t.eq_ignore_ascii_case("char")
+                    || t.eq_ignore_ascii_case("varchar")
+                    || t.eq_ignore_ascii_case("character"))
+                    && w.eq_ignore_ascii_case("collate"))
+                || (t.eq_ignore_ascii_case("character") && w.eq_ignore_ascii_case("varying"))
+                || (t.eq_ignore_ascii_case("double") && w.eq_ignore_ascii_case("precision")) =>
+        {
+            p.ty()?
+        }
+        [Tok::Word(_) | Tok::Quoted(_), Tok::P(':') | Tok::Word(_), ..] => DataType::Struct(p.fields()?),
+        _ => p.ty()?,
     };
-    if let Some(fields) = schema {
-        return Ok(DataType::Struct(fields));
-    }
-    let mut p = DdlParser { toks: &toks, i: 0 };
-    let t = p.ty()?;
     if p.i != toks.len() {
         return Err(ddl_err(s));
     }
-    Ok(t)
+    if parquet && p.has_annotations {
+        return Err(crate::unsupported("parquet-type", "CHAR, VARCHAR or field metadata"));
+    }
+    Ok(ty)
 }
 
 fn ddl_err(s: &str) -> Status {
@@ -353,6 +372,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, Status> {
 
 struct DdlParser<'a> {
     toks: &'a [Tok],
+    has_annotations: bool,
     i: usize,
 }
 
@@ -419,6 +439,7 @@ impl DdlParser<'_> {
             }
             let nullable = !not_null;
             if self.eat_word("COMMENT") {
+                self.has_annotations = true;
                 match self.peek() {
                     Some(Tok::Str(_)) => self.i += 1,
                     _ => return Err(self.err()),
@@ -467,10 +488,9 @@ impl DdlParser<'_> {
                     T::Decimal(10, 0)
                 }
             }
-            // ponytail: CHAR/VARCHAR read as STRING (Spark's default when
-            // spark.sql.preserveCharVarcharTypeInfo is off).
             "string" => T::String,
             "varchar" | "char" | "character" => {
+                self.has_annotations = true;
                 self.expect_p('(')?;
                 self.num()?;
                 self.expect_p(')')?;
@@ -531,6 +551,25 @@ mod tests {
             assert!(status.message().contains("[U-type]"), "{ddl}: {status}");
         }
         assert!(parse_ddl("bint").unwrap_err().message().starts_with("[UNSUPPORTED_DATATYPE]"));
+    }
+
+    #[test]
+    fn ddl_preserves_field_type_errors() {
+        for (ddl, condition) in [
+            ("a decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
+            ("`a`: decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
+            ("k int, d variant", "U-type"),
+            ("k int, d time", "U-type"),
+            ("time without time zone", "U-type"),
+            ("timestamp without time zone", "PARSE_SYNTAX_ERROR"),
+            ("timestamp with local time zone", "PARSE_SYNTAX_ERROR"),
+            ("string collate UTF8_BINARY", "PARSE_SYNTAX_ERROR"),
+        ] {
+            for parquet in [false, true] {
+                let err = parse_ddl_type(ddl, parquet).unwrap_err();
+                assert!(err.message().contains(&format!("[{condition}]")), "{ddl}: {err}");
+            }
+        }
     }
 
     #[test]

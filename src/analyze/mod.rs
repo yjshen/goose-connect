@@ -38,7 +38,10 @@ impl Rules {
                 | "spark.sql.subexpressionElimination.enabled" => {}
                 "spark.sql.optimizer.maxIterations" if v == "100" => {}
                 "spark.sql.optimizer.maxIterations" => return Err(unsupported("max-iterations", k)),
-                "spark.sql.caseSensitive" if v == "false" => {}
+                "spark.sql.sources.default" => {}
+                // Validate reader settings at the file leaf with the same session snapshot.
+                "spark.sql.caseSensitive" => {}
+                k if k.starts_with("spark.sql.parquet.") => {}
                 "spark.sql.execution.arrow.pyspark.enabled"
                 | "spark.sql.execution.arrow.pyspark.fallback.enabled" => {}
                 _ => return Err(unsupported("configuration", k)),
@@ -61,6 +64,7 @@ impl Rules {
 
 pub fn analyze(p: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
     let mut b = Binder {
+        conf,
         read: Read {
             plan: Plan::default(),
             output: vec![],
@@ -79,7 +83,8 @@ pub fn analyze(p: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
     Ok(b.read)
 }
 
-struct Binder {
+struct Binder<'a> {
+    conf: &'a HashMap<String, String>,
     read: Read,
     hidden: Vec<Attr>,
     order_input: Vec<Attr>,
@@ -89,7 +94,100 @@ struct Binder {
     generator_aliases: Vec<String>,
 }
 
-fn float_name(value: f64, plain: String, scientific: String) -> String {
+fn integer_scientific(value: f64, power: i32, precision: i32) -> String {
+    let unit = 10u64.pow((1u64 << (power - precision - 1).max(0)).ilog10());
+    let digits = (((value.abs() as u64 + unit / 2) / unit) * unit).to_string();
+    let rest = digits[1..].trim_end_matches('0');
+    format!(
+        "{}{}.{}E{}",
+        if value < 0.0 { "-" } else { "" },
+        &digits[..1],
+        if rest.is_empty() { "0" } else { rest },
+        digits.len() - 1
+    )
+}
+
+// Spark 4.3 on JDK 17 uses FloatingDecimal. Its integer shortcut and open
+// rounding interval can require more digits than a shortest round trip.
+pub(crate) fn float32_name(v: f32) -> String {
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
+    }
+    if v.is_nan() || v == 0.0 {
+        return format!("{v:?}");
+    }
+    let bits = v.abs().to_bits();
+    let power = (bits >> 23) as i32 - 127;
+    let plain = (1e-3..1e7).contains(&v.abs());
+    if !plain && (23..=62).contains(&power) {
+        return integer_scientific(v.into(), power, 24);
+    }
+
+    // |v| = significand * 2^binary. Subnormals have no implicit leading 1.
+    let significand = (bits & 0x7fffff) | (u32::from(power >= -126) << 23);
+    let binary = power.max(-126) - 23;
+    let mut exp = if plain {
+        0
+    } else {
+        // Start at the JVM's decimal digit estimate. The starting position
+        // matters when the interval straddles a power of ten (e.g. bits 71).
+        let leading = significand.ilog2();
+        let fraction = f64::from(significand) / f64::from(1u32 << leading);
+        let log = (fraction - 1.5) * 0.289529654 + 0.176091259;
+        (log + f64::from(binary + leading as i32) * std::f64::consts::LOG10_2).floor() as i32
+    };
+
+    // Scale both value and half-ULP by 10^-exp with a common denominator.
+    // JDK 17 halves the margin again at powers of two. For binary32 the
+    // scaled integers and ten times the denominator all fit in u128.
+    let shift = 1 + i32::from(significand.is_power_of_two());
+    let scale = binary - shift - exp;
+    let mut margin = 5u128.pow((-exp).max(0) as u32) << scale.max(0);
+    let den = 5u128.pow(exp.max(0) as u32) << (-scale).max(0);
+    let mut num = (u128::from(significand) << shift) * margin;
+    if !plain && num + margin <= den {
+        num *= 10;
+        margin *= 10;
+        exp -= 1;
+    }
+
+    // Emit at least one fractional digit. Stop at the first acceptable
+    // decimal, choosing the nearer neighbor and breaking exact ties to even.
+    let mut digits = num / den;
+    let mut precision = 0;
+    loop {
+        precision += 1;
+        num = (num % den) * 10;
+        margin *= 10;
+        digits = digits * 10 + num / den;
+        let rest = num % den;
+        // FloatingDecimal tests 10 * (rest + margin) in signed long
+        // arithmetic when 10 * den fits. Overflow suppresses rounding up.
+        let max = i64::MAX as u128 / 10;
+        let overflow = den <= max && margin <= max && rest + margin > max;
+        let high = den - rest < margin && !overflow;
+        if rest < margin || high {
+            if high && (rest * 2 > den || (rest * 2 == den && digits % 2 != 0)) {
+                digits += 1;
+            }
+            break;
+        }
+    }
+    let unit = 10u128.pow(precision);
+    if !plain && digits == 10 * unit {
+        digits /= 10;
+        exp += 1;
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let mut text = format!("{sign}{}.{:0width$}", digits / unit, digits % unit, width = precision as usize);
+    if !plain {
+        text.push('E');
+        text.push_str(&exp.to_string());
+    }
+    text
+}
+
+pub(crate) fn float_name(value: f64, plain: String, scientific: String) -> String {
     if value.is_infinite() {
         return if value.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
     }
@@ -106,16 +204,7 @@ fn float_name(value: f64, plain: String, scientific: String) -> String {
         // low decimal digits before formatting the significand.
         let power = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1023;
         if (52..=62).contains(&power) {
-            let unit = 10u64.pow((1u64 << (power - 54).max(0)).ilog10());
-            let digits = (((value.abs() as u64 + unit / 2) / unit) * unit).to_string();
-            let rest = digits[1..].trim_end_matches('0');
-            return format!(
-                "{}{}.{}E{}",
-                if value < 0.0 { "-" } else { "" },
-                &digits[..1],
-                if rest.is_empty() { "0" } else { rest },
-                digits.len() - 1
-            );
+            return integer_scientific(value, power, 53);
         }
         if let Ok(n @ 16..=37) = exponent.parse::<u32>()
             && let Ok(m) = mantissa.replace('.', "").parse::<i128>()
@@ -153,6 +242,15 @@ fn number(e: &E) -> Result<i64> {
     }
 }
 
+// Java equalsIgnoreCase can equate non-ASCII names with ASCII ones. Keep
+// generated expression labels intact until they participate in resolution.
+fn check_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    if names.into_iter().any(|n| !n.is_ascii()) {
+        return Err(unsupported("case-collision", "non-ASCII identifier in case-insensitive resolution"));
+    }
+    Ok(())
+}
+
 fn matches_column(c: &Attr, name: &[String]) -> bool {
     match name {
         [n] => c.name.eq_ignore_ascii_case(n),
@@ -164,6 +262,7 @@ fn matches_column(c: &Attr, name: &[String]) -> bool {
 }
 
 fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
+    check_names(scope.iter().map(|a| &a.name))?;
     let mut it = scope.iter().filter(|c| matches_column(c, name));
 
     let first = it.next();
@@ -186,14 +285,16 @@ fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
     Ok(first)
 }
 
-impl Binder {
+impl Binder<'_> {
     // Resolve names against the node named by Connect. Unary ancestors can
     // remove an id but cannot recreate it, even with the same alias.
     fn column(&self, name: &[String], plan: Option<i64>) -> Result<Option<&Attr>> {
+        check_names(name)?;
         let Some(id) = plan else {
             if self.sql_order {
                 // ResolveReferencesInSort tries the output first. A duplicate
                 // alias cannot bind there, so retry on this SELECT's input.
+                check_names(self.read.output.iter().map(|a| &a.name))?;
                 let mut candidates = self.read.output.iter().filter(|a| matches_column(a, name));
                 if let Some(first) = candidates.next()
                     && candidates.all(|a| a.id == first.id)
@@ -322,6 +423,22 @@ impl Binder {
     fn node(&mut self, p: ir::Plan) -> Result<()> {
         self.read.budget.charge(1)?;
         match p.node {
+            // Check at the leaf, before any expression binds. Parquet validates
+            // the same setting in files::bind with the reader-specific error.
+            Node::Range { .. }
+            | Node::TableFunction { .. }
+            | Node::LocalRelation { .. }
+            | Node::Values(_)
+            | Node::Table { .. }
+            | Node::Empty { .. }
+            | Node::Project { input: None, .. }
+                if self
+                    .conf
+                    .get("spark.sql.caseSensitive")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false")) =>
+            {
+                return Err(unsupported("configuration", "spark.sql.caseSensitive"));
+            }
             Node::Range { start, end, step, partitions } => self.range(start, end, step, partitions)?,
             Node::TableFunction { name, args } if name.eq_ignore_ascii_case("range") => {
                 let v = args.iter().map(number).collect::<Result<Vec<_>>>()?;
@@ -358,6 +475,7 @@ impl Binder {
             }
             Node::Alias { input, name, columns } => {
                 self.node(*input)?;
+                check_names([&name])?;
                 self.order_input.clear();
                 if !columns.is_empty() {
                     self.rename(columns)?
@@ -420,16 +538,20 @@ impl Binder {
                             .ok_or_else(|| ordinal_error(i as i64 + 1, self.read.output.len()))?
                             .id
                     } else {
-                        if let E::Column { name, plan_id: None } = &k.expr
-                            && !self
+                        if let E::Column { name, plan_id: None } = &k.expr {
+                            if name.iter().any(|part| !part.is_ascii()) {
+                                return Err(unsupported("case-collision", "non-ASCII column name"));
+                            }
+                            if !self
                                 .read
                                 .output
                                 .iter()
                                 .chain(&self.order_input)
                                 .any(|a| matches_column(a, name))
-                            && !self.hidden.iter().any(|a| matches_column(a, name))
-                        {
-                            return Err(unsupported("sort-key", "unresolved sort key"));
+                                && !self.hidden.iter().any(|a| matches_column(a, name))
+                            {
+                                return Err(unsupported("sort-key", "unresolved sort key"));
+                            }
                         }
                         // Connect can also order by an unselected input of
                         // the immediately preceding Project.
@@ -490,7 +612,12 @@ impl Binder {
             | Node::WithCtes { .. }
             | Node::Aggregate { .. }
             | Node::Distinct { .. } => return Err(unsupported("multi", "join, set, CTE or aggregate")),
-            Node::Files { .. } | Node::Table { .. } => return Err(unsupported("source", "files or catalog")),
+            Node::Files { paths, format, schema } => {
+                let (op, attrs) =
+                    crate::files::bind(paths, format, schema, self.conf, &mut self.read.budget)?;
+                self.leaf(op, attrs);
+            }
+            Node::Table { .. } => return Err(unsupported("source", "catalog")),
             Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
             Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
             Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
@@ -507,6 +634,7 @@ impl Binder {
         Ok(())
     }
     fn rename(&mut self, names: Vec<String>) -> Result<()> {
+        check_names(&names)?;
         if names.len() != self.read.output.len() {
             return Err(unsupported("rename-arity", "rename arity"));
         }
@@ -524,6 +652,7 @@ impl Binder {
                 E::MultiAlias { expr, names } => (expr, names.as_slice()),
                 _ => continue,
             };
+            check_names(names)?;
             if let E::Function { name, .. } = expr.as_ref()
                 && scalar::is_generator(name)
             {
@@ -533,6 +662,7 @@ impl Binder {
         let mut out = if extend { self.read.output.clone() } else { vec![] };
         let mut items = vec![];
         if extend {
+            check_names(out.iter().map(|a| &a.name))?;
             let mut names = std::collections::HashSet::new();
             for e in &exprs {
                 if let E::Alias { name, .. } = e
@@ -544,6 +674,7 @@ impl Binder {
         }
         for e in exprs {
             if let E::Star { target, plan_id } = e {
+                check_names(target.iter().flatten())?;
                 if let Some(plan) = plan_id {
                     // A DataFrame star denotes the complete original output,
                     // in its original order, even through a later projection.
@@ -738,7 +869,7 @@ impl Binder {
                         }
                     }
                     L::Double(v) => float_name(*v, format!("{v:?}"), format!("{v:e}")),
-                    L::Float(v) => float_name(f64::from(*v), format!("{v:?}"), format!("{v:e}")),
+                    L::Float(v) => float32_name(*v),
                     _ => types::literal(l)?.name,
                 };
                 Ok((name, Expr::lit(l.clone())?))
@@ -759,6 +890,14 @@ impl Binder {
             }
             E::Function { name, args, distinct: false } => {
                 let name = name.to_ascii_lowercase();
+                // UUID has no scalar implementation yet, but its projection
+                // would require the same materialization as an unseeded draw.
+                if name == "uuid"
+                    && args.is_empty()
+                    && matches!(self.read.plan.ops.first(), Some(Op::Scan(_)))
+                {
+                    return Err(unsupported("draw-scan", "uuid on a file scan"));
+                }
                 // DATEADD(unit, n, ts) and its aliases take a bare unit keyword.
                 if args.len() == 3
                     && (matches!(
@@ -1006,10 +1145,30 @@ mod tests {
     }
 
     #[test]
+    fn case_sensitive_configuration_precedes_name_resolution() {
+        let conf = HashMap::from([("spark.sql.caseSensitive".into(), "true".into())]);
+        let plan = crate::from_sql::parse_query("SELECT a FROM (SELECT 1 AS a, 2 AS A) t").unwrap();
+        let err = analyze(plan.clone(), &conf).err().unwrap();
+        assert!(err.message().contains("[U-configuration]"), "{err}");
+        let err = analyze(plan, &HashMap::new()).err().unwrap();
+        assert!(err.message().contains("[AMBIGUOUS_REFERENCE]"), "{err}");
+    }
+
+    #[test]
+    fn generated_labels_only_need_ascii_for_name_resolution() {
+        let bind = |sql| analyze(crate::from_sql::parse_query(sql).unwrap(), &HashMap::new());
+        bind("SELECT '\u{212a}'").unwrap();
+        for sql in ["SELECT k FROM (SELECT '\u{212a}') t", "SELECT 1 AS `É`", "SELECT `é` FROM range(1)"] {
+            let err = bind(sql).err().unwrap();
+            assert!(err.message().contains("[U-case-collision]"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
     fn unmodeled_conf_is_not_ignored() {
         for key in ["spark.sql.caseSensitive", "spark.sql.codegen.unmodeled"] {
             let conf = HashMap::from([(key.into(), "true".into())]);
-            assert!(Rules::new(&conf).is_err());
+            assert!(analyze(crate::from_sql::parse_query("SELECT 1").unwrap(), &conf).is_err());
         }
     }
 }

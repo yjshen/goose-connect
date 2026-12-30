@@ -22,10 +22,10 @@ evaluation rules.
 
 | Subsystem | Implemented | Not Yet Implemented (`UNIMPLEMENTED`) |
 |---|---|---|
-| **Sources** | `Range`, single-row (`One`), literal `VALUES`, `LocalRelation` | File readers (Parquet/JSON/CSV/Text), catalog tables, Iceberg/Delta |
+| **Sources** | `Range`, single-row (`One`), literal `VALUES`, `LocalRelation`, [local Parquet](file-reading-design.md) | JSON, CSV, text, catalog tables, Iceberg/Delta |
 | **Operators** | `Project`, `Filter`, `Sort`, `Limit`, `Offset` | `Join`, `Aggregate` / `GROUP BY`, `Window`, `Generate` (`explode`), scalar and predicate subqueries, CTEs, set ops (`UNION`) |
-| **Actions** | `collect()`, `toLocalIterator()`, `take()` | `show()`, writes, artifact upload |
-| **Data types** | `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `STRING` (default binary collation), `DATE`, `TIMESTAMP`, `NULL` | `BINARY` (partial), `ARRAY` (partial), `MAP`, `STRUCT`, `INTERVAL`, `VARIANT`, non-default collations |
+| **Actions** | `collect()`, `toLocalIterator()`, `take()`, `show()` on local Parquet | `show()` on other sources, writes, artifact upload |
+| **Data types** | `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `STRING` (default binary collation), `DATE`, `TIMESTAMP`, `NULL`, Parquet `BINARY` columns | Some `BINARY` operations, `ARRAY` (partial), `MAP`, `STRUCT`, `INTERVAL`, `VARIANT`, non-default collations |
 | **Expressions** | Arithmetic (`+ - * / div % pmod`), unary `+/-`, comparisons (`= != < <= > >= <=>`), logic (`AND OR NOT`), `IS [NOT] NULL`, `IF`, `CASE`, `COALESCE`, `BETWEEN`, `CAST`, `rand`, plus bound scalars (`abs`, `round`, `ln`/`log` with E1, `substring`, `concat_ws`, `to_date` subset, `date_add`, `element_at` array subset, `size`, `current_timestamp`, `current_date`) | Remaining Spark built-ins, Python/Scala UDFs, higher-order lambdas (`transform`, `filter`, `aggregate`) |
 
 The following limits apply within the implemented scalar families.

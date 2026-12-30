@@ -33,11 +33,28 @@ fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
     crate::unsupported("proto-option", name.0)
 }
 
-fn input(rel: &Option<Box<pb::Relation>>) -> Result<Box<Plan>, Status> {
-    plan(required(rel.as_deref(), "input relation")?).map(Box::new)
+fn as_nullable(ty: &mut DataType) {
+    match ty {
+        DataType::Struct(fields) => {
+            for field in fields {
+                field.nullable = true;
+                as_nullable(&mut field.ty);
+            }
+        }
+        DataType::Array(element, nullable) => {
+            *nullable = true;
+            as_nullable(element);
+        }
+        DataType::Map(key, value, nullable) => {
+            *nullable = true;
+            as_nullable(key);
+            as_nullable(value);
+        }
+        _ => {}
+    }
 }
 
-fn data_source(d: &pb::read::DataSource) -> Result<Node, Status> {
+fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, Status> {
     use crate::ir::FileFormat;
 
     let unsupported_reader = |what: String| crate::unsupported("proto-option", format!("DataFrameReader {what}"));
@@ -47,22 +64,28 @@ fn data_source(d: &pb::read::DataSource) -> Result<Node, Status> {
     if d.source_name.is_some() {
         return Err(unsupported_reader("streaming source name".into()));
     }
-    let mut schema = d.schema.as_deref().filter(|s| !s.is_empty()).map(schema).transpose()?;
+    let name = d.format.as_deref().filter(|s| !s.is_empty()).unwrap_or(default_format);
+    let parquet = name.eq_ignore_ascii_case("parquet");
+    let mut schema = d.schema.as_deref().filter(|s| !s.is_empty())
+        .map(|s| match schema_type(s, parquet)? {
+            DataType::Struct(fields) => Ok(fields),
+            _ if parquet => Err(crate::unsupported("parquet-type", "file schema must be a struct")),
+            _ => Err(unsupported_reader("file schema must be a struct".into())),
+        }).transpose()?;
     if let Some(fields) = &mut schema {
-        let mut names = std::collections::HashSet::new();
         for f in fields {
             // Spark DataSource.resolveRelation defaults to forceNullable for batch files.
             f.nullable = true;
-            if !names.insert(f.name.to_lowercase()) {
-                return Err(crate::errors::frontend(crate::errors::SparkExceptionKind::Analysis,
-                    "COLUMN_ALREADY_EXISTS", [format!("`{}`", f.name)]));
-            }
+            as_nullable(&mut f.ty);
         }
     }
-    let mut format = match d.format.as_deref().unwrap_or("parquet").to_lowercase().as_str() {
-        "parquet" => FileFormat::Parquet,
-        "iceberg" if schema.is_none() => FileFormat::Iceberg,
-        "iceberg" => return Err(unsupported_reader("schema() for iceberg".into())),
+    if d.paths.is_empty() && !parquet {
+        return Err(unsupported_reader("missing path".into()));
+    }
+    let mut format = match name.to_ascii_lowercase().as_str() {
+        "parquet" => return Ok(Node::Files {
+            paths: d.paths.clone(), format: FileFormat::Parquet { options: d.options.clone() }, schema,
+        }),
         "json" => FileFormat::Json,
         "csv" => FileFormat::Csv {
             header: false, infer: false, sep: ",".into(), quote: "\"".into(), escape: "\\".into(), null_value: String::new(),
@@ -73,7 +96,7 @@ fn data_source(d: &pb::read::DataSource) -> Result<Node, Status> {
             }
             FileFormat::Text { whole: false, line_sep: None }
         }
-        other => return Err(unsupported_reader(format!("format {other}"))),
+        other => return Err(crate::unsupported("format", other)),
     };
     let mut seen = std::collections::HashSet::new();
     for (k, v) in &d.options {
@@ -124,13 +147,14 @@ fn data_source(d: &pb::read::DataSource) -> Result<Node, Status> {
             _ => return Err(unsupported_reader(format!("option {k}"))),
         }
     }
-    if d.paths.is_empty() {
-        return Err(Status::invalid_argument("DataFrameReader load() needs a path"));
-    }
     Ok(Node::Files { paths: d.paths.clone(), format, schema })
 }
 
-pub fn plan(rel: &pb::Relation) -> Result<Plan, Status> {
+pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Plan, Status> {
+    let plan = |child: &pb::Relation| plan_with_default(child, default_format);
+    let input = |child: &Option<Box<pb::Relation>>| {
+        plan(required(child.as_deref(), "input relation")?).map(Box::new)
+    };
     use pb::{aggregate::GroupType, join::JoinType, read::ReadType, set_operation::SetOpType};
 
     let plan_id = rel.common.as_ref().and_then(|c| c.plan_id);
@@ -146,7 +170,7 @@ pub fn plan(rel: &pb::Relation) -> Result<Plan, Status> {
                 Node::Table { name: split_name(&t.unparsed_identifier) }
             }
             ReadType::DataSource(_) if r.is_streaming => return Err(crate::unsupported("proto-option", "streaming DataFrameReader")),
-            ReadType::DataSource(d) => data_source(d)?,
+            ReadType::DataSource(d) => data_source(d, default_format)?,
         },
         R::Project(p) => Node::Project {
             input: p.input.as_deref().map(plan).transpose()?.map(Box::new),
@@ -540,42 +564,49 @@ pub fn data_type(t: &pb::DataType) -> Result<DataType, Status> {
 }
 
 fn schema(s: &str) -> Result<Vec<Field>, Status> {
-    // Spark's JSON for a simple type is a JSON string (`"string"`), for others an object.
-    let ty = if s.trim_start().starts_with(['{', '"']) {
-        let json = serde_json::from_str(s).map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
-        json_type(&json)?
-    } else {
-        parse_ddl(s)?
-    };
-    Ok(match ty {
+    // LocalRelation alone permits a single primitive wrapped in a value column.
+    Ok(match schema_type(s, false)? {
         DataType::Struct(fields) => fields,
         ty => vec![Field { name: "value".into(), ty, nullable: true }],
     })
 }
 
-fn json_type(v: &Value) -> Result<DataType, Status> {
+fn schema_type(s: &str, parquet: bool) -> Result<DataType, Status> {
+    // Spark's JSON for a simple type is a JSON string (`"string"`), for others an object.
+    if s.trim_start().starts_with(['{', '"']) {
+        let json = serde_json::from_str(s).map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
+        json_type(&json, parquet)
+    } else {
+        crate::ir::parse_ddl_type(s, parquet)
+    }
+}
+
+fn json_type(v: &Value, parquet: bool) -> Result<DataType, Status> {
     if let Some(s) = v.as_str() {
-        return parse_ddl(s);
+        return crate::ir::parse_ddl_type(s, parquet);
     }
     Ok(match required(v["type"].as_str(), "schema type")? {
         "struct" => {
             let mut fields = vec![];
             for f in required(v["fields"].as_array(), "struct fields")? {
+                if parquet && f.get("metadata").is_some_and(|m| !m.as_object().is_some_and(|o| o.is_empty())) {
+                    return Err(crate::unsupported("parquet-type", "explicit field metadata"));
+                }
                 fields.push(Field {
                     name: required(f["name"].as_str(), "field name")?.into(),
-                    ty: json_type(&f["type"])?,
+                    ty: json_type(&f["type"], parquet)?,
                     nullable: required(f["nullable"].as_bool(), "field nullable")?,
                 });
             }
             DataType::Struct(fields)
         }
         "array" => DataType::Array(
-            Box::new(json_type(&v["elementType"])?),
+            Box::new(json_type(&v["elementType"], parquet)?),
             required(v["containsNull"].as_bool(), "array containsNull")?,
         ),
         "map" => DataType::Map(
-            Box::new(json_type(&v["keyType"])?),
-            Box::new(json_type(&v["valueType"])?),
+            Box::new(json_type(&v["keyType"], parquet)?),
+            Box::new(json_type(&v["valueType"], parquet)?),
             required(v["valueContainsNull"].as_bool(), "map valueContainsNull")?,
         ),
         other => return Err(crate::unsupported("proto-option", format!("type {other}"))),
@@ -588,6 +619,10 @@ mod tests {
     use DataType as T;
     use expression::{ExprType as E, literal::LiteralType as L};
     use tonic::Code;
+
+    fn plan(rel: &pb::Relation) -> Result<Plan, Status> {
+        plan_with_default(rel, "parquet")
+    }
 
     fn rel(id: i64, kind: R) -> pb::Relation {
         let common = pb::RelationCommon { plan_id: Some(id), ..Default::default() };
@@ -690,7 +725,7 @@ mod tests {
             format: Some(format.into()), schema: Some(schema.into()), paths: vec!["data".into()],
             options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ..Default::default()
-        })
+        }, "parquet")
     }
 
     #[test]
@@ -717,7 +752,26 @@ mod tests {
         assert_eq!(reader("csv", "", &[("lineSep", "|")]).unwrap_err().message(), "UNIMPLEMENTED [U-proto-option]: DataFrameReader option lineSep");
         assert_eq!(reader("text", "x int", &[]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(reader("text", "", &[("lineSep", "")]).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(reader("parquet", "id int, ID int", &[]).unwrap_err().code(), Code::InvalidArgument);
+        // Duplicate detection follows path resolution during binding.
+        assert!(reader("parquet", "id int, ID int", &[]).is_ok());
+    }
+
+    #[test]
+    fn file_nested_nullability_and_parquet_options() {
+        use crate::ir::FileFormat;
+        let json = r#"{"type":"struct","fields":[{"name":"a","nullable":false,"type":{
+            "type":"array","containsNull":false,"elementType":{"type":"map","valueContainsNull":false,
+            "keyType":"string","valueType":{"type":"struct","fields":[
+                {"name":"x","nullable":false,"type":"integer"}]}}}}]}"#;
+        let Node::Files { format, schema, .. } = reader("", json, &[("mergeSchema", "true")]).unwrap()
+            else { panic!() };
+        let FileFormat::Parquet { options } = format else { panic!() };
+        assert_eq!(options["mergeSchema"], "true");
+        let expected = parse_ddl("a array<map<string,struct<x:int>>>").unwrap();
+        assert_eq!(T::Struct(schema.unwrap()), expected);
+        for name in ["orc", "iceberg", "avro", "xml"] {
+            assert!(reader(name, "", &[]).unwrap_err().message().contains("[U-format]"));
+        }
     }
 
     #[test]

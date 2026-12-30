@@ -237,11 +237,9 @@ fn unknown_sort_key_fails_closed() {
 
 #[test]
 fn commutative_boolean_absorption() {
-    let batches = crate::read::tests::run(
-        "SELECT id FROM range(3) WHERE (10 DIV id > 5 OR id = 0L) AND 0L = id",
-        &[],
-    )
-    .unwrap();
+    let batches =
+        crate::read::tests::run("SELECT id FROM range(3) WHERE (10 DIV id > 5 OR id = 0L) AND 0L = id", &[])
+            .unwrap();
     let total: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total, 1);
 }
@@ -288,4 +286,130 @@ fn reverse_order_random_guard_rejected() {
     let mut r = bind("SELECT (r >= 0.5e0 OR 1 DIV id > 0) FROM (SELECT id, rand() r FROM range(2))");
     let err = place(&mut r).unwrap_err();
     assert!(err.message().contains("[U-random-guard]"), "{err}");
+}
+
+fn scan() -> Op {
+    use crate::files::{FileScan, LocalFile, ScanColumn};
+    Op::Scan(FileScan {
+        files: vec![LocalFile::fixture()].into(),
+        columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
+        row_anchor: None,
+    })
+}
+
+#[test]
+fn file_source_bounds_and_ordinal_are_independent() {
+    for (op, min, max, ordinal) in [
+        (scan(), 0, u64::MAX, false),
+        (Op::Empty(vec![(1, T::Long)]), 0, 0, false),
+        (Op::Local { columns: vec![1], ord: 2, rows: 0 }, 0, 0, true),
+    ] {
+        let mut cols = Columns::new();
+        let props = facts::source(&op, &mut cols);
+        assert_eq!(props.has_ordinal, ordinal);
+        assert_eq!((props.rows.static_min_rows, props.rows.static_max_rows), (min, max));
+        let col = cols[&1];
+        assert!(!col.unique && !col.constant && !col.nonnull);
+    }
+}
+
+#[test]
+fn verifier_reconstructs_file_order_and_checks_anchor_presence() {
+    let mut r = bind("SELECT id FROM range(10) ORDER BY id LIMIT 2");
+    r.plan.ops[0] = scan();
+    place(&mut r).unwrap();
+    let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
+    assert_eq!(order.len(), 1);
+    order.push(SortKey { id: 0, desc: false, first: true });
+    assert!(verify_placed(&r).is_err());
+    let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
+    order.clear();
+    assert!(verify_placed(&r).is_err());
+
+    let mut r = bind("SELECT id FROM range(10) LIMIT 2");
+    place(&mut r).unwrap();
+    let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
+    order.clear();
+    assert!(verify_placed(&r).is_err());
+    r.plan.ops[0] = scan();
+    verify_placed(&r).unwrap();
+    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    s.columns.push(s.columns[0].clone());
+    assert!(verify_placed(&r).is_err());
+    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    s.columns[1].id = 0;
+    assert!(verify_placed(&r).is_err());
+    r.plan.ops[0] = scan();
+    r.plan.ops.push(scan());
+    assert!(verify_placed(&r).is_err());
+
+    let mut r = bind("SELECT 1 DIV 0 FROM range(10)");
+    r.plan.ops[0] = scan();
+    place(&mut r).unwrap();
+    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    assert_eq!(s.row_anchor, Some(1));
+    s.columns[0].names = vec![None].into();
+    assert!(verify_placed(&r).is_err());
+    r.plan.ops[0] = scan();
+    assert!(verify_placed(&r).is_err());
+
+    let mut r = bind("SELECT rand(7) FROM range(10)");
+    place(&mut r).unwrap();
+    r.plan.ops[0] = scan();
+    assert!(verify_placed(&r).is_err());
+}
+
+#[test]
+fn verifier_checks_filter_barrier_before_discharging_the_terminal() {
+    let mut r = bind(
+        "SELECT * FROM (SELECT * FROM VALUES (2,40),(NULL,NULL) t(k,v)
+                      WHERE 10 DIV k > 0) WHERE v > 0",
+    );
+    place(&mut r).unwrap();
+    let i = r.plan.ops.iter().rposition(|op| matches!(op, Op::Filter(_))).unwrap();
+    let Op::Filter(original) = r.plan.ops[i].clone() else { panic!() };
+    let Kind::Guard(prev, Test::True, body) = &original.kind else { panic!() };
+    let last = body.id().unwrap();
+    assert!(matches!(&r.plan.ops[i-1], Op::Let(id,x) if *id == last && matches!(x.kind, Kind::Guard(..))));
+    for kind in [
+        Kind::Guard(999, Test::True, body.clone()),
+        Kind::Guard(last, Test::True, body.clone()),
+        Kind::Guard(*prev, Test::NotTrue, body.clone()),
+        Kind::Guard(*prev, Test::True, Box::new(reference(*prev, body))),
+        Kind::Guard(*prev, Test::True, Box::new(original.clone())),
+    ] {
+        r.plan.ops[i] = Op::Filter(Expr { kind, ..original.clone() });
+        assert!(verify_placed(&r).is_err());
+    }
+    r.plan.ops[i] = Op::Let(999, *body.clone());
+    assert!(verify_placed(&r).unwrap_err().message().contains("dominate"));
+    r.plan.ops[i] = Op::Filter(original);
+    verify_placed(&r).unwrap();
+}
+
+#[test]
+fn verifier_rejects_materialization_without_ordinal_and_missing_tie_breaker() {
+    let mut r = bind("SELECT rand() FROM range(10)");
+    place(&mut r).unwrap();
+    assert!(r.plan.ops.contains(&Op::Boundary));
+    r.plan.ops[0] = scan();
+    assert!(verify_placed(&r).is_err());
+    for sql in [
+        "SELECT id FROM range(10) ORDER BY id % 2 LIMIT 2",
+        "SELECT x FROM VALUES (1),(1),(2) t(x) ORDER BY x LIMIT 1",
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
+        assert_eq!(order.pop().unwrap().id, 0);
+        assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid slice order");
+    }
+    for sql in [
+        "SELECT id FROM range(10) ORDER BY id + 1 LIMIT 2",
+        "SELECT x FROM VALUES (1),(2),(3) t(x) ORDER BY x LIMIT 1",
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        assert!(matches!(r.plan.ops.last(), Some(Op::Limit {order,..}) if order.len() == 1));
+    }
 }

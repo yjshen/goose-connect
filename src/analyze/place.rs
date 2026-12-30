@@ -4,7 +4,7 @@ use super::facts::{self, Columns, infer};
 use super::simplify::{boolean, factors, same_pred, simplify};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
-use crate::scalar::{Func as F, Test};
+use crate::scalar::{Func as F, Test, Tpl};
 use crate::{types, unsupported};
 use std::collections::{HashMap, HashSet};
 use tonic::Status;
@@ -24,13 +24,13 @@ pub fn place(r: &mut Read) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-struct Rows {
-    static_min_rows: u64,
-    static_max_rows: u64,
+pub(super) struct Rows {
+    pub static_min_rows: u64,
+    pub static_max_rows: u64,
 }
 
 impl Rows {
-    fn exact(n: u64) -> Self {
+    pub(super) fn exact(n: u64) -> Self {
         Self { static_min_rows: n, static_max_rows: n }
     }
     fn slice(&mut self, count: Option<u64>, offset: u64) {
@@ -86,7 +86,7 @@ fn normalize(r: &mut Read) -> Result<()> {
         let mut iter = std::mem::take(&mut r.plan.ops).into_iter();
         let first = iter.next().ok_or_else(|| Status::internal("missing source"))?;
         let mut cols = Columns::new();
-        let mut rows = Rows::exact(facts::source(&first, &mut cols));
+        let mut rows = facts::source(&first, &mut cols).rows;
         let mut ops = vec![first];
         let mut aliases = HashMap::new();
         let mut previous_sort = None;
@@ -588,7 +588,7 @@ fn schedule(r: &mut Read) -> Result<()> {
         }
     }
     let mut cols = Columns::new();
-    let mut rows = Rows::exact(facts::source(&source, &mut cols));
+    let facts::SourceProperties { mut rows, has_ordinal } = facts::source(&source, &mut cols);
     let mut p = Placement {
         budget: &mut r.budget,
         ops: vec![source],
@@ -606,11 +606,17 @@ fn schedule(r: &mut Read) -> Result<()> {
         seeds: HashSet::new(),
     };
     let mut order = vec![];
-    let mut unique = true;
+    let mut unique = has_ordinal;
     let mut random_order = false;
     for op in ops {
+        if !has_ordinal && op.exprs().iter().any(|x| seeded(x)) {
+            return Err(unsupported("seed-source", "source has no row ordinal"));
+        }
         match op {
             Op::Project(items) => {
+                if !has_ordinal && items.iter().any(|(_, x)| x.produces_draw()) {
+                    return Err(unsupported("draw-scan", "volatile projection on a file scan"));
+                }
                 let mut pinned = false;
                 p.project = true;
                 for (id, x) in items {
@@ -672,7 +678,7 @@ fn schedule(r: &mut Read) -> Result<()> {
                     p.random_rows |= random_order;
                 }
                 let mut keys = order.clone();
-                if !unique || keys.is_empty() {
+                if has_ordinal && (!unique || keys.is_empty()) {
                     keys.push(SortKey { id: 0, desc: false, first: true });
                 }
                 p.filter_barrier = None;
@@ -691,11 +697,50 @@ fn schedule(r: &mut Read) -> Result<()> {
     for a in r.output.iter().filter(|a| used.contains(&a.id)).chain(&r.output) {
         p.force(a.id, &[])?;
     }
+    if let [Op::Scan(scan), tail @ ..] = p.ops.as_mut_slice() {
+        // Placement has eliminated unused definitions. Count only actual
+        // consumers, including private sort keys and guarded predicates.
+        let mut live: HashSet<_> = r.output.iter().map(|a| a.id).collect();
+        for op in tail.iter() {
+            if let Op::Sort(keys) = op {
+                live.extend(keys.iter().map(|k| k.id));
+            }
+            for x in op.exprs() {
+                x.refs(&mut live);
+            }
+        }
+        if needs_anchor(tail) {
+            let anchor = scan
+                .columns
+                .iter()
+                .filter(|c| c.can_anchor())
+                .min_by_key(|c| !live.contains(&c.id))
+                .ok_or_else(|| unsupported("scan-raise-anchor", "no common scalar file column"))?;
+            scan.row_anchor = Some(anchor.id);
+            live.insert(anchor.id);
+        }
+        scan.columns.retain(|c| live.contains(&c.id));
+    }
     r.plan = Plan { ops: p.ops, order };
     Ok(())
 }
 
+fn seeded(x: &Expr) -> bool {
+    x.any(|b| b.params.seed.is_some() || b.body.any(|t| matches!(t, Tpl::Seeded(_))))
+}
+
+fn needs_anchor(ops: &[Op]) -> bool {
+    ops.iter().flat_map(Op::exprs).any(|x| x.any(|b| b.body.any(|t| matches!(t, Tpl::Raise(..)))))
+}
+
 fn verify_placed(r: &Read) -> Result<()> {
+    let has_ordinal =
+        matches!(r.plan.ops.first(), Some(Op::Range { .. } | Op::One | Op::Local { .. } | Op::Values { .. }));
+    let mut effective_order: &[SortKey] = &[];
+    let mut unique = false;
+    let mut cols = Columns::new();
+    let mut definitions = HashMap::new();
+    let mut passed = HashSet::new();
     // Column zero is the private source ordinal. Only slicing may read it.
     let mut ids = HashSet::new();
     let mut occurrences = HashSet::new();
@@ -774,23 +819,51 @@ fn verify_placed(r: &Read) -> Result<()> {
     }
     for (i, op) in r.plan.ops.iter().enumerate() {
         for x in op.exprs() {
-            // A guarded conjunct yields NULL off-path. Filtering on its
-            // truth establishes every predecessor guard on surviving rows.
+            if !has_ordinal && seeded(x) {
+                return Err(Status::internal("seeded expression without source ordinal"));
+            }
             let mut path = Vec::new();
-            if let Op::Filter(term) = op
-                && let Some(id) = term.id()
-            {
+            if let Op::Filter(term) = op {
+                // Only a previously passed filter can act as a pushdown barrier.
+                // Check it in the incoming domain, before granting any new facts.
+                let terminal = match &term.kind {
+                    Kind::Guard(prev, Test::True, body) if passed.contains(prev) => {
+                        guards.check(*prev, &[])?;
+                        body.as_ref()
+                    }
+                    Kind::Ref(_) => term,
+                    _ => return Err(Status::internal("invalid filter barrier")),
+                };
+                let id = terminal.id().ok_or_else(|| Status::internal("invalid filter terminal"))?;
+                if !matches!(r.plan.ops[..i].last(), Some(Op::Let(last, x)) if id == *last && x.ty == T::Boolean)
+                {
+                    return Err(Status::internal("filter must consume its terminal slot"));
+                }
+                // A guarded terminal is NULL off-path. Only its truth as the
+                // entire predicate establishes the path for subsequent uses.
                 path = guards.required.get(&id).cloned().unwrap_or_default();
+                verify(terminal, &ids, &mut occurrences, &mut calls, &guards, &mut path)?;
                 path.push((id, Test::True));
+                for &(slot, test) in &path {
+                    if test == Test::True
+                        && let Some(&expr) = definitions.get(&slot)
+                    {
+                        facts::refine(expr, &mut cols);
+                    }
+                }
                 guards.required.retain(|_, p| !path.starts_with(p));
+                passed.insert(id);
+                continue;
             }
             verify(x, &ids, &mut occurrences, &mut calls, &guards, &mut path)?;
-            if let Op::Let(id, _) = op
-                && !path.is_empty()
-            {
+            if let Op::Let(id, _) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
                     body = value;
+                }
+                definitions.insert(*id, body);
+                if path.is_empty() {
+                    continue;
                 }
                 if boolean(body) == Some(true) {
                     guards.prefixes.insert(*id, path.clone());
@@ -808,16 +881,48 @@ fn verify_placed(r: &Read) -> Result<()> {
             Op::One if i == 0 => {}
             Op::Local { columns, ord, .. } | Op::Values { columns, ord, .. }
                 if i == 0 && ids.insert(*ord) && columns.iter().all(|id| ids.insert(*id)) => {}
+            Op::Scan(scan) if i == 0 => {
+                if scan.files.is_empty()
+                    || !scan
+                        .columns
+                        .iter()
+                        .all(|c| c.id != 0 && ids.insert(c.id) && c.names.len() == scan.files.len())
+                    || scan.row_anchor.is_some() != needs_anchor(&r.plan.ops)
+                    || scan
+                        .row_anchor
+                        .is_some_and(|id| !scan.columns.iter().any(|c| c.id == id && c.can_anchor()))
+                {
+                    return Err(Status::internal("invalid scan columns or row anchor"));
+                }
+            }
             Op::Empty(cols) if i == 0 && cols.iter().all(|(id, _)| ids.insert(*id)) => {}
-            Op::Let(id, _) if i > 0 && ids.insert(*id) => {}
-            Op::Sort(keys) if i > 0 && keys.iter().all(|k| ids.contains(&k.id)) => {}
-            Op::Limit { order, .. }
-                if i > 0 && !order.is_empty() && order.iter().all(|k| k.id == 0 || ids.contains(&k.id)) => {}
-            Op::Filter(_) | Op::Boundary if i > 0 => {}
+            Op::Let(id, expr) if i > 0 && ids.insert(*id) => {
+                cols.insert(*id, infer(expr, &cols));
+            }
+            Op::Sort(keys) if i > 0 && !keys.is_empty() && keys.iter().all(|k| ids.contains(&k.id)) => {
+                effective_order = keys;
+                unique = keys.iter().any(|k| cols.get(&k.id).is_some_and(|f| f.unique));
+            }
+            Op::Limit { order, .. } if i > 0 => {
+                let valid = match order.strip_prefix(effective_order) {
+                    Some([]) => !has_ordinal || unique,
+                    Some([SortKey { id: 0, desc: false, first: true }]) => has_ordinal,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Status::internal("invalid slice order"));
+                }
+            }
+            Op::Filter(_) if i > 0 => {}
+            Op::Boundary if i > 0 && has_ordinal => {}
             _ => return Err(Status::internal("invalid single-source pipeline")),
+        }
+        if i == 0 {
+            facts::source(op, &mut cols);
         }
     }
     if r.plan.ops.is_empty()
+        || r.plan.order != effective_order
         || ids.contains(&0)
         || r.output.iter().any(|a| !ids.contains(&a.id) || guards.required.contains_key(&a.id))
         || r.plan.order.iter().any(|k| !ids.contains(&k.id))

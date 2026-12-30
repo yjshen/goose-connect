@@ -1,5 +1,8 @@
 """Standalone contract probes, separate from the two-master Spark snapshots."""
 
+from functools import partial
+from parquet_scan import rejection as parquet_rejection
+
 
 def typed_null(ty):
     # A cast or a local import would be rejected before the function binds.
@@ -71,6 +74,31 @@ REJECTIONS = {
     "U-to-date-input": "SELECT to_date(1, 'yyyy')",
     "U-try-eval": "SELECT try_add('bad', 1)",
 }
+REJECTIONS.update({
+    "U-" + reason: partial(parquet_rejection, reason=reason)
+    for reason in (
+        "case-collision",
+        "draw-scan",
+        "format",
+        "hive-partition",
+        "parquet-conf",
+        "parquet-legacy-datetime",
+        "parquet-option",
+        "parquet-schema-cast",
+        "parquet-schema-merge",
+        "parquet-summary",
+        "parquet-type",
+        "scan-empty-schema",
+        "scan-files",
+        "scan-glob",
+        "scan-path",
+        "scan-raise-anchor",
+        "scan-runtime",
+        "scan-subdir",
+        "seed-source",
+        "source-uri",
+    )
+})
 REASONS = {"c_probe_" + reason[2:].replace("-", "_"): reason for reason in REJECTIONS}
 
 # These small ordered controls check values independently of the refusal inventory.

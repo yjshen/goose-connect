@@ -66,7 +66,10 @@ def error(exc):
         condition = match[1] if match else code
     # Omit session-specific context and transient Catalyst expression IDs.
     message = re.sub(r"#\d+L?", "#", message.replace(cases.out, "<case>"))
-    return {"error": condition or type(exc).__name__, "message": message}
+    record = {"error": condition or type(exc).__name__, "message": message}
+    if record["error"] == "UNIMPLEMENTED" and hasattr(rpc, "trailing_metadata"):
+        record["phase"] = dict(rpc.trailing_metadata() or ()).get("goose-phase")
+    return record
 
 
 def run(target, name, case):
