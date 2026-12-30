@@ -1,10 +1,11 @@
 //! Real Parquet files through Connect binding, GooseDB execution and IPC.
 use super::paths;
 use crate::{
-    analyze, emit, from_proto, from_sql,
+    emit, from_proto, from_sql,
     ir::{DataType as T, Node},
     logical::{Read, Result},
     pb, read,
+    read::tests::run_query as run,
     tests::test_server,
 };
 use arrow_array::{RecordBatch, cast::AsArray, types::*};
@@ -21,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tonic::Status;
@@ -116,32 +117,11 @@ fn bind_conf(path: &Path, ddl: Option<&str>, sql: &str, conf: &HashMap<String, S
             _ => panic!("expected a unary plan"),
         }
     }
-    analyze::analyze(plan, conf)
+    read::tests::bind(plan, conf)
 }
 
 fn compile(path: &Path, ddl: Option<&str>, sql: &str) -> Result<emit::Executable> {
     emit::emit(bind(path, ddl, sql)?, "scan_nonce".into())
-}
-
-fn run(q: emit::Executable) -> Result<Vec<RecordBatch>> {
-    let server = test_server();
-    let sess = server.session("file")?;
-    let mut batches = vec![];
-    read::execute_query(
-        &sess,
-        &server.db,
-        q,
-        None,
-        |_| Ok(()),
-        |response| {
-            let pb::execute_plan_response::ResponseType::ArrowBatch(b) = response else { panic!() };
-            for batch in StreamReader::try_new(b.data.as_slice(), None).unwrap() {
-                batches.push(batch.unwrap());
-            }
-            Ok(())
-        },
-    )?;
-    Ok(batches)
 }
 
 fn query(path: &Path, sql: &str) -> Result<Vec<RecordBatch>> {
@@ -332,13 +312,29 @@ fn zero_row_groups_preserve_schema_and_skip_page_access() {
     error(query(&dir.0, "SELECT 1 DIV 0 FROM t"), "DIVIDE_BY_ZERO");
     let q = compile(&path, None, "SELECT a FROM t").unwrap();
     fs::remove_file(&path).unwrap();
-    error(q.check_files(), "FAILED_READ_FILE.FILE_NOT_EXIST");
+    error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
+}
+
+fn list_files(inputs: &[String], root: Option<&Path>) -> Result<Vec<super::LocalFile>> {
+    paths::resolve(inputs, root, &AtomicBool::new(false))
+}
+
+#[test]
+fn cancelled_listing_stops_before_footer_discovery() {
+    let dir = Temp::new();
+    fs::write(dir.path("part"), b"x").unwrap();
+    let cancelled = AtomicBool::new(true);
+    for path in [&dir.0, &dir.path("part*")] {
+        let inputs = [path.display().to_string()];
+        let error = paths::resolve(&inputs, None, &cancelled).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+    }
 }
 
 #[test]
 fn local_paths_and_globs_are_resolved_before_filtering() {
     let dir = Temp::new();
-    let resolve = |s: &str| paths::resolve(&[dir.path(s).display().to_string()], None);
+    let resolve = |s: &str| list_files(&[dir.path(s).display().to_string()], None);
     for name in ["part1", "part2", "part3", "x%20y", "_p=1", "_x", ".x", "x._COPYING_"] {
         fs::write(dir.path(name), b"x").unwrap();
     }
@@ -359,7 +355,7 @@ fn local_paths_and_globs_are_resolved_before_filtering() {
     }
     for prefix in ["file:", "file://"] {
         let uri = format!("{prefix}{}/x%20y", dir.0.display());
-        let files = paths::resolve(&[uri], None).unwrap();
+        let files = list_files(&[uri], None).unwrap();
         assert_eq!(files[0].display(), format!("file:{}/x%20y", dir.0.display()));
     }
     for name in ["missing%20file", "absent*", "_no_such*", "absent?/subdir"] {
@@ -375,7 +371,7 @@ fn local_paths_and_globs_are_resolved_before_filtering() {
         format!("[PATH_NOT_FOUND] Path does not exist: file:{}/absent.", dir.0.display())
     );
     for scheme in ["s3", "gs", "abfs", "hdfs", "http", "https", "file"] {
-        error(paths::resolve(&[format!("{scheme}://host/x")], None), "U-source-uri");
+        error(list_files(&[format!("{scheme}://host/x")], None), "U-source-uri");
     }
     error(resolve("{part1,part2}"), "U-scan-glob");
     fs::write(dir.path("literal{suffix}"), b"x").unwrap();
@@ -442,7 +438,7 @@ fn subdirectories_summary_files_and_file_cap() {
     for i in 0..128 {
         fs::write(dir.path(&i.to_string()), b"x").unwrap();
     }
-    assert_eq!(paths::resolve(&[dir.0.display().to_string()], None).unwrap().len(), 128);
+    assert_eq!(list_files(&[dir.0.display().to_string()], None).unwrap().len(), 128);
     fs::write(dir.path("extra"), b"x").unwrap();
     error(bind(&dir.0, None, "SELECT * FROM t"), "U-scan-files");
 }
@@ -455,7 +451,7 @@ fn allowlist_follows_directory_and_leaf_symlinks() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("ok"), b"x").unwrap();
     fs::write(dir.path("outside"), b"x").unwrap();
-    let resolve = |name: &str| paths::resolve(&[root.join(name).display().to_string()], Some(&root));
+    let resolve = |name: &str| list_files(&[root.join(name).display().to_string()], Some(&root));
     std::os::unix::fs::symlink(dir.path("outside"), root.join("_SUCCESS")).unwrap();
     assert_eq!(resolve("*").unwrap().len(), 1);
     std::os::unix::fs::symlink(&dir.0, root.join("_dir")).unwrap();
@@ -593,21 +589,21 @@ fn footer_metadata_and_conf_are_authoritative() {
     ] {
         let key = format!("spark.sql.{k}");
         sess.conf.lock().unwrap().insert(key.clone(), v.into());
-        error(read::analyze(&sess, &relation(source(&path, None))), "U-parquet-conf");
+        error(read::tests::bind_relation(&sess, relation(source(&path, None))), "U-parquet-conf");
         sess.conf.lock().unwrap().remove(&key);
     }
     for option in ["mergeSchema", "pathGlobFilter", "recursiveFileLookup", "datetimeRebaseMode"] {
         let mut d = source(&path, None);
         d.options.insert(option.into(), "true".into());
-        error(read::analyze(&sess, &relation(d)), "U-parquet-option");
+        error(read::tests::bind_relation(&sess, relation(d)), "U-parquet-option");
     }
     for format in [None, Some("".into())] {
         let mut d = source(&path, None);
         d.format = format;
         sess.conf.lock().unwrap().insert("spark.sql.sources.default".into(), "PARQUET".into());
-        assert!(read::analyze(&sess, &relation(d.clone())).unwrap().output[0].nullable);
+        assert!(read::tests::bind_relation(&sess, relation(d.clone())).unwrap().output[0].nullable);
         sess.conf.lock().unwrap().insert("spark.sql.sources.default".into(), "orc".into());
-        error(read::analyze(&sess, &relation(d)), "U-format");
+        error(read::tests::bind_relation(&sess, relation(d)), "U-format");
     }
 }
 
@@ -936,13 +932,13 @@ fn repeated_roots_and_overlapping_globs_preserve_every_scan() {
     ] {
         let mut d = source(&a, None);
         d.paths = roots.iter().map(|p| p.display().to_string()).collect();
-        let files = paths::resolve(&d.paths, None).unwrap();
+        let files = list_files(&d.paths, None).unwrap();
         assert_eq!(
             files.iter().map(|f| &f.listed).collect::<Vec<_>>(),
             expected.iter().map(|&i| if i == 1 { &a } else { &b }).collect::<Vec<_>>()
         );
         let plan = from_proto::plan_with_default(&relation(d), "parquet").unwrap();
-        let q = emit::emit(analyze::analyze(plan, &HashMap::new()).unwrap(), "duplicates".into()).unwrap();
+        let q = emit::emit(read::tests::bind(plan, &HashMap::new()).unwrap(), "duplicates".into()).unwrap();
         let mut values: Vec<_> = run(q)
             .unwrap()
             .iter()
@@ -953,7 +949,7 @@ fn repeated_roots_and_overlapping_globs_preserve_every_scan() {
         expected.sort();
         assert_eq!(values, expected);
     }
-    error(paths::resolve(&vec![a.display().to_string(); 129], None), "U-scan-files");
+    error(list_files(&vec![a.display().to_string(); 129], None), "U-scan-files");
 }
 
 #[test]
@@ -986,7 +982,7 @@ fn listed_symlinks_keep_lexical_identity_and_hidden_links_are_not_followed() {
     symlink("part", root.join("alias")).unwrap();
     symlink("missing", root.join(".#foo")).unwrap();
     symlink(&dir.0, root.join("_SUCCESS")).unwrap();
-    let files = paths::resolve(&[root.display().to_string()], Some(&root)).unwrap();
+    let files = list_files(&[root.display().to_string()], Some(&root)).unwrap();
     assert_eq!(files.len(), 2);
     assert_eq!(files[0].path, files[1].path);
     assert_ne!(files[0].listed, files[1].listed);
@@ -996,6 +992,55 @@ fn listed_symlinks_keep_lexical_identity_and_hidden_links_are_not_followed() {
     ints(&dir.path("other"), "required int32 x;", &[&[8]]);
     symlink(dir.path("other"), root.join("alias")).unwrap();
     error(run(q), "U-scan-runtime");
+}
+
+#[test]
+fn binding_reuses_discovery_without_reopening_the_file() {
+    use crate::{
+        analyze,
+        backend::{Operation, discover_embedded},
+        sources,
+        tests::block_on,
+    };
+
+    let dir = Temp::new();
+    let path = dir.path("part");
+    ints(&path, "required int32 a;", &[&[1]]);
+    let plan = from_proto::plan_with_default(&relation(source(&path, None)), "parquet").unwrap();
+    let op = Operation::new(HashMap::new()).unwrap();
+    let requests = sources::collect(&plan, &op.conf.settings);
+    let evidence = block_on(discover_embedded(&op, requests));
+    fs::remove_file(&path).unwrap();
+    let bind = || analyze::analyze(plan.clone(), &op.conf, &evidence).unwrap();
+    let read = bind();
+    assert_eq!(read.plan, bind().plan);
+    assert_eq!(read.output[0].name, "a");
+    let q = emit::emit(read, "removed".into()).unwrap();
+    error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
+}
+
+#[test]
+fn execution_guards_retain_the_listing_and_recheck_on_native_errors() {
+    use crate::backend::ExecutionGuard;
+    let dir = Temp::new();
+    let path = dir.path("part");
+    ints(&path, "required int32 a;", &[&[1]]);
+    let mut q = compile(&path, None, "SELECT a FROM t").unwrap();
+    let listed = list_files(&[path.display().to_string()], None).unwrap();
+    assert!(q.has_scan);
+    assert_eq!(q.guards, [ExecutionGuard::LocalFileFingerprint(listed[0].clone())]);
+    let failure =
+        || crate::backend::arrow_failure(&q, arrow_schema::ArrowError::ExternalError("producer".into()));
+    assert!(failure().message().contains("[U-scan-runtime]"));
+    fs::remove_file(&path).unwrap();
+    let missing = failure();
+    assert!(missing.message().contains("[FAILED_READ_FILE.FILE_NOT_EXIST]"));
+    // A missing input takes precedence even over a native parser refusal.
+    q.sql = "SELECT (".into();
+    let start = error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
+    crate::errors::tests::assert_same_error(start, missing);
+    let empty = compile(&dir.0, Some("a int"), "SELECT * FROM t").unwrap();
+    assert!(!empty.has_scan && empty.guards.is_empty());
 }
 
 #[test]
@@ -1149,7 +1194,7 @@ fn rebase_modes_are_file_specific_and_checked_through_wrappers() {
             } else {
                 r.unwrap();
             }
-            analyze::analyze(from_sql::parse_query("SELECT id FROM range(1)").unwrap(), &conf).unwrap();
+            read::tests::bind(from_sql::parse_query("SELECT id FROM range(1)").unwrap(), &conf).unwrap();
         }
     }
 }
@@ -1168,7 +1213,7 @@ fn parquet_aliases_references_and_with_column_require_ascii_names() {
             input: Box::new(input),
             exprs: vec![Expr::Alias { expr, name: name.into() }],
         });
-        analyze::analyze(plan, &HashMap::new())
+        read::tests::bind(plan, &HashMap::new())
     };
     error(with_column(df.clone(), "\u{212a}"), "U-case-collision");
     let mut projected = from_sql::parse_query("SELECT k AS `É` FROM t").unwrap();
@@ -1220,7 +1265,7 @@ fn explicit_schema_and_physical_names_are_checked_before_projection() {
             d.options.insert("path".into(), file.display().to_string());
         }
         let sess = test_server().session("options").unwrap();
-        error(read::analyze(&sess, &relation(d)), "U-parquet-option");
+        error(read::tests::bind_relation(&sess, relation(d)), "U-parquet-option");
     }
 }
 
@@ -1261,7 +1306,7 @@ fn non_file_physical_mismatches_are_internal_errors() {
         from_sql::parse_query("SELECT * FROM VALUES (1) t(i)").unwrap(),
         local,
     ] {
-        let read = analyze::analyze(plan, &HashMap::new()).unwrap();
+        let read = read::tests::bind(plan, &HashMap::new()).unwrap();
         let mut q = emit::emit(read, "nonfile".into()).unwrap();
         q.physical[0] = goose_dataframe::internal::DataType::Boolean;
         error(run(q), "INTERNAL_ERROR");

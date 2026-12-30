@@ -1,9 +1,10 @@
 //! Local Spark file discovery. Only canonical, literal file names reach the engine.
 use super::LocalFile;
-use crate::{errors::plain_analysis, logical::Result, unsupported};
+use crate::{backend::check_cancelled, errors::plain_analysis, logical::Result, unsupported};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 use tonic::Status;
 
@@ -107,18 +108,20 @@ fn matches(pattern: &str, text: &str) -> Result<bool> {
     Ok(p.trim_start_matches('*').is_empty())
 }
 
-fn expand(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
+fn expand(path: &Path, root: Option<&Path>, cancelled: &AtomicBool) -> Result<Vec<PathBuf>> {
     let mut paths = vec![PathBuf::new()];
     for part in path.components() {
         let pattern = name(Path::new(part.as_os_str()))?;
         if !pattern.contains(['*', '?', '[']) {
             for p in &mut paths {
+                check_cancelled(cancelled)?;
                 p.push(part);
             }
             continue;
         }
         let mut next = vec![];
         for p in paths {
+            check_cancelled(cancelled)?;
             match fs::metadata(&p) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => continue,
@@ -129,6 +132,7 @@ fn expand(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
             }
             checked(&p, root)?;
             for entry in fs::read_dir(&p).map_err(io_error)? {
+                check_cancelled(cancelled)?;
                 let entry = entry.map_err(io_error)?;
                 if matches(pattern, name(Path::new(&entry.file_name()))?)? {
                     next.push(entry.path());
@@ -139,6 +143,7 @@ fn expand(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
     }
     let mut found = vec![];
     for p in paths {
+        check_cancelled(cancelled)?;
         match fs::metadata(&p) {
             Ok(_) => found.push(p),
             // A literal suffix following a wildcard need not exist in every branch.
@@ -153,7 +158,15 @@ fn expand(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn add(path: &Path, root: Option<&Path>, input: bool, files: &mut Vec<LocalFile>) -> Result<()> {
+fn add(
+    path: &Path,
+    root: Option<&Path>,
+    input: bool,
+    files: &mut Vec<LocalFile>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    // Check every match and directory child, including hidden and zero-byte files.
+    check_cancelled(cancelled)?;
     let base = name(Path::new(path.file_name().unwrap_or_default()))?;
     if base.starts_with("_metadata") || base.starts_with("_common_metadata") || base == "_spark_metadata" {
         return Err(unsupported("parquet-summary", path.display()));
@@ -177,7 +190,7 @@ fn add(path: &Path, root: Option<&Path>, input: bool, files: &mut Vec<LocalFile>
         }
         let start = files.len();
         for entry in fs::read_dir(path).map_err(io_error)? {
-            add(&entry.map_err(io_error)?.path(), root, false, files)?;
+            add(&entry.map_err(io_error)?.path(), root, false, files, cancelled)?;
         }
         files[start..].sort_by(|a, b| a.listed.cmp(&b.listed));
         return Ok(());
@@ -192,7 +205,7 @@ fn add(path: &Path, root: Option<&Path>, input: bool, files: &mut Vec<LocalFile>
         }
         files.push(LocalFile {
             path: real.into(),
-            empty_groups: false,
+            known_empty: false,
             listed: path.into(),
             fingerprint: super::Fingerprint::read(&meta).map_err(io_error)?,
         });
@@ -200,18 +213,28 @@ fn add(path: &Path, root: Option<&Path>, input: bool, files: &mut Vec<LocalFile>
     Ok(())
 }
 
-pub(super) fn resolve(inputs: &[String], root: Option<&Path>) -> Result<Vec<LocalFile>> {
-    let inputs = inputs.iter().map(|input| local(input)).collect::<Result<Vec<_>>>()?;
+pub(super) fn resolve(
+    inputs: &[String],
+    root: Option<&Path>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<LocalFile>> {
+    let inputs = inputs
+        .iter()
+        .map(|input| {
+            check_cancelled(cancelled)?;
+            local(input)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let root = root.map(|p| p.canonicalize().map_err(|e| unsupported("source-root", e))).transpose()?;
     let root = root.as_deref();
     let mut targets = vec![];
     for input in inputs {
-        targets.extend(expand(&input, root)?);
+        targets.extend(expand(&input, root, cancelled)?);
     }
     // Each root and glob match contributes its own scan, including aliases.
     let mut files = vec![];
     for path in targets {
-        add(&path, root, true, &mut files)?;
+        add(&path, root, true, &mut files, cancelled)?;
     }
     Ok(files)
 }

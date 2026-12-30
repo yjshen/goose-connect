@@ -137,16 +137,18 @@ fn value(col: &ArrayRef, i: usize, limit: usize, remaining: usize) -> Result<Str
     cell(text.chars(), limit, remaining)
 }
 
-pub(crate) struct Preview<'a> {
-    request: &'a pb::ShowString,
+pub(crate) struct Preview {
+    count: usize,
+    truncate: i32,
+    vertical: bool,
     names: Vec<String>,
     rows: Vec<Vec<String>>,
     remaining: usize,
     more: bool,
 }
 
-impl<'a> Preview<'a> {
-    pub fn new(request: &'a pb::ShowString, schema: &Schema) -> Result<Self, Status> {
+impl Preview {
+    pub fn new(request: &pb::ShowString, schema: &Schema) -> Result<Self, Status> {
         let mut names = vec![];
         let mut remaining = MAX_BYTES;
         for field in schema.fields() {
@@ -172,13 +174,21 @@ impl<'a> Preview<'a> {
             remaining = remaining.checked_sub(size_of::<String>() + name.capacity()).ok_or_else(too_large)?;
             names.push(name);
         }
-        Ok(Self { request, names, rows: vec![], remaining, more: false })
+        Ok(Self {
+            count: count(request),
+            truncate: request.truncate,
+            vertical: request.vertical,
+            names,
+            rows: vec![],
+            remaining,
+            more: false,
+        })
     }
 
     pub fn push(&mut self, batch: RecordBatch) -> Result<(), Status> {
-        let limit = self.request.truncate.max(0) as usize;
+        let limit = self.truncate.max(0) as usize;
         for i in 0..batch.num_rows() {
-            if self.rows.len() == count(self.request) {
+            if self.rows.len() == self.count {
                 self.more = true;
                 break;
             }
@@ -203,7 +213,7 @@ impl<'a> Preview<'a> {
                 *w = (*w).max(width(cell));
             }
         }
-        if self.request.vertical {
+        if self.vertical {
             let names = self.names.iter().map(|s| width(s)).max().unwrap_or(0).max(3);
             let data = widths.into_iter().max().unwrap_or(3);
             for (i, row) in self.rows.iter().enumerate() {
@@ -234,7 +244,7 @@ impl<'a> Preview<'a> {
             let line = |text: &mut Output, row: &[String]| {
                 text.push("|")?;
                 for (cell, &w) in row.iter().zip(&widths) {
-                    text.padded(cell, w, self.request.truncate > 0)?;
+                    text.padded(cell, w, self.truncate > 0)?;
                     text.push("|")?;
                 }
                 text.push("\n")
@@ -249,7 +259,7 @@ impl<'a> Preview<'a> {
         }
         // Dataset.showString (v4.3.0) appends one footer without a newline.
         // The caller's println is separate from the Connect string value.
-        if self.request.vertical && self.rows.is_empty() {
+        if self.vertical && self.rows.is_empty() {
             text.push("(0 rows)")?;
         } else if self.more {
             let n = self.rows.len();

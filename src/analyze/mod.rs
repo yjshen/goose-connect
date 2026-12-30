@@ -4,6 +4,7 @@ pub mod place;
 mod simplify;
 use crate::errors::{analysis, plain_analysis};
 use crate::scalar::{Func, Params, StateKind};
+use crate::sources::{EvidenceMap, SOURCES, ScanKey};
 use crate::{
     ir::{self, DataType as T, Expr as E, Literal as L, Node},
     logical::*,
@@ -14,7 +15,7 @@ use std::{collections::HashMap, sync::Arc};
 use tonic::Status;
 
 impl Rules {
-    pub fn new(conf: &HashMap<String, String>) -> Result<Self> {
+    pub fn new(conf: &HashMap<String, String>, now: i64) -> Result<Self> {
         let defaults = crate::default_conf();
         let get = |k: &str| conf.get(k).or_else(|| defaults.get(k)).map(String::as_str);
         let flag = |k: &str, default: bool| match get(k) {
@@ -41,7 +42,7 @@ impl Rules {
                 "spark.sql.sources.default" => {}
                 // Validate reader settings at the file leaf with the same session snapshot.
                 "spark.sql.caseSensitive" => {}
-                k if k.starts_with("spark.sql.parquet.") => {}
+                k if SOURCES.owns_conf(k) => {}
                 "spark.sql.execution.arrow.pyspark.enabled"
                 | "spark.sql.execution.arrow.pyspark.fallback.enabled" => {}
                 _ => return Err(unsupported("configuration", k)),
@@ -52,24 +53,22 @@ impl Rules {
             ctx: Ctx {
                 mode,
                 tz: Arc::from(get("spark.sql.session.timeZone").unwrap_or("UTC")),
-                now: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| Status::internal("clock before epoch"))?
-                    .as_micros() as i64,
+                now,
                 legacy_size_of_null: flag("spark.sql.legacy.sizeOfNull", true)? && mode != Mode::Ansi,
             },
         })
     }
 }
 
-pub fn analyze(p: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
+pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<Read> {
     let mut b = Binder {
-        conf,
+        conf: &conf.settings,
+        evidence,
         read: Read {
             plan: Plan::default(),
             output: vec![],
             import: None,
-            rules: Rules::new(conf)?,
+            rules: Rules::new(&conf.settings, conf.now)?,
             budget: Budget::default(),
         },
         hidden: vec![],
@@ -85,6 +84,7 @@ pub fn analyze(p: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
 
 struct Binder<'a> {
     conf: &'a HashMap<String, String>,
+    evidence: &'a EvidenceMap,
     read: Read,
     hidden: Vec<Attr>,
     order_input: Vec<Attr>,
@@ -423,8 +423,8 @@ impl Binder<'_> {
     fn node(&mut self, p: ir::Plan) -> Result<()> {
         self.read.budget.charge(1)?;
         match p.node {
-            // Check at the leaf, before any expression binds. Parquet validates
-            // the same setting in files::bind with the reader-specific error.
+            // Check at the leaf, before any expression binds. Providers report
+            // their own reader-specific configuration errors.
             Node::Range { .. }
             | Node::TableFunction { .. }
             | Node::LocalRelation { .. }
@@ -612,12 +612,8 @@ impl Binder<'_> {
             | Node::WithCtes { .. }
             | Node::Aggregate { .. }
             | Node::Distinct { .. } => return Err(unsupported("multi", "join, set, CTE or aggregate")),
-            Node::Files { paths, format, schema } => {
-                let (op, attrs) =
-                    crate::files::bind(paths, format, schema, self.conf, &mut self.read.budget)?;
-                self.leaf(op, attrs);
-            }
-            Node::Table { .. } => return Err(unsupported("source", "catalog")),
+            Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
+            Node::Table { name } => self.scan(ScanKey::Table(name))?,
             Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
             Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
             Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
@@ -631,6 +627,12 @@ impl Binder<'_> {
             self.read.budget.charge(self.read.output.len())?;
             self.plans.insert(id, self.read.output.clone());
         }
+        Ok(())
+    }
+    fn scan(&mut self, key: ScanKey) -> Result<()> {
+        let bound = key.bind(self.conf, self.evidence, &mut self.read.budget)?;
+        let (op, attrs) = bound.into_leaf();
+        self.leaf(op, attrs);
         Ok(())
     }
     fn rename(&mut self, names: Vec<String>) -> Result<()> {
@@ -1086,6 +1088,11 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analyze(plan: ir::Plan, conf: &HashMap<String, String>) -> Result<Read> {
+        super::analyze(plan, &Snapshot { settings: conf.clone(), now: 0 }, &EvidenceMap::new())
+    }
+
     #[test]
     fn seeded_occurrences_and_per_call_modes_are_independent() {
         let r = analyze(

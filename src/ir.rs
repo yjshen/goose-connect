@@ -4,7 +4,7 @@
 use tonic::Status;
 
 /// Spark data types (Spark's names, not Arrow's).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
     Null,
     Boolean,
@@ -28,7 +28,7 @@ pub enum DataType {
     Struct(Vec<Field>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Field {
     pub name: String,
     pub ty: DataType,
@@ -172,12 +172,14 @@ pub struct Plan {
     pub node: Node,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum FileFormat {
-    Parquet { options: std::collections::HashMap<String, String> },
-    Json,
-    Csv { header: bool, infer: bool, sep: String, quote: String, escape: String, null_value: String },
-    Text { whole: bool, line_sep: Option<String> },
+/// Canonical provider name and raw, order-independent options. Paths retain
+/// their order and multiplicity even when identical requests share discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RawScan {
+    pub format: &'static str,
+    pub paths: Vec<String>,
+    pub options: std::collections::BTreeMap<String, String>,
+    pub schema: Option<Vec<Field>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,7 +189,7 @@ pub enum Node {
     LocalRelation { data: Option<Vec<u8>>, schema: Option<Vec<Field>> },
     /// CTE, temporary view or GooseDB table, looked up in that order.
     Table { name: Vec<String> },
-    Files { paths: Vec<String>, format: FileFormat, schema: Option<Vec<Field>> },
+    Files(std::sync::Arc<RawScan>),
     /// Table-valued function call in FROM (`range(10)`).
     TableFunction { name: String, args: Vec<Expr> },
     /// No columns, one row (`SELECT 1` has no FROM) or zero rows.
@@ -270,10 +272,12 @@ pub fn split_name(s: &str) -> Vec<String> {
 /// Parses a Spark DDL type string: a type (`int`, `array<struct<a:int>>`) or a table
 /// schema (`a INT, b STRING NOT NULL`), as Spark's `DataType.fromDDL` accepts.
 pub fn parse_ddl(s: &str) -> Result<DataType, Status> {
-    parse_ddl_type(s, false)
+    parse_ddl_type(s).map(|(ty, _)| ty)
 }
 
-pub(crate) fn parse_ddl_type(s: &str, parquet: bool) -> Result<DataType, Status> {
+/// Return whether parsing discarded CHAR, VARCHAR or field metadata so the
+/// caller can apply the reader's schema policy after syntax validation.
+pub(crate) fn parse_ddl_type(s: &str) -> Result<(DataType, bool), Status> {
     let toks = tokenize(s)?;
     if toks.windows(2).any(|w| matches!(w, [Tok::Word(a), Tok::Word(b)]
         if a.eq_ignore_ascii_case("interval") && matches!(b.to_ascii_lowercase().as_str(), "year" | "month" | "day" | "hour" | "minute" | "second"))) {
@@ -304,10 +308,7 @@ pub(crate) fn parse_ddl_type(s: &str, parquet: bool) -> Result<DataType, Status>
     if p.i != toks.len() {
         return Err(ddl_err(s));
     }
-    if parquet && p.has_annotations {
-        return Err(crate::unsupported("parquet-type", "CHAR, VARCHAR or field metadata"));
-    }
-    Ok(ty)
+    Ok((ty, p.has_annotations))
 }
 
 fn ddl_err(s: &str) -> Status {
@@ -565,15 +566,16 @@ mod tests {
             ("timestamp with local time zone", "PARSE_SYNTAX_ERROR"),
             ("string collate UTF8_BINARY", "PARSE_SYNTAX_ERROR"),
         ] {
-            for parquet in [false, true] {
-                let err = parse_ddl_type(ddl, parquet).unwrap_err();
-                assert!(err.message().contains(&format!("[{condition}]")), "{ddl}: {err}");
-            }
+            let err = parse_ddl_type(ddl).unwrap_err();
+            assert!(err.message().contains(&format!("[{condition}]")), "{ddl}: {err}");
         }
     }
 
     #[test]
     fn ddl() {
+        assert!(!parse_ddl_type("a int").unwrap().1);
+        assert!(parse_ddl_type("a array<varchar(8)>").unwrap().1);
+        assert!(parse_ddl_type("a int COMMENT 'x'").unwrap().1);
         for ddl in ["decimal(39,0)", "decimal(1,2)", "array<decimal(10,-1)>"] {
             assert_eq!(parse_ddl(ddl).unwrap_err().code(), tonic::Code::InvalidArgument);
         }

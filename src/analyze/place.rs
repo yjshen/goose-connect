@@ -882,11 +882,11 @@ fn verify_placed(r: &Read) -> Result<()> {
             Op::Local { columns, ord, .. } | Op::Values { columns, ord, .. }
                 if i == 0 && ids.insert(*ord) && columns.iter().all(|id| ids.insert(*id)) => {}
             Op::Scan(scan) if i == 0 => {
-                if scan.files.is_empty()
+                if scan.inputs.is_empty()
                     || !scan
                         .columns
                         .iter()
-                        .all(|c| c.id != 0 && ids.insert(c.id) && c.names.len() == scan.files.len())
+                        .all(|c| c.id != 0 && ids.insert(c.id) && c.names.len() == scan.inputs.len())
                     || scan.row_anchor.is_some() != needs_anchor(&r.plan.ops)
                     || scan
                         .row_anchor

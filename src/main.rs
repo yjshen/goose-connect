@@ -1,4 +1,5 @@
 mod analyze;
+mod backend;
 #[cfg(feature = "e1")]
 mod e1;
 mod emit;
@@ -14,6 +15,8 @@ mod read;
 mod reject;
 #[path = "functions/mod.rs"]
 mod scalar;
+mod scan_emit;
+mod sources;
 mod types;
 
 #[allow(clippy::all)]
@@ -184,6 +187,13 @@ fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> 
         return Err(Status::internal("wrong number of decoded Variant rows"));
     }
     Ok(batch.column(0).clone())
+}
+
+fn spark_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, Status> {
+    let columns = batch.columns().iter().zip(schema.fields())
+        .map(|(col, field)| spark_column(col, field))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(schema.clone(), columns).map_err(|e| Status::internal(e.to_string()))
 }
 
 fn ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, Status> {
@@ -473,6 +483,10 @@ mod tests {
         assert_eq!(pairs[1].value.as_deref(), Some("CORRECTED"));
         let custom = request(OpType::Get(Get { keys: vec!["custom.key".into()] }));
         assert_eq!(server.config(custom).await.unwrap_err().code(), tonic::Code::NotFound);
+    }
+
+    pub(super) fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
 
     pub(super) fn test_server() -> Server {

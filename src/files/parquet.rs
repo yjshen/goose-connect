@@ -168,7 +168,7 @@ pub(super) fn schema(file: &mut LocalFile) -> Result<Vec<Field>> {
     // PyArrow can write a zero-row group with data_page_offset = 0.
     // GooseDB rejects that offset even though there is no page to read.
     // Only bypass page access when both footer counts agree on zero.
-    file.empty_groups = info.num_rows() == 0
+    file.known_empty = info.num_rows() == 0
         && metadata.num_row_groups() > 0
         && metadata.row_groups().iter().all(|group| group.num_rows() == 0);
     Ok(fields)

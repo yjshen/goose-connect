@@ -1,6 +1,6 @@
 //! Serialize only resolved ids, typed literals and bound templates.
-use crate::errors::{SparkError, SparkErrorSite};
-use crate::files::{FileScan, LocalFile};
+use crate::backend::ExecutionGuard;
+use crate::errors::SparkErrorSite;
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
 use crate::scalar::{Test, Tpl};
@@ -17,8 +17,9 @@ pub struct Executable {
     pub physical: Vec<Phys>,
     pub import: Option<Import>,
     pub nonce: String,
-    files: Arc<[LocalFile]>,
     sites: Vec<Site>,
+    pub guards: Vec<ExecutionGuard>,
+    pub has_scan: bool,
 }
 
 pub fn schema(r: &Read) -> Result<SchemaRef> {
@@ -58,7 +59,7 @@ struct Site {
 }
 
 impl Executable {
-    fn decode(&self, msg: &str) -> Option<Status> {
+    pub(crate) fn decode(&self, msg: &str) -> Option<Status> {
         let payload = msg
             .strip_prefix("Cannot cast Utf8 '")?
             .strip_prefix(&self.nonce)?
@@ -117,61 +118,15 @@ impl Executable {
             _ => site.desc.error(values).into_status(),
         })
     }
-
-    pub fn check_files(&self) -> Result<()> {
-        for file in self.files.iter() {
-            file.check()?;
-        }
-        Ok(())
-    }
-
-    pub fn runtime_error(&self, detail: impl AsRef<str>) -> Status {
-        if self.files.is_empty() {
-            return SparkError::internal_error(detail.as_ref()).into_status();
-        }
-        // A path may disappear during engine binding or streaming. Do not
-        // infer a Spark error class from arbitrary engine diagnostics.
-        self.check_files().err().unwrap_or_else(|| unsupported("scan-runtime", detail.as_ref()))
-    }
-
-    pub fn failure(&self, error: &goose_dataframe::DataFrameError) -> Status {
-        if error.code == goose_dataframe::internal::ErrorCode::TypeMismatch
-            && let Some(status) = self.decode(&error.message)
-        {
-            return status;
-        }
-        if error.message.starts_with("SQL parse error: SQL nesting limit exceeded") {
-            return unsupported("expansion", "emitted SQL exceeds parser depth");
-        }
-        self.runtime_error(&error.message)
-    }
-
-    pub fn arrow_failure(&self, error: arrow_schema::ArrowError) -> Status {
-        // Only Arrow's producer diagnostic carries a GooseError report.
-        // Panic text, SQL echoes and nested causes are never marker carriers.
-        if let arrow_schema::ArrowError::CDataInterface(message) = &error
-            && let Some(report) = message.strip_prefix(
-                "Cannot get next batch from input stream. Error code: 5. Producer error: GooseError:",
-            )
-            && let Ok(report) = serde_json::from_str::<serde_json::Value>(report)
-            && report["error_code"] == "type_mismatch"
-            && report["category"] == "user"
-            && let Some(message) = report["error"].as_str()
-            && let Some(status) = self.decode(message)
-        {
-            return status;
-        }
-        self.runtime_error(error.to_string())
-    }
 }
 
 pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
     crate::analyze::place::place(&mut r)?;
     let schema = schema(&r)?;
     let physical = r.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
-    let (files, anchor) = match r.plan.ops.first() {
-        Some(Op::Scan(scan)) => (scan.files.clone(), scan.row_anchor),
-        _ => (Arc::default(), Some(0)),
+    let (guards, has_scan, anchor) = match r.plan.ops.first() {
+        Some(Op::Scan(scan)) => (scan.guards.to_vec(), true, scan.row_anchor),
+        _ => (vec![], false, Some(0)),
     };
     let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor };
     let inner = writer.pipeline(&r.plan.ops)?;
@@ -188,7 +143,7 @@ pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
         .join(", ");
     let sql = format!("SELECT {columns} FROM ({inner}) q{}", order(&r.plan.order));
     writer.budget.charge(sql.len())?;
-    Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce, files })
+    Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce, guards, has_scan })
 }
 
 fn order(keys: &[SortKey]) -> String {
@@ -217,48 +172,6 @@ struct Writer<'a> {
     sites: Vec<Site>,
 }
 
-fn quote_ident(name: &str) -> Result<String> {
-    if name.is_empty() || name.contains('\0') {
-        return Err(unsupported("parquet-type", "empty column name or embedded NUL"));
-    }
-    Ok(format!(r#""{}""#, name.replace('"', r#""""#)))
-}
-
-fn scan_sql(scan: &FileScan) -> Result<String> {
-    let mut sql = String::new();
-    for (i, file) in scan.files.iter().enumerate() {
-        if i != 0 {
-            sql.push_str(" UNION ALL ");
-        }
-        sql.push_str("SELECT ");
-        if scan.columns.is_empty() {
-            sql.push_str("1 AS _row");
-        }
-        for (j, c) in scan.columns.iter().enumerate() {
-            if j != 0 {
-                sql.push_str(", ");
-            }
-            let value = match &c.names[i] {
-                Some(name) if !file.empty_groups => quote_ident(name)?,
-                _ => format!("CAST(NULL AS {})", goose_type(&c.ty)?),
-            };
-            sql.push_str(&format!("{value} AS _{}", c.id));
-            if sql.len() > Budget::LIMIT {
-                return Err(unsupported("expansion", "SQL byte budget"));
-            }
-        }
-        if file.empty_groups {
-            sql.push_str(" WHERE FALSE");
-        } else {
-            sql.push_str(&format!(" FROM read_parquet({})", quote_str(&file.path)));
-        }
-        if sql.len() > Budget::LIMIT {
-            return Err(unsupported("expansion", "SQL byte budget"));
-        }
-    }
-    Ok(sql)
-}
-
 impl Writer<'_> {
     fn pipeline(&mut self, ops: &[Op]) -> Result<String> {
         let mut q = String::new();
@@ -272,17 +185,9 @@ impl Writer<'_> {
                     };
                     format!("SELECT id AS _{id}, {p} AS _0 FROM range({start},{end},{step}) r(id)")
                 }
-                Op::Scan(scan) => scan_sql(scan)?,
+                Op::Scan(scan) => crate::scan_emit::render(scan)?,
                 Op::One => "SELECT 0 AS _0".to_string(),
-                Op::Local { columns, ord, .. } => {
-                    let cols = columns
-                        .iter()
-                        .enumerate()
-                        .map(|(i, id)| format!("v{i} AS _{id}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("SELECT {cols}, __ord AS _{ord}, __ord AS _0 FROM __gc_local")
-                }
+                Op::Local { columns, ord, .. } => crate::scan_emit::local(columns, *ord)?,
                 Op::Values { columns, ord, rows } => {
                     let mut values = vec![];
                     for (i, row) in rows.iter().enumerate() {
@@ -429,29 +334,12 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{analyze, from_sql};
+    use crate::{analyze, backend, from_sql};
     fn compile(sql: &str) -> Result<Executable> {
-        emit(analyze::analyze(from_sql::parse_query(sql)?, &Default::default())?, "test_nonce".into())
-    }
-
-    #[test]
-    fn scan_identifiers_and_union_expansion_are_bounded() {
-        assert!(quote_ident("").unwrap_err().message().contains("[U-parquet-type]"));
-        assert!(quote_ident("a\0b").unwrap_err().message().contains("[U-parquet-type]"));
-        let scan = FileScan {
-            files: vec![LocalFile::fixture(); 2].into(),
-            columns: vec![crate::files::ScanColumn {
-                id: 1,
-                ty: T::Int,
-                names: vec![Some("x".repeat(524_288)); 2].into(),
-            }],
-            row_anchor: None,
-        };
-        assert!(scan_sql(&scan).unwrap_err().message().contains("[U-expansion]"));
-        let mut file = LocalFile::fixture();
-        file.path = "x".repeat(Budget::LIMIT);
-        let scan = FileScan { files: vec![file].into(), columns: vec![], row_anchor: None };
-        assert!(scan_sql(&scan).unwrap_err().message().contains("[U-expansion]"));
+        emit(
+            analyze::analyze(from_sql::parse_query(sql)?, &Default::default(), &Default::default())?,
+            "test_nonce".into(),
+        )
     }
 
     #[test]
@@ -513,10 +401,13 @@ mod tests {
     }
 
     fn carrier(q: &Executable, marker: &str) -> Status {
-        q.failure(&goose_dataframe::DataFrameError::new(
-            goose_dataframe::internal::ErrorCode::TypeMismatch,
-            format!("Cannot cast Utf8 '{marker}' to Int32"),
-        ))
+        backend::failure(
+            q,
+            &goose_dataframe::DataFrameError::new(
+                goose_dataframe::internal::ErrorCode::TypeMismatch,
+                format!("Cannot cast Utf8 '{marker}' to Int32"),
+            ),
+        )
     }
 
     #[test]
@@ -547,7 +438,11 @@ mod tests {
             (ErrorCode::TypeMismatch, "panic test_nonce#0!"),
             (ErrorCode::TypeMismatch, "Cannot cast Utf8 'test_nonce#0!extra' to Int32"),
         ] {
-            assert!(q.failure(&DataFrameError::new(code, msg)).message().starts_with("[INTERNAL_ERROR]"));
+            assert!(
+                backend::failure(&q, &DataFrameError::new(code, msg))
+                    .message()
+                    .starts_with("[INTERNAL_ERROR]")
+            );
         }
         for code in ["overflow", "type_mismatch"] {
             let report = serde_json::json!({"error_code":code,"category":"user","error":frame});
@@ -555,7 +450,7 @@ mod tests {
                 "Cannot get next batch from input stream. Error code: 5. Producer error: GooseError:{report}"
             ));
             assert_eq!(
-                q.arrow_failure(arrow).message().starts_with("[DIVIDE_BY_ZERO]"),
+                backend::arrow_failure(&q, arrow).message().starts_with("[DIVIDE_BY_ZERO]"),
                 code == "type_mismatch"
             );
         }
@@ -618,10 +513,13 @@ mod tests {
             assert!(carrier(&q, message).message().starts_with("[INTERNAL_ERROR]"), "{message}");
         }
         assert!(
-            q.failure(&goose_dataframe::DataFrameError::new(
-                goose_dataframe::internal::ErrorCode::InvalidSql,
-                "SQL parse error: SQL nesting limit exceeded"
-            ))
+            backend::failure(
+                &q,
+                &goose_dataframe::DataFrameError::new(
+                    goose_dataframe::internal::ErrorCode::InvalidSql,
+                    "SQL parse error: SQL nesting limit exceeded"
+                )
+            )
             .message()
             .contains("U-expansion")
         );
@@ -647,10 +545,13 @@ mod tests {
                 };
             }
             exprs.push(rhs);
-            let div = emit(analyze::analyze(plan, &Default::default()).unwrap(), "test_nonce".into())
-                .unwrap()
-                .sql
-                .len();
+            let div = emit(
+                analyze::analyze(plan, &Default::default(), &Default::default()).unwrap(),
+                "test_nonce".into(),
+            )
+            .unwrap()
+            .sql
+            .len();
             (case, div)
         };
         let (a, b) = sizes(8);

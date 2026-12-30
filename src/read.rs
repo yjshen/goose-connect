@@ -1,11 +1,16 @@
-//! Each read owns one query, a bounded response channel and, for local
-//! imports, a private session dropped on every exit path.
+//! Shared Spark read planning, preview and response streaming.
 mod preview;
 use super::*;
-use crate::logical::{Import, Read};
-use arrow_array::{Int64Array, RecordBatchIterator};
+use crate::backend::{Operation, RunningRead, discover_embedded, start_embedded};
+use crate::logical::Read;
 use pb::execute_plan_response::{ArrowBatch, ResponseType, SqlCommandResult};
 use tokio_stream::wrappers::ReceiverStream;
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work).await.map_err(err)?
+}
 
 pub async fn execute_plan(
     server: &Server,
@@ -36,37 +41,27 @@ pub async fn analyze_plan(
 ) -> Result<Response<pb::AnalyzePlanResponse>, Status> {
     let req = request.into_inner();
     let sess = server.session(&req.session_id)?;
-    let analyze = req
-        .analyze
-        .ok_or_else(|| Status::invalid_argument("missing analyze"))?;
-    let s = sess.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        if let areq::Analyze::Schema(schema) = analyze {
+    let analyze = req.analyze.ok_or_else(|| Status::invalid_argument("missing analyze"))?;
+    let result = match analyze {
+        areq::Analyze::Schema(schema) => {
             let Some(pb::plan::OpType::Root(rel)) = schema.plan.and_then(|p| p.op_type) else {
                 return Err(unsupported("command", "non-read schema"));
             };
-            let read = self::analyze(&s, &rel).map_err(numbered)?;
-            let schema = if let Some(pb::relation::RelType::ShowString(s)) = &rel.rel_type {
-                preview::Preview::new(s, emit::schema(&read).map_err(numbered)?.as_ref())?;
-                preview::schema()
-            } else {
-                emit::schema(&read).map_err(numbered)?
-            };
-            Ok(aresp::Result::Schema(aresp::Schema {
-                schema: Some(spark_struct(schema.fields()).map_err(numbered)?),
-            }))
-        } else if matches!(
-            analyze,
-            areq::Analyze::SparkVersion(_) | areq::Analyze::DdlParse(_)
-        ) {
-            // Protocol metadata does not resolve or execute a relation.
-            metadata(&s, analyze).map_err(numbered)
-        } else {
-            Err(unsupported("command", "unsupported AnalyzePlan operation"))
+            let op = Operation::snapshot(&sess).map_err(numbered)?;
+            self::analyze(&op, rel, |read, preview| {
+                let schema = if preview.is_some() { preview::schema() } else { emit::schema(&read)? };
+                Ok(aresp::Result::Schema(aresp::Schema { schema: Some(spark_struct(schema.fields())?) }))
+            })
+            .await
+            .map_err(numbered)?
         }
-    })
-    .await
-    .map_err(err)??;
+        areq::Analyze::SparkVersion(_) | areq::Analyze::DdlParse(_) => {
+            // Protocol metadata does not resolve or execute a relation.
+            let session = sess.clone();
+            blocking(move || metadata(&session, analyze)).await.map_err(numbered)?
+        }
+        _ => return Err(unsupported("command", "unsupported AnalyzePlan operation")),
+    };
     Ok(Response::new(pb::AnalyzePlanResponse {
         session_id: req.session_id,
         server_side_session_id: sess.server_id.clone(),
@@ -124,226 +119,130 @@ pub fn metadata(sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, St
     })
 }
 
-pub fn analyze(sess: &Sess, rel: &pb::Relation) -> Result<Read, Status> {
-    let conf = sess.conf.lock().map_err(err)?.clone();
-    let format = conf.get("spark.sql.sources.default").map_or("parquet", String::as_str);
-    if let Some(pb::relation::RelType::ShowString(s)) = &rel.rel_type {
-        let input = s.input.as_deref().ok_or_else(|| Status::invalid_argument("missing preview input"))?;
-        let mut read = analyze::analyze(from_proto::plan_with_default(input, format)?, &conf)?;
-        if !matches!(read.plan.ops.first(), Some(logical::Op::Scan(_) | logical::Op::Empty(_))) {
-            return Err(unsupported("show", "relation ShowString"));
-        }
-        // Spark takes one extra row to decide whether to print a footer.
-        read.plan.ops.push(logical::Op::Limit {
-            count: Some(preview::count(s) as u64 + 1),
-            offset: 0,
-            order: vec![],
-        });
-        return Ok(read);
-    }
-    let ir = from_proto::plan_with_default(rel, format)?;
-    analyze::analyze(ir, &conf)
-}
-
-fn import(session: &goose_dataframe::Session, import: Import) -> Result<(), Status> {
-    let mut batches = vec![];
-    let mut total = 0i64;
-    let mut fields = import
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| Ok(Field::new(format!("v{i}"), types::to_arrow(&f.ty, "UTC")?, f.nullable)))
-        .collect::<Result<Vec<_>, Status>>()?;
-    fields.push(Field::new("__ord", ArrowType::Int64, false));
-    let schema = Arc::new(Schema::new(fields));
-    if let Some(data) = import.data {
-        let input = StreamReader::try_new(std::io::Cursor::new(data), None).map_err(err)?;
-        for batch in input {
-            let batch = batch.map_err(err)?;
-            let mut cols = vec![];
-            for (col, f) in batch.columns().iter().zip(schema.fields()) {
-                // Normalize LargeList and FixedSizeList to the declared
-                // Arrow List before checking lossy VARIANT inputs.
-                let col = arrow_cast::cast(col, f.data_type()).map_err(err)?;
-                // The importer is the first VARIANT encoder. Reject before
-                // transferring even the first batch to the C stream.
-                if let ArrowType::List(_) = col.data_type() {
-                    for list in col.as_list::<i32>().iter().flatten() {
-                        let check = |v: f64| {
-                            if !v.is_finite() {
-                                Err(unsupported("nested-nonfinite", "nonfinite float in nested value"))
-                            } else if v == 0.0 && v.is_sign_negative() {
-                                Err(unsupported("signed-zero", "signed zero in nested value"))
-                            } else {
-                                Ok(())
-                            }
-                        };
-                        match list.data_type() {
-                            ArrowType::Float64 => list
-                                .as_primitive::<arrow_array::types::Float64Type>()
-                                .iter()
-                                .flatten()
-                                .try_for_each(check)?,
-                            ArrowType::Float32 => list
-                                .as_primitive::<arrow_array::types::Float32Type>()
-                                .iter()
-                                .flatten()
-                                .map(f64::from)
-                                .try_for_each(check)?,
-                            _ => {}
-                        }
-                    }
-                }
-                cols.push(col);
+/// Decode and analyze on the blocking pool. Only discovery crosses the
+/// asynchronous boundary, with one immutable configuration for both stages.
+async fn analyze<T: Send + 'static>(
+    op: &Operation,
+    rel: pb::Relation,
+    finish: impl FnOnce(Read, Option<preview::Preview>) -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    let conf = op.conf.clone();
+    let (plan, show, requests) = blocking(move || {
+        let format = conf.settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
+        let (input, show) = match rel.rel_type {
+            Some(pb::relation::RelType::ShowString(mut s)) => {
+                let input =
+                    s.input.take().ok_or_else(|| Status::invalid_argument("missing preview input"))?;
+                (*input, Some(s))
             }
-            let next = total + batch.num_rows() as i64;
-            cols.push(Arc::new(Int64Array::from_iter_values(total..next)));
-            total = next;
-            batches.push(Ok(RecordBatch::try_new(schema.clone(), cols).map_err(err)?));
-        }
-    }
-    if batches.is_empty() {
-        batches.push(Ok(RecordBatch::new_empty(schema.clone())))
-    }
-    let ffi = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches, schema)));
-    // SAFETY: both descriptors use the Arrow C stream ABI. Ownership transfers
-    // to the private session, which also owns the registered memory table.
-    let stream: goose_io::ArrowArrayStream = unsafe { std::mem::transmute(ffi) };
-    unsafe { session.import_arrow_stream("__gc_local", stream) }.map_err(err)
+            _ => (rel, None),
+        };
+        let plan = from_proto::plan_with_default(&input, format)?;
+        let requests = sources::collect(&plan, &conf.settings);
+        Ok((plan, show, requests))
+    })
+    .await?;
+    let evidence = discover_embedded(op, requests).await;
+    let conf = op.conf.clone();
+    blocking(move || {
+        let mut read = analyze::analyze(plan, &conf, &evidence)?;
+        let preview = if let Some(s) = show {
+            if !matches!(read.plan.ops.first(), Some(logical::Op::Scan(_) | logical::Op::Empty(_))) {
+                return Err(unsupported("show", "relation ShowString"));
+            }
+            // Spark takes one extra row to decide whether to print a footer.
+            read.plan.ops.push(logical::Op::Limit {
+                count: Some(preview::count(&s) as u64 + 1),
+                offset: 0,
+                order: vec![],
+            });
+            Some(preview::Preview::new(&s, emit::schema(&read)?.as_ref())?)
+        } else {
+            None
+        };
+        finish(read, preview)
+    })
+    .await
 }
 
-fn execute(
-    sess: &Sess,
-    db: &Arc<Database>,
+// SQL commands return lazy relations. Their Root request binds and executes them.
+fn sql_command(cmd: pb::Command) -> Result<ResponseType, Status> {
+    let Some(pb::command::CommandType::SqlCommand(c)) = cmd.command_type else {
+        return Err(unsupported("command", "non-read command"));
+    };
+    #[allow(deprecated)]
+    let input = c.input.unwrap_or_else(|| pb::Relation {
+        rel_type: Some(pb::relation::RelType::Sql(pb::Sql { query: c.sql, ..Default::default() })),
+        ..Default::default()
+    });
+    let Some(pb::relation::RelType::Sql(sql)) = &input.rel_type else {
+        return Err(unsupported("command", "SQL command input"));
+    };
+    if !matches!(from_sql::parse_statement(&sql.query)?, ir::Statement::Query(_)) {
+        return Err(unsupported("command", "non-query SQL"));
+    }
+    Ok(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(input) }))
+}
+
+async fn execute<F: Future<Output = Result<(), Status>>>(
+    sess: Arc<Sess>,
+    db: Arc<Database>,
     plan: pb::plan::OpType,
     nonce: String,
-    on_start: impl FnOnce(goose_dataframe::QueryCancelHandle) -> Result<(), Status>,
-    mut send: impl FnMut(ResponseType) -> Result<(), Status>,
+    mut send: impl FnMut(ResponseType) -> F,
 ) -> Result<(), Status> {
     use pb::plan::OpType;
     let rel = match plan {
         OpType::Root(rel) => rel,
-        OpType::Command(cmd) => {
-            let Some(pb::command::CommandType::SqlCommand(c)) = cmd.command_type else {
-                return Err(unsupported("command", "non-read command"));
-            };
-            #[allow(deprecated)]
-            let input = c.input.unwrap_or_else(|| pb::Relation {
-                rel_type: Some(pb::relation::RelType::Sql(pb::Sql { query: c.sql, ..Default::default() })),
-                ..Default::default()
-            });
-            let Some(pb::relation::RelType::Sql(sql)) = &input.rel_type else {
-                return Err(unsupported("command", "SQL command input"));
-            };
-            if !matches!(from_sql::parse_statement(&sql.query)?, ir::Statement::Query(_)) {
-                return Err(unsupported("command", "non-query SQL"));
-            }
-            // SQL queries return lazy relations. Their Root request binds and executes them.
-            return send(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(input) }));
-        }
+        OpType::Command(cmd) => return send(blocking(move || sql_command(cmd)).await?).await,
         _ => return Err(unsupported("command", "compressed operation")),
     };
-    let read = analyze(sess, &rel)?;
-    let preview = match &rel.rel_type {
-        Some(pb::relation::RelType::ShowString(s)) => {
-            Some(preview::Preview::new(s, emit::schema(&read)?.as_ref())?)
-        }
-        _ => None,
-    };
-    let q = emit::emit(read, nonce)?;
-    execute_query(sess, db, q, preview, on_start, send)
+    let op = Operation::snapshot(&sess)?;
+    let (q, preview) =
+        analyze(&op, rel, move |read, preview| Ok((emit::emit(read, nonce)?, preview))).await?;
+    let running = start_embedded(&op, sess, db, q).await?;
+    stream_batches(running, preview, send).await
 }
 
-pub(crate) fn execute_query(
-    sess: &Sess,
-    db: &Arc<Database>,
-    mut q: emit::Executable,
-    preview: Option<preview::Preview<'_>>,
-    on_start: impl FnOnce(goose_dataframe::QueryCancelHandle) -> Result<(), Status>,
-    send: impl FnMut(ResponseType) -> Result<(), Status>,
-) -> Result<(), Status> {
-    use crate::reject::runtime;
-    q.check_files().map_err(runtime)?;
-    let private;
-    let engine = if let Some(local) = q.import.take() {
-        private = db.session(SessionOptions::default()).map_err(err)?;
-        import(&private, local).map_err(runtime)?;
-        &private
-    } else {
-        &sess.goose
-    };
-    let stream = engine.query(&q.sql, &[]).map_err(|e| {
-        // GooseDB parses the emitted SQL inside query(). A native parser
-        // refusal still precedes execution, even on the ExecutePlan RPC.
-        let status = q.failure(&e);
-        if e.code == goose_dataframe::internal::ErrorCode::InvalidSql { status } else { runtime(status) }
-    })?;
-    stream_batches(stream, q, preview, on_start, send).map_err(runtime)
+fn arrow_batch(b: RecordBatch) -> Result<ResponseType, Status> {
+    let data = ipc(&b.schema(), std::slice::from_ref(&b))?;
+    Ok(ResponseType::ArrowBatch(ArrowBatch { row_count: b.num_rows() as i64, data, ..Default::default() }))
 }
 
-fn stream_batches(
-    stream: goose_dataframe::QueryStream,
-    q: emit::Executable,
-    mut preview: Option<preview::Preview<'_>>,
-    on_start: impl FnOnce(goose_dataframe::QueryCancelHandle) -> Result<(), Status>,
-    mut send: impl FnMut(ResponseType) -> Result<(), Status>,
+pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
+    running: RunningRead,
+    preview: Option<preview::Preview>,
+    send: impl FnMut(ResponseType) -> F,
 ) -> Result<(), Status> {
-    if !stream.schema().fields.iter().map(|f| &f.data_type).eq(&q.physical) {
-        return Err(q.runtime_error(format!(
-            "unexpected physical types {:?}, expected {:?}",
-            stream.schema().fields.iter().map(|f| &f.data_type).collect::<Vec<_>>(),
-            q.physical
-        )));
-    }
-    let cancel = stream.cancel_handle();
-    on_start(cancel.clone())?;
-    let stream = stream.into_arrow_c_stream().map_err(|e| q.failure(&e))?;
-    // SAFETY: GooseDB transfers one owned Arrow C stream with its release callback.
-    let ffi: FFI_ArrowArrayStream = unsafe { std::mem::transmute(stream) };
-    let reader = RecordBatchStreamReader::try_new(ffi).map_err(|e| q.arrow_failure(e))?;
+    // Producer, conversion and preview refusals cross the same runtime boundary.
+    drain(running, preview, send).await.map_err(reject::runtime)
+}
+
+async fn drain<F: Future<Output = Result<(), Status>>>(
+    mut running: RunningRead,
+    mut preview: Option<preview::Preview>,
+    mut send: impl FnMut(ResponseType) -> F,
+) -> Result<(), Status> {
     let mut sent = false;
-    let mut batch = |b: RecordBatch| -> Result<(), Status> {
-        let data = ipc(&b.schema(), std::slice::from_ref(&b))?;
-        send(ResponseType::ArrowBatch(ArrowBatch {
-            row_count: b.num_rows() as i64,
-            data,
-            ..Default::default()
-        }))
-    };
-    for b in reader {
-        let b = b.map_err(|e| q.arrow_failure(e))?;
-        let cols = b
-            .columns()
-            .iter()
-            .zip(q.schema.fields())
-            .map(|(col, field)| {
-                spark_column(col, field).map_err(|e| {
-                    if e.code() == tonic::Code::Internal { q.runtime_error(e.message()) } else { e }
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let b = RecordBatch::try_new(q.schema.clone(), cols).map_err(|e| q.runtime_error(e.to_string()))?;
-        let delivered = match &mut preview {
-            Some(table) => table.push(b),
-            None => batch(b),
-        };
-        if let Err(e) = delivered {
-            cancel.cancel();
-            return Err(e);
+    while let Some(batch) = running.batches.recv().await {
+        // A producer blocked on this bounded channel may own the last blocking
+        // thread. Never queue work on that pool while draining its batches.
+        let batch = spark_batch(batch?, running.schema()).map_err(|e| running.conversion_error(e))?;
+        if let Some(table) = &mut preview {
+            table.push(batch)?;
+        } else {
+            send(arrow_batch(batch)?).await?;
         }
         sent = true;
     }
+    let schema = running.schema().clone();
+    running.finish().await?;
     if let Some(table) = preview {
-        batch(table.finish()?)?;
+        send(arrow_batch(table.finish()?)?).await?;
     } else if !sent {
-        batch(RecordBatch::new_empty(q.schema.clone()))?
+        send(arrow_batch(RecordBatch::new_empty(schema))?).await?;
     }
     Ok(())
-}
-
-async fn cancel_on_close<T>(tx: &tokio::sync::mpsc::Sender<T>, cancel: goose_dataframe::QueryCancelHandle) {
-    tx.closed().await;
-    cancel.cancel();
 }
 
 pub fn stream(
@@ -356,48 +255,31 @@ pub fn stream(
 ) -> ResponseStream {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let sink = tx.clone();
-    let (started, handle) = tokio::sync::oneshot::channel();
-    let mut job = tokio::task::spawn_blocking(move || {
+    let job = tokio::spawn(async move {
         let mut seq = 0;
+        let server_id = sess.server_id.clone();
         let mut send = |r| {
             seq += 1;
-            sink.blocking_send(Ok(pb::ExecutePlanResponse {
+            let response = pb::ExecutePlanResponse {
                 session_id: session_id.clone(),
-                server_side_session_id: sess.server_id.clone(),
+                server_side_session_id: server_id.clone(),
                 operation_id: op.clone(),
                 response_id: format!("{op}-{seq}"),
                 response_type: Some(r),
                 ..Default::default()
-            }))
-            .map_err(|_| Status::cancelled("client disconnected"))
+            };
+            let tx = &sink;
+            async move { tx.send(Ok(response)).await.map_err(|_| Status::cancelled("client disconnected")) }
         };
-        execute(
-            &sess,
-            &db,
-            plan,
-            nonce,
-            |cancel| {
-                started.send(cancel).map_err(|cancel| {
-                    cancel.cancel();
-                    Status::cancelled("read monitor dropped")
-                })
-            },
-            &mut send,
-        )?;
-        send(ResponseType::ResultComplete(Default::default()))
+        tokio::select! {
+            // Dropping the execution future cancels discovery or the active read.
+            _ = sink.closed() => return Ok(()),
+            result = execute(sess, db, plan, nonce, &mut send) => result?,
+        }
+        send(ResponseType::ResultComplete(Default::default())).await
     });
     tokio::spawn(async move {
-        // A command or an early analysis failure drops the sender without
-        // starting a query. In that case only the job result is meaningful.
-        let result = if let Ok(cancel) = handle.await {
-            tokio::select! {
-                result = &mut job => result,
-                _ = cancel_on_close(&tx, cancel) => job.await,
-            }
-        } else {
-            job.await
-        };
-        if let Err(e) = result.map_err(err).and_then(|r| r) {
+        if let Err(e) = job.await.map_err(err).and_then(|r| r) {
             // A disconnected client cannot receive the terminal status.
             if let Err(closed) = tx.send(Err(numbered(e))).await {
                 eprintln!("read response channel closed: {closed:?}")
@@ -410,7 +292,52 @@ pub fn stream(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tests::{sql_relation, test_server};
+    use crate::tests::{block_on, sql_relation, test_server};
+    use arrow_array::Int64Array;
+
+    #[test]
+    fn single_blocking_thread_drains_many_batches_for_ipc_and_preview() {
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = test_server();
+            let sess = server.session("single-worker").unwrap();
+            for show in [false, true] {
+                let op = Operation::snapshot(&sess).unwrap();
+                let plan = from_sql::parse_query("SELECT id AS user_id FROM range(1000000)").unwrap();
+                let read = analyze::analyze(plan, &op.conf, &Default::default()).unwrap();
+                let q = emit::emit(read, server.new_id()).unwrap();
+                let preview = show.then(|| {
+                    let request = pb::ShowString { num_rows: 2, ..Default::default() };
+                    preview::Preview::new(&request, &q.schema).unwrap()
+                });
+                let running = start_embedded(&op, sess.clone(), server.db.clone(), q).await.unwrap();
+                assert_eq!(running.batches.max_capacity(), 2);
+                let mut batches = vec![];
+                let drain = stream_batches(running, preview, |response| {
+                    std::future::ready(collect_batch(response, &mut batches))
+                });
+                tokio::time::timeout(Duration::from_secs(5), drain)
+                    .await
+                    .expect("consumer waited on the producer's only blocking thread")
+                    .unwrap();
+                if show {
+                    assert_eq!(batches.len(), 1);
+                    let text = batches[0].column(0).as_string::<i32>().value(0);
+                    assert!(text.contains("user_id") && text.contains("only showing top 2 rows"));
+                } else {
+                    assert!(batches.len() >= 5);
+                    assert_eq!(batches[0].schema().field(0).name(), "user_id");
+                    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_000_000);
+                }
+            }
+        });
+    }
 
     #[tokio::test]
     async fn reattachable_execute_completes_and_releases() {
@@ -423,9 +350,7 @@ pub(crate) mod tests {
             .execute_plan(Request::new(pb::ExecutePlanRequest {
                 session_id: "session".into(),
                 operation_id: Some("operation".into()),
-                plan: Some(pb::Plan {
-                    op_type: Some(pb::plan::OpType::Root(sql_relation("SELECT 1"))),
-                }),
+                plan: Some(pb::Plan { op_type: Some(pb::plan::OpType::Root(sql_relation("SELECT 1"))) }),
                 request_options: vec![RequestOption {
                     request_option: Some(request_option::RequestOption::ReattachOptions(
                         pb::ReattachOptions { reattachable: true },
@@ -439,6 +364,7 @@ pub(crate) mod tests {
         let first = responses.next().await.unwrap().unwrap();
         assert_eq!(first.session_id, "session");
         assert_eq!(first.operation_id, "operation");
+        assert_eq!(first.response_id, "operation-1");
         assert!(!first.server_side_session_id.is_empty());
         let Some(ResponseType::ArrowBatch(batch)) = first.response_type else {
             panic!("expected Arrow batch");
@@ -447,6 +373,7 @@ pub(crate) mod tests {
         let end = responses.next().await.unwrap().unwrap();
         assert!(matches!(end.response_type, Some(ResponseType::ResultComplete(_))));
         assert_eq!(end.operation_id, first.operation_id);
+        assert_eq!(end.response_id, "operation-2");
         assert_eq!(end.server_side_session_id, first.server_side_session_id);
         assert!(responses.next().await.is_none());
 
@@ -534,22 +461,9 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn disconnect_cancels_before_first_pull() {
-        let server = test_server();
-        let sess = server.session("disconnect").unwrap();
-        let mut query = sess.goose.query("SELECT * FROM range(1000)", &[]).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::channel::<()>(2);
-        drop(rx);
-        cancel_on_close(&tx, query.cancel_handle()).await;
-        let Some(Err(error)) = query.next() else { panic!("query survived disconnect") };
-        assert!(format!("{error:?}").to_lowercase().contains("cancel"), "{error:?}");
-    }
-
     #[test]
     fn inferred_guards_and_null_conjuncts_ignore_codegen() {
-        let sql =
-            "SELECT id FROM (SELECT id, IF(id=0,NULL,id) n FROM range(3) LIMIT 2) WHERE 10 DIV id > 0 AND n>0";
+        let sql = "SELECT id FROM (SELECT id, IF(id=0,NULL,id) n FROM range(3) LIMIT 2) WHERE 10 DIV id > 0 AND n>0";
         assert_eq!(run(sql, &[]).unwrap()[0].num_rows(), 1);
         let b = run(sql, &[("spark.sql.codegen.wholeStage", "false")]).unwrap();
         assert_eq!(b[0].num_rows(), 1);
@@ -564,23 +478,50 @@ pub(crate) mod tests {
             sess.conf.lock().map_err(err)?.insert(k.to_string(), v.to_string());
         }
         let mut batches = vec![];
-        execute(
-            &sess,
-            &server.db,
+        block_on(execute(
+            sess,
+            server.db.clone(),
             pb::plan::OpType::Root(sql_relation(sql)),
             server.new_id(),
-            |_| Ok(()),
-            |r| {
-                let ResponseType::ArrowBatch(b) = r else { panic!() };
-                let reader = StreamReader::try_new(b.data.as_slice(), None).map_err(err)?;
-                for row in reader {
-                    batches.push(row.map_err(err)?)
-                }
-                Ok(())
-            },
-        )?;
+            |response| std::future::ready(collect_batch(response, &mut batches)),
+        ))?;
         Ok(batches)
     }
+
+    fn collect_batch(response: ResponseType, batches: &mut Vec<RecordBatch>) -> Result<(), Status> {
+        let ResponseType::ArrowBatch(b) = response else { panic!() };
+        for row in StreamReader::try_new(b.data.as_slice(), None).map_err(err)? {
+            batches.push(row.map_err(err)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_query(q: emit::Executable) -> Result<Vec<RecordBatch>, Status> {
+        let server = test_server();
+        let sess = server.session("file")?;
+        let op = Operation::snapshot(&sess)?;
+        block_on(async {
+            let running = start_embedded(&op, sess, server.db, q).await?;
+            let mut batches = vec![];
+            stream_batches(running, None, |response| {
+                std::future::ready(collect_batch(response, &mut batches))
+            })
+            .await?;
+            Ok(batches)
+        })
+    }
+
+    pub(crate) fn bind(plan: ir::Plan, settings: &HashMap<String, String>) -> Result<Read, Status> {
+        let op = Operation::new(settings.clone())?;
+        let requests = sources::collect(&plan, settings);
+        let evidence = block_on(discover_embedded(&op, requests));
+        analyze::analyze(plan, &op.conf, &evidence)
+    }
+
+    pub(crate) fn bind_relation(sess: &Sess, rel: pb::Relation) -> Result<Read, Status> {
+        block_on(analyze(&Operation::snapshot(sess)?, rel, |read, _| Ok(read)))
+    }
+
     #[test]
     fn repeated_operands_follow_root_and_condition_order_without_cse() {
         // Assert externally visible execution, independent of Bound::verify.
@@ -1279,7 +1220,7 @@ pub(crate) mod tests {
                 keep_name: true,
             };
             let p =
-                analyze::analyze(Plan::new(Node::Project { input: None, exprs: vec![expr] }), &conf).unwrap();
+                bind(Plan::new(Node::Project { input: None, exprs: vec![expr] }), &conf).unwrap();
             assert_eq!(p.plan.ops.last().unwrap().fallible(), expected);
         }
     }

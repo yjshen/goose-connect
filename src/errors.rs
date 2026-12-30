@@ -329,6 +329,13 @@ pub(crate) mod tests {
         assert!(info.metadata["classes"].ends_with(r#""java.lang.Object"]"#));
     }
 
+    pub(crate) fn assert_same_error(left: Status, right: Status) {
+        assert_eq!(left.code(), right.code());
+        assert_eq!(left.message(), right.message());
+        // Protobuf maps need not serialize in the same entry order.
+        assert_eq!(decode(left), decode(right));
+    }
+
     fn decode(s: Status) -> ErrorInfo {
         let rpc = RpcStatus::decode(s.details()).unwrap();
         assert_eq!(rpc.code, s.code() as i32);
@@ -377,7 +384,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let plan = crate::from_proto::plan_with_default(&rel, "parquet").unwrap();
-        let err = crate::analyze::analyze(plan, &HashMap::new()).err().unwrap();
+        let err = crate::read::tests::bind(plan, &HashMap::new()).err().unwrap();
         let info = decode(crate::read::numbered(err));
         assert_eq!(info.reason, "org.apache.spark.sql.AnalysisException");
         assert_eq!(info.metadata["errorClass"], "COLUMN_ALREADY_EXISTS");

@@ -155,7 +155,7 @@ pub struct SortKey {
 pub enum Op {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
-    Scan(crate::files::FileScan),
+    Scan(crate::sources::Scan),
     Local { columns: Vec<Id>, ord: Id, rows: u64 },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Project(Items),
@@ -200,6 +200,13 @@ pub struct Read {
     pub import: Option<Import>,
     pub rules: Rules,
     pub budget: Budget,
+}
+
+/// The session settings and the single query instant visible to analysis.
+#[derive(Default)]
+pub struct Snapshot {
+    pub settings: std::collections::HashMap<String, String>,
+    pub now: i64,
 }
 
 pub struct Rules {

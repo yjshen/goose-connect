@@ -3,16 +3,18 @@ mod parquet;
 mod paths;
 
 use crate::{
+    backend::{Discovery, Evidence, ExecutionGuard},
     errors::{SparkErrorSite, SparkExceptionKind, plain_analysis},
-    ir::{DataType as T, Field, FileFormat},
-    logical::{Attr, Budget, Id, Op, Result},
+    ir::{DataType as T, Field, RawScan},
+    logical::{Attr, Budget, Result},
+    sources::{BoundScan, NativeFunction, PreparedScan, Provider, Scan, ScanColumn, ScanInput},
     unsupported,
 };
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::SystemTime,
 };
 use tonic::Status;
@@ -20,7 +22,7 @@ use tonic::Status;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalFile {
     pub path: String,
-    pub empty_groups: bool,
+    pub known_empty: bool,
     listed: PathBuf,
     fingerprint: Fingerprint,
 }
@@ -49,11 +51,6 @@ impl Fingerprint {
 }
 
 impl LocalFile {
-    #[cfg(test)]
-    pub fn fixture() -> Self {
-        paths::resolve(&["Cargo.toml".into()], None).unwrap().pop().unwrap()
-    }
-
     fn display(&self) -> String {
         format!("file:{}", self.listed.display())
     }
@@ -85,40 +82,6 @@ impl LocalFile {
             .error(vec![self.display()])
             .into_status()
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScanColumn {
-    pub id: Id,
-    pub ty: T,
-    // One physical name per file, or None for a typed NULL.
-    pub names: Arc<[Option<String>]>,
-}
-
-impl ScanColumn {
-    pub fn can_anchor(&self) -> bool {
-        matches!(
-            self.ty,
-            T::Boolean
-                | T::Byte
-                | T::Short
-                | T::Int
-                | T::Long
-                | T::Float
-                | T::Double
-                | T::Date
-                | T::Timestamp
-                | T::Decimal(..)
-                | T::String
-        ) && self.names.iter().all(Option::is_some)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FileScan {
-    pub files: Arc<[LocalFile]>,
-    pub columns: Vec<ScanColumn>,
-    pub row_anchor: Option<Id>,
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -182,73 +145,127 @@ fn check_schema(fields: &[Field]) -> Result<()> {
     Ok(())
 }
 
-pub fn bind(
-    paths: Vec<String>,
-    format: FileFormat,
-    schema: Option<Vec<Field>>,
-    conf: &HashMap<String, String>,
-    budget: &mut Budget,
-) -> Result<(Op, Vec<Attr>)> {
-    let options = match format {
-        FileFormat::Parquet { options } => options,
-        FileFormat::Csv { .. } | FileFormat::Json => return Err(unsupported("source", "CSV or JSON")),
-        FileFormat::Text { .. } => return Err(unsupported("format", "text")),
-    };
-    check_conf(conf)?;
-    if paths.is_empty() || paths.iter().any(String::is_empty) {
-        return Err(unsupported("parquet-option", "missing or empty input path"));
+pub struct Parquet;
+
+impl Provider for Parquet {
+    fn name(&self) -> &'static str {
+        "parquet"
     }
-    if let Some(key) = options.keys().min() {
-        return Err(unsupported("parquet-option", key));
+
+    fn owns_conf(&self, key: &str) -> bool {
+        key.starts_with("spark.sql.parquet.")
     }
+
+    fn schema_error(&self, detail: &str) -> Option<Status> {
+        Some(crate::unsupported("parquet-type", detail))
+    }
+
+    fn requires_path(&self) -> bool {
+        // Missing paths have a reader-specific refusal after configuration checks.
+        false
+    }
+
+    fn prepare(&self, raw: Arc<RawScan>, conf: &HashMap<String, String>) -> Result<Box<dyn PreparedScan>> {
+        check_conf(conf)?;
+        if raw.paths.is_empty() || raw.paths.iter().any(String::is_empty) {
+            return Err(unsupported("parquet-option", "missing or empty input path"));
+        }
+        if let Some(key) = raw.options.keys().next() {
+            return Err(unsupported("parquet-option", key));
+        }
+        Ok(Box::new(PreparedParquet(raw)))
+    }
+}
+
+#[derive(Debug)]
+struct PreparedParquet(Arc<RawScan>);
+
+#[derive(Debug)]
+pub struct ParquetEvidence {
+    files: Vec<LocalFile>,
+    inferred: Option<Vec<Field>>,
+    physical: Vec<HashMap<String, Field>>,
+}
+
+pub fn discover(raw: &RawScan, cancelled: &AtomicBool) -> Result<ParquetEvidence> {
     let root = std::env::var_os("GOOSE_CONNECT_ROOT");
-    let mut files = paths::resolve(&paths, root.as_deref().map(Path::new))?;
-    if let Some(fields) = &schema {
+    let mut files = paths::resolve(&raw.paths, root.as_deref().map(Path::new), cancelled)?;
+    if let Some(fields) = &raw.schema {
         check_schema(fields)?;
     }
-    let mut fields = schema;
-    let infer = fields.is_none();
+    let mut inferred = None;
     let mut physical = Vec::new();
     for file in &mut files {
+        crate::backend::check_cancelled(cancelled)?;
         let footer = parquet::schema(file)?;
-        if infer {
-            if let Some(expected) = &fields {
+        // Stop at the first conflicting footer, before opening a later file.
+        if raw.schema.is_none() {
+            if let Some(expected) = &inferred {
                 if *expected != footer {
                     return Err(unsupported("parquet-schema-merge", file.display()));
                 }
             } else {
-                fields = Some(footer.clone());
+                inferred = Some(footer.clone());
             }
         }
         physical
             .push(footer.into_iter().map(|f| (f.name.to_ascii_lowercase(), f)).collect::<HashMap<_, _>>());
     }
-    let fields = fields.ok_or_else(|| plain_analysis("UNABLE_TO_INFER_SCHEMA", ["Parquet".into()]))?;
-    if fields.is_empty() {
-        return Err(unsupported("scan-empty-schema", "no fields"));
+    Ok(ParquetEvidence { files, inferred, physical })
+}
+
+impl PreparedScan for PreparedParquet {
+    fn discovery(&self) -> Discovery {
+        Discovery::LocalParquetFooters(self.0.clone())
     }
-    let mut columns = vec![];
-    let mut attrs = vec![];
-    for field in fields {
-        let id = budget.id()?;
-        let mut names = Vec::with_capacity(files.len());
-        let key = field.name.to_ascii_lowercase();
-        for file in &physical {
-            let found = file.get(&key);
-            if found.is_some_and(|f| f.ty != field.ty) {
-                return Err(unsupported("parquet-schema-cast", &field.name));
-            }
-            names.push(found.map(|f| f.name.clone()));
+
+    fn bind(self: Box<Self>, evidence: Evidence, budget: &mut Budget) -> Result<BoundScan> {
+        let Evidence::LocalParquetFooters(data) = evidence else {
+            return Err(Status::internal("missing Parquet footer evidence"));
+        };
+        let ParquetEvidence { files, inferred, physical } = data.as_ref();
+        let fields = self
+            .0
+            .schema
+            .as_ref()
+            .or(inferred.as_ref())
+            .ok_or_else(|| plain_analysis("UNABLE_TO_INFER_SCHEMA", ["Parquet".into()]))?;
+        if fields.is_empty() {
+            return Err(unsupported("scan-empty-schema", "no fields"));
         }
-        columns.push(ScanColumn { id, ty: field.ty.clone(), names: names.into() });
-        attrs.push(Attr { id, name: field.name, ty: field.ty, nullable: true, qualifier: None });
+        let mut columns = vec![];
+        let mut attrs = vec![];
+        for field in fields {
+            let id = budget.id()?;
+            let mut names = Vec::with_capacity(files.len());
+            let key = field.name.to_ascii_lowercase();
+            for file in physical {
+                let found = file.get(&key);
+                if found.is_some_and(|f| f.ty != field.ty) {
+                    return Err(unsupported("parquet-schema-cast", &field.name));
+                }
+                names.push(found.map(|f| f.name.clone()));
+            }
+            columns.push(ScanColumn { id, ty: field.ty.clone(), names: names.into() });
+            attrs.push(Attr {
+                id,
+                name: field.name.clone(),
+                ty: field.ty.clone(),
+                nullable: true,
+                qualifier: None,
+            });
+        }
+        let inputs = files
+            .iter()
+            .map(|file| ScanInput::NativeCall {
+                function: NativeFunction::ReadParquet,
+                path: file.path.clone(),
+                known_empty: file.known_empty,
+            })
+            .collect();
+        let guards = files.iter().cloned().map(ExecutionGuard::LocalFileFingerprint).collect();
+        Ok(BoundScan { scan: Scan { inputs, columns, guards, row_anchor: None }, attrs })
     }
-    let op = if files.is_empty() {
-        Op::Empty(columns.into_iter().map(|c| (c.id, c.ty)).collect())
-    } else {
-        Op::Scan(FileScan { files: files.into(), columns, row_anchor: None })
-    };
-    Ok((op, attrs))
 }
 
 #[cfg(test)]

@@ -1,7 +1,12 @@
 use super::*;
 
 fn bind(sql: &str) -> Read {
-    super::super::analyze(crate::from_sql::parse_query(sql).unwrap(), &Default::default()).unwrap()
+    super::super::analyze(
+        crate::from_sql::parse_query(sql).unwrap(),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -83,8 +88,12 @@ fn admission_rejects_only_surviving_unproved_demand() {
         ("SELECT (id+1e0)+2e0 FROM range(3)", "float-reassoc"),
         ("SELECT CAST(CAST(id AS DOUBLE) AS BIGINT) FROM range(2)", "cast-chain"),
     ] {
-        let result = super::super::analyze(crate::from_sql::parse_query(sql).unwrap(), &Default::default())
-            .and_then(|mut r| place(&mut r));
+        let result = super::super::analyze(
+            crate::from_sql::parse_query(sql).unwrap(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .and_then(|mut r| place(&mut r));
         let err = result.expect_err(sql);
         assert!(err.message().contains(&format!("[U-{id}]")), "{sql}: {err}");
     }
@@ -152,7 +161,7 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
 fn nullable_index_keeps_the_nonnullable_ansi_rejection() {
     let column = Expr { kind: Kind::Ref(1), ty: T::Array(Box::new(T::Long), false), nullable: false };
     let e = F::ElementAt
-        .bind(vec![column, Expr::null(T::Int)], &Rules::new(&HashMap::new()).unwrap().ctx)
+        .bind(vec![column, Expr::null(T::Int)], &Rules::new(&HashMap::new(), 0).unwrap().ctx)
         .unwrap();
     assert!(!e.nullable);
     let e = simplify(e, false, &HashMap::new(), &mut Budget::default()).unwrap();
@@ -289,9 +298,10 @@ fn reverse_order_random_guard_rejected() {
 }
 
 fn scan() -> Op {
-    use crate::files::{FileScan, LocalFile, ScanColumn};
-    Op::Scan(FileScan {
-        files: vec![LocalFile::fixture()].into(),
+    use crate::sources::{Scan, ScanColumn, ScanInput};
+    Op::Scan(Scan {
+        inputs: vec![ScanInput::NamedRelation(vec!["fixture".into()])].into(),
+        guards: Default::default(),
         columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
         row_anchor: None,
     })

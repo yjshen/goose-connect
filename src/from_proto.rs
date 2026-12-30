@@ -9,6 +9,7 @@ use crate::from_sql;
 use crate::ir::{DataType, Expr, Field, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, parse_ddl, split_name};
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
 use crate::pb::{self, expression, relation::RelType as R};
+use crate::sources::Provider;
 
 fn required<T>(value: Option<T>, field: &str) -> Result<T, Status> {
     value.ok_or_else(|| Status::invalid_argument(format!("missing {field}")))
@@ -55,8 +56,6 @@ fn as_nullable(ty: &mut DataType) {
 }
 
 fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, Status> {
-    use crate::ir::FileFormat;
-
     let unsupported_reader = |what: String| crate::unsupported("proto-option", format!("DataFrameReader {what}"));
     if !d.predicates.is_empty() {
         return Err(unsupported_reader("JDBC predicates".into()));
@@ -65,12 +64,12 @@ fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, S
         return Err(unsupported_reader("streaming source name".into()));
     }
     let name = d.format.as_deref().filter(|s| !s.is_empty()).unwrap_or(default_format);
-    let parquet = name.eq_ignore_ascii_case("parquet");
+    let provider = crate::sources::SOURCES.lookup(name);
     let mut schema = d.schema.as_deref().filter(|s| !s.is_empty())
-        .map(|s| match schema_type(s, parquet)? {
+        .map(|s| match schema_type(s, provider)? {
             DataType::Struct(fields) => Ok(fields),
-            _ if parquet => Err(crate::unsupported("parquet-type", "file schema must be a struct")),
-            _ => Err(unsupported_reader("file schema must be a struct".into())),
+            _ => Err(provider.and_then(|p| p.schema_error("file schema must be a struct"))
+                .unwrap_or_else(|| unsupported_reader("file schema must be a struct".into()))),
         }).transpose()?;
     if let Some(fields) = &mut schema {
         for f in fields {
@@ -79,75 +78,17 @@ fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, S
             as_nullable(&mut f.ty);
         }
     }
-    if d.paths.is_empty() && !parquet {
+    if d.paths.is_empty() && provider.is_none_or(|p| p.requires_path()) {
         return Err(unsupported_reader("missing path".into()));
     }
-    let mut format = match name.to_ascii_lowercase().as_str() {
-        "parquet" => return Ok(Node::Files {
-            paths: d.paths.clone(), format: FileFormat::Parquet { options: d.options.clone() }, schema,
-        }),
-        "json" => FileFormat::Json,
-        "csv" => FileFormat::Csv {
-            header: false, infer: false, sep: ",".into(), quote: "\"".into(), escape: "\\".into(), null_value: String::new(),
-        },
-        "text" => {
-            if let Some(fields) = &schema && !matches!(fields.as_slice(), [Field { ty: DataType::String, .. }]) {
-                return Err(Status::invalid_argument("text requires a single STRING column"));
-            }
-            FileFormat::Text { whole: false, line_sep: None }
-        }
-        other => return Err(crate::unsupported("format", other)),
-    };
-    let mut seen = std::collections::HashSet::new();
-    for (k, v) in &d.options {
-        let mut key = k.to_ascii_lowercase();
-        if key == "delimiter" {
-            key = "sep".into();
-        }
-        if !seen.insert(key.clone()) {
-            return Err(unsupported_reader(format!("conflicting options for {key}")));
-        }
-        let boolean = || v.to_ascii_lowercase().parse::<bool>()
-            .map_err(|_| Status::invalid_argument(format!("DataFrameReader {k} must be true or false")));
-        let byte = || {
-            if v.len() == 1 && v.is_ascii() {
-                Ok(v.clone())
-            } else {
-                Err(unsupported_reader(format!("CSV {k} requires one ASCII byte")))
-            }
-        };
-        match (&mut format, key.as_str()) {
-            (FileFormat::Csv { header, .. }, "header") => *header = boolean()?,
-            (FileFormat::Csv { infer, .. }, "inferschema") => *infer = boolean()?,
-            (FileFormat::Csv { sep, .. }, "sep") => {
-                // Spark CSVExprUtils decodes escaped delimiters before parsing.
-                *sep = match v.as_str() {
-                    "\\t" => "\t".into(),
-                    "\\r" => "\r".into(),
-                    "\\b" => "\x08".into(),
-                    "\\f" => "\x0c".into(),
-                    "\\\"" | "\\'" | "\\\\" => v[1..].into(),
-                    "\\" => return Err(Status::invalid_argument("CSV delimiter cannot be a single backslash")),
-                    _ => byte()?,
-                }
-            }
-            (FileFormat::Csv { quote, .. }, "quote") => *quote = byte()?,
-            (FileFormat::Csv { escape, .. }, "escape") => *escape = byte()?,
-            (FileFormat::Csv { null_value, .. }, "nullvalue") => *null_value = v.clone(),
-            // The JSON stream reader handles multi-line objects and top-level arrays.
-            (FileFormat::Json, "multiline") if boolean()? => {}
-            (FileFormat::Json, "infertimestamp") if !boolean()? => {}
-            (FileFormat::Text { whole, .. }, "wholetext") => *whole = boolean()?,
-            (FileFormat::Text { line_sep, .. }, "linesep") => {
-                if v.is_empty() {
-                    return Err(Status::invalid_argument("lineSep cannot be empty"));
-                }
-                *line_sep = Some(v.clone());
-            }
-            _ => return Err(unsupported_reader(format!("option {k}"))),
-        }
-    }
-    Ok(Node::Files { paths: d.paths.clone(), format, schema })
+    let provider = provider.ok_or_else(|| crate::unsupported("format", name.to_ascii_lowercase()))?;
+    provider.validate_options(&d.options, schema.as_deref())?;
+    Ok(Node::Files(crate::ir::RawScan {
+        format: provider.name(),
+        paths: d.paths.clone(),
+        options: d.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        schema,
+    }.into()))
 }
 
 pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Plan, Status> {
@@ -565,48 +506,60 @@ pub fn data_type(t: &pb::DataType) -> Result<DataType, Status> {
 
 fn schema(s: &str) -> Result<Vec<Field>, Status> {
     // LocalRelation alone permits a single primitive wrapped in a value column.
-    Ok(match schema_type(s, false)? {
+    Ok(match schema_type(s, None)? {
         DataType::Struct(fields) => fields,
         ty => vec![Field { name: "value".into(), ty, nullable: true }],
     })
 }
 
-fn schema_type(s: &str, parquet: bool) -> Result<DataType, Status> {
+fn schema_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
     // Spark's JSON for a simple type is a JSON string (`"string"`), for others an object.
     if s.trim_start().starts_with(['{', '"']) {
         let json = serde_json::from_str(s).map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
-        json_type(&json, parquet)
+        json_type(&json, provider)
     } else {
-        crate::ir::parse_ddl_type(s, parquet)
+        ddl_type(s, provider)
     }
 }
 
-fn json_type(v: &Value, parquet: bool) -> Result<DataType, Status> {
+fn ddl_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
+    let (ty, has_annotations) = crate::ir::parse_ddl_type(s)?;
+    if has_annotations
+        && let Some(error) = provider.and_then(|p| p.schema_error("CHAR, VARCHAR or field metadata"))
+    {
+        return Err(error);
+    }
+    Ok(ty)
+}
+
+fn json_type(v: &Value, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
     if let Some(s) = v.as_str() {
-        return crate::ir::parse_ddl_type(s, parquet);
+        return ddl_type(s, provider);
     }
     Ok(match required(v["type"].as_str(), "schema type")? {
         "struct" => {
             let mut fields = vec![];
             for f in required(v["fields"].as_array(), "struct fields")? {
-                if parquet && f.get("metadata").is_some_and(|m| !m.as_object().is_some_and(|o| o.is_empty())) {
-                    return Err(crate::unsupported("parquet-type", "explicit field metadata"));
+                if f.get("metadata").is_some_and(|m| !m.as_object().is_some_and(|o| o.is_empty()))
+                    && let Some(error) = provider.and_then(|p| p.schema_error("explicit field metadata"))
+                {
+                    return Err(error);
                 }
                 fields.push(Field {
                     name: required(f["name"].as_str(), "field name")?.into(),
-                    ty: json_type(&f["type"], parquet)?,
+                    ty: json_type(&f["type"], provider)?,
                     nullable: required(f["nullable"].as_bool(), "field nullable")?,
                 });
             }
             DataType::Struct(fields)
         }
         "array" => DataType::Array(
-            Box::new(json_type(&v["elementType"], parquet)?),
+            Box::new(json_type(&v["elementType"], provider)?),
             required(v["containsNull"].as_bool(), "array containsNull")?,
         ),
         "map" => DataType::Map(
-            Box::new(json_type(&v["keyType"], parquet)?),
-            Box::new(json_type(&v["valueType"], parquet)?),
+            Box::new(json_type(&v["keyType"], provider)?),
+            Box::new(json_type(&v["valueType"], provider)?),
             required(v["valueContainsNull"].as_bool(), "map valueContainsNull")?,
         ),
         other => return Err(crate::unsupported("proto-option", format!("type {other}"))),
@@ -641,6 +594,13 @@ mod tests {
         e(E::UnresolvedAttribute(expression::UnresolvedAttribute {
             unparsed_identifier: "id".into(), plan_id: Some(id), ..Default::default()
         }))
+    }
+
+    #[test]
+    fn subquery_expressions_are_rejected_before_binding() {
+        let status = expr(&e(E::SubqueryExpression(Default::default()))).unwrap_err();
+        assert!(status.message().contains("[U-proto-option]"), "{status}");
+        assert!(status.message().contains("SubqueryExpression"));
     }
 
     #[test]
@@ -730,45 +690,43 @@ mod tests {
 
     #[test]
     fn file_schemas_and_options() {
-        use crate::ir::FileFormat;
         let json = r#"{"type":"struct","fields":[{"name":"a","type":"integer","nullable":false}]}"#;
         let node = reader("csv", json, &[]).unwrap();
         assert_eq!(node, reader("CSV", "a INT", &[]).unwrap());
-        assert_eq!(node, Node::Files {
-            paths: vec!["data".into()],
-            format: FileFormat::Csv {
-                header: false, infer: false, sep: ",".into(), quote: "\"".into(), escape: "\\".into(), null_value: String::new(),
-            },
-            schema: Some(vec![Field { name: "a".into(), ty: T::Int, nullable: true }]),
-        });
+        let Node::Files(scan) = node else { panic!() };
+        assert_eq!(scan.format, "csv");
+        assert_eq!(scan.paths, ["data"]);
+        assert_eq!(scan.schema, Some(vec![Field { name: "a".into(), ty: T::Int, nullable: true }]));
         let opts = [("HEADER", "True"), ("inferSchema", "true"), ("delimiter", "|"), ("nullValue", "NA"), ("quote", "'"), ("escape", "!")];
-        let Node::Files { format, schema: None, .. } = reader("csv", "", &opts).unwrap() else { panic!() };
-        assert_eq!(format, FileFormat::Csv {
-            header: true, infer: true, sep: "|".into(), null_value: "NA".into(), quote: "'".into(), escape: "!".into(),
-        });
+        let Node::Files(scan) = reader("csv", "", &opts).unwrap() else { panic!() };
+        assert!(scan.schema.is_none());
+        assert_eq!(scan.options["delimiter"], "|");
         assert!(reader("json", "", &[("multiLine", "true")]).is_ok());
         assert_eq!(reader("csv", "", &[("header", "maybe")]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(reader("csv", "", &[("sep", "::")]).unwrap_err().code(), Code::Unimplemented);
         assert_eq!(reader("csv", "", &[("lineSep", "|")]).unwrap_err().message(), "UNIMPLEMENTED [U-proto-option]: DataFrameReader option lineSep");
         assert_eq!(reader("text", "x int", &[]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(reader("text", "", &[("lineSep", "")]).unwrap_err().code(), Code::InvalidArgument);
+        let annotated = "v varchar(4) COMMENT 'x'";
+        assert!(reader("csv", annotated, &[]).is_ok());
+        assert!(reader("parquet", annotated, &[]).unwrap_err().message().contains("[U-parquet-type]"));
+        assert!(reader("csv", "int", &[]).unwrap_err().message().contains("[U-proto-option]"));
         // Duplicate detection follows path resolution during binding.
         assert!(reader("parquet", "id int, ID int", &[]).is_ok());
     }
 
     #[test]
     fn file_nested_nullability_and_parquet_options() {
-        use crate::ir::FileFormat;
         let json = r#"{"type":"struct","fields":[{"name":"a","nullable":false,"type":{
             "type":"array","containsNull":false,"elementType":{"type":"map","valueContainsNull":false,
             "keyType":"string","valueType":{"type":"struct","fields":[
                 {"name":"x","nullable":false,"type":"integer"}]}}}}]}"#;
-        let Node::Files { format, schema, .. } = reader("", json, &[("mergeSchema", "true")]).unwrap()
+        let Node::Files(scan) = reader("", json, &[("mergeSchema", "true")]).unwrap()
             else { panic!() };
-        let FileFormat::Parquet { options } = format else { panic!() };
-        assert_eq!(options["mergeSchema"], "true");
+        assert_eq!(scan.format, "parquet");
+        assert_eq!(scan.options["mergeSchema"], "true");
         let expected = parse_ddl("a array<map<string,struct<x:int>>>").unwrap();
-        assert_eq!(T::Struct(schema.unwrap()), expected);
+        assert_eq!(T::Struct(scan.schema.clone().unwrap()), expected);
         for name in ["orc", "iceberg", "avro", "xml"] {
             assert!(reader(name, "", &[]).unwrap_err().message().contains("[U-format]"));
         }
