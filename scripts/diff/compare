@@ -19,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
 # These guards inspect values at execution or during Arrow import.
 RUNTIME = {"U-scan-runtime", "U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
+# Explicit opt-in for unordered GROUP BY snapshots recorded with ordered=true
+# where Spark local[1] and local[4] emit valid permuted group rows.
+UNORDERED_GROUPED = {"c_r3_group", "c_r3_groupmod"}
 # Only these cases test partition-dependent legal answers. In particular, an
 # intermediate SUM overflow is never excused by a different partitioning.
 PARTITIONED = {
@@ -187,7 +190,7 @@ PARTITIONED = {
     "c_cr3_lazy_offset_df", "c_cr3_lazy_offset_filter", "c_cr3_offset_proj_filter",
     "c_cr3_proj_over_offset_filter",
     # Signed RangeExec batch length, partition-local order, and group output order.
-    "c_cr2_p3_45", "c_cr2_p5_df_sortWithin", "c_cr3_codex_a39", "c_r3_group", "c_r3_groupmod",
+    "c_cr2_p3_45", "c_cr2_p5_df_sortWithin", "c_cr3_codex_a39",
     "c_repartition",
 }
 
@@ -492,7 +495,11 @@ def normalize_zero(value):
 
 def per_master(name, goose, reference, witnesses, mechanism=None):
     def result(record):
-        return outcome(dict(record, ordered=True) if name in PARTITIONED else record)
+        if name in PARTITIONED:
+            return outcome(dict(record, ordered=True))
+        if name in UNORDERED_GROUPED:
+            return outcome(dict(record, ordered=False))
+        return outcome(record)
 
     actual, expected = result(goose), result(reference)
     if actual == expected:

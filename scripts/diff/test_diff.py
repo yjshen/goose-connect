@@ -468,6 +468,24 @@ class Gate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stale b-mechanism"):
                 diff["compare"]({"c_demo": div_err}, {"c_demo": div_err}, {"c_demo": div_err}, {}, mechanisms={"c_demo": mech})
 
+    def test_unordered_grouped_opt_in_and_self_check(self):
+        one = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
+        four = diff["read"](Path(__file__).with_name("snapshots") / "local4.jsonl")
+        for name in ("c_r3_group", "c_r3_groupmod"):
+            self.assertEqual(diff["classify"](name, one[name], one[name], four[name]), ("equal", None))
+            self.assertEqual(diff["classify"](name, four[name], one[name], four[name]), ("equal", None))
+        # Opt-in unordered grouped comparison still checks duplicates, schema, and signed zero.
+        a = {"result": {"schema": [["k", "double", True]], "rows": [[-0.0], [1.0], [1.0]]}, "ordered": True}
+        b = {"result": {"schema": [["k", "double", True]], "rows": [[1.0], [-0.0], [1.0]]}, "ordered": True}
+        self.assertEqual(diff["classify"]("c_r3_group", a, b, b), ("equal", None))
+        self.assertEqual(diff["classify"]("c_other_ordered", a, b, b), ("mismatch", None))
+        for bad in (
+            {"result": {"schema": [["k", "double", True]], "rows": [[0.0], [1.0], [1.0]]}, "ordered": True},
+            {"result": {"schema": [["k", "double", True]], "rows": [[-0.0], [1.0]]}, "ordered": True},
+            {"result": {"schema": [["x", "double", True]], "rows": [[-0.0], [1.0], [1.0]]}, "ordered": True},
+        ):
+            self.assertEqual(diff["classify"]("c_r3_group", bad, b, b), ("mismatch", None))
+
 
 if __name__ == "__main__":
     unittest.main()
