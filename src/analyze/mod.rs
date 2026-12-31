@@ -469,17 +469,19 @@ impl Binder<'_> {
         let Spine { root, sort, ops } = self.spine(p)?;
         let plan_id = root.plan_id;
         match root.into_node() {
-            Node::SetOp {
-                op: ir::SetOpKind::Union,
-                all: true,
-                by_name: false,
-                allow_missing: false,
-                left,
-                right,
-            } => {
-                let left = Box::new(self.analyze_stage(*left, depth + 1)?);
-                let right = Box::new(self.analyze_stage(*right, depth + 1)?);
+            Node::SetOp { op: ir::SetOpKind::Union, all, by_name, allow_missing, left, right }
+                if !allow_missing || by_name =>
+            {
+                let mut left = Box::new(self.analyze_stage(*left, depth + 1)?);
+                let mut right = Box::new(self.analyze_stage(*right, depth + 1)?);
+                if by_name {
+                    self.align_by_name(&mut left, &mut right, allow_missing)?;
+                }
                 self.union(left, right)?;
+                // UNION DISTINCT is Distinct(Union), with the same output attributes.
+                if !all {
+                    self.distinct()?;
+                }
                 self.finish_node(plan_id, sort, false)?;
             }
             node => self.source(node, plan_id, sort)?,
@@ -511,6 +513,63 @@ impl Binder<'_> {
                 unresolved_frame()
             }
         })
+    }
+
+    // ResolveUnion rewrites a by-name union into a positional one: the right
+    // side follows the left names, then its unmatched columns. With missing
+    // columns allowed, each side pads the other's columns with typed NULLs.
+    fn align_by_name(&mut self, left: &mut Stage, right: &mut Stage, allow_missing: bool) -> Result<()> {
+        for side in [&*left, &*right] {
+            check_names(side.output.iter().map(|a| &a.name))?;
+            // SchemaUtils reports the least duplicated lower-case name.
+            let mut names: Vec<_> = side.output.iter().map(|a| a.name.to_ascii_lowercase()).collect();
+            names.sort_unstable();
+            if let Some([name, _]) = names.windows(2).find(|w| w[0] == w[1]) {
+                if name.contains('`') {
+                    return Err(unsupported("multi", "duplicate backticked name in unionByName"));
+                }
+                let formatted = name.split('.').map(|p| format!("`{p}`")).collect::<Vec<_>>().join(".");
+                return Err(plain_analysis("COLUMN_ALREADY_EXISTS", [formatted]));
+            }
+        }
+        // Spark merges nested fields by name; only flat scalars are aligned here.
+        if left.output.iter().chain(&right.output).any(|a| !set_scalar(&a.ty)) {
+            return Err(unsupported("multi", "unionByName with a non-scalar column"));
+        }
+        let mut matched = vec![false; right.output.len()];
+        let mut output = Vec::with_capacity(right.output.len().max(left.output.len()));
+        let mut pads = vec![];
+        for l in &left.output {
+            if let Some(i) = right.output.iter().position(|r| r.name.eq_ignore_ascii_case(&l.name)) {
+                matched[i] = true;
+                output.push(right.output[i].clone());
+            } else if allow_missing {
+                let attr = self.attr(l.name.clone(), l.ty.clone(), true)?;
+                pads.push((attr.id, Expr::null(l.ty.clone())));
+                output.push(attr);
+            } else {
+                let names = right.output.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(plain_analysis("UNRESOLVED_COLUMN_AMONG_FIELD_NAMES", [l.name.clone(), names]));
+            }
+        }
+        let extra: Vec<_> =
+            right.output.iter().zip(&matched).filter(|(_, m)| !**m).map(|(a, _)| a.clone()).collect();
+        output.extend(extra.iter().cloned());
+        right.output = output;
+        if !pads.is_empty() {
+            right.ops.push(Op::Let(Binding::Project(pads)));
+        }
+        // Without allow_missing, extra right columns fail the positional arity check.
+        if allow_missing && !extra.is_empty() {
+            let mut pads = vec![];
+            for r in extra {
+                let attr = self.attr(r.name, r.ty.clone(), true)?;
+                pads.push((attr.id, Expr::null(r.ty)));
+                left.output.push(attr);
+            }
+            left.ops.push(Op::Let(Binding::Project(pads)));
+        }
+        Ok(())
     }
 
     fn union(&mut self, mut left: Box<Stage>, mut right: Box<Stage>) -> Result<()> {
@@ -1532,13 +1591,139 @@ mod tests {
             "SELECT CAST(NULL AS DECIMAL(38, 20)) UNION ALL SELECT CAST(NULL AS DECIMAL(38, 0))",
             "SELECT 1.0 UNION ALL SELECT 1e0",
             "SELECT array(1) UNION ALL SELECT array(2)",
-            "SELECT 1 UNION SELECT 2",
+            "SELECT array(1) UNION SELECT array(2)",
             "SELECT 1 INTERSECT SELECT 1",
             "SELECT 1 EXCEPT ALL SELECT 1",
         ] {
             let err = bind(sql).err().expect(sql);
             assert_eq!(err.code(), tonic::Code::Unimplemented, "{sql}: {err}");
         }
+    }
+
+    fn by_name(l: &str, r: &str, allow_missing: bool) -> Result<Read> {
+        let plan = ir::Plan::new(Node::SetOp {
+            left: Box::new(crate::from_sql::parse_query(l).unwrap()),
+            right: Box::new(crate::from_sql::parse_query(r).unwrap()),
+            op: ir::SetOpKind::Union,
+            all: true,
+            by_name: true,
+            allow_missing,
+        });
+        analyze(plan, &HashMap::new())
+    }
+
+    // Spark 4.3.0 ResolveUnion, probed live through Connect unionByName.
+    #[test]
+    fn union_by_name_reports_spark_resolution_errors() {
+        for (l, r, allow_missing, expected) in [
+            ("SELECT 1 z, 2 Z, 3 B, 4 b", "SELECT 1 a", false, "[COLUMN_ALREADY_EXISTS] The column `b` "),
+            ("SELECT 1 A, 2 a", "SELECT 1 a", true, "[COLUMN_ALREADY_EXISTS] The column `a` already"),
+            ("SELECT 1 a, 2 c", "SELECT 1 a, 2 a", false, "[COLUMN_ALREADY_EXISTS] The column `a` already"),
+            ("SELECT 1 a, 2 b", "SELECT 1 a, 2 a", true, "[COLUMN_ALREADY_EXISTS] The column `a` already"),
+            ("SELECT 1 a, 2 b", "SELECT 1 a", false, r#"Cannot resolve column name "b" among (a)."#),
+            ("SELECT 1 x, 2 b", "SELECT 1 a, 2 c, 3 B", false, r#"column name "x" among (a, c, B)."#),
+            ("SELECT 1 a", "SELECT 1 A, 2 b", false, "first input has 1 columns and the second input has 2 columns."),
+            ("SELECT 1 `a.b`, 2 `a.b`", "SELECT 1 a", false, "[COLUMN_ALREADY_EXISTS] The column `a`.`b` already"),
+        ] {
+            let err = by_name(l, r, allow_missing).err().expect(l);
+            assert!(err.message().contains(expected), "{l} | {r}: {err}");
+        }
+        // allow_missing without by_name is rejected rather than ignored.
+        let bad = ir::Plan::new(Node::SetOp {
+            left: Box::new(crate::from_sql::parse_query("SELECT 1 a").unwrap()),
+            right: Box::new(crate::from_sql::parse_query("SELECT 2 a").unwrap()),
+            op: ir::SetOpKind::Union,
+            all: true,
+            by_name: false,
+            allow_missing: true,
+        });
+        assert!(analyze(bad, &HashMap::new()).is_err());
+        // Cross-branch proofs (lossy_cast, peer_rows) survive unionByName reorder and padding.
+        let cast_plan = ir::Plan::new(Node::SetOp {
+            left: Box::new(
+                crate::from_sql::parse_query(
+                    "SELECT CAST(id AS FLOAT) AS v, 1L k FROM range(16777217, 16777218)",
+                )
+                .unwrap(),
+            ),
+            right: Box::new(crate::from_sql::parse_query("SELECT 2e0 AS v").unwrap()),
+            op: ir::SetOpKind::Union,
+            all: true,
+            by_name: true,
+            allow_missing: true,
+        });
+        let mut cast_read = super::analyze(cast_plan, &Default::default(), &Default::default()).unwrap();
+        let cast_err = super::place::place(&mut cast_read).unwrap_err();
+        assert!(cast_err.message().contains("[U-cast-chain]"), "{cast_err}");
+        let peer_union = ir::Plan::new(Node::SetOp {
+            left: Box::new(
+                crate::from_sql::parse_query("SELECT id AS k FROM range(3) GROUP BY id LIMIT 2").unwrap(),
+            ),
+            right: Box::new(crate::from_sql::parse_query("SELECT 1L AS m").unwrap()),
+            op: ir::SetOpKind::Union,
+            all: true,
+            by_name: true,
+            allow_missing: true,
+        });
+        let peer_div = ir::Plan::new(Node::Filter {
+            input: Box::new(peer_union),
+            cond: crate::ir::Expr::Function {
+                name: "==".into(),
+                args: vec![
+                    crate::ir::Expr::Function {
+                        name: "div".into(),
+                        args: vec![
+                            crate::ir::Expr::Literal(crate::ir::Literal::Long(1)),
+                            crate::ir::Expr::Column { name: vec!["k".into()], plan_id: None },
+                        ],
+                        distinct: false,
+                        filter: None,
+                    },
+                    crate::ir::Expr::Literal(crate::ir::Literal::Long(1)),
+                ],
+                distinct: false,
+                filter: None,
+            },
+        });
+        let mut peer_read = super::analyze(peer_div, &Default::default(), &Default::default()).unwrap();
+        let peer_err = super::place::place(&mut peer_read).unwrap_err();
+        assert!(peer_err.message().contains("[U-peer-limit]"), "{peer_err}");
+        // Spark would merge nested fields by name; only flat scalars are aligned.
+        for allow_missing in [false, true] {
+            let array = ir::Field { name: "a".into(), ty: T::Array(Box::new(T::Long), true), nullable: true };
+            let local = Node::LocalRelation { data: None, schema: Some(vec![array]) };
+            let plan = ir::Plan::new(Node::SetOp {
+                left: ir::Plan::boxed(local.clone()),
+                right: ir::Plan::boxed(local),
+                op: ir::SetOpKind::Union,
+                all: true,
+                by_name: true,
+                allow_missing,
+            });
+            let err = analyze(plan, &HashMap::new()).err().unwrap();
+            assert!(err.message().contains("unionByName with a non-scalar column"), "{err}");
+        }
+    }
+
+    #[test]
+    fn union_by_name_aligns_right_and_pads_both_sides() {
+        let r = by_name("SELECT t.id, t.id + 1 AS k FROM range(2) t", "SELECT 7L K, 8 ID", false).unwrap();
+        let Input::Set { left, right, columns, .. } = &r.plan.input else { panic!() };
+        assert_eq!(right.output.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["ID", "K"]);
+        assert_eq!(columns.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["id", "k"]);
+        assert_eq!(columns[0].qualifier.as_deref(), Some("t"));
+        assert!(columns.iter().all(|a| a.ty == T::Long && !a.nullable));
+        assert_eq!(left.output.len(), 2);
+        // Left columns first, then right-only ones; pads are typed NULLs.
+        let r = by_name("SELECT t.id, 2.5 d FROM range(1) t", "SELECT 3 x, 4L ID", true).unwrap();
+        let Input::Set { left, right, columns, .. } = &r.plan.input else { panic!() };
+        let shape: Vec<_> = columns.iter().map(|a| (a.name.as_str(), a.ty.clone(), a.nullable)).collect();
+        assert_eq!(shape, [("id", T::Long, false), ("d", T::Decimal(2, 1), true), ("x", T::Int, true)]);
+        assert_eq!(columns[0].qualifier.as_deref(), Some("t"));
+        assert!(columns[1].qualifier.is_none() && columns[2].qualifier.is_none());
+        let pad =
+            |s: &Stage| s.ops.iter().flat_map(Op::exprs).any(|x| x.ty == T::Decimal(2, 1) && x.nullable);
+        assert!(pad(right) && !pad(left));
     }
 
     #[test]

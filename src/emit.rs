@@ -741,6 +741,102 @@ mod tests {
         assert!(rows.eq((0..131073).chain((1..=131073).rev())));
     }
 
+    // Sorted row-major values of an all-BIGINT or all-DOUBLE result.
+    fn sorted_rows(q: Executable) -> Vec<Vec<Option<String>>> {
+        use arrow_array::Array;
+        let batches = crate::read::tests::run_query(q).unwrap();
+        let mut rows = vec![];
+        for b in &batches {
+            for i in 0..b.num_rows() {
+                rows.push(
+                    b.columns()
+                        .iter()
+                        .map(|c| {
+                            (!c.is_null(i)).then(|| arrow_cast::display::array_value_to_string(c, i).unwrap())
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    fn row(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values.iter().map(|v| v.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn union_by_name_runs_as_an_aligned_positional_union() {
+        use crate::ir::{Node, Plan, SetOpKind};
+        let by_name = |l: &str, r: &str, all, allow_missing| {
+            let plan = Plan::new(Node::SetOp {
+                left: Box::new(from_sql::parse_query(l).unwrap()),
+                right: Box::new(from_sql::parse_query(r).unwrap()),
+                op: SetOpKind::Union,
+                all,
+                by_name: true,
+                allow_missing,
+            });
+            let read = analyze::analyze(plan, &Default::default(), &Default::default()).unwrap();
+            emit(read, "n".into()).unwrap()
+        };
+        let q = by_name("SELECT 1L a, 2L b", "SELECT 3L B, 4L A", true, false);
+        assert!(!q.sql.contains("BY NAME") && q.sql.contains(" UNION ALL "), "{}", q.sql);
+        assert_eq!(sorted_rows(q), [row(&[Some("1"), Some("2")]), row(&[Some("4"), Some("3")])]);
+        let q = by_name("SELECT 1L a, 2L b", "SELECT 3L c, 4L a", true, true);
+        assert_eq!(
+            q.schema.fields().iter().map(|f| (f.name().as_str(), f.is_nullable())).collect::<Vec<_>>(),
+            [("a", false), ("b", true), ("c", true)]
+        );
+        assert_eq!(sorted_rows(q), [row(&[Some("1"), Some("2"), None]), row(&[Some("4"), None, Some("3")])]);
+        // A distinct by-name union deduplicates the aligned rows.
+        let q = by_name("SELECT 1L a, 2L b", "SELECT 2L b, 1L a", false, false);
+        assert_eq!(sorted_rows(q), [row(&[Some("1"), Some("2")])]);
+    }
+
+    #[test]
+    fn union_distinct_deduplicates_canonical_keys_without_order() {
+        for (sql, expected) in [
+            ("SELECT -0.0e0 x UNION SELECT 0.0e0", vec![row(&[Some("0.0")])]),
+            ("SELECT 0.0e0 x UNION SELECT -0.0e0", vec![row(&[Some("0.0")])]),
+            ("SELECT id FROM range(4) UNION SELECT id FROM range(2, 6) ORDER BY id DESC LIMIT 2", vec![
+                row(&[Some("4")]),
+                row(&[Some("5")]),
+            ]),
+            ("SELECT CAST(NULL AS BIGINT) a, 1L b UNION SELECT NULL, 1L UNION SELECT 1L, NULL", vec![
+                row(&[None, Some("1")]),
+                row(&[Some("1"), None]),
+            ]),
+            ("SELECT 1L a UNION SELECT 1L UNION ALL SELECT 1L", vec![row(&[Some("1")]), row(&[Some("1")])]),
+            ("SELECT 1L a UNION ALL SELECT 1L UNION SELECT 1L", vec![row(&[Some("1")])]),
+            ("SELECT 1L a UNION ALL (SELECT 1L UNION SELECT 1L)", vec![row(&[Some("1")]), row(&[Some("1")])]),
+            ("SELECT id FROM range(3) UNION DISTINCT SELECT id FROM range(5) WHERE id > 1", vec![
+                row(&[Some("0")]),
+                row(&[Some("1")]),
+                row(&[Some("2")]),
+                row(&[Some("3")]),
+                row(&[Some("4")]),
+            ]),
+        ] {
+            assert_eq!(sorted_rows(compile(sql).unwrap()), expected, "{sql}");
+        }
+        // Distinct clears the set order; the left qualifier still resolves.
+        let sql = "SELECT t.id FROM range(3) t UNION SELECT id FROM range(2) ORDER BY t.id DESC";
+        let q = compile(sql).unwrap();
+        let batches = crate::read::tests::run_query(q).unwrap();
+        use arrow_array::{cast::AsArray, types::Int64Type};
+        let ids: Vec<_> =
+            batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(ids, [2, 1, 0]);
+        // A NULL-typed key is not a Distinct key type yet.
+        let err = compile("SELECT NULL a UNION SELECT NULL").err().unwrap();
+        assert!(err.message().contains("[U-aggregate-call]"), "{err}");
+        // A fallible branch below DISTINCT stays closed: Aggregate is not full demand.
+        let err = compile("SELECT 1 / id a FROM range(2) UNION SELECT 1").err().unwrap();
+        assert!(err.message().contains("[U-multi]"), "{err}");
+    }
+
     #[test]
     fn emit_rejects_and_drops_an_overdeep_tree_on_a_small_stack() {
         std::thread::Builder::new()

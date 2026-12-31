@@ -157,6 +157,7 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "UNRESOLVED_COLUMN.WITH_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved. Did you mean one of the following? [<proposal>].", &["objectName", "proposal"]),
         "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved.", &["objectName"]),
         "NUM_COLUMNS_MISMATCH" => (Some("42826"), "<operator> can only be performed on inputs with the same number of columns, but the first input has <firstNumColumns> columns and the <invalidOrdinalNum> input has <invalidNumColumns> columns.", &["operator", "firstNumColumns", "invalidOrdinalNum", "invalidNumColumns"]),
+        "UNRESOLVED_COLUMN_AMONG_FIELD_NAMES" => (Some("42703"), "Cannot resolve column name \"<colName>\" among (<fieldNames>).", &["colName", "fieldNames"]),
         "COLUMN_ALREADY_EXISTS" => (Some("42711"), "The column <columnName> already exists. Choose another name or rename the existing column.", &["columnName"]),
         "CANNOT_RESOLVE_STAR_EXPAND" => (Some("42704"), "Cannot resolve <targetString>.* given input columns <columns>. Please check that the specified table or struct exists and is accessible in the input columns.", &["targetString", "columns"]),
         "MISSING_GROUP_BY" => (Some("42803"), "The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses.", &[]),

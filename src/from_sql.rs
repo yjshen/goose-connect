@@ -29,6 +29,9 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
     let mut depth = 0usize;
     let mut offset_depth = None;
     let mut offset_clause = None;
+    // 1 after a set operator, 2 after its ALL or DISTINCT quantifier.
+    let mut set_quantifier = 0u8;
+    let mut set_by: Option<(String, usize)> = None;
     for i in 0.. {
         let b = p.token_at(i);
         match &b.token {
@@ -41,6 +44,35 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         }
         // OFFSET can also be an unquoted column name.
         let prior = previous.replace(b);
+        // Spark's grammar has no BY NAME set quantifier; its parser fails at BY.
+        if let Token::Word(w) = &b.token
+            && w.quote_style.is_none()
+        {
+            if let Some((by, by_depth)) = set_by.take()
+                && w.keyword == K::NAME
+            {
+                let hint = if by_depth > 0 { ": missing ')'".into() } else { String::new() };
+                return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", [format!("'{by}'"), hint]));
+            }
+            let as_ident = match prior.map(|t| &t.token) {
+                Some(Token::Period) => true,
+                Some(Token::Word(pw)) => pw.quote_style.is_none() && pw.keyword == K::AS,
+                _ => false,
+            };
+            if set_quantifier > 0 && w.keyword == K::BY {
+                set_by = Some((w.value.clone(), depth));
+                set_quantifier = 0;
+            } else {
+                set_quantifier = match w.keyword {
+                    K::UNION | K::INTERSECT | K::EXCEPT | K::MINUS if !as_ident => 1,
+                    K::ALL | K::DISTINCT if set_quantifier == 1 => 2,
+                    _ => 0,
+                };
+            }
+        } else {
+            set_quantifier = 0;
+            set_by = None;
+        }
         if let Some(proven) = offset_clause
             && matches!(b.token, Token::Number(..) | Token::LParen | Token::Minus | Token::Plus)
         {
@@ -366,8 +398,13 @@ fn set_expr(mut body: &sql::SetExpr) -> Result<Plan, Status> {
                 O::Intersect => SetOpKind::Intersect,
                 O::Except | O::Minus => SetOpKind::Except,
             },
-            all: matches!(quantifier, Q::All | Q::AllByName),
-            by_name: matches!(quantifier, Q::ByName | Q::AllByName | Q::DistinctByName),
+            all: match quantifier {
+                Q::All => true,
+                Q::None | Q::Distinct => false,
+                // check_tokens rejects BY NAME before parsing.
+                _ => return Err(unsup("set quantifier")),
+            },
+            by_name: false,
             allow_missing: false,
         });
     }
@@ -1504,12 +1541,12 @@ mod tests {
                 ],
             })
         );
-        for (op, kind, all, by_name) in [
-            ("UNION", SetOpKind::Union, false, false),
-            ("UNION ALL BY NAME", SetOpKind::Union, true, true),
-            ("INTERSECT ALL", SetOpKind::Intersect, true, false),
-            ("EXCEPT DISTINCT", SetOpKind::Except, false, false),
-            ("MINUS", SetOpKind::Except, false, false),
+        for (op, kind, all) in [
+            ("UNION", SetOpKind::Union, false),
+            ("UNION ALL", SetOpKind::Union, true),
+            ("INTERSECT ALL", SetOpKind::Intersect, true),
+            ("EXCEPT DISTINCT", SetOpKind::Except, false),
+            ("MINUS", SetOpKind::Except, false),
         ] {
             assert_eq!(
                 parse_query(&format!("SELECT 1 {op} SELECT 2")).unwrap(),
@@ -1518,11 +1555,28 @@ mod tests {
                     right: Box::new(project(None, vec![int(2)])),
                     op: kind,
                     all,
-                    by_name,
+                    by_name: false,
                     allow_missing: false,
                 })
             );
         }
+        // Spark 4.3.0 SQL has no BY NAME quantifier; the parser fails at BY.
+        for (sql, token, hint) in [
+            ("SELECT 1 a UNION BY NAME SELECT 1 a", "'BY'", ""),
+            ("SELECT 1 a UNION ALL bY NAME SELECT 1 a", "'bY'", ""),
+            ("SELECT 1 a UNION DISTINCT BY NAME SELECT 1 a", "'BY'", ""),
+            ("SELECT * FROM (SELECT 1 a MINUS BY NAME SELECT 1 a)", "'BY'", ": missing ')'"),
+            ("SELECT 1 a INTERSECT ALL BY NAME SELECT 1 a", "'BY'", ""),
+        ] {
+            let err = parse_query(sql).unwrap_err();
+            let cause = std::error::Error::source(&err).unwrap();
+            let cause = cause.downcast_ref::<crate::errors::SparkError>().unwrap();
+            assert_eq!(cause.condition, "PARSE_SYNTAX_ERROR", "{sql}");
+            assert_eq!(cause.params, [("error", token.to_string()), ("hint", hint.to_string())], "{sql}");
+        }
+        parse_query("SELECT `union` FROM (SELECT 1 AS `union`) t ORDER BY `union`").unwrap();
+        parse_query("SELECT t.union by FROM (SELECT 1 AS `union`) t").unwrap();
+        parse_query("SELECT union by FROM (SELECT 1 AS `union`) t").unwrap();
     }
 
     #[test]
