@@ -101,7 +101,7 @@ def service(argv, cwd, **settings):
             raise
 
 
-def coordinator(root, read_only=False):
+def coordinator(root, read_only=False, catalog=None):
     scratch = root / uuid.uuid4().hex
     scratch.mkdir()
     args = [Path(GOOSE).resolve(), "serve", "--no-config", "--http", f"{HOST}:0",
@@ -110,6 +110,9 @@ def coordinator(root, read_only=False):
             "--result-cache-bytes", "0"]
     if read_only:
         args.append("--read-only")
+    if catalog:
+        # A writable warehouse mounted as "main". Stock denies it inside the scratch dir.
+        args += ["--catalog", catalog]
     return service(args, root)
 
 
@@ -181,6 +184,31 @@ def terminal(upstream, job):
             if record["state"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
                 return record
     raise TimeoutError("job did not finish")
+
+
+def write(upstream, sql):
+    payload = dict(sql=sql, read_only=False, wait_ms=5000, limits={"timeout_ms": 30000})
+    with request(upstream, JOBS, payload=payload) as reply:
+        if reply.status not in (200, 202):
+            raise RuntimeError(f"write failed with HTTP {reply.status}")
+        record = json.load(reply)
+    if record["state"] not in ("SUCCEEDED", "FAILED", "CANCELLED"):
+        record = terminal(upstream, record)
+    if record["state"] != "SUCCEEDED":
+        raise RuntimeError(f"write {sql!r} ended {record['state']}")
+
+
+def missing_table_envelope(events):
+    """Stock's structured table_not_found, from a sync error, /results error or job record."""
+    for _, _, _, data in reversed(events):
+        try:
+            record = json.loads(data)
+        except ValueError:
+            continue  # Arrow payloads are not control records.
+        for envelope in (record.get("error"), record.get("error_envelope")):
+            if isinstance(envelope, dict) and envelope.get("code") == "table_not_found":
+                return envelope
+    raise AssertionError("no structured table_not_found from stock")
 
 
 @unittest.skipUnless(GOOSE, "set GOOSE_TEST_BIN to a stock goose executable")
@@ -289,6 +317,38 @@ class Coordinator(unittest.TestCase):
                     s.read.schema("x INT").parquet(path).collect()
             self.assertEqual(len(jobs(self.stock)), before)
 
+    def test_execute_time_missing_table_is_attributed_by_byte_span(self):
+        # Drop one table after discovery and before Execute. Only stock's exact
+        # sql_location byte span, never message text, can name the missing side.
+        warehouse = self.root / f"warehouse-{uuid.uuid4().hex}"
+        warehouse.mkdir()
+        sql = "SELECT 'é€' AS s, x FROM main.t_left UNION ALL SELECT 'é€', x FROM main.t_right"
+        with coordinator(self.root, catalog=warehouse) as node, relay(node) as proxy, \
+                gateway(self.root, proxy.server_port) as listen, spark(listen) as s:
+            for victim in ("t_left", "t_right"):
+                with self.subTest(victim=victim):
+                    for table in ("t_left", "t_right"):
+                        write(node, f"DROP TABLE IF EXISTS {table} PURGE")
+                        write(node, f"CREATE TABLE {table} AS SELECT CAST(1 AS BIGINT) AS x")
+                    self.assertEqual(s.sql(sql).collect(), [("é€", 1), ("é€", 1)])
+                    proxy.events.clear()
+                    proxy.before_execute = lambda: write(node, f"DROP TABLE {victim} PURGE")
+                    with self.assertRaises(AnalysisException) as missing:
+                        s.sql(sql).collect()
+                    self.assertIsNone(proxy.before_execute, "Execute was not intercepted")
+                    self.assertEqual(missing.exception.getCondition(), "TABLE_OR_VIEW_NOT_FOUND")
+                    self.assertEqual(missing.exception.getMessageParameters()["relationName"],
+                                     f"`main`.`{victim}`")
+                    # The literal makes byte and character offsets disagree before both tables.
+                    submitted = proxy.submitted["sql"].encode()
+                    quoted = f'"{victim}"'.encode()
+                    start = submitted.index(quoted)
+                    self.assertNotEqual(start, proxy.submitted["sql"].index(f'"{victim}"'))
+                    self.assertEqual(submitted.count(quoted), 1)
+                    envelope = missing_table_envelope(proxy.events)
+                    self.assertEqual(envelope["sql_location"]["primary"],
+                                     dict(start=start, end=start + len(quoted)))
+
     def test_upload_and_cleanup(self):
         rows = [(i, f"value-{i}") for i in range(500, 0, -1)]
         with relay(self.stock) as proxy, gateway(self.root, proxy.server_port) as listen:
@@ -379,6 +439,10 @@ class Relay(BaseHTTPRequestHandler):
         request_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.command == "POST" and self.path == JOBS:
             self.server.submitted = json.loads(request_body)
+            hook = self.server.before_execute
+            if hook and not self.server.submitted.get("ephemeral", False):
+                self.server.before_execute = None
+                hook()
         elif self.command == "POST":
             import hashlib
             if self.headers["X-Content-SHA256"] != hashlib.sha256(request_body).hexdigest():
@@ -446,6 +510,7 @@ class Relay(BaseHTTPRequestHandler):
 def relay(stock):
     with ThreadingHTTPServer((HOST, 0), Relay) as server:
         server.stock, server.owner, server.events, server.fault = stock, None, [], None
+        server.before_execute = None
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -582,43 +647,48 @@ class DistributedCoordinator(unittest.TestCase):
         self.assertEqual(record["total_rows"], table.num_rows)
         return table, record
 
-    def distributed(self, record, rows):
-        self.assertEqual(rows, [EXPECTED])
+    def distributed(self, record, rows, expected=(EXPECTED,), scanned=EXPECTED["n"], heavy=True):
+        self.assertEqual(rows, list(expected))
         self.assertIs(record.get("ephemeral", False), False)
         self.assertEqual(record["state"], "SUCCEEDED")
-        self.assertEqual(record["total_rows"], 1)
+        self.assertEqual(record["total_rows"], len(expected))
         self.assertEqual(record["routing_mode"], "DistributedCluster")
         self.assertIs(record["result_cache_hit"], False)
         progress = record["progress"]
-        self.assertGreater(progress["estimated_scan_bytes"], 3 * 256 * 1024**2)
-        self.assertGreaterEqual(progress["charged_scan_bytes"], 1_000_000_000)
-        self.assertEqual(progress["rows_scanned"], EXPECTED["n"])
+        if heavy:
+            self.assertGreater(progress["estimated_scan_bytes"], 3 * 256 * 1024**2)
+            self.assertGreaterEqual(progress["charged_scan_bytes"], 1_000_000_000)
+        else:
+            self.assertGreater(progress["charged_scan_bytes"], 0)
+        self.assertEqual(progress["rows_scanned"], scanned)
         self.assertGreaterEqual(progress["splits_done"], len(WORKERS))
-        # This aggregate has one scan stage feeding the final (root) aggregation.
-        # With two shards, the untruncated slowest list must cover both attempts.
+        # Every non-root (distributed) stage must run on both shards, untruncated,
+        # so its slowest list covers both attempts. The stages here only scan.
         stages = [s for s in record["profile"]["shuffle"]["stages"] if not s["is_root"]]
-        self.assertEqual(len(stages), 1)
-        stage = stages[0]
-        self.assertIs(stage["truncated"], False)
-        self.assertEqual(stage["input_rows"]["n"], len(WORKERS))
+        self.assertTrue(stages)
         by_addr = {address: worker for worker, address in self.workers.items()}
         scans = {}
-        for attempt in stage["slowest"]:
-            self.assertIs(attempt["success"], True)
-            self.assertGreater(attempt["input_rows"], 0)
-            self.assertIn(attempt["worker"], by_addr)
-            worker = by_addr[attempt["worker"]]
-            self.assertNotIn(worker, scans)
-            scans[worker] = attempt
-        self.assertEqual(set(scans), set(WORKERS))
-        self.assertEqual({a["shard"] for a in scans.values()}, {0, 1})
-        self.assertEqual(sum(a["input_rows"] for a in scans.values()), EXPECTED["n"])
+        for stage in stages:
+            self.assertIs(stage["truncated"], False)
+            self.assertEqual(stage["input_rows"]["n"], len(WORKERS))
+            attempts = {}
+            for attempt in stage["slowest"]:
+                self.assertIs(attempt["success"], True)
+                self.assertGreater(attempt["input_rows"], 0)
+                self.assertIn(attempt["worker"], by_addr)
+                worker = by_addr[attempt["worker"]]
+                self.assertNotIn(worker, attempts)
+                attempts[worker] = attempt
+            self.assertEqual(set(attempts), set(WORKERS))
+            self.assertEqual({a["shard"] for a in attempts.values()}, {0, 1})
+            scans[int(stage["stage"])] = attempts
+        self.assertEqual(sum(a["input_rows"] for s in scans.values() for a in s.values()), scanned)
         # JobProgressDto serializes u64 IDs as decimal strings. Worker logs use JSON integers.
         execution = int(progress["distributed_execution_id"])
         deadline = time.monotonic() + 5
         while True:
-            fragments = {w: completed_fragments(self.logs[w], w, execution, int(stage["stage"]), scans[w])
-                         for w in WORKERS}
+            fragments = {f"{w}/{stage}": completed_fragments(self.logs[w], w, execution, stage, attempts[w])
+                         for stage, attempts in scans.items() for w in WORKERS}
             if all(fragments.values()) or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
@@ -629,12 +699,24 @@ class DistributedCoordinator(unittest.TestCase):
         evidence = dict(job=record, workers=self.workers, fragments=fragments, rows=rows)
         path = archive / f"{self._testMethodName}-{uuid.uuid4().hex}.json"
         path.write_text(json.dumps(evidence, indent=2) + "\n")
-        for worker, events in fragments.items():
-            self.assertTrue(events, f"{worker} did not finish its scan for execution {execution}")
+        for key, events in fragments.items():
+            self.assertTrue(events, f"{key} did not finish its scan for execution {execution}")
         attempts = progress.get("fragment_attempts", [])
         if attempts:
-            scanned = {a["worker"] for a in attempts if a["committed"] and a["scanned_splits"] > 0}
-            self.assertEqual({by_addr.get(w, w) for w in scanned}, set(WORKERS))
+            scanned_by = {a["worker"] for a in attempts if a["committed"] and a["scanned_splits"] > 0}
+            self.assertEqual({by_addr.get(w, w) for w in scanned_by}, set(WORKERS))
+
+    def collect_job(self, df):
+        """Collect one read and return its rows with the single new stock job record."""
+        before = self.visible_jobs()
+        rows = [row.asDict() for row in df.collect()]
+        after = self.visible_jobs()
+        new = after.keys() - before.keys()
+        self.assertEqual(len(new), 1)
+        job_id, = new
+        record = terminal(self.stock, after[job_id])
+        self.assertEqual(record["job_id"], job_id)
+        return rows, record
 
     def test_http(self):
         with self.isolated():
@@ -676,15 +758,54 @@ class DistributedCoordinator(unittest.TestCase):
                         F.count("*").alias("n"), F.max("o_orderkey").alias("k"),
                         F.max("o_custkey").alias("c"), F.max("o_orderstatus").alias("s"),
                         F.max("o_comment").alias("cm"))
-                rows = [row.asDict() for row in df.collect()]
-                after = self.visible_jobs()
-                self.assertEqual(len(after), len(before) + 1, api)
-                new = after.keys() - before.keys()
-                self.assertEqual(len(new), 1, api)
-                job_id, = new
-                record = terminal(self.stock, after[job_id])
-                self.assertEqual(record["job_id"], job_id)
+                rows, record = self.collect_job(df)
+                self.assertEqual(len(self.visible_jobs()), len(before) + 1, api)
                 self.distributed(record, rows)
+
+    def test_multi_table(self):
+        # SF12: orders has 18,000,000 rows (max key 71,999,976), customer 1,800,000.
+        union = ("SELECT COUNT(*) AS n, MAX(k) AS k FROM (SELECT o_orderkey AS k FROM main.orders "
+                 "UNION ALL SELECT c_custkey FROM main.customer)")
+        values = ("SELECT COUNT(*) AS n, MAX(k) AS k FROM (SELECT o_orderkey AS k FROM main.orders "
+                  "UNION ALL SELECT * FROM VALUES (CAST(1 AS BIGINT)), (CAST(72000000 AS BIGINT)))")
+        orders = 18_000_000
+        # Every result here is one row, so the relay can record the exact submissions.
+        with self.isolated(), relay(self.stock) as proxy, gateway(self.root, proxy.server_port) as listen, \
+                spark(listen) as s:
+            both = dict(n=orders + 1_800_000, k=71_999_976)
+            frame = s.table("main.orders").select(F.col("o_orderkey").alias("k")).union(
+                s.table("main.customer").select("c_custkey")).agg(
+                F.count("*").alias("n"), F.max("k").alias("k"))
+            self_union = union.replace("main.customer", "main.orders").replace("c_custkey", "o_orderkey")
+            for name, df, expected in [
+                ("sql", s.sql(union), both),
+                ("dataframe", frame, both),
+                ("self", s.sql(self_union), dict(n=2 * orders, k=71_999_976)),
+            ]:
+                with self.subTest(name):
+                    rows, record = self.collect_job(df)
+                    self.distributed(record, rows, (expected,), expected["n"], heavy=False)
+
+            # Discovery probes each table once, so a missing side is named before Execute.
+            for left, right, victim in [("orders", "missing_right", "missing_right"),
+                                        ("missing_left", "orders", "missing_left")]:
+                with self.subTest(victim=victim):
+                    before = self.visible_jobs()
+                    with self.assertRaises(AnalysisException) as missing:
+                        s.sql(f"SELECT o_orderkey FROM main.{left} UNION ALL "
+                              f"SELECT o_orderkey FROM main.{right}").collect()
+                    self.assertEqual(missing.exception.getCondition(), "TABLE_OR_VIEW_NOT_FOUND")
+                    self.assertEqual(missing.exception.getMessageParameters()["relationName"],
+                                     f"`main`.`{victim}`")
+                    self.assertEqual(self.visible_jobs(), before)
+
+            # Bounded inline VALUES beside a remote table stays one distributed job
+            # under --max-local-scan 0, with nothing uploaded.
+            rows, record = self.collect_job(s.sql(values))
+            self.distributed(record, rows, (dict(n=orders + 2, k=72_000_000),), orders + 2, heavy=False)
+            self.assertNotIn("inputs", proxy.submitted)
+            self.assertIn("(VALUES (", proxy.submitted["sql"])
+            self.assertFalse([e for e in proxy.events if e[1].startswith("/api/v1/uploads")])
 
     def test_remote_errors(self):
         with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:

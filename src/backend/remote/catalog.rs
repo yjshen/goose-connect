@@ -155,6 +155,10 @@ fn fields(schema: &Schema, record: &Value) -> Result<Arc<[ir::Field]>, Status> {
     Ok(fields.into())
 }
 
+// Fable #26: every distinct canonical target costs one probe job per bind.
+const MAX_TARGETS: usize = 32;
+const MAX_CONCURRENT_PROBES: usize = 8;
+
 impl CoordinatorClient {
     pub(crate) async fn discover(self: &Arc<Self>, op: &Operation, requests: Requests) -> EvidenceMap {
         let started = Instant::now();
@@ -179,17 +183,32 @@ impl CoordinatorClient {
             };
             evidence.insert(key, result);
         }
+        // Refuse the whole read before any probe, never a partial subset of its tables.
+        if groups.len() > MAX_TARGETS {
+            let error = unsupported("source", format!("more than {MAX_TARGETS} distinct remote tables"));
+            for (key, _) in groups.into_values().flatten() {
+                evidence.insert(key, Err(error.clone()));
+            }
+            logging::discovery_finished(0, leaf_count, started.elapsed());
+            return evidence;
+        }
 
         // Detached tasks own the DELETE even if the discovery future itself is dropped.
         let cancel = op.remote_cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
         let mut pending = Vec::new();
         for (target, keys) in groups {
             let client = self.clone();
             let job = Job::Probe(target.clone());
             let token = cancel.child_token();
+            let permits = permits.clone();
+            // Queued probes spend the same operation deadline. A cancelled
+            // queued probe returns from `run` before submitting anything.
             let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
             let handle = tokio::spawn(async move {
+                let _permit =
+                    permits.acquire_owned().await.map_err(|_| Status::internal("probe limiter closed"))?;
                 let (schema, record) = client.run(job, None, token, deadline).await?;
                 let owner = record["coordinator_id"].as_str().map(str::to_owned);
                 Ok::<_, RunError>((fields(&schema, &record)?, owner))
@@ -208,7 +227,7 @@ impl CoordinatorClient {
                         base_url: self.config.base_url.to_string(),
                         owner: owner.clone(),
                     })),
-                    Err(error) => Err(error.status(Some(&request))),
+                    Err(error) => Err(error.probe_status(&request)),
                 };
                 evidence.insert(key, entry);
             }
@@ -217,40 +236,52 @@ impl CoordinatorClient {
         evidence
     }
 
-    pub(super) fn guard<'a>(&self, q: &'a Executable) -> Result<Option<&'a RemoteSchemaGuard>, Status> {
-        if q.imports.len() > 1 || !q.imports.is_empty() && !q.remote_sites.is_empty() {
-            return Err(unsupported("source", "multiple or mixed Coordinator imports"));
+    /// Validate every remote guard against the emitted table sites and return
+    /// the Execute affinity hint: the probes' common owner, if they agree.
+    pub(super) fn guard(&self, q: &Executable) -> Result<Option<String>, Status> {
+        // Fable #25: an import left after emission is an upload. Never stage
+        // one beside remote tables, and never degrade the read to LocalScaleUp.
+        if !q.imports.is_empty() && !q.remote_sites.is_empty() {
+            return Err(unsupported(
+                "source",
+                "remote scans cannot be combined with an uploaded LocalRelation import",
+            ));
         }
-        if q.remote_sites.len() > 1 {
-            return Err(unsupported("source", "multiple remote scans"));
+        if q.imports.len() > 1 {
+            return Err(unsupported("source", "multiple Coordinator imports"));
         }
-        let mut remote = None;
+        let invalid = || Status::failed_precondition("invalid remote schema guard");
+        // None: no guard yet. Some(owner): the owner shared by all guards so far.
+        let mut affinity: Option<Option<&str>> = None;
         for (index, guard) in q.guards.iter().enumerate() {
-            match guard {
+            let schema = match guard {
                 ExecutionGuard::LocalFileFingerprint(_) => {
                     return Err(unsupported("source", "remote execution cannot enforce local file guards"));
                 }
-                ExecutionGuard::RemoteSchema(schema) => {
-                    // A read currently has one scan leaf. Its projection was checked in scan_emit.
-                    if remote.is_some() {
-                        return Err(unsupported("source", "multiple remote scans"));
-                    }
-                    if q.remote_sites.first().is_none_or(|site| site.guard_index != index)
-                        || !q.imports.is_empty()
-                        || schema.fields.is_empty()
-                        || schema.base_url != self.config.base_url.as_str()
-                        || self.config.catalog.resolve(&schema.request)? != schema.target
-                    {
-                        return Err(Status::failed_precondition("invalid remote schema guard"));
-                    }
-                    remote = Some(schema);
-                }
+                ExecutionGuard::RemoteSchema(schema) => schema,
+            };
+            // Each occurrence, including a self-join or self-union, owns one guard and
+            // one site. Its projection was checked in scan_emit.
+            let mut sites = q.remote_sites.iter().filter(|site| site.guard_index == index);
+            let (Some(site), None) = (sites.next(), sites.next()) else { return Err(invalid()) };
+            if q.sql.get(site.table_span.clone()).is_none_or(str::is_empty)
+                || schema.fields.is_empty()
+                || schema.base_url != self.config.base_url.as_str()
+                || self.config.catalog.resolve(&schema.request)? != schema.target
+            {
+                return Err(invalid());
             }
+            let owner = schema.owner.as_deref();
+            // Probes may land on different coordinators. Drop the hint rather than fail.
+            affinity = Some(match affinity {
+                Some(shared) if shared != owner => None,
+                _ => owner,
+            });
         }
-        if q.local_scans != 0 || !q.remote_sites.is_empty() && remote.is_none() {
+        if q.local_scans != 0 || q.remote_sites.len() != q.guards.len() {
             return Err(Status::failed_precondition("missing remote schema guard"));
         }
-        Ok(remote)
+        Ok(affinity.flatten().map(str::to_owned))
     }
 }
 

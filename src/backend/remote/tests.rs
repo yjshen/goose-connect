@@ -173,6 +173,7 @@ fn check_requests(log: &RequestsLog, expected: &[&str]) {
 const SUBMIT: &str = "POST jobs";
 const RESULTS: &str = "GET jobs/job_123/results?wait_ms=1000";
 const STATUS: &str = "GET jobs/job_123?wait_ms=1000";
+const PEEK: &str = "GET jobs/job_123";
 const CANCEL: &str = "DELETE jobs/job_123";
 const UPLOAD: &str = "POST uploads?format=arrow";
 const REMOVE: &str = "DELETE uploads/upl_1";
@@ -377,12 +378,10 @@ async fn parser_depth_is_a_structured_expansion_refusal() {
     // Stock Coordinator rewrites parser errors to "Invalid SQL statement ...".
     let rewritten = json!({"code":"invalid_sql", "message":"Invalid SQL statement at Line: 1, Column: 135"});
     let mut q = executable(&Operation::new(default_conf()).unwrap(), RANGE);
-    let shallow = super::diagnostic(Some(&q), &rewritten["code"], &rewritten["message"], &Value::Null);
+    let shallow = super::diagnostic(Some(&q), &rewritten);
     assert!(shallow.is_none(), "shallow syntax error must stay INTERNAL_ERROR: {shallow:?}");
     q.sql = format!("SELECT {}1{}", "(".repeat(130), ")".repeat(130));
-    let deep = super::diagnostic(Some(&q), &rewritten["code"], &rewritten["message"], &Value::Null)
-        .unwrap()
-        .status(None);
+    let deep = super::diagnostic(Some(&q), &rewritten).unwrap().execute_status(&q);
     assert_eq!(deep.metadata().get("goose-phase").unwrap(), "plan");
     crate::errors::tests::assert_same_error(
         deep,
@@ -400,9 +399,7 @@ async fn decoded_runtime_refusals_preserve_runtime_phase() {
         "message": format!("Cannot cast Utf8 '{}#0!' to Int32", q.nonce),
         "detail": {"category": "user", "truncated": false},
     });
-    let status = super::diagnostic(Some(&q), &error["code"], &error["message"], &error["detail"])
-        .unwrap()
-        .status(None);
+    let status = super::diagnostic(Some(&q), &error).unwrap().execute_status(&q);
     assert_eq!(status.code(), Code::Unimplemented);
     assert!(status.message().contains("[U-hex-float]"), "{status}");
     assert_eq!(status.metadata().get("goose-phase").unwrap(), "runtime");
@@ -438,7 +435,7 @@ async fn pre_stream_failure_and_failed_submission_decode_only_verified_markers()
         let record = json!({"state":"FAILED", "error_envelope":envelope,
             "error_code":"type_mismatch","error":marker()["message"],"error_detail":marker()["detail"]});
         crate::errors::tests::assert_same_error(
-            job_error(&record, Some(&q)).status(None),
+            job_error(&record, Some(&q)).execute_status(&q),
             SparkError::internal_error("Coordinator job failed").into_status(),
         );
     }
@@ -524,6 +521,60 @@ async fn http_errors_are_classified_without_leaking_response_text() {
         assert_eq!(error.code(), expected);
         assert!(!error.message().contains("fixture"));
     }
+}
+
+#[tokio::test]
+async fn structured_conflicts_fail_precondition_on_submission_and_terminal_records_only() {
+    let conflict = |reason: &str| json!({"code":"conflict","reason":reason,"message":"private Job belongs to another coordinator"});
+    let mut legacy = record("FAILED");
+    legacy["error_code"] = json!("conflict");
+    legacy["error"] = json!("private");
+    let mut cases = vec![(vec![control(200, legacy)], "Coordinator conflict")];
+    for (reason, message) in [
+        ("state_id_mismatch", "Coordinator conflict (state_id_mismatch)"),
+        ("idempotency_mismatch", "Coordinator conflict (idempotency_mismatch)"),
+        ("private_reason", "Coordinator conflict"),
+    ] {
+        let mut failed = record("FAILED");
+        failed["error_envelope"] = conflict(reason);
+        cases.extend([
+            (vec![control(409, json!({"error":conflict(reason)}))], message),
+            (vec![control(200, failed.clone())], message),
+            (vec![pending(), control(500, Value::Null), control(200, failed)], message),
+        ]);
+    }
+    for (replies, message) in cases {
+        let (server, _) = mock(config(), replies);
+        let error = observe(&server, RANGE).await.1.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
+        assert_eq!(error.message(), message);
+    }
+    // A second attach is refused with the same code while the job is live.
+    // Never treat it as a job failure: the delivery is only interrupted.
+    let (server, log) =
+        mock(config(), vec![pending(), control(409, json!({"error":conflict("conflict")})), success(3)]);
+    assert_eq!(observe(&server, RANGE).await.1.unwrap_err().code(), Code::Aborted);
+    check_requests(&log, &[SUBMIT, RESULTS, PEEK]);
+}
+
+#[tokio::test]
+async fn results_conflict_on_a_running_job_aborts_promptly_and_deletes_it() {
+    let busy = || control(409, json!({"error":{"code":"conflict","message":"private"}}));
+    // The other consumer keeps the job RUNNING: never wait for it to finish.
+    let (server, log) =
+        mock(config(), vec![pending(), busy(), control(200, record("RUNNING")), control(200, record("CANCELLED"))]);
+    let outcome = timeout(Duration::from_secs(2), observe(&server, RANGE)).await.expect("ABORTED promptly");
+    let error = outcome.1.unwrap_err();
+    assert_eq!(error.code(), Code::Aborted);
+    assert!(!error.message().contains("private"));
+    wait_for(&log, 4).await;
+    check_requests(&log, &[SUBMIT, RESULTS, PEEK, CANCEL]);
+    // A job that already failed surfaces its structured error and needs no DELETE.
+    let mut failed = record("FAILED");
+    failed["error_envelope"] = json!({"code":"access_denied","message":"private"});
+    let (server, log) = mock(config(), vec![pending(), busy(), control(200, failed)]);
+    assert_eq!(observe(&server, RANGE).await.1.unwrap_err().code(), Code::PermissionDenied);
+    check_requests(&log, &[SUBMIT, RESULTS, PEEK]);
 }
 
 async fn wait_for(log: &RequestsLog, count: usize) {
@@ -615,7 +666,10 @@ async fn remote_discovery_refuses_gateway_files_and_catalog_without_io() {
     let requests = HashMap::from([
         (
             key.clone(),
-            request(Discovery::Schema(RemoteRequest::Named { parts: vec!["shadow".into()], snapshot_id: None })),
+            request(Discovery::Schema(RemoteRequest::Named {
+                parts: vec!["shadow".into()],
+                snapshot_id: None,
+            })),
         ),
         (other.clone(), request(Discovery::None)),
     ]);

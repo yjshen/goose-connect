@@ -632,12 +632,11 @@ async fn count_only_scan_uses_a_constant_and_requires_exactly_one_guard() {
     let mut q = bind(&server, sql_relation("SELECT count(*) FROM main.orders")).await.unwrap();
     assert!(q.sql.contains(r#"SELECT 1 AS _row FROM "main"."orders""#), "{}", q.sql);
     let GooseBackend::Remote(client) = &server.backend else { unreachable!() };
-    client.guard(&q).unwrap();
+    assert_eq!(client.guard(&q).unwrap().as_deref(), Some("node-1"));
+    // A guard without its own emitted site cannot be enforced.
     q.guards.push(q.guards[0].clone());
-    crate::errors::tests::assert_same_error(
-        client.guard(&q).unwrap_err(),
-        unsupported("source", "multiple remote scans"),
-    );
+    let error = client.guard(&q).unwrap_err();
+    assert_eq!((error.code(), error.message()), (Code::FailedPrecondition, "invalid remote schema guard"));
     q.guards.truncate(1);
     let guard = match &mut q.guards[0] {
         ExecutionGuard::RemoteSchema(guard) => guard,
@@ -710,10 +709,14 @@ async fn remote_sites_track_exact_identifiers_through_nested_sets() {
         let ExecutionGuard::RemoteSchema(g) = &q.guards[i] else { panic!() };
         assert!(matches!(&g.target, RemoteTarget::Managed { table, .. } if table == name));
     }
+    // Two distinct targets, three guards: Execute runs as one Coordinator job.
     let op = Operation::new(default_conf()).unwrap();
-    let err = server.backend.start(&op, server.session("union").unwrap(), q).await.err().unwrap();
-    assert!(err.message().contains("multiple remote scans"));
-    assert_eq!(log.lock().unwrap().len(), 6);
+    let running = server.backend.start(&op, server.session("union").unwrap(), q).await.unwrap();
+    running.finish().await.unwrap();
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 9);
+    assert!(request_body(&requests[6])["inputs"].is_null());
+    assert_eq!(requests[6].headers()[OWNER], "node-1");
 }
 
 #[tokio::test]
@@ -740,7 +743,269 @@ async fn coordinator_rejects_multiple_or_mixed_imports_before_submission() {
             }
             Err(e) => e,
         };
-        assert!(err.message().contains("[U-source]") && err.message().contains("imports"), "{err}");
+        assert!(err.message().contains("[U-source]") && err.message().contains("import"), "{err}");
     }
     check_requests(&log, &[SUBMIT, RESULTS, STATUS]);
+}
+
+const TWO: &str = "SELECT x FROM main.orders UNION ALL SELECT x FROM main.ns.items";
+
+async fn two_tables(sql: &str) -> (Server, RequestsLog, Executable) {
+    let (server, log) = concurrent_probes(mapped_config());
+    let q = bind(&server, sql_relation(sql)).await.unwrap();
+    (server, log, q)
+}
+
+fn relation(parts: &[&str]) -> Status {
+    crate::errors::table_not_found(&parts.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+}
+
+fn unattributed() -> Status {
+    SparkError::internal_error("Coordinator reported an unattributable missing table").into_status()
+}
+
+fn missing(q: &Executable, location: Location) -> Status {
+    RunError::TableNotFound(location).execute_status(q)
+}
+
+#[tokio::test]
+async fn multi_scan_guard_drops_affinity_on_owner_disagreement_and_refuses_unpaired_guards() {
+    let (server, _, mut q) = two_tables(TWO).await;
+    let GooseBackend::Remote(client) = &server.backend else { unreachable!() };
+    assert_eq!(client.guard(&q).unwrap().as_deref(), Some("node-1"));
+    let owner = |q: &mut Executable, i: usize, owner: Option<&str>| {
+        let ExecutionGuard::RemoteSchema(g) = &mut q.guards[i] else { panic!() };
+        g.owner = owner.map(str::to_owned);
+    };
+    for (left, right, expected) in [
+        (Some("node-1"), Some("node-2"), None),
+        (Some("node-1"), None, None),
+        (None, None, None),
+        (Some("node-2"), Some("node-2"), Some("node-2")),
+    ] {
+        owner(&mut q, 0, left);
+        owner(&mut q, 1, right);
+        assert_eq!(client.guard(&q).unwrap().as_deref(), expected);
+    }
+    // Every guard needs exactly one site, and every site exactly one guard.
+    let span = q.remote_sites[1].table_span.clone();
+    q.remote_sites[1].guard_index = 0;
+    assert_eq!(client.guard(&q).unwrap_err().message(), "invalid remote schema guard");
+    q.remote_sites[1].guard_index = 1;
+    q.remote_sites[1].table_span = span.start..q.sql.len() + 1;
+    assert_eq!(client.guard(&q).unwrap_err().message(), "invalid remote schema guard");
+    q.remote_sites[1].table_span = span;
+    q.remote_sites.pop();
+    assert_eq!(client.guard(&q).unwrap_err().message(), "invalid remote schema guard");
+    let site = emit::RemoteSite { guard_index: 1, table_span: q.remote_sites[0].table_span.clone() };
+    q.remote_sites.push(site);
+    q.guards.pop();
+    assert_eq!(client.guard(&q).unwrap_err().message(), "missing remote schema guard");
+}
+
+#[tokio::test]
+async fn table_not_found_names_only_the_exact_byte_span_or_the_single_site() {
+    // Single table: the only site is named whatever the location says.
+    let (_, _, single) = two_tables(TABLE).await;
+    let span = single.remote_sites[0].table_span.clone();
+    for location in [
+        Location::Absent,
+        Location::Invalid,
+        Location::Span(span.clone()),
+        Location::Span(span.start - 1..span.end),
+    ] {
+        crate::errors::tests::assert_same_error(missing(&single, location), relation(&["main", "orders"]));
+    }
+
+    // Two tables: left missing, right missing, absent, mismatched.
+    let (_, _, two) = two_tables(TWO).await;
+    let [left, right] = [0, 1].map(|i| two.remote_sites[i].table_span.clone());
+    assert_eq!(&two.sql[left.clone()], r#""orders""#);
+    assert_eq!(&two.sql[right.clone()], r#""items""#);
+    crate::errors::tests::assert_same_error(
+        missing(&two, Location::Span(left.clone())),
+        relation(&["main", "orders"]),
+    );
+    crate::errors::tests::assert_same_error(
+        missing(&two, Location::Span(right.clone())),
+        relation(&["main", "ns", "items"]),
+    );
+    for wrong in [
+        Location::Absent,
+        Location::Invalid,
+        Location::Span(left.start..right.end),
+        Location::Span(left.start + 1..left.end - 1),
+        Location::Span(0..6),
+    ] {
+        crate::errors::tests::assert_same_error(missing(&two, wrong), unattributed());
+    }
+
+    // Self-union: same relation at two spans. Either span names it; absent does not.
+    let (_, _, selfie) = two_tables("SELECT x FROM main.orders UNION ALL SELECT x FROM main.orders").await;
+    for site in &selfie.remote_sites {
+        crate::errors::tests::assert_same_error(
+            missing(&selfie, Location::Span(site.table_span.clone())),
+            relation(&["main", "orders"]),
+        );
+    }
+    crate::errors::tests::assert_same_error(missing(&selfie, Location::Absent), unattributed());
+    // Duplicate spans are never exact, even when both sites name one relation.
+    let mut dup = selfie;
+    dup.remote_sites[1].table_span = dup.remote_sites[0].table_span.clone();
+    let span = dup.remote_sites[0].table_span.clone();
+    crate::errors::tests::assert_same_error(missing(&dup, Location::Span(span)), unattributed());
+    let mut conflict = two;
+    conflict.remote_sites[1].table_span = left.clone();
+    crate::errors::tests::assert_same_error(missing(&conflict, Location::Span(left)), unattributed());
+}
+
+#[tokio::test]
+async fn table_not_found_offsets_are_utf8_bytes_after_a_non_ascii_prefix() {
+    let (_, _, q) =
+        two_tables("SELECT x, 'é€' AS s FROM main.orders UNION ALL SELECT x, 'é€' FROM main.ns.items").await;
+    let right = q.remote_sites[1].table_span.clone();
+    let prefix = &q.sql[..right.start];
+    assert!(prefix.contains('€'), "{}", q.sql);
+    let chars = prefix.chars().count();
+    assert!(chars < right.start);
+    crate::errors::tests::assert_same_error(
+        missing(&q, Location::Span(right.clone())),
+        relation(&["main", "ns", "items"]),
+    );
+    // Character offsets would point elsewhere and must not be honored.
+    let by_char = Location::Span(chars..chars + right.len());
+    crate::errors::tests::assert_same_error(missing(&q, by_char), unattributed());
+}
+
+#[test]
+fn sql_location_parsing_is_exact_and_fails_closed() {
+    for (value, expected) in [
+        (Value::Null, Location::Absent),
+        (json!({}), Location::Absent),
+        (json!({"primary":null}), Location::Absent),
+        (json!({"primary":{"start":3,"end":9},"related":{"start":0,"end":1}}), Location::Span(3..9)),
+        (json!({"primary":{"start":9,"end":9}}), Location::Invalid),
+        (json!({"primary":{"start":9,"end":3}}), Location::Invalid),
+        (json!({"primary":{"start":-1,"end":3}}), Location::Invalid),
+        (json!({"primary":{"start":"1","end":3}}), Location::Invalid),
+        (json!({"primary":[1,3]}), Location::Invalid),
+        (json!("1..3"), Location::Invalid),
+    ] {
+        assert_eq!(Location::parse(&value), expected, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn execute_time_missing_table_is_attributed_from_sync_and_async_envelopes() {
+    let q = two_tables(TWO).await.2;
+    let [left, right] = [0, 1].map(|i| q.remote_sites[i].table_span.clone());
+    drop(q);
+    for (span, expected) in [
+        (Some(left), relation(&["main", "orders"])),
+        (Some(right), relation(&["main", "ns", "items"])),
+        (None, unattributed()),
+    ] {
+        let mut envelope = json!({"code":"table_not_found","message":"private \"orders\" items"});
+        if let Some(span) = &span {
+            envelope["sql_location"] = json!({"primary":{"start":span.start,"end":span.end}});
+        }
+        let mut failed = record("FAILED");
+        failed["error_envelope"] = envelope.clone();
+        for failure in [
+            vec![control(404, json!({"error":envelope}))],
+            vec![pending(), control(404, json!({"error":envelope}))],
+            vec![control(200, failed.clone())],
+            vec![pending(), control(500, Value::Null), control(200, failed)],
+        ] {
+            // Same base URL and catalog, so the bound guards still validate.
+            let q = two_tables(TWO).await.2;
+            let (server, _) = mock(mapped_config(), failure);
+            let op = Operation::new(default_conf()).unwrap();
+            let running = server.backend.start(&op, server.session("t").unwrap(), q).await.unwrap();
+            let status = running.finish().await.unwrap_err();
+            assert!(!status.message().contains("private"));
+            crate::errors::tests::assert_same_error(status, expected.clone());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_values_beside_remote_tables_execute_inline_without_upload() {
+    let (server, log, q) = two_tables(
+        "SELECT x FROM main.orders UNION ALL SELECT * FROM VALUES (CAST(1 AS BIGINT)), (CAST(2 AS BIGINT))",
+    )
+    .await;
+    assert!(q.imports.is_empty() && q.sql.contains("(VALUES ("), "{}", q.sql);
+    assert_eq!(q.remote_sites.len(), 1);
+    let op = Operation::new(default_conf()).unwrap();
+    let running = server.backend.start(&op, server.session("t").unwrap(), q).await.unwrap();
+    running.finish().await.unwrap();
+    let requests = log.lock().unwrap();
+    assert!(requests.iter().all(|r| !r.url().path().contains("uploads")));
+    assert!(request_body(&requests[3])["inputs"].is_null());
+}
+
+#[tokio::test]
+async fn too_many_distinct_targets_fail_before_any_probe() {
+    let (server, log) = concurrent_probes(mapped_config());
+    let op = Operation::new(default_conf()).unwrap();
+    let sql = (0..33).map(|i| format!("SELECT x FROM main.t{i}")).collect::<Vec<_>>().join(" UNION ALL ");
+    let plan = from_sql::parse_query(&sql).unwrap();
+    let map = server.backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
+    assert_eq!(map.len(), 33);
+    for result in map.values() {
+        crate::errors::tests::assert_same_error(
+            result.clone().unwrap_err(),
+            unsupported("source", "more than 32 distinct remote tables"),
+        );
+    }
+    assert!(log.lock().unwrap().is_empty());
+    // Exactly 32 targets, plus repeats of one, probe once per target.
+    let sql = (0..32)
+        .chain([0, 0])
+        .map(|i| format!("SELECT x FROM main.t{i}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let plan = from_sql::parse_query(&sql).unwrap();
+    let map = server.backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
+    assert!(map.values().all(Result::is_ok));
+    assert_eq!(log.lock().unwrap().iter().filter(|r| r.method() == Method::POST).count(), 32);
+}
+
+#[tokio::test]
+async fn discovery_runs_at_most_eight_probes_at_once() {
+    let (mut server, log) = mock(mapped_config(), vec![]);
+    let GooseBackend::Remote(client) = &mut server.backend else { unreachable!() };
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (a, p, requests) = (active.clone(), peak.clone(), log.clone());
+    Arc::get_mut(client).unwrap().transport = Some(Box::new(move |req| {
+        let index = if req.method() == Method::POST {
+            0
+        } else if req.url().path().ends_with("/results") {
+            1
+        } else {
+            2
+        };
+        requests.lock().unwrap().push(req);
+        let (a, p) = (a.clone(), p.clone());
+        // A probe holds its slot from submission through its terminal record.
+        if index == 0 {
+            p.fetch_max(a.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if index == 2 {
+                a.fetch_sub(1, Ordering::SeqCst);
+            }
+            probe().remove(index)
+        })
+    }));
+    let op = Operation::new(default_conf()).unwrap();
+    let sql = (0..12).map(|i| format!("SELECT x FROM main.t{i}")).collect::<Vec<_>>().join(" UNION ALL ");
+    let plan = from_sql::parse_query(&sql).unwrap();
+    let map = server.backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
+    assert!(map.values().all(Result::is_ok));
+    assert_eq!(peak.load(Ordering::SeqCst), 8);
+    assert_eq!(log.lock().unwrap().len(), 36);
 }

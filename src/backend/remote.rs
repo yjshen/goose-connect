@@ -121,8 +121,35 @@ impl Job {
 // diagnostic against each original request only after the job has finished.
 #[derive(Debug)]
 enum RunError {
-    TableNotFound,
+    TableNotFound(Location),
     Status(Status),
+}
+
+/// Stock `error_envelope.sql_location.primary`: UTF-8 byte offsets into the
+/// submitted SQL. For a missing table it covers the quoted table identifier.
+#[derive(Debug, Clone, PartialEq)]
+enum Location {
+    Absent,
+    Span(std::ops::Range<usize>),
+    Invalid,
+}
+
+impl Location {
+    fn parse(sql_location: &Value) -> Self {
+        let primary = match sql_location {
+            Value::Null => return Self::Absent,
+            Value::Object(location) => location.get("primary").unwrap_or(&Value::Null),
+            _ => return Self::Invalid,
+        };
+        if primary.is_null() {
+            return Self::Absent;
+        }
+        let offset = |key| primary[key].as_u64().and_then(|n| usize::try_from(n).ok());
+        match (offset("start"), offset("end")) {
+            (Some(start), Some(end)) if start < end => Self::Span(start..end),
+            _ => Self::Invalid,
+        }
+    }
 }
 
 impl From<Status> for RunError {
@@ -132,13 +159,34 @@ impl From<Status> for RunError {
 }
 
 impl RunError {
-    fn status(&self, source: Option<&RemoteRequest>) -> Status {
+    // A probe reads exactly one target, so the missing relation is its request.
+    fn probe_status(&self, source: &RemoteRequest) -> Status {
         match self {
-            Self::TableNotFound => source.map_or_else(
-                || SparkError::internal_error("Coordinator job failed").into_status(),
-                RemoteRequest::table_not_found,
-            ),
+            Self::TableNotFound(_) => source.table_not_found(),
             Self::Status(status) => status.clone(),
+        }
+    }
+
+    // Fable #24: a single-site query always names its only target, whatever the
+    // location says. Otherwise exactly one site must own the reported
+    // table-identifier span. Never parse text or guess.
+    fn execute_status(&self, q: &Executable) -> Status {
+        let location = match self {
+            Self::TableNotFound(location) => location,
+            Self::Status(status) => return status.clone(),
+        };
+        let site = match (q.remote_sites.as_slice(), location) {
+            ([only], _) => Some(only),
+            (sites, Location::Span(span)) => {
+                let mut matching = sites.iter().filter(|s| s.table_span == *span);
+                matching.next().filter(|_| matching.next().is_none())
+            }
+            (_, Location::Absent | Location::Invalid) => None,
+        };
+        match site.and_then(|site| q.guards.get(site.guard_index)) {
+            Some(ExecutionGuard::RemoteSchema(guard)) => guard.request.table_not_found(),
+            _ => SparkError::internal_error("Coordinator reported an unattributable missing table")
+                .into_status(),
         }
     }
 }
@@ -192,9 +240,7 @@ impl CoordinatorClient {
         if q.transport != emit::Transport::Remote {
             return Err(Status::internal("executable emitted for another transport"));
         }
-        let guard = self.guard(&q)?;
-        let owner = guard.and_then(|g| g.owner.clone());
-        let source = guard.map(|g| g.request.clone());
+        let owner = self.guard(&q)?;
         check_cancelled(&op.cancelled)?;
         let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
         let upload = if let Some(import) = q.imports.pop() {
@@ -211,8 +257,10 @@ impl CoordinatorClient {
         let cancel = op.remote_cancel.child_token();
         let token = cancel.clone();
         let job = Job::Execute { query: query.clone(), tx, owner };
+        // A refcount bump: `job` already holds this same Executable for the whole run.
+        let sites = Arc::clone(&query);
         let terminal = tokio::spawn(async move {
-            client.run(job, upload, token, deadline).await.map(|_| ()).map_err(|e| e.status(source.as_ref()))
+            client.run(job, upload, token, deadline).await.map(|_| ()).map_err(|e| e.execute_status(&sites))
         });
         Ok(RunningRead {
             query,
@@ -265,7 +313,7 @@ impl CoordinatorClient {
         let code = match &outcome {
             Ok(_) => tonic::Code::Ok,
             Err(RunError::Status(status)) => status.code(),
-            Err(RunError::TableNotFound) => tonic::Code::NotFound,
+            Err(RunError::TableNotFound(_)) => tonic::Code::NotFound,
         };
         log::debug!(target: "goose_connect", routing_mode = resources.routing_mode.unwrap_or("unknown"),
             elapsed_ms = started.elapsed().as_millis(), status_code = code as i32; "remote_job_finished");
@@ -355,7 +403,7 @@ impl CoordinatorClient {
             Submission::Accepted(job, record) => (resources.job.insert(job), record),
             Submission::Refused(response) => {
                 let code = response.status().as_u16();
-                return Err(response_diagnostic(response, q)
+                return Err(response_diagnostic(response, q, Phase::Submit)
                     .await
                     .unwrap_or_else(|| http_error(code).into()));
             }
@@ -378,6 +426,24 @@ impl CoordinatorClient {
         let delivery = match self.results(job, request, token).await? {
             Delivery::Complete(rows, schema) => Ok((rows, schema)),
             Delivery::Interrupted(status) => Err(status),
+            Delivery::Conflict => {
+                // Another consumer holds /results. Check the job once instead of
+                // waiting for it to finish; a live job is left for cleanup DELETE.
+                let conflict = http_error(409);
+                // A failed status check cannot change the outcome: still ABORTED,
+                // and the job stays set so cleanup deletes it.
+                let record = self.record(job, "").await.map_err(|_| conflict.clone())?;
+                match record["state"].as_str() {
+                    Some("RUNNING" | "QUEUED") => {}
+                    Some("FAILED") => {
+                        resources.job = None;
+                        return Err(job_error(&record, q));
+                    }
+                    Some("SUCCEEDED" | "CANCELLED") => resources.job = None,
+                    _ => return Err(protocol().into()),
+                }
+                return Err(conflict.into());
+            }
             Delivery::JobFailure(status) => {
                 if resources.upload.is_none() || self.terminal(job).await.is_ok() {
                     resources.job = None;
@@ -445,8 +511,12 @@ impl CoordinatorClient {
                         // gateway 403s fall back to UNAVAILABLE.
                         return Ok(Delivery::Interrupted(http_error(code)));
                     }
-                    if let Some(status) = response_diagnostic(response, request.query()).await {
+                    if let Some(status) = response_diagnostic(response, request.query(), Phase::Results).await
+                    {
                         return Ok(Delivery::JobFailure(status));
+                    }
+                    if code == 409 {
+                        return Ok(Delivery::Conflict);
                     }
                     return Ok(Delivery::Interrupted(http_error(code)));
                 }
@@ -454,17 +524,22 @@ impl CoordinatorClient {
         }
     }
 
+    async fn record(&self, job: &mut Resource, query: &str) -> Result<Value, Status> {
+        let path = format!("jobs/{}{query}", job.id);
+        let response = self.send(self.request(Method::GET, &path, job.owner.as_deref())?).await?;
+        match response.status().as_u16() {
+            200 | 202 => {}
+            code => return Err(http_error(code)),
+        }
+        let record = json_body(response).await?;
+        job.check(&record)?;
+        Ok(record)
+    }
+
     async fn terminal(&self, job: &mut Resource) -> Result<Value, Status> {
-        let path = format!("jobs/{}?wait_ms=1000", job.id);
         loop {
             let next_poll = Instant::now() + MIN_POLL;
-            let response = self.send(self.request(Method::GET, &path, job.owner.as_deref())?).await?;
-            match response.status().as_u16() {
-                200 | 202 => {}
-                code => return Err(http_error(code)),
-            }
-            let record = json_body(response).await?;
-            job.check(&record)?;
+            let record = self.record(job, "?wait_ms=1000").await?;
             match record["state"].as_str() {
                 Some("RUNNING" | "QUEUED") => tokio::time::sleep_until(next_poll).await,
                 Some("SUCCEEDED" | "FAILED" | "CANCELLED") => return Ok(record),
@@ -529,6 +604,8 @@ impl CoordinatorClient {
 enum Delivery {
     Complete(u64, SchemaRef),
     Interrupted(Status),
+    // HTTP 409 on /results without a job-failure diagnostic: another consumer is attached.
+    Conflict,
     JobFailure(RunError),
 }
 
@@ -640,7 +717,13 @@ fn http_error(code: u16) -> Status {
     }
 }
 
-async fn response_diagnostic(response: Response, q: Option<&Executable>) -> Option<RunError> {
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Submit,
+    Results,
+}
+
+async fn response_diagnostic(response: Response, q: Option<&Executable>, phase: Phase) -> Option<RunError> {
     let code = response.status().as_u16();
     if !matches!(code, 400 | 404 | 409 | 504) {
         return None;
@@ -651,11 +734,14 @@ async fn response_diagnostic(response: Response, q: Option<&Executable>) -> Opti
     let envelope = &body["error"];
     // Use stock GooseDB's HTTP/code pairs. In particular, a proxy timeout
     // or a missing job endpoint cannot identify a missing Spark relation.
+    // Stock also answers a second /results attach with 409 "conflict"; that
+    // job is still live, so it must stay an interrupted delivery (ABORTED).
     match (code, envelope["code"].as_str()?) {
         (400, "type_mismatch" | "invalid_sql" | "invalid_request")
         | (404, "table_not_found")
         | (409, "cancelled")
-        | (504, "timeout") => diagnostic(q, &envelope["code"], &envelope["message"], &envelope["detail"]),
+        | (504, "timeout") => diagnostic(q, envelope),
+        (409, "conflict") if phase == Phase::Submit => diagnostic(q, envelope),
         _ => None,
     }
 }
@@ -663,9 +749,11 @@ async fn response_diagnostic(response: Response, q: Option<&Executable>) -> Opti
 fn job_error(record: &Value, q: Option<&Executable>) -> RunError {
     let envelope = &record["error_envelope"];
     let status = if envelope.is_null() {
-        diagnostic(q, &record["error_code"], &record["error"], &record["error_detail"])
+        let legacy = json!({"code": record["error_code"], "message": record["error"],
+            "detail": record["error_detail"]});
+        diagnostic(q, &legacy)
     } else {
-        diagnostic(q, &envelope["code"], &envelope["message"], &envelope["detail"])
+        diagnostic(q, envelope)
     };
     status.unwrap_or_else(|| {
         if record["state"] == "CANCELLED" {
@@ -676,11 +764,14 @@ fn job_error(record: &Value, q: Option<&Executable>) -> RunError {
     })
 }
 
-fn diagnostic(q: Option<&Executable>, code: &Value, message: &Value, detail: &Value) -> Option<RunError> {
-    let status = match code.as_str()? {
+fn diagnostic(q: Option<&Executable>, envelope: &Value) -> Option<RunError> {
+    let (message, detail) = (&envelope["message"], &envelope["detail"]);
+    let status = match envelope["code"].as_str()? {
         // Only this structured code denotes a missing relation. A missing job
         // or endpoint uses "not_found" and must never become a Spark table error.
-        "table_not_found" => return Some(RunError::TableNotFound),
+        "table_not_found" => {
+            return Some(RunError::TableNotFound(Location::parse(&envelope["sql_location"])));
+        }
         "invalid_request" => Status::invalid_argument("invalid Coordinator request"),
         "invalid_sql"
             if message.as_str().is_some_and(|msg| {
@@ -702,6 +793,13 @@ fn diagnostic(q: Option<&Executable>, code: &Value, message: &Value, detail: &Va
         "timeout" => deadline_error(),
         "cancelled" => Status::cancelled("Coordinator job cancelled"),
         "access_denied" => Status::permission_denied("Coordinator table access denied"),
+        // Owner or idempotency state disagrees. Only stock's enum reason is echoed.
+        "conflict" => match envelope["reason"].as_str() {
+            Some(reason @ ("state_id_mismatch" | "idempotency_mismatch")) => {
+                Status::failed_precondition(format!("Coordinator conflict ({reason})"))
+            }
+            _ => Status::failed_precondition("Coordinator conflict"),
+        },
         _ => return None,
     };
     Some(status.into())
