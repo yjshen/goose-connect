@@ -453,14 +453,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let server = Server { backend, sessions: Mutex::default(), ids: AtomicU64::new(0) };
-    eprintln!("goose-connect listening on {addr}");
+    let incoming = tonic::transport::server::TcpIncoming::bind(addr.parse()?)?.with_nodelay(Some(true));
+    eprintln!("goose-connect listening on {}", incoming.local_addr()?);
     tonic::transport::Server::builder()
         .add_service(
             SparkConnectServiceServer::new(server)
                 .max_decoding_message_size(256 << 20)
                 .max_encoding_message_size(256 << 20),
         )
-        .serve(addr.parse()?)
+        .serve_with_incoming(incoming)
         .await?;
     Ok(())
 }

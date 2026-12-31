@@ -1,8 +1,8 @@
 # goose-connect
 
-A single-process Spark Connect server for PySpark 4.3.0, backed by embedded
-[GooseDB](https://github.com/GeeseLabs/goosedb). It runs a subset of DataFrame
-and Spark SQL reads without a JVM.
+A Spark Connect server for PySpark 4.3.0 backed by embedded
+[GooseDB](https://github.com/GeeseLabs/goosedb) or a remote GooseDB Coordinator.
+It runs a subset of DataFrame and Spark SQL reads without a JVM.
 
 ## Run
 
@@ -36,12 +36,20 @@ with `ReattachExecute`. Closing the stream cancels the running query.
 
 ## Query support
 
-The server reads ranges, literal `VALUES`, single-row queries, inline Arrow
-data and local Parquet. It supports projection, filtering, sorting, limits,
-offsets and a subset of Spark scalar functions. Catalog reads, writes, DDL,
-joins, grouping and windows return numbered gRPC `UNIMPLEMENTED` errors.
+The server reads ranges, literal `VALUES`, single-row queries and inline Arrow
+data. It supports projection, filtering, sorting, limits, offsets and a subset
+of Spark scalar and aggregate functions. Writes, DDL, joins and windows
+return numbered gRPC `UNIMPLEMENTED` errors.
 
-`spark.read.parquet(path)` resolves paths on the server. Set
+Set `GOOSE_CONNECT_COORDINATOR_URL` to enable Remote. Catalog mappings are
+empty by default. Set `GOOSE_CONNECT_CATALOG_MAP=main=main` to enable
+`spark.table("main.orders")` and SQL reads from the same `main` mount.
+Iceberg reads require an explicit snapshot. For example,
+`spark.read.format("iceberg").option("snapshot-id", "123").load("main.sales.orders")`
+requests snapshot 123. See [Coordinator configuration](scripts/diff/README.md#stock-coordinator)
+for authentication, mapping, URI policy and schema limits.
+
+In Embedded mode, `spark.read.parquet(path)` resolves paths on the server. Set
 `GOOSE_CONNECT_ROOT` to restrict reads to one directory tree after symlink
 resolution. A read can include up to 128 non-empty files with flat scalar
 schemas. Parquet supports `show()`. An unordered limit or preview can reject
@@ -50,8 +58,8 @@ a projection that might fail on a selected row with `U-peer-limit`.
 DataFrames and SQL share one planner. The Connect and SQL front ends build
 the same unresolved representation. The analyzer resolves names, types and
 nullability, then determines which expressions each row needs. The emitter
-generates one GooseDB query per read. The server converts its Arrow C stream
-to Spark Connect Arrow IPC batches.
+generates the execution query. Remote catalog and Iceberg reads also run a
+schema probe. The server returns Spark Connect Arrow IPC batches.
 
 - [Compatibility guide](docs/compatibility.md) covers supported operations and client limitations.
 - [Evaluation semantics](docs/eval-semantics.md) defines row demand, error handling and placement.

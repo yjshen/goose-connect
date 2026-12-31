@@ -126,6 +126,7 @@ pub fn zero_range_step() -> Status {
 #[rustfmt::skip]
 fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'static [&'static str])> {
     Some(match condition {
+        "TABLE_OR_VIEW_NOT_FOUND" => (Some("42P01"), "The table or view <relationName> cannot be found. Verify the spelling and correctness of the schema and catalog.\nSearch path: <searchPath>.\nIf you did not qualify the name with a schema, verify the current_schema() output, or qualify the name with the correct schema and catalog.\nTo tolerate the error on drop use DROP VIEW IF EXISTS or DROP TABLE IF EXISTS.", &["relationName", "searchPath"]),
         "PATH_NOT_FOUND" => (Some("42K03"), "Path does not exist: <path>.", &["path"]),
         "UNABLE_TO_INFER_SCHEMA" => (Some("42KD9"), "Unable to infer schema for <format>. It must be specified manually.", &["format"]),
         "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER" => (Some("KD001"), "Encountered error while reading file <path>. Could not read footer. Please ensure that the file is in either ORC or Parquet format. If not, please convert it to a valid format. If the file is in the valid format, please check if it is corrupt. If it is, you can choose to either ignore it or fix the corruption.", &["path"]),
@@ -249,6 +250,14 @@ impl SparkErrorSite {
     }
 }
 
+pub fn table_not_found(parts: &[String]) -> Status {
+    let relation = parts.iter().map(|p| format!("`{}`", p.replace('`', "``"))).collect::<Vec<_>>().join(".");
+    analysis(
+        "TABLE_OR_VIEW_NOT_FOUND",
+        [relation, "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]".into()],
+    )
+}
+
 pub fn plain_analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
     SparkErrorSite::new(condition, SparkExceptionKind::PlainAnalysis).error(values.into()).into_status()
 }
@@ -353,6 +362,23 @@ pub(crate) mod tests {
         assert_eq!(rpc.details.len(), 1);
         assert_eq!(rpc.details[0].type_url, "type.googleapis.com/google.rpc.ErrorInfo");
         ErrorInfo::decode(rpc.details[0].value.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn missing_relation_matches_spark_43_analysis_wire_contract() {
+        let status = table_not_found(&["lake".into(), "db".into(), "o`rders".into()]);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        let info = decode(status);
+        assert_eq!(info.reason, "org.apache.spark.sql.catalyst.ExtendedAnalysisException");
+        assert_eq!(info.metadata["errorClass"], "TABLE_OR_VIEW_NOT_FOUND");
+        assert_eq!(info.metadata["sqlState"], "42P01");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&info.metadata["messageParameters"]).unwrap(),
+            serde_json::json!({
+                "relationName": "`lake`.`db`.`o``rders`",
+                "searchPath": "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]"
+            })
+        );
     }
 
     #[test]

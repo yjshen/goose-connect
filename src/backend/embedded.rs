@@ -12,9 +12,12 @@ pub async fn discover_embedded(op: &Operation, requests: Requests) -> EvidenceMa
         let result = match request {
             Err(e) => Err(e),
             Ok(Discovery::None) => Ok(Evidence::None),
-            // Phase 0 has no catalog reader. Do not issue a schema probe.
-            Ok(Discovery::Schema(ScanInput::NamedRelation(_))) => Err(unsupported("source", "catalog")),
-            Ok(Discovery::Schema(_)) => Err(Status::internal("invalid schema discovery input")),
+            Ok(Discovery::Schema(RemoteRequest::Named { snapshot_id: None, .. })) => {
+                Err(unsupported("source", "catalog"))
+            }
+            Ok(Discovery::Schema(
+                RemoteRequest::Named { snapshot_id: Some(_), .. } | RemoteRequest::Uri { .. },
+            )) => Err(unsupported("source", "Iceberg requires a remote Coordinator")),
             Ok(Discovery::LocalParquetFooters(raw)) => {
                 let cancelled = op.cancelled.clone();
                 jobs.push((
@@ -40,6 +43,9 @@ fn check_guards(guards: &[ExecutionGuard]) -> Result<(), Status> {
     for guard in guards {
         match guard {
             ExecutionGuard::LocalFileFingerprint(file) => file.check()?,
+            ExecutionGuard::RemoteSchema(_) => {
+                return Err(unsupported("source", "remote schema guard on Embedded"));
+            }
         }
     }
     Ok(())

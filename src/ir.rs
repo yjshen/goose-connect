@@ -251,7 +251,7 @@ pub enum Statement {
 }
 
 /// Splits a multi-part identifier (`db.t`, `` `a.b`.c ``) as Spark's catalog API does.
-pub fn split_name(s: &str) -> Vec<String> {
+pub fn split_name(s: &str) -> Result<Vec<String>, Status> {
     let mut parts = vec![String::new()];
     let mut quoted = false;
     let mut it = s.chars().peekable();
@@ -262,12 +262,20 @@ pub fn split_name(s: &str) -> Vec<String> {
                 it.next();
                 cur.push('`');
             }
-            '`' => quoted = !quoted,
+            '`' => {
+                if (!quoted && !cur.is_empty()) || (quoted && !matches!(it.peek(), None | Some('.'))) {
+                    return Err(Status::invalid_argument("backticks must enclose a whole identifier"));
+                }
+                quoted = !quoted;
+            }
             '.' if !quoted => parts.push(String::new()),
             c => cur.push(c),
         }
     }
-    parts
+    if quoted {
+        return Err(Status::invalid_argument("unclosed backtick in identifier"));
+    }
+    Ok(parts)
 }
 
 /// Parses a Spark DDL type string: a type (`int`, `array<struct<a:int>>`) or a table
@@ -597,6 +605,14 @@ mod tests {
         assert!(parse_ddl("int,").is_err());
         assert!(parse_ddl("array<int").is_err());
         assert!(parse_ddl("foo").is_err());
-        assert_eq!(split_name("db.`a.b`.c"), vec!["db", "a.b", "c"]);
+    }
+
+    #[test]
+    fn backticks_must_enclose_a_whole_name_component() {
+        assert_eq!(split_name("db.`a.b`.c").unwrap(), ["db", "a.b", "c"]);
+        assert_eq!(split_name("a.`b``c`").unwrap(), ["a", "b`c"]);
+        for name in ["`a", "ma`in`.orders", "main.`ord`ers"] {
+            assert_eq!(split_name(name).unwrap_err().code(), tonic::Code::InvalidArgument, "{name}");
+        }
     }
 }

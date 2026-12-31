@@ -1,6 +1,8 @@
 //! Source selection is static. Discovery sees only unresolved reader data.
 //! Binding consumes evidence at the leaf and never calls the backend.
 mod legacy;
+mod remote;
+pub use remote::{RemoteRequest, RemoteTarget};
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +19,7 @@ pub struct SourceRegistry(&'static [&'static dyn Provider]);
 
 pub static SOURCES: SourceRegistry = SourceRegistry(&[
     &crate::files::Parquet,
+    &remote::IcebergProvider,
     &legacy::Legacy("csv"),
     &legacy::Legacy("json"),
     &legacy::Legacy("text"),
@@ -86,7 +89,10 @@ impl ScanKey {
                 .lookup(raw.format)
                 .ok_or_else(|| unsupported("format", raw.format))?
                 .prepare(raw.clone(), conf),
-            Self::Table(_) => Err(unsupported("source", "catalog")),
+            Self::Table(parts) => {
+                remote::check_conf(conf)?;
+                Ok(Box::new(RemoteRequest::Named { parts: parts.clone(), snapshot_id: None }))
+            }
         }
     }
 
@@ -146,17 +152,20 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
             | Node::TableFunction { .. }
             | Node::Empty { .. } => continue,
         };
-        requests.entry(key).or_insert_with_key(|key| match key {
-            ScanKey::Table(name) => Ok(Discovery::Schema(ScanInput::NamedRelation(name.clone()))),
-            ScanKey::Files(_) => key.prepare(conf).map(|scan| scan.discovery()),
-        });
+        requests.entry(key).or_insert_with_key(|key| key.prepare(conf).map(|scan| scan.discovery()));
     }
     requests
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanInput {
-    NativeCall { function: NativeFunction, path: String, known_empty: bool },
+    NativeCall {
+        function: NativeFunction,
+        path: String,
+        known_empty: bool,
+    },
+    Remote(RemoteTarget),
+    #[cfg(test)]
     NamedRelation(Vec<String>),
     // The operation's bounded import, owned by its private session.
     LocalBatches,

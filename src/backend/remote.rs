@@ -1,6 +1,7 @@
 //! One single-consumer Coordinator job per read. No remote SQL or response
 //! bodies are included in diagnostics, except verified Spark error sites.
 mod arrow;
+mod catalog;
 mod local;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ const MAX_ROWS: usize = 4_194_304;
 
 pub struct CoordinatorConfig {
     base_url: Url,
+    catalog: catalog::Catalog,
     bearer_token: Option<header::HeaderValue>,
     timeout_ms: u64,
     inline_local_max_rows: usize,
@@ -34,9 +36,16 @@ impl CoordinatorConfig {
         let Some(url) = setting("GOOSE_CONNECT_COORDINATOR_URL")? else {
             return Ok(None);
         };
-        Self::parse(&url, setting("GOOSE_CONNECT_TOKEN")?, setting("GOOSE_CONNECT_TIMEOUT_MS")?.as_deref())
-            .map(Some)
-            .map_err(String::from)
+        let mut config = Self::parse(
+            &url,
+            setting("GOOSE_CONNECT_TOKEN")?,
+            setting("GOOSE_CONNECT_TIMEOUT_MS")?.as_deref(),
+        )?;
+        config.catalog = catalog::Catalog::parse(
+            setting("GOOSE_CONNECT_CATALOG_MAP")?.as_deref(),
+            setting("GOOSE_CONNECT_ICEBERG_URI_ALLOWLIST")?.as_deref(),
+        )?;
+        Ok(Some(config))
     }
 
     fn parse(url: &str, token: Option<String>, timeout: Option<&str>) -> Result<Self, &'static str> {
@@ -84,6 +93,7 @@ impl CoordinatorConfig {
         }
         Ok(Self {
             base_url,
+            catalog: catalog::Catalog::parse(None, None)?,
             bearer_token,
             timeout_ms,
             inline_local_max_rows: 32,
@@ -92,21 +102,45 @@ impl CoordinatorConfig {
     }
 }
 
-pub(super) fn discover(requests: Requests) -> EvidenceMap {
-    requests
-        .into_iter()
-        .map(|(key, request)| {
-            let evidence = request.and_then(|discovery| match discovery {
-                Discovery::None => Ok(Evidence::None),
-                Discovery::LocalParquetFooters(_) => {
-                    Err(unsupported("source", "remote Parquet cannot read gateway paths"))
-                }
-                Discovery::Schema(ScanInput::NamedRelation(_)) => Err(unsupported("source", "catalog")),
-                Discovery::Schema(_) => Err(Status::internal("invalid schema discovery input")),
-            });
-            (key, evidence)
-        })
-        .collect()
+#[derive(Clone)]
+enum Job {
+    Probe(RemoteTarget),
+    Execute { query: Arc<Executable>, tx: mpsc::Sender<Result<RecordBatch, Status>>, owner: Option<String> },
+}
+
+impl Job {
+    fn query(&self) -> Option<&Executable> {
+        match self {
+            Self::Probe(_) => None,
+            Self::Execute { query, .. } => Some(query),
+        }
+    }
+}
+
+// One probe may serve multiple Spark names. Resolve a structured missing-table
+// diagnostic against each original request only after the job has finished.
+#[derive(Debug)]
+enum RunError {
+    TableNotFound,
+    Status(Status),
+}
+
+impl From<Status> for RunError {
+    fn from(status: Status) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl RunError {
+    fn status(&self, source: Option<&RemoteRequest>) -> Status {
+        match self {
+            Self::TableNotFound => source.map_or_else(
+                || SparkError::internal_error("Coordinator job failed").into_status(),
+                RemoteRequest::table_not_found,
+            ),
+            Self::Status(status) => status.clone(),
+        }
+    }
 }
 
 pub(super) fn validate_import(import: &Import) -> Result<(), Status> {
@@ -142,9 +176,9 @@ impl CoordinatorClient {
         op: &Operation,
         mut q: Executable,
     ) -> Result<RunningRead, Status> {
-        if !q.guards.is_empty() {
-            return Err(unsupported("source", "remote execution cannot enforce local file guards"));
-        }
+        let guard = self.guard(&q)?;
+        let owner = guard.and_then(|g| g.owner.clone());
+        let source = guard.map(|g| g.request.clone());
         check_cancelled(&op.cancelled)?;
         let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
         let upload = if let Some(import) = q.import.take() {
@@ -165,35 +199,9 @@ impl CoordinatorClient {
         let client = self.clone();
         let cancel = op.remote_cancel.child_token();
         let token = cancel.clone();
-        let producer = query.clone();
+        let job = Job::Execute { query: query.clone(), tx, owner };
         let terminal = tokio::spawn(async move {
-            // The task owns cleanup even if the RPC drops its JoinHandle during submission.
-            let mut resources = Resources::default();
-            let outcome = tokio::select! {
-                biased;
-                _ = token.cancelled() => Err(Status::cancelled("client disconnected")),
-                _ = tokio::time::sleep_until(deadline) => Err(deadline_error()),
-                result = client.run(&producer, upload, &mut resources, tx, &token) => result,
-            };
-            // Wake a decoder blocked on a full batch queue after a deadline.
-            let cancelled = token.is_cancelled();
-            token.cancel();
-            if resources.job.is_some() || resources.submission.is_some() {
-                tokio::spawn(client.cleanup(resources));
-            } else if resources.upload.is_some() {
-                // Normally wait for DELETE, but leave time for the terminal RPC response.
-                // Hand off the same future on timeout, without replaying the request.
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let budget = (remaining / 2).min(Duration::from_secs(2));
-                let mut cleanup = Box::pin(client.cleanup(resources));
-                if cancelled
-                    || budget < Duration::from_millis(25)
-                    || timeout(budget, &mut cleanup).await.is_err()
-                {
-                    tokio::spawn(cleanup);
-                }
-            }
-            outcome
+            client.run(job, upload, token, deadline).await.map(|_| ()).map_err(|e| e.status(source.as_ref()))
         });
         Ok(RunningRead {
             query,
@@ -225,17 +233,62 @@ impl CoordinatorClient {
     }
 
     async fn run(
+        self: Arc<Self>,
+        job: Job,
+        upload: Option<local::Upload>,
+        token: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(SchemaRef, Value), RunError> {
+        // The task owns cleanup even if the RPC drops its JoinHandle during submission.
+        let mut resources = Resources::default();
+        let outcome = tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(Status::cancelled("client disconnected").into()),
+            _ = tokio::time::sleep_until(deadline) => Err(deadline_error().into()),
+            result = self.submit(&job, upload, &mut resources, &token) => result,
+        };
+        // Wake a decoder blocked on a full batch queue after a deadline.
+        let cancelled = token.is_cancelled();
+        token.cancel();
+        if resources.job.is_some() || resources.submission.is_some() {
+            tokio::spawn(self.cleanup(resources));
+        } else if resources.upload.is_some() {
+            // Normally wait for DELETE, but leave time for the terminal RPC response.
+            // Hand off the same future on timeout, without replaying the request.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let budget = (remaining / 2).min(Duration::from_secs(2));
+            let mut cleanup = Box::pin(self.cleanup(resources));
+            if cancelled || budget < Duration::from_millis(25) || timeout(budget, &mut cleanup).await.is_err()
+            {
+                tokio::spawn(cleanup);
+            }
+        }
+        outcome
+    }
+
+    async fn submit(
         self: &Arc<Self>,
-        q: &Arc<Executable>,
+        request: &Job,
         upload: Option<local::Upload>,
         resources: &mut Resources,
-        tx: mpsc::Sender<Result<RecordBatch, Status>>,
         token: &CancellationToken,
-    ) -> Result<(), Status> {
+    ) -> Result<(SchemaRef, Value), RunError> {
+        let q = request.query();
         let mut body = json!({
-            "sql": q.sql, "read_only": true, "result_mode": "stream_arrow", "wait_ms": 0,
+            "read_only": true, "result_mode": "stream_arrow", "wait_ms": 0,
             "limits": { "timeout_ms": self.config.timeout_ms }
         });
+        let owner_hint = match request {
+            Job::Probe(target) => {
+                body["ephemeral"] = json!(true);
+                body["sql"] = json!(crate::scan_emit::probe(target)?);
+                None
+            }
+            Job::Execute { query, owner, .. } => {
+                body["sql"] = json!(query.sql);
+                owner.as_deref()
+            }
+        };
         if let Some(upload) = upload {
             let req = self
                 .request(Method::POST, "uploads?format=arrow", None)?
@@ -244,19 +297,8 @@ impl CoordinatorClient {
                 .header("x-content-sha256", &upload.digest);
             let size = upload.bytes.len();
             let response = self.send(req.body(upload.bytes)).await?;
-            match response.status().as_u16() {
-                201 => {}
-                401 => {
-                    return Err(Status::unauthenticated(
-                        "Coordinator upload requires authentication and query:write",
-                    ));
-                }
-                403 => {
-                    return Err(Status::permission_denied(
-                        "LocalRelation upload requires query:write on a writable Coordinator",
-                    ));
-                }
-                code => return Err(http_error(code)),
+            if response.status().as_u16() != 201 {
+                return Err(http_error(response.status().as_u16()).into());
             }
             let receipt = json_body(response).await?;
             let input = Resource::parse(&receipt, "upload_id")?;
@@ -270,11 +312,12 @@ impl CoordinatorClient {
                 || receipt["format"] != "arrow"
                 || !receipt["expires_at_ms"].as_u64().is_some_and(|n| u128::from(n) > now.as_millis())
             {
-                return Err(Status::data_loss("invalid Coordinator upload receipt"));
+                return Err(Status::data_loss("invalid Coordinator upload receipt").into());
             }
         }
 
-        let owner = resources.upload.as_ref().map(|u| u.owner.as_str());
+        // Discovery and Execute are independent jobs. Only staged uploads require the same owner.
+        let owner = resources.upload.as_ref().and_then(|u| u.owner.as_deref()).or(owner_hint);
         let req = self.request(Method::POST, "jobs", owner)?.json(&body);
         // Keep the POST and its response body alive for cleanup if the read is cancelled.
         let client = self.clone();
@@ -293,11 +336,13 @@ impl CoordinatorClient {
             Submission::Accepted(job, record) => (resources.job.insert(job), record),
             Submission::Refused(response) => {
                 let code = response.status().as_u16();
-                return Err(response_diagnostic(response, q).await.unwrap_or_else(|| http_error(code)));
+                return Err(response_diagnostic(response, q)
+                    .await
+                    .unwrap_or_else(|| http_error(code).into()));
             }
         };
         if resources.upload.as_ref().is_some_and(|input| input.owner != job.owner) {
-            return Err(Status::failed_precondition("Coordinator upload owner changed"));
+            return Err(Status::failed_precondition("Coordinator upload owner changed").into());
         }
         match record["state"].as_str() {
             Some("FAILED" | "CANCELLED") => {
@@ -305,13 +350,13 @@ impl CoordinatorClient {
                 return Err(job_error(&record, q));
             }
             Some("RUNNING" | "QUEUED" | "SUCCEEDED") => {}
-            _ => return Err(protocol()),
+            _ => return Err(protocol().into()),
         }
 
         // Never attach twice. Recover late server errors only for interrupted
         // deliveries. Local protocol errors go straight to cancellation.
-        let delivery = match self.results(job, q, tx, token).await? {
-            Delivery::Complete(rows) => Ok(rows),
+        let delivery = match self.results(job, request, token).await? {
+            Delivery::Complete(rows, schema) => Ok((rows, schema)),
             Delivery::Interrupted(status) => Err(status),
             Delivery::JobFailure(status) => {
                 if resources.upload.is_none() || self.terminal(job).await.is_ok() {
@@ -322,33 +367,32 @@ impl CoordinatorClient {
         };
         let record = match self.terminal(job).await {
             Ok(record) => record,
-            Err(status) => return delivery.and(Err(status)),
+            Err(status) => return Err(delivery.err().unwrap_or(status).into()),
         };
         resources.job = None;
         match record["state"].as_str() {
             Some("SUCCEEDED") => {
-                let decoded_rows = delivery?;
+                let (decoded_rows, schema) = delivery?;
                 if record["total_rows"].as_u64() != Some(decoded_rows) {
-                    return Err(Status::data_loss("Coordinator result row count mismatch"));
+                    return Err(Status::data_loss("Coordinator result row count mismatch").into());
                 }
-                Ok(())
+                Ok((schema, record))
             }
             Some("FAILED" | "CANCELLED") => Err(job_error(&record, q)),
-            _ => Err(protocol()),
+            _ => Err(protocol().into()),
         }
     }
 
     async fn results(
         &self,
-        job: &Resource,
-        q: &Arc<Executable>,
-        tx: mpsc::Sender<Result<RecordBatch, Status>>,
+        job: &mut Resource,
+        request: &Job,
         token: &CancellationToken,
     ) -> Result<Delivery, Status> {
         let path = format!("jobs/{}/results?wait_ms=1000", job.id);
         loop {
             let next_poll = Instant::now() + MIN_POLL;
-            let req = self.request(Method::GET, &path, Some(&job.owner))?.header(header::ACCEPT, ARROW);
+            let req = self.request(Method::GET, &path, job.owner.as_deref())?.header(header::ACCEPT, ARROW);
             let response = match self.send(req).await {
                 Ok(response) => response,
                 Err(status) => return Ok(Delivery::Interrupted(status)),
@@ -367,10 +411,20 @@ impl CoordinatorClient {
                     if !mime.is_some_and(|v| v.trim().eq_ignore_ascii_case(ARROW)) {
                         return Err(Status::data_loss("expected Coordinator Arrow stream"));
                     }
-                    return arrow::stream(response, q.clone(), tx, token.clone()).await;
+                    return arrow::stream(response, request.clone(), token.clone()).await;
                 }
                 code => {
-                    if let Some(status) = response_diagnostic(response, q).await {
+                    if code == 401 {
+                        return Err(http_error(code));
+                    }
+                    if code == 403 {
+                        // Stock GooseDB returns HTTP 403 on /results when a submitted job failed
+                        // with access_denied before Arrow output. Confirm on the terminal job
+                        // record so table permission denials map to PERMISSION_DENIED while
+                        // gateway 403s fall back to UNAVAILABLE.
+                        return Ok(Delivery::Interrupted(http_error(code)));
+                    }
+                    if let Some(status) = response_diagnostic(response, request.query()).await {
                         return Ok(Delivery::JobFailure(status));
                     }
                     return Ok(Delivery::Interrupted(http_error(code)));
@@ -379,11 +433,11 @@ impl CoordinatorClient {
         }
     }
 
-    async fn terminal(&self, job: &Resource) -> Result<Value, Status> {
+    async fn terminal(&self, job: &mut Resource) -> Result<Value, Status> {
         let path = format!("jobs/{}?wait_ms=1000", job.id);
         loop {
             let next_poll = Instant::now() + MIN_POLL;
-            let response = self.send(self.request(Method::GET, &path, Some(&job.owner))?).await?;
+            let response = self.send(self.request(Method::GET, &path, job.owner.as_deref())?).await?;
             match response.status().as_u16() {
                 200 | 202 => {}
                 code => return Err(http_error(code)),
@@ -417,8 +471,8 @@ impl CoordinatorClient {
                 resources.job = Some(job);
             }
         }
-        if let Some(job) = resources.job {
-            let req = self.request(Method::DELETE, &format!("jobs/{}", job.id), Some(&job.owner))?;
+        if let Some(mut job) = resources.job {
+            let req = self.request(Method::DELETE, &format!("jobs/{}", job.id), job.owner.as_deref())?;
             let response = self.send(req).await?;
             if !response.status().is_success() {
                 return Err(http_error(response.status().as_u16()));
@@ -428,7 +482,7 @@ impl CoordinatorClient {
             match record["state"].as_str() {
                 Some("SUCCEEDED" | "FAILED" | "CANCELLED") => {}
                 Some("RUNNING" | "QUEUED") => {
-                    timeout(Duration::from_secs(2), self.terminal(&job))
+                    timeout(Duration::from_secs(2), self.terminal(&mut job))
                         .await
                         .map_err(|_| deadline_error())??;
                 }
@@ -436,7 +490,8 @@ impl CoordinatorClient {
             }
         }
         if let Some(upload) = resources.upload {
-            let req = self.request(Method::DELETE, &format!("uploads/{}", upload.id), Some(&upload.owner))?;
+            let req =
+                self.request(Method::DELETE, &format!("uploads/{}", upload.id), upload.owner.as_deref())?;
             let response = self.send(req).await?;
             if response.status().as_u16() != 204 {
                 return Err(http_error(response.status().as_u16()));
@@ -447,9 +502,9 @@ impl CoordinatorClient {
 }
 
 enum Delivery {
-    Complete(u64),
+    Complete(u64, SchemaRef),
     Interrupted(Status),
-    JobFailure(Status),
+    JobFailure(RunError),
 }
 
 enum Submission {
@@ -478,7 +533,7 @@ impl Resources {
 
 struct Resource {
     id: String,
-    owner: String,
+    owner: Option<String>,
 }
 
 impl Resource {
@@ -491,17 +546,25 @@ impl Resource {
                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             })
             .ok_or_else(protocol)?;
-        let owner = record["coordinator_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or_else(protocol)?;
-        Ok(Self { id: id.into(), owner: owner.into() })
+        // Without an assigned coordinator ID, requests stay on the configured base URL.
+        // Upload receipts still require an explicit owner.
+        let owner = match &record["coordinator_id"] {
+            Value::Null if key == "job_id" => None,
+            Value::String(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()) => {
+                Some(id.clone())
+            }
+            _ => return Err(protocol()),
+        };
+        Ok(Self { id: id.into(), owner })
     }
 
-    fn check(&self, record: &Value) -> Result<(), Status> {
-        if record["job_id"] != self.id || record["coordinator_id"] != self.owner {
+    fn check(&mut self, record: &Value) -> Result<(), Status> {
+        let current = Self::parse(record, "job_id")?;
+        if current.id != self.id || (self.owner.is_some() && self.owner != current.owner) {
             return Err(Status::failed_precondition("Coordinator job identity changed"));
         }
+        // Pin the first reported owner, even when it arrives after submission.
+        self.owner = current.owner;
         Ok(())
     }
 }
@@ -532,8 +595,7 @@ fn transport(error: reqwest::Error) -> Status {
 
 fn http_error(code: u16) -> Status {
     match code {
-        401 => Status::unauthenticated("Coordinator authentication required"),
-        403 => Status::permission_denied("Coordinator permission denied"),
+        401 | 403 => Status::unavailable("Coordinator authentication or gateway access failure"),
         408 | 504 => deadline_error(),
         409 => Status::aborted("Coordinator owner or single-consumer conflict"),
         410 => Status::failed_precondition("Coordinator result consumed or expired"),
@@ -543,24 +605,27 @@ fn http_error(code: u16) -> Status {
     }
 }
 
-async fn response_diagnostic(response: Response, q: &Executable) -> Option<Status> {
+async fn response_diagnostic(response: Response, q: Option<&Executable>) -> Option<RunError> {
     let code = response.status().as_u16();
-    if !matches!(code, 400 | 409 | 504) {
+    if !matches!(code, 400 | 404 | 409 | 504) {
         return None;
     }
     // A gateway can return non-JSON errors. Fall back to the HTTP status
     // and recover the job record instead of exposing its response body.
     let body = json_body(response).await.ok()?;
     let envelope = &body["error"];
+    // Use stock GooseDB's HTTP/code pairs. In particular, a proxy timeout
+    // or a missing job endpoint cannot identify a missing Spark relation.
     match (code, envelope["code"].as_str()?) {
-        (400, "type_mismatch" | "invalid_sql") | (409, "cancelled") | (504, "timeout") => {
-            diagnostic(q, &envelope["code"], &envelope["message"], &envelope["detail"])
-        }
+        (400, "type_mismatch" | "invalid_sql" | "invalid_request")
+        | (404, "table_not_found")
+        | (409, "cancelled")
+        | (504, "timeout") => diagnostic(q, &envelope["code"], &envelope["message"], &envelope["detail"]),
         _ => None,
     }
 }
 
-fn job_error(record: &Value, q: &Executable) -> Status {
+fn job_error(record: &Value, q: Option<&Executable>) -> RunError {
     let envelope = &record["error_envelope"];
     let status = if envelope.is_null() {
         diagnostic(q, &record["error_code"], &record["error"], &record["error_detail"])
@@ -569,30 +634,42 @@ fn job_error(record: &Value, q: &Executable) -> Status {
     };
     status.unwrap_or_else(|| {
         if record["state"] == "CANCELLED" {
-            Status::cancelled("Coordinator job cancelled")
+            Status::cancelled("Coordinator job cancelled").into()
         } else {
-            SparkError::internal_error("Coordinator job failed").into_status()
+            SparkError::internal_error("Coordinator job failed").into_status().into()
         }
     })
 }
 
-fn diagnostic(q: &Executable, code: &Value, message: &Value, detail: &Value) -> Option<Status> {
-    match code.as_str()? {
+fn diagnostic(q: Option<&Executable>, code: &Value, message: &Value, detail: &Value) -> Option<RunError> {
+    let status = match code.as_str()? {
+        // Only this structured code denotes a missing relation. A missing job
+        // or endpoint uses "not_found" and must never become a Spark table error.
+        "table_not_found" => return Some(RunError::TableNotFound),
+        "invalid_request" => Status::invalid_argument("invalid Coordinator request"),
         "invalid_sql"
-            if message.as_str()?.starts_with("SQL parse error: SQL nesting limit exceeded")
-                || (message.as_str()?.starts_with("Invalid SQL statement")
-                    && exceeds_parser_depth(&q.sql)) =>
+            if message.as_str().is_some_and(|msg| {
+                msg.starts_with("SQL parse error: SQL nesting limit exceeded")
+                    || (msg.starts_with("Invalid SQL statement")
+                        && q.is_some_and(|q| exceeds_parser_depth(&q.sql)))
+            }) =>
         {
-            Some(unsupported("expansion", "emitted SQL exceeds parser depth"))
+            unsupported("expansion", "emitted SQL exceeds parser depth")
+        }
+        "invalid_sql" if q.is_none() => {
+            Status::invalid_argument("invalid remote table or Iceberg snapshot request")
         }
         "type_mismatch" if detail["category"] == "user" && detail["truncated"] == false => {
-            q.decode(message.as_str()?).map(reject::runtime)
+            reject::runtime(q?.decode(message.as_str()?)?)
         }
-        "timeout" => Some(deadline_error()),
-        "cancelled" => Some(Status::cancelled("Coordinator job cancelled")),
-        "access_denied" => Some(http_error(403)),
-        _ => None,
-    }
+        "transport" => Status::unavailable("Coordinator transport failure"),
+        "auth_required" => http_error(401),
+        "timeout" => deadline_error(),
+        "cancelled" => Status::cancelled("Coordinator job cancelled"),
+        "access_denied" => Status::permission_denied("Coordinator table access denied"),
+        _ => return None,
+    };
+    Some(status.into())
 }
 
 /// Stock Coordinator rewrites parser errors (including GooseDB's 128-level nesting cap)

@@ -1,7 +1,8 @@
 //! Render allowlisted scan inputs and their aligned projections.
 use crate::{
+    backend::ExecutionGuard,
     logical::{Budget, Id, Result},
-    sources::{NativeFunction, Scan, ScanInput},
+    sources::{NativeFunction, RemoteTarget, Scan, ScanInput},
     types::{goose_type, quote_str},
     unsupported,
 };
@@ -14,6 +15,34 @@ fn quote_ident(name: &str) -> Result<String> {
     Ok(format!(r#""{}""#, name.replace('"', r#""""#)))
 }
 
+fn remote_relation(target: &RemoteTarget) -> Result<String> {
+    let named = |mount: &str, namespace: &[String], table: &str| -> Result<String> {
+        let mut parts = vec![quote_ident(mount)?];
+        for part in namespace {
+            parts.push(quote_ident(part)?);
+        }
+        parts.push(quote_ident(table)?);
+        Ok(parts.join("."))
+    };
+    Ok(match target {
+        RemoteTarget::Managed { mount, namespace, table } => named(mount, namespace, table)?,
+        RemoteTarget::Iceberg { mount, namespace, table, snapshot_id } => {
+            format!("{} AT (VERSION => {snapshot_id})", named(mount, namespace, table)?)
+        }
+        RemoteTarget::IcebergUri { uri, snapshot_id } => {
+            format!("read_iceberg({}, snapshot_id => {snapshot_id})", quote_str(uri))
+        }
+    })
+}
+
+pub fn probe(target: &RemoteTarget) -> Result<String> {
+    let sql = format!("SELECT * FROM {} LIMIT 0", remote_relation(target)?);
+    if sql.len() > Budget::LIMIT {
+        return Err(unsupported("expansion", "SQL byte budget"));
+    }
+    Ok(sql)
+}
+
 fn relation(input: &ScanInput) -> Result<String> {
     Ok(match input {
         ScanInput::NativeCall { function, path, .. } => {
@@ -22,6 +51,8 @@ fn relation(input: &ScanInput) -> Result<String> {
             };
             format!("{name}({})", quote_str(path))
         }
+        ScanInput::Remote(target) => remote_relation(target)?,
+        #[cfg(test)]
         ScanInput::NamedRelation(parts) => {
             if parts.is_empty() {
                 return Err(Status::invalid_argument("missing relation identifier"));
@@ -48,6 +79,25 @@ pub fn render(scan: &Scan) -> Result<String> {
             sql.push_str(" UNION ALL ");
         }
         sql.push_str("SELECT ");
+        if let ScanInput::Remote(target) = input {
+            let Some(guard) = scan.guards.get(i) else {
+                return Err(Status::internal("missing remote schema guard"));
+            };
+            let fields = match guard {
+                ExecutionGuard::RemoteSchema(guard) if &guard.target == target => &guard.fields,
+                ExecutionGuard::RemoteSchema(_) | ExecutionGuard::LocalFileFingerprint(_) => {
+                    return Err(Status::internal("wrong remote schema guard"));
+                }
+            };
+            // Placement may prune columns, but must preserve their original order and types.
+            let mut remaining = fields.iter();
+            for column in &scan.columns {
+                let name = column.names.get(i).and_then(Option::as_ref);
+                if !remaining.any(|f| name == Some(&f.name) && column.ty == f.ty) {
+                    return Err(Status::internal("projection disagrees with remote schema guard"));
+                }
+            }
+        }
         if scan.columns.is_empty() {
             sql.push_str("1 AS _row");
         }

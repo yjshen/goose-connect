@@ -108,7 +108,7 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
                 if t.unparsed_identifier.is_empty() {
                     return Err(Status::invalid_argument("missing table identifier"));
                 }
-                Node::Table { name: split_name(&t.unparsed_identifier) }
+                Node::Table { name: split_name(&t.unparsed_identifier)? }
             }
             ReadType::DataSource(_) if r.is_streaming => return Err(crate::unsupported("proto-option", "streaming DataFrameReader")),
             ReadType::DataSource(d) => data_source(d, default_format)?,
@@ -286,14 +286,14 @@ fn expr(e: &pb::Expression) -> Result<Expr, Status> {
             if a.is_metadata_column() {
                 return Err(crate::unsupported("proto-option", "expression UnresolvedAttribute metadata column"));
             }
-            Expr::Column { name: split_name(&a.unparsed_identifier), plan_id: a.plan_id }
+            Expr::Column { name: split_name(&a.unparsed_identifier)?, plan_id: a.plan_id }
         }
         E::UnresolvedStar(s) => {
             let target = match &s.unparsed_target {
                 Some(t) => {
                     let name = t.strip_suffix(".*").filter(|n| !n.is_empty())
                         .ok_or_else(|| Status::invalid_argument("invalid star target"))?;
-                    Some(split_name(name))
+                    Some(split_name(name)?)
                 }
                 None => None,
             };

@@ -103,8 +103,12 @@ pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status>
             Phys::TimestampMicros => ArrowType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             _ => return Err(mismatch()),
         };
-        let ext = field.metadata().get("ARROW:extension:name").map(String::as_str);
-        if field.data_type() != &exact || ext != matches!(ty, Phys::Variant).then_some("goose.variant_json") {
+        let valid_extension = if matches!(ty, Phys::Variant) {
+            field.metadata().get("ARROW:extension:name").is_some_and(|v| v == "goose.variant_json")
+        } else {
+            !field.metadata().keys().any(|k| k.starts_with("ARROW:extension:"))
+        };
+        if field.data_type() != &exact || !valid_extension {
             return Err(mismatch());
         }
     }
@@ -113,8 +117,7 @@ pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status>
 
 pub(super) async fn stream(
     mut response: Response,
-    query: Arc<Executable>,
-    tx: mpsc::Sender<Result<RecordBatch, Status>>,
+    job: Job,
     token: CancellationToken,
 ) -> Result<Delivery, Status> {
     let (chunks, rx) = mpsc::channel(4);
@@ -136,7 +139,15 @@ pub(super) async fn stream(
             };
             let Some(batch) = decoder.decode(&mut bytes.into()).map_err(|_| invalid())? else {
                 let schema = decoder.schema().ok_or_else(invalid)?;
-                validate(&schema, &query.physical)?;
+                if let Job::Execute { query, .. } = &job {
+                    validate(&schema, &query.physical)?;
+                }
+                continue;
+            };
+            let Job::Execute { tx, .. } = &job else {
+                if batch.num_rows() != 0 {
+                    return Err(Status::data_loss("Coordinator LIMIT 0 returned rows"));
+                }
                 continue;
             };
             decoded_rows = decoded_rows.checked_add(batch.num_rows() as u64).ok_or_else(invalid)?;
@@ -151,7 +162,7 @@ pub(super) async fn stream(
         if !source.pending.is_empty() || source.rx.blocking_recv().is_some() {
             return Err(Status::data_loss("unexpected bytes after Arrow EOS"));
         }
-        Ok(Delivery::Complete(decoded_rows))
+        Ok(Delivery::Complete(decoded_rows, decoder.schema().ok_or_else(invalid)?))
     });
     let http = loop {
         tokio::select! {

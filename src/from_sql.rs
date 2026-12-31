@@ -1158,7 +1158,7 @@ mod tests {
     use tonic::Code;
 
     fn col(s: &str) -> Expr {
-        Expr::Column { name: ir::split_name(s), plan_id: None }
+        Expr::Column { name: ir::split_name(s).unwrap(), plan_id: None }
     }
 
     fn int(v: i32) -> Expr {
@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     fn table(s: &str) -> Plan {
-        Plan::new(Node::Table { name: ir::split_name(s) })
+        Plan::new(Node::Table { name: ir::split_name(s).unwrap() })
     }
 
     fn project(input: Option<Plan>, exprs: Vec<Expr>) -> Plan {
@@ -1472,10 +1472,13 @@ mod tests {
         );
         assert_eq!(
             parse_statement("DROP TEMPORARY FUNCTION IF EXISTS db.f").unwrap(),
-            Statement::DropFunction { name: ir::split_name("db.f"), if_exists: true }
+            Statement::DropFunction { name: ir::split_name("db.f").unwrap(), if_exists: true }
         );
         assert_eq!(parse_statement("DROP TABLE IF EXISTS x").unwrap(), Statement::DropTable { name: vec!["x".into()], if_exists: true });
-        assert_eq!(parse_statement("DROP FUNCTION db.f").unwrap(), Statement::DropFunction { name: ir::split_name("db.f"), if_exists: false });
+        assert_eq!(
+            parse_statement("DROP FUNCTION db.f").unwrap(),
+            Statement::DropFunction { name: ir::split_name("db.f").unwrap(), if_exists: false }
+        );
         for (sql, id) in [
             ("CREATE TABLE t USING parquet AS SELECT CAST(1.9 AS INT) a", "ctas"),
             ("CREATE TABLE x (a INT)", "statement"),

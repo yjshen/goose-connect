@@ -359,10 +359,12 @@ async fn parser_depth_is_a_structured_expansion_refusal() {
     // Stock Coordinator rewrites parser errors to "Invalid SQL statement ...".
     let rewritten = json!({"code":"invalid_sql", "message":"Invalid SQL statement at Line: 1, Column: 135"});
     let mut q = executable(&Operation::new(default_conf()).unwrap(), RANGE);
-    let shallow = super::diagnostic(&q, &rewritten["code"], &rewritten["message"], &Value::Null);
+    let shallow = super::diagnostic(Some(&q), &rewritten["code"], &rewritten["message"], &Value::Null);
     assert!(shallow.is_none(), "shallow syntax error must stay INTERNAL_ERROR: {shallow:?}");
     q.sql = format!("SELECT {}1{}", "(".repeat(130), ")".repeat(130));
-    let deep = super::diagnostic(&q, &rewritten["code"], &rewritten["message"], &Value::Null).unwrap();
+    let deep = super::diagnostic(Some(&q), &rewritten["code"], &rewritten["message"], &Value::Null)
+        .unwrap()
+        .status(None);
     assert_eq!(deep.metadata().get("goose-phase").unwrap(), "plan");
     crate::errors::tests::assert_same_error(
         deep,
@@ -373,13 +375,16 @@ async fn parser_depth_is_a_structured_expansion_refusal() {
 #[tokio::test]
 async fn decoded_runtime_refusals_preserve_runtime_phase() {
     let op = Operation::new(default_conf()).unwrap();
-    let q = executable(&op, "SELECT CAST(CASE WHEN id = 0 THEN '0x1p0' ELSE '1.0' END AS DOUBLE) FROM range(1)");
+    let q =
+        executable(&op, "SELECT CAST(CASE WHEN id = 0 THEN '0x1p0' ELSE '1.0' END AS DOUBLE) FROM range(1)");
     let error = json!({
         "code": "type_mismatch",
         "message": format!("Cannot cast Utf8 '{}#0!' to Int32", q.nonce),
         "detail": {"category": "user", "truncated": false},
     });
-    let status = super::diagnostic(&q, &error["code"], &error["message"], &error["detail"]).unwrap();
+    let status = super::diagnostic(Some(&q), &error["code"], &error["message"], &error["detail"])
+        .unwrap()
+        .status(None);
     assert_eq!(status.code(), Code::Unimplemented);
     assert!(status.message().contains("[U-hex-float]"), "{status}");
     assert_eq!(status.metadata().get("goose-phase").unwrap(), "runtime");
@@ -415,7 +420,7 @@ async fn pre_stream_failure_and_failed_submission_decode_only_verified_markers()
         let record = json!({"state":"FAILED", "error_envelope":envelope,
             "error_code":"type_mismatch","error":marker()["message"],"error_detail":marker()["detail"]});
         crate::errors::tests::assert_same_error(
-            job_error(&record, &q),
+            job_error(&record, Some(&q)).status(None),
             SparkError::internal_error("Coordinator job failed").into_status(),
         );
     }
@@ -487,8 +492,8 @@ async fn failed_delivery_never_completes_even_if_the_job_succeeded() {
 #[tokio::test]
 async fn http_errors_are_classified_without_leaking_response_text() {
     for (code, expected) in [
-        (401, Code::Unauthenticated),
-        (403, Code::PermissionDenied),
+        (401, Code::Unavailable),
+        (403, Code::Unavailable),
         (409, Code::Aborted),
         (410, Code::FailedPrecondition),
         (504, Code::DeadlineExceeded),
@@ -575,7 +580,10 @@ async fn remote_discovery_refuses_gateway_files_and_catalog_without_io() {
     let key = ScanKey::Table(vec!["shadow".into()]);
     let other = ScanKey::Table(vec!["mock".into()]);
     let requests = HashMap::from([
-        (key.clone(), Ok(Discovery::Schema(ScanInput::NamedRelation(vec!["shadow".into()])))),
+        (
+            key.clone(),
+            Ok(Discovery::Schema(RemoteRequest::Named { parts: vec!["shadow".into()], snapshot_id: None })),
+        ),
         (other.clone(), Ok(Discovery::None)),
     ]);
     let map = server.backend.discover(&op, requests).await;
@@ -991,17 +999,17 @@ fn variable_width_upload_is_rebatched_before_encoding() {
 
 #[tokio::test]
 async fn upload_denied_wrong_receipt_and_ambiguous_submission_never_retry_inline() {
-    for (code, expected) in [(401, Code::Unauthenticated), (403, Code::PermissionDenied)] {
+    for code in [401, 403] {
         let (server, log) = mock(config(), vec![control(code, Value::Null)]);
         let error = run_local(&server).await.unwrap_err();
-        assert_eq!(error.code(), expected);
-        assert!(error.message().contains("query:write"));
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "Coordinator authentication or gateway access failure");
         check_requests(&log, &[UPLOAD]);
     }
     let upload = upload_fixture();
     let (server, log) =
         mock(config(), vec![receipt(&upload), control(403, Value::Null), control(204, Value::Null)]);
-    assert_eq!(run_local(&server).await.unwrap_err().code(), Code::PermissionDenied);
+    assert_eq!(run_local(&server).await.unwrap_err().code(), Code::Unavailable);
     check_requests(&log, &[UPLOAD, SUBMIT, REMOVE]);
     let (server, log) = mock(config(), vec![receipt(&upload), response(202, "application/json", "{")]);
     assert_eq!(run_local(&server).await.unwrap_err().code(), Code::DataLoss);
@@ -1061,3 +1069,5 @@ async fn list_inputs_are_refused_before_any_request() {
     }
     check_requests(&log, &[]);
 }
+
+mod catalog_reads;

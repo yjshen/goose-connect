@@ -83,8 +83,46 @@ HTTPS. Requests bypass system proxies. Remote cannot use the Embedded-only
 Arrow EOS, HTTP EOF and a successful job with the exact decoded row count.
 Each Arrow frame is limited to 64 MiB, including at most 16 MiB of metadata.
 
-Remote rejects gateway Parquet paths and catalog reads with `U-source`
-and list inputs with `U-local`. Empty inputs use typed SQL. Remote can
+Remote accepts qualified table names through SQL and `spark.table()`.
+`GOOSE_CONNECT_CATALOG_MAP=main=main,lake=warehouse` maps Spark catalog
+names to Goose mounts. The first component selects a configured mount,
+the last names the table and any intervening components form the namespace.
+The map is empty by default. An unset or empty variable disables named
+remote reads, including `main.orders`. Unqualified names stay local.
+Relation components cannot contain quotes, wildcards, dots, path separators,
+colons, whitespace or control characters. Names that GooseDB could interpret
+as data locations, such as `main.parquet`, are rejected before discovery.
+Keep mapped mounts present while serving requests. If a mount disappears,
+GooseDB can reinterpret its name as a namespace on the default mount.
+
+`spark.read.format("iceberg")` requires one mapped identifier or allowed URI
+and exactly one option, a non-negative 64-bit `snapshot-id`. The gateway
+pins that ID in discovery and execution. Ordinary managed reads follow the
+catalog's current binding. URI reads are disabled by default. Set
+`GOOSE_CONNECT_ICEBERG_URI_ALLOWLIST` to comma-separated directory prefixes,
+for example `s3://bucket/warehouse,gs://other/data`. Matching is literal at
+path boundaries. Unknown schemes, local paths, credentials, query strings, fragments, escaped
+paths and dot segments are rejected. Choose prefixes and mount grants for
+every caller of this gateway. All Spark sessions share the gateway bearer.
+HTTP 401/403 and `auth_required` return `UNAVAILABLE`. A job reporting
+`access_denied` returns `PERMISSION_DENIED`. Only a structured
+`table_not_found` identifies a missing Spark table.
+
+Analyze and Execute each run a fresh ephemeral read-only `LIMIT 0` per
+distinct target and snapshot. The gateway checks the Arrow schema against
+the terminal job record, including column order and nullability. It exposes
+the GooseDB SQL type view of signed integers, booleans, floats, doubles,
+Spark-compatible Decimal128, strings, binary and dates. Original Iceberg
+logical distinctions such as UUID versus string may be lost. Timestamps
+and extension-typed columns are rejected. Column names must be nonempty,
+ASCII and unique ignoring case. The analyzer treats remote columns as
+nullable because a table can change after discovery. Case-sensitive
+resolution is unsupported. Execution projects quoted source names and
+checks the output types and width. Replacing a table between the probe and
+execution with one having identical names and types can go undetected.
+
+Remote rejects gateway Parquet paths with `U-source` and list inputs with
+`U-local`. Empty inputs use typed SQL. Remote can
 inline up to 32 rows of booleans, integers, finite floats and typed nulls
 when the typed CTE fits in 8192 bytes and the final SQL fits the query
 budget. Other supported inputs, including non-null strings, require Arrow
@@ -110,9 +148,30 @@ GOOSE_TEST_BIN="$ROOT/tmp/lead/goosedb-stock-target/debug/goose" \
 
 The suite compares both gateways with selected PySpark 4.3.0 snapshots,
 checks live failures and disconnects, and uses a local relay to inspect
-upload cleanup and inject response faults. It exercises `LocalScaleUp`.
-Scale-out needs a separate multi-worker run with `DistributedCluster`
-routing and evidence of worker execution.
+upload cleanup and inject response faults. The `Coordinator` class exercises
+`LocalScaleUp`. Each `DistributedCoordinator` test starts a fresh stock server
+and two workers on loopback. The suite checks discovery with local scans
+disabled and verifies the exact results of two HTTP runs and both PySpark
+APIs. Each worker must have a successful scan with positive input rows.
+The two scans must total 18,000,000 rows and match completed worker log
+events by execution, stage, shard and attempt. The suite also checks
+missing tables, unmapped catalogs and a non-Iceberg snapshot request.
+
+Run the distributed acceptance gate 20 consecutive times on a host with
+loopback access. Use the same `ROOT` and gateway build as above.
+
+```bash
+export GOOSE_TEST_BIN="$ROOT/tmp/lead/goosedb-stock-target/debug/goose"
+for run in {1..20}; do
+  "$ROOT/tmp/compat/venv-4.3.0/bin/python" -B scripts/diff/live_coordinator.py DistributedCoordinator || exit 1
+done
+```
+
+Each successful run writes four JSON files under the worktree's `tmp/distributed-coordinator`
+(override with `GOOSE_TEST_ARCHIVE`). Each file contains the terminal job,
+rows, worker addresses and matched log events. Stock can omit empty
+`fragment_attempts`. When populated, committed attempts must show scanned
+splits on both workers. Skipped tests or denied loopback binds do not count.
 
 ## Cases and observations
 

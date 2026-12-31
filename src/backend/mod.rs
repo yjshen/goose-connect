@@ -10,7 +10,7 @@ use crate::{
     files::{LocalFile, ParquetEvidence},
     logical::{Import, Snapshot},
     reject::runtime,
-    sources::{EvidenceMap, Requests, ScanInput},
+    sources::{EvidenceMap, RemoteRequest, RemoteTarget, Requests},
 };
 use arrow_array::Int64Array;
 use std::sync::atomic::AtomicBool;
@@ -34,7 +34,7 @@ impl GooseBackend {
     pub async fn discover(&self, op: &Operation, requests: Requests) -> EvidenceMap {
         match self {
             Self::Embedded(_) => embedded::discover_embedded(op, requests).await,
-            Self::Remote(_) => remote::discover(requests),
+            Self::Remote(client) => client.discover(op, requests).await,
         }
     }
 
@@ -92,19 +92,30 @@ impl Drop for Operation {
 
 #[derive(Debug)]
 pub enum Discovery {
-    Schema(ScanInput),
+    Schema(RemoteRequest),
     LocalParquetFooters(Arc<ir::RawScan>),
     None,
 }
 
 #[derive(Clone, Debug)]
 pub enum Evidence {
+    RemoteSchema(RemoteSchemaGuard),
     LocalParquetFooters(Arc<ParquetEvidence>),
     None,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RemoteSchemaGuard {
+    pub request: RemoteRequest,
+    pub target: RemoteTarget,
+    pub fields: Arc<[ir::Field]>,
+    base_url: String,
+    owner: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExecutionGuard {
+    RemoteSchema(RemoteSchemaGuard),
     LocalFileFingerprint(LocalFile),
 }
 
@@ -135,7 +146,14 @@ impl RunningRead {
 
     pub fn conversion_error(&self, status: Status) -> Status {
         if status.code() == tonic::Code::Internal {
-            embedded::runtime_error(&self.query, status.message())
+            match self.handle {
+                Some(CancelAction::Remote(_)) => {
+                    errors::SparkError::internal_error("Coordinator output conversion failed").into_status()
+                }
+                Some(CancelAction::Embedded(_)) | None => {
+                    embedded::runtime_error(&self.query, status.message())
+                }
+            }
         } else {
             status
         }

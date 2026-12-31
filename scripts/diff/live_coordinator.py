@@ -1,13 +1,15 @@
 """Opt-in stock Coordinator acceptance. See scripts/diff/README.md for invocation."""
 
 from contextlib import ExitStack, closing, contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
+import sys
 from subprocess import Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -17,6 +19,10 @@ import uuid
 
 import grpc
 import pyarrow as pa
+import pyspark
+from pyspark.errors import AnalysisException
+from pyspark.errors.exceptions.connect import SparkConnectGrpcException
+from pyspark.sql.connect import functions as F
 from pyspark.sql.connect import proto as pb
 from pyspark.sql.connect.session import SparkSession
 
@@ -32,55 +38,88 @@ JOBS = "/api/v1/jobs"
 OWNER = "X-Goose-Coordinator-Id"
 
 
-def port():
-    with socket.socket() as sock:
-        sock.bind((HOST, 0))
-        return sock.getsockname()[1]
+def setUpModule():
+    if GOOSE:
+        try:
+            with socket.socket() as sock:
+                sock.bind((HOST, 0))
+        except OSError as error:
+            raise RuntimeError(f"loopback bind denied on {HOST}: {error}") from error
+
+
+def listening_port(proc, log):
+    # Each service binds port zero itself, so no other process can take its port.
+    deadline = time.monotonic() + 20
+    while proc.poll() is None and time.monotonic() < deadline:
+        for line in log.read_bytes().splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                continue  # Retry partial writes on the next poll.
+            if line.startswith(b"goose-connect listening on "):
+                address = line.decode().split()[-1]
+            elif line.lstrip().startswith(b"{") and (event := json.loads(line)).get("event") == "startup":
+                address = event["listen_addr"]
+            else:
+                continue
+            host, port = address.rsplit(":", 1)
+            if host != HOST or not 0 < int(port) <= 65535:
+                raise RuntimeError(f"unexpected listen address {address}")
+            return int(port)
+        time.sleep(0.05)
+    raise RuntimeError(f"{Path(proc.args[0]).name} did not start (exit status {proc.poll()})")
 
 
 @contextmanager
-def service(argv, listen, cwd, **settings):
+def process(argv, cwd, *, log=None, **settings):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
-    with Popen(argv, cwd=cwd, env={**env, "TZ": "UTC", **settings}) as proc:
+    with Popen(argv, cwd=cwd, env={**env, "TZ": "UTC", **settings}, start_new_session=True,
+               stdout=log, stderr=log) as proc:
         try:
-            deadline = time.monotonic() + 20
-            while proc.poll() is None and time.monotonic() < deadline:
-                with socket.socket() as sock:
-                    if sock.connect_ex((HOST, listen)) == 0:
-                        break
-                time.sleep(0.05)
-            else:
-                raise RuntimeError(f"{Path(argv[0]).name} did not start")
-            yield listen
+            yield proc
         finally:
-            if proc.poll() is None:
-                proc.terminate()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=5)
                 except TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    # Force the entire process group down below.
+                    pass
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                # The group has already exited.
+                pass
+            proc.wait(timeout=5)
+
+
+@contextmanager
+def service(argv, cwd, **settings):
+    log = cwd / f"{Path(argv[0]).name}-{uuid.uuid4().hex}.log"
+    with log.open("wb") as output, process(argv, cwd, log=output, **settings) as proc:
+        try:
+            yield listening_port(proc, log)
+        except BaseException:
+            print(log.read_text(errors="replace").replace(TOKEN, "[redacted]"), file=sys.stderr)
+            raise
 
 
 def coordinator(root, read_only=False):
-    listen = port()
-    scratch = root / str(listen)
+    scratch = root / uuid.uuid4().hex
     scratch.mkdir()
-    args = [Path(GOOSE).resolve(), "serve", "--no-config", "--http", f"{HOST}:{listen}",
+    args = [Path(GOOSE).resolve(), "serve", "--no-config", "--http", f"{HOST}:0",
+            "--log-format", "json", "--log-level", "info",
             "--token", TOKEN, "--threads", "1", "--scratch-dir", scratch,
             "--result-cache-bytes", "0"]
     if read_only:
         args.append("--read-only")
-    return service(args, listen, root)
+    return service(args, root)
 
 
 def gateway(root, upstream=None, token=TOKEN):
-    listen = port()
-    settings = {"GOOSE_CONNECT_ADDR": f"{HOST}:{listen}"}
+    settings = {"GOOSE_CONNECT_ADDR": f"{HOST}:0"}
     if upstream:
         settings.update(GOOSE_CONNECT_COORDINATOR_URL=f"http://{HOST}:{upstream}",
-                        GOOSE_CONNECT_TOKEN=token, GOOSE_CONNECT_TIMEOUT_MS="30000")
-    return service([CONNECT], listen, root, **settings)
+                        GOOSE_CONNECT_TOKEN=token, GOOSE_CONNECT_TIMEOUT_MS="30000",
+                        GOOSE_CONNECT_CATALOG_MAP="main=main")
+    return service([CONNECT], root, **settings)
 
 
 @contextmanager
@@ -226,22 +265,27 @@ class Coordinator(unittest.TestCase):
                 for rows in [[], [(1,), (None,), (3,)]]:
                     self.assertEqual(s.createDataFrame(rows, "v BIGINT").collect(), rows)
                 before = len(jobs(node))
-                with self.assertRaisesRegex(Exception, "query:write"):
+                # Inspect the gateway's first response without retrying UNAVAILABLE.
+                s.client.set_retry_policies([])
+                auth_error = "Coordinator authentication or gateway access failure"
+                with self.assertRaisesRegex(SparkConnectGrpcException, auth_error) as denied:
                     s.createDataFrame([(n,) for n in range(33)], "v BIGINT").collect()
+                self.assertEqual(denied.exception.getGrpcStatusCode(), grpc.StatusCode.UNAVAILABLE)
                 self.assertEqual(len(jobs(node)), before)
         with gateway(self.root, self.stock, "invalid") as listen, execute(listen, "SELECT 1") as call:
             with self.assertRaises(grpc.RpcError) as error:
                 list(call)
-            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAUTHENTICATED)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(error.exception.details(), "Coordinator authentication or gateway access failure")
             self.assertNotIn(TOKEN, error.exception.details())
 
     def test_refusals_do_not_submit(self):
         with spark(self.remote) as s:
             before = len(jobs(self.stock))
-            with self.assertRaisesRegex(Exception, "U-local"):
+            with self.assertRaisesRegex(SparkConnectGrpcException, "U-local"):
                 s.createDataFrame([([1, 2],)], "v ARRAY<BIGINT>").collect()
             for path in [str(self.root), self.root.as_uri()]:
-                with self.assertRaisesRegex(Exception, "U-source"):
+                with self.assertRaisesRegex(SparkConnectGrpcException, "U-source"):
                     s.read.schema("x INT").parquet(path).collect()
             self.assertEqual(len(jobs(self.stock)), before)
 
@@ -409,6 +453,254 @@ def relay(stock):
         finally:
             server.shutdown()
             thread.join()
+
+
+# Stock c2f8d660: goose-sample/src/lib.rs plans a deterministic list of
+# SampleMorsels. This source has no worker files, host page cache or memory
+# table, so cluster/coordinator/work_lease.rs cannot create a dynamic lease.
+# goose-exec/src/engine/pipeline/source.rs instead keeps index % width == shard.
+# With 275 splits both workers have work. The four MAX inputs bring the estimate
+# above 3 * the 256 MiB worker target in goose-control/src/pool.rs.
+ORDERS = ("SELECT COUNT(*) AS n, MAX(o_orderkey) AS k, MAX(o_custkey) AS c, "
+          "MAX(o_orderstatus) AS s, MAX(o_comment) AS cm FROM ")
+EXPECTED = dict(n=18_000_000, k=71_999_976, c=1_799_999, s="P",
+                cm="Updated inventories will arrive tomorrow.")
+WORKERS = ("w1", "w2")
+
+
+@contextmanager
+def cluster(root):
+    client_file, cluster_file = root / "client", root / "cluster"
+    cluster_token = secrets.token_hex(24)
+    for path, value in [(client_file, TOKEN), (cluster_file, cluster_token)]:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(value)
+    logs = {name: root / f"{name}.log" for name in ("serve", *WORKERS)}
+    command = [Path(GOOSE).resolve(), "--log-format", "json", "--log-level", "info"]
+    common = ["--no-config", "--cluster-token-file", cluster_file, "--threads", "2"]
+    processes = {}
+
+    def launch(stack, name, args):
+        log = stack.enter_context(logs[name].open("wb"))
+        processes[name] = stack.enter_context(process(command + args, root, log=log))
+
+    def starting():
+        for name, proc in processes.items():
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name} exited with status {proc.returncode}")
+        return time.monotonic() < deadline
+
+    try:
+        with ExitStack() as stack:
+            launch(stack, "serve", ["serve", *common, "--http", f"{HOST}:0",
+                                    "--token-file", client_file, "--catalog", "sample://tpch?sf=12",
+                                    "--scale-out-threshold", "0", "--max-local-scan", "0",
+                                    "--default-max-scan", "4GiB", "--result-cache-bytes", "0"])
+            listen = listening_port(processes["serve"], logs["serve"])
+            base = f"http://{HOST}:{listen}"
+            deadline = time.monotonic() + 30
+            while starting():
+                try:
+                    with request(listen, "/readyz") as reply:
+                        if reply.status == 200:
+                            break
+                except (ConnectionRefusedError, ConnectionResetError, RemoteDisconnected):
+                    # The listener can open before the HTTP service is ready.
+                    pass
+                time.sleep(0.05)
+            else:
+                raise TimeoutError("Coordinator did not become ready")
+            for worker in WORKERS:
+                launch(stack, worker, ["worker", *common, "--join", base, "--id", worker,
+                                      "--transport", "direct", "--direct-bind", f"{HOST}:0"])
+            while starting():
+                with request(listen, "/api/v1/cluster") as reply:
+                    if reply.status != 200:
+                        raise RuntimeError(f"cluster status failed with HTTP {reply.status}")
+                    workers = {w["worker_id"]: w["rpc_addr"] for w in json.load(reply)["workers"]
+                               if w["state"] == "Healthy"}
+                if set(workers) == set(WORKERS) and len(set(workers.values())) == 2:
+                    break
+                time.sleep(0.05)
+            else:
+                raise TimeoutError("two distinct healthy workers did not register")
+            yield listen, workers, logs
+    except BaseException:
+        # ExitStack has stopped all writers, including on partial startup.
+        for name, log in logs.items():
+            data = log.read_text(errors="replace") if log.exists() else "(not started)"
+            data = data.replace(TOKEN, "[redacted]").replace(cluster_token, "[redacted]")
+            print(f"--- {name} ---\n{data}", file=sys.stderr)
+        raise
+
+
+def completed_fragments(log, worker, execution, stage, scan):
+    completed = []
+    for line in log.read_bytes().splitlines(keepends=True):
+        # Ignore console banners and a partial final write until the next poll.
+        if not line.endswith(b"\n") or not line.lstrip().startswith(b"{"):
+            continue
+        event = json.loads(line)
+        if (event.get("event") == "fragment_finished" and event.get("outcome") == "completed"
+                and event.get("worker_id") == worker and event.get("execution_id") == execution
+                and event.get("stage") == stage and event.get("fragment") == scan["shard"]
+                and event.get("attempt") == int(scan["attempt"])):
+            completed.append(event)
+    return completed
+
+
+@unittest.skipUnless(GOOSE, "set GOOSE_TEST_BIN to a stock goose executable")
+class DistributedCoordinator(unittest.TestCase):
+    @contextmanager
+    def isolated(self):
+        with TemporaryDirectory(prefix="gc-cluster-") as tmp:
+            self.root = Path(tmp)
+            with cluster(self.root) as (self.stock, self.workers, self.logs):
+                yield
+
+    def visible_jobs(self):
+        return {j["job_id"]: j for j in jobs(self.stock) if not j.get("ephemeral", False)}
+
+    def http(self, sql, ephemeral):
+        payload = dict(sql=sql, ephemeral=ephemeral, read_only=True, result_mode="stream_arrow",
+                       wait_ms=0, limits={"timeout_ms": 30000})
+        with request(self.stock, JOBS, payload=payload) as reply:
+            self.assertIn(reply.status, (200, 202))
+            job = json.load(reply)
+        with attach(self.stock, job) as reply:
+            self.assertEqual(reply.status, 200)
+            self.assertEqual(reply.getheader("Content-Type").split(";")[0], ARROW)
+            data = reply.read()
+            self.assertTrue(data.endswith(b"\xff" * 4 + bytes(4)), "missing Arrow EOS")
+            with pa.BufferReader(data) as reader:
+                table = pa.ipc.open_stream(reader).read_all()
+                self.assertEqual(reader.tell(), len(data), "bytes after Arrow EOS")
+        record = terminal(self.stock, job)
+        self.assertEqual(record["job_id"], job["job_id"])
+        self.assertEqual(record["state"], "SUCCEEDED")
+        self.assertEqual(record.get("ephemeral", False), ephemeral)
+        self.assertEqual(record["total_rows"], table.num_rows)
+        return table, record
+
+    def distributed(self, record, rows):
+        self.assertEqual(rows, [EXPECTED])
+        self.assertIs(record.get("ephemeral", False), False)
+        self.assertEqual(record["state"], "SUCCEEDED")
+        self.assertEqual(record["total_rows"], 1)
+        self.assertEqual(record["routing_mode"], "DistributedCluster")
+        self.assertIs(record["result_cache_hit"], False)
+        progress = record["progress"]
+        self.assertGreater(progress["estimated_scan_bytes"], 3 * 256 * 1024**2)
+        self.assertGreaterEqual(progress["charged_scan_bytes"], 1_000_000_000)
+        self.assertEqual(progress["rows_scanned"], EXPECTED["n"])
+        self.assertGreaterEqual(progress["splits_done"], len(WORKERS))
+        # This aggregate has one scan stage feeding the final (root) aggregation.
+        # With two shards, the untruncated slowest list must cover both attempts.
+        stages = [s for s in record["profile"]["shuffle"]["stages"] if not s["is_root"]]
+        self.assertEqual(len(stages), 1)
+        stage = stages[0]
+        self.assertIs(stage["truncated"], False)
+        self.assertEqual(stage["input_rows"]["n"], len(WORKERS))
+        by_addr = {address: worker for worker, address in self.workers.items()}
+        scans = {}
+        for attempt in stage["slowest"]:
+            self.assertIs(attempt["success"], True)
+            self.assertGreater(attempt["input_rows"], 0)
+            self.assertIn(attempt["worker"], by_addr)
+            worker = by_addr[attempt["worker"]]
+            self.assertNotIn(worker, scans)
+            scans[worker] = attempt
+        self.assertEqual(set(scans), set(WORKERS))
+        self.assertEqual({a["shard"] for a in scans.values()}, {0, 1})
+        self.assertEqual(sum(a["input_rows"] for a in scans.values()), EXPECTED["n"])
+        # JobProgressDto serializes u64 IDs as decimal strings. Worker logs use JSON integers.
+        execution = int(progress["distributed_execution_id"])
+        deadline = time.monotonic() + 5
+        while True:
+            fragments = {w: completed_fragments(self.logs[w], w, execution, int(stage["stage"]), scans[w])
+                         for w in WORKERS}
+            if all(fragments.values()) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        # Keep the exact terminal record (including absent/empty attempts) and matched logs.
+        default_archive = Path(__file__).resolve().parents[2] / "tmp/distributed-coordinator"
+        archive = Path(os.environ.get("GOOSE_TEST_ARCHIVE", default_archive))
+        archive.mkdir(parents=True, exist_ok=True)
+        evidence = dict(job=record, workers=self.workers, fragments=fragments, rows=rows)
+        path = archive / f"{self._testMethodName}-{uuid.uuid4().hex}.json"
+        path.write_text(json.dumps(evidence, indent=2) + "\n")
+        for worker, events in fragments.items():
+            self.assertTrue(events, f"{worker} did not finish its scan for execution {execution}")
+        attempts = progress.get("fragment_attempts", [])
+        if attempts:
+            scanned = {a["worker"] for a in attempts if a["committed"] and a["scanned_splits"] > 0}
+            self.assertEqual({by_addr.get(w, w) for w in scanned}, set(WORKERS))
+
+    def test_http(self):
+        with self.isolated():
+            empty, record = self.http('SELECT * FROM "main"."orders" LIMIT 0', True)
+            self.assertEqual(empty.num_rows, 0)
+            self.assertEqual(empty.num_columns, 9)
+            self.assertNotIn(record["job_id"], self.visible_jobs())
+            self.assertTrue(all(not f.nullable for f in empty.schema))
+            extra, types = self.http(
+                "SELECT TRUE AS b, CAST(1 AS TINYINT) AS i8, CAST(1 AS SMALLINT) AS i16, "
+                "CAST(1 AS REAL) AS f, CAST(1 AS DOUBLE) AS d, CAST('x' AS BINARY) AS bin "
+                'FROM "main"."orders" LIMIT 0', True)
+            self.assertEqual(extra.num_rows, 0)
+            self.assertEqual(extra.num_columns, 6)
+            sql_types = {pa.int32(): "INTEGER", pa.int64(): "BIGINT", pa.string(): "VARCHAR",
+                         pa.decimal128(15, 2): "DECIMAL(15,2)", pa.date32(): "DATE",
+                         pa.bool_(): "BOOLEAN", pa.int8(): "TINYINT", pa.int16(): "SMALLINT",
+                         pa.float32(): "REAL", pa.float64(): "DOUBLE", pa.binary(): "BINARY"}
+            for table, job in [(empty, record), (extra, types)]:
+                self.assertEqual(job["schema"], [
+                    dict(name=f.name, data_type=sql_types[f.type], nullable=f.nullable) for f in table.schema
+                ])
+            executions = set()
+            for _ in range(2):
+                table, record = self.http(ORDERS + '"main"."orders"', False)
+                self.distributed(record, table.to_pylist())
+                executions.add(record["progress"]["distributed_execution_id"])
+            self.assertEqual(len(executions), 2)
+
+    def test_pyspark(self):
+        self.assertEqual(pyspark.__version__, "4.3.0")
+        with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:
+            for api in ("sql", "table"):
+                before = self.visible_jobs()
+                if api == "sql":
+                    df = s.sql(ORDERS + "main.orders")
+                else:
+                    df = s.table("main.orders").agg(
+                        F.count("*").alias("n"), F.max("o_orderkey").alias("k"),
+                        F.max("o_custkey").alias("c"), F.max("o_orderstatus").alias("s"),
+                        F.max("o_comment").alias("cm"))
+                rows = [row.asDict() for row in df.collect()]
+                after = self.visible_jobs()
+                self.assertEqual(len(after), len(before) + 1, api)
+                new = after.keys() - before.keys()
+                self.assertEqual(len(new), 1, api)
+                job_id, = new
+                record = terminal(self.stock, after[job_id])
+                self.assertEqual(record["job_id"], job_id)
+                self.distributed(record, rows)
+
+    def test_remote_errors(self):
+        with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:
+            snapshot_error = "invalid remote table or Iceberg snapshot request"
+            with self.assertRaisesRegex(SparkConnectGrpcException, snapshot_error) as invalid:
+                s.read.format("iceberg").option("Snapshot-ID", "1").load("main.orders").collect()
+            self.assertEqual(invalid.exception.getGrpcStatusCode(), grpc.StatusCode.INVALID_ARGUMENT)
+            with self.assertRaises(AnalysisException) as missing:
+                s.table("main.missing_orders").collect()
+            self.assertEqual(missing.exception.getCondition(), "TABLE_OR_VIEW_NOT_FOUND")
+            self.assertEqual(missing.exception.getSqlState(), "42P01")
+            self.assertEqual(missing.exception.getMessageParameters()["relationName"], "`main`.`missing_orders`")
+            with self.assertRaisesRegex(SparkConnectGrpcException, "unmapped Spark catalog") as unmapped:
+                s.table("unmapped.orders").collect()
+            self.assertEqual(unmapped.exception.getGrpcStatusCode(), grpc.StatusCode.UNIMPLEMENTED)
+            self.assertEqual(self.visible_jobs(), {})
 
 
 if __name__ == "__main__":
