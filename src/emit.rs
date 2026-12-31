@@ -234,21 +234,38 @@ impl Writer<'_> {
                     let mut columns = vec![];
                     let mut group = vec![];
                     for (id, x) in keys {
-                        let key = self.expr(x)?;
+                        let key = self.group_key(x)?;
                         columns.push(format!("{key} AS _{id}"));
                         group.push(key);
                     }
                     for (id, c) in calls {
-                        let arg = c.arg.as_ref().map(|x| self.expr(x)).transpose()?;
-                        let value = match (c.func, arg) {
-                            (AggFunc::CountStar, None) => "COUNT(*)".into(),
-                            (AggFunc::Count, Some(x)) => format!("COUNT({x})"),
-                            (AggFunc::Min, Some(x)) => format!("MIN({x})"),
-                            (AggFunc::Max, Some(x)) => format!("MAX({x})"),
-                            (AggFunc::Sum, Some(x)) => format!("CAST(SUM({x}) AS BIGINT)"),
-                            (AggFunc::Avg, Some(x)) => format!("AVG(CAST({x} AS DOUBLE))"),
-                            _ => return Err(Status::internal("invalid aggregate operand")),
+                        let name = match c.func {
+                            AggFunc::Count | AggFunc::CountStar => "COUNT",
+                            AggFunc::Min => "MIN",
+                            AggFunc::Max => "MAX",
+                            AggFunc::Sum => "SUM",
+                            AggFunc::Avg => "AVG",
                         };
+                        let mut arg = match &c.arg {
+                            Some(x) if c.distinct => self.group_key(x)?,
+                            Some(x) => self.expr(x)?,
+                            None => "*".into(),
+                        };
+                        // Spark accumulates Float in Double. Widening Float and
+                        // the proven integer AVG inputs also preserves DISTINCT.
+                        if c.func == AggFunc::Avg
+                            || c.func == AggFunc::Sum && c.arg.as_ref().is_some_and(|x| x.ty == T::Float)
+                        {
+                            arg = format!("CAST({arg} AS DOUBLE)");
+                        }
+                        let distinct = if c.distinct { "DISTINCT " } else { "" };
+                        let mut value = format!("{name}({distinct}{arg})");
+                        if let Some(p) = &c.filter {
+                            value.push_str(&format!(" FILTER (WHERE {})", self.expr(p)?));
+                        }
+                        if c.func == AggFunc::Sum {
+                            value = format!("CAST({value} AS {})", goose_type(&c.ty)?);
+                        }
                         columns.push(format!("{value} AS _{id}"));
                     }
                     self.ordinal = None;
@@ -277,6 +294,19 @@ impl Writer<'_> {
             }
         }
         Ok(q)
+    }
+
+    // Ordered aggregation can return the first raw key. Canonicalize
+    // only the grouping expression, leaving measure inputs untouched.
+    fn group_key(&mut self, x: &Expr) -> Result<String> {
+        let arg = self.expr(x)?;
+        if !crate::types::is_fractional(&x.ty) {
+            return Ok(arg);
+        }
+        let ty = goose_type(&x.ty)?;
+        Ok(format!(
+            "CASE WHEN {arg} = CAST(0 AS {ty}) THEN CAST(0 AS {ty}) WHEN is_nan({arg}) THEN CAST('NaN' AS {ty}) ELSE {arg} END"
+        ))
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String> {
@@ -608,6 +638,7 @@ mod tests {
                     name: "/".into(),
                     args: vec![E::Literal(Literal::Int(1)), rhs],
                     distinct: false,
+                    filter: None,
                 };
             }
             exprs.push(rhs);

@@ -14,10 +14,19 @@ enum Clause {
 pub(super) struct Grouping {
     keys: Vec<(E, Attr)>,
     calls: Vec<(Id, AggCall)>,
+    tuple: Option<TupleCount>,
+    distinct_extrema: Vec<Id>,
     output: Vec<Attr>,
     clause: Clause,
     plan_id: Option<i64>,
     key_inputs: std::collections::HashSet<Id>,
+}
+
+// Tuple arguments exist only while binding this SELECT. Each filter can
+// select a different subset of rows within the same tuple.
+struct TupleCount {
+    args: Vec<Expr>,
+    counts: Vec<(Id, Option<Expr>)>,
 }
 
 impl Grouping {
@@ -48,10 +57,19 @@ fn function(name: &str) -> Option<AggFunc> {
 fn first(e: &E) -> Option<&E> {
     match e {
         E::Function { name, .. } if function(name).is_some() => Some(e),
-        E::Function { args, .. } => args.iter().find_map(first),
+        E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).find_map(first),
         E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => first(expr),
         // Window bodies have a different input domain.
         _ => None,
+    }
+}
+
+fn contains_window(e: &E) -> bool {
+    match e {
+        E::Window { .. } => true,
+        E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).any(contains_window),
+        E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => contains_window(expr),
+        _ => false,
     }
 }
 
@@ -60,7 +78,10 @@ pub(super) fn contains(e: &E) -> bool {
 }
 
 pub(super) fn key_type(t: &T) -> bool {
-    types::is_integral(t) || matches!(t, T::Boolean | T::String | T::Date | T::Timestamp)
+    types::is_integral(t)
+        || types::is_fractional(t)
+        || matches!(t, T::Boolean | T::String | T::Date | T::Timestamp)
+        || matches!(t, T::Decimal(p @ 1..=38, s) if *s >= 0 && *s <= *p as i8)
 }
 
 impl AggFunc {
@@ -70,8 +91,28 @@ impl AggFunc {
             (Self::Min | Self::Max, Some(x)) if key_type(&x.ty) => Some((x.ty.clone(), true)),
             (Self::Sum, Some(x)) if types::is_integral(&x.ty) => Some((T::Long, true)),
             (Self::Avg, Some(x)) if types::is_integral(&x.ty) => Some((T::Double, true)),
+            (Self::Sum | Self::Avg, Some(x)) if types::is_fractional(&x.ty) => Some((T::Double, true)),
+            (Self::Sum, Some(Expr { ty: T::Decimal(p, s), .. }))
+                if (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
+            {
+                Some((T::Decimal((p + 10).min(38), *s), true))
+            }
             _ => None,
         }
+    }
+}
+
+impl AggCall {
+    fn new(func: AggFunc, arg: Option<Expr>, distinct: bool, filter: Option<Expr>) -> Result<Self> {
+        let (ty, nullable) = func
+            .signature(arg.as_ref())
+            .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;
+        let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
+        Ok(Self { func, arg, distinct, filter, ty, nullable, proof: None })
+    }
+
+    fn result(&self, id: Id) -> Expr {
+        Expr { kind: Kind::Ref(id), ty: self.ty.clone(), nullable: self.nullable }
     }
 }
 
@@ -84,17 +125,112 @@ fn unalias(e: &E) -> &E {
     if let E::Alias { expr, .. } = e { expr } else { e }
 }
 
+// A separate COUNT DISTINCT must be determined by the deduplication keys.
+// A direct floating key is valid for COUNT DISTINCT. Do not substitute its
+// normalized zero into a scalar expression that could observe the sign.
+fn from_keys(x: &Expr, keys: &Items, nested: bool) -> Result<Expr> {
+    if let Some((id, _)) = keys.iter().find(|(_, key)| key == x)
+        && !(nested && types::is_fractional(&x.ty))
+    {
+        return Ok(Expr { kind: Kind::Ref(*id), ..x.clone() });
+    }
+    match &x.kind {
+        Kind::Lit(_) => Ok(x.clone()),
+        Kind::Call(b, args) => {
+            b.rebind(args.iter().map(|a| from_keys(a, keys, true)).collect::<Result<_>>()?)
+        }
+        _ => Err(unsupported("distinct-call", "aggregate input is not determined by tuple keys")),
+    }
+}
+
+fn present(args: &[Expr], ctx: &Ctx) -> Result<Expr> {
+    if let [x] = args {
+        return Func::IsNotNull.bind(vec![x.clone()], ctx);
+    }
+    let (l, r) = args.split_at(args.len() / 2);
+    Func::And.bind(vec![present(l, ctx)?, present(r, ctx)?], ctx)
+}
+
 impl Binder<'_> {
-    fn push_aggregate(&mut self, keys: Items, calls: Vec<(Id, AggCall)>, output: Vec<Attr>) {
-        self.read.plan.aggregates.push(AggregateStage {
-            bound_keys: keys.len(),
-            anchor: None,
-            private_count: None,
-        });
+    fn push_aggregate(
+        &mut self,
+        keys: Items,
+        calls: Vec<(Id, AggCall)>,
+        output: Vec<Attr>,
+        stage: AggregateStage,
+    ) {
+        self.read.plan.aggregates.push(AggregateStage { bound_keys: keys.len(), ..stage });
         self.read.plan.ops.push(Op::Aggregate { keys, calls });
         self.read.output = output;
         self.order_input.clear();
         self.hidden.clear();
+    }
+
+    // The inner grouping keeps even the constant and null keys. In particular
+    // an empty input never generates a synthetic tuple. MAX(p) means that at
+    // least one duplicate passed p, including when other copies had NULL p.
+    fn expand_tuple(
+        &mut self,
+        keys: &mut Items,
+        calls: &mut Vec<(Id, AggCall)>,
+        tuple: TupleCount,
+    ) -> Result<()> {
+        let mut inner = vec![];
+        let mut partials = vec![];
+        for (_, x) in keys {
+            let id = self.read.budget.id()?;
+            let slot = Expr { kind: Kind::Ref(id), ty: x.ty.clone(), nullable: x.nullable };
+            inner.push((id, std::mem::replace(x, slot)));
+        }
+        let mut refs = vec![];
+        for x in tuple.args {
+            let id = self.read.budget.id()?;
+            refs.push(Expr { kind: Kind::Ref(id), ty: x.ty.clone(), nullable: x.nullable });
+            inner.push((id, x));
+        }
+        let mut partial = |call: AggCall| -> Result<Expr> {
+            let id = self.read.budget.id()?;
+            let result = call.result(id);
+            partials.push((id, call));
+            Ok(result)
+        };
+        for (_, c) in calls.iter_mut() {
+            match c.func {
+                AggFunc::Count if c.distinct => {
+                    c.arg = Some(from_keys(c.arg.as_ref().unwrap(), &inner, false)?);
+                    if let Some(pred) = c.filter.take() {
+                        c.filter = Some(partial(AggCall::new(AggFunc::Max, Some(pred), false, None)?)?);
+                    }
+                }
+                AggFunc::Min | AggFunc::Max => {
+                    // Reduce the raw input within each tuple, then combine
+                    // those extrema. Only the partial result crosses stages.
+                    c.arg = Some(partial(c.clone())?);
+                    c.filter = None;
+                }
+                _ => {
+                    return Err(unsupported(
+                        "distinct-call",
+                        "duplicate-sensitive aggregate alongside tuple",
+                    ));
+                }
+            }
+        }
+        for (id, pred) in tuple.counts {
+            let mut test = present(&refs, &self.read.rules.ctx)?;
+            if let Some(pred) = pred {
+                let hit = partial(AggCall::new(AggFunc::Max, Some(pred), false, None)?)?;
+                test = Func::And.bind(vec![test, hit], &self.read.rules.ctx)?;
+            }
+            calls.push((id, AggCall::new(AggFunc::CountStar, None, false, Some(test))?));
+        }
+        self.push_aggregate(
+            inner,
+            partials,
+            vec![],
+            AggregateStage { tuple_keys: refs.len(), ..Default::default() },
+        );
+        Ok(())
     }
 
     pub(super) fn distinct(&mut self) -> Result<()> {
@@ -111,7 +247,7 @@ impl Binder<'_> {
             a.id = self.read.budget.id()?;
             keys.push((a.id, x));
         }
-        self.push_aggregate(keys, vec![], output);
+        self.push_aggregate(keys, vec![], output, AggregateStage::default());
         Ok(())
     }
 
@@ -128,8 +264,8 @@ impl Binder<'_> {
                 self.column(n, *p)?.is_some_and(|key| key.id == input.id)
             }
             (
-                E::Function { name, args, distinct: false },
-                E::Function { name: n, args: other, distinct: false },
+                E::Function { name, args, distinct: false, filter: None },
+                E::Function { name: n, args: other, distinct: false, filter: None },
             ) if name.eq_ignore_ascii_case(n) && args.len() == other.len() => {
                 if let [l, r] = args.as_slice()
                     && matches!(name.to_ascii_lowercase().as_str(), "+" | "*" | "=" | "==" | "and" | "or")
@@ -166,41 +302,103 @@ impl Binder<'_> {
         })
     }
 
-    fn aggregate_arg(&mut self, e: &E) -> Result<(String, AggFunc, Option<Expr>)> {
-        let E::Function { name, args, distinct } = e else { unreachable!() };
-        if *distinct {
-            return Err(unsupported("distinct-call", "DISTINCT aggregate argument"));
+    fn aggregate_slot(&mut self, e: &E, g: &mut Grouping) -> Result<(String, Expr)> {
+        let E::Function { name, args, distinct, filter } = e else { unreachable!() };
+        let name = name.to_ascii_lowercase();
+        let mut func = function(&name).expect("ordinary aggregate");
+        let tuple = *distinct && func == AggFunc::Count && args.len() > 1;
+        if !tuple && args.len() != 1 {
+            return Err(unsupported("aggregate-call", "expected one aggregate argument"));
         }
         if args.iter().any(contains) {
             return Err(analysis("NESTED_AGGREGATE_FUNCTION", []));
         }
-        let name = name.to_ascii_lowercase();
-        let func = function(&name).expect("ordinary aggregate");
-        let [arg] = args.as_slice() else {
-            return Err(unsupported("aggregate-call", "expected one aggregate argument"));
-        };
-        if func == AggFunc::Count && matches!(arg, E::Star { target: None, plan_id: None }) {
-            return Ok(("count(1)".into(), AggFunc::CountStar, None));
+        let mut labels = vec![];
+        let mut inputs = vec![];
+        if func == AggFunc::Count && matches!(args.as_slice(), [E::Star { target: None, plan_id: None }]) {
+            if *distinct {
+                return Err(unsupported("distinct-call", "COUNT(DISTINCT *)"));
+            }
+            func = AggFunc::CountStar;
+            labels.push("1".into());
+        } else {
+            for arg in args {
+                let (label, mut x) = self.bind_expr(arg, None, filter.as_ref().map(|_| func))?;
+                labels.push(label);
+                // Use the scalar Spark parser, including its ANSI and hex-float
+                // handling. Implicit casts never enter the display name.
+                if matches!(func, AggFunc::Sum | AggFunc::Avg) && x.ty == T::String {
+                    x = types::implicit_cast(x, &T::Double, &self.read.rules.ctx)?;
+                }
+                if *distinct && !key_type(&x.ty) && x.ty != T::Null {
+                    return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
+                }
+                inputs.push(x);
+            }
         }
-        let (label, x) = self.expr(arg)?;
-        if x.produces_draw() {
+        let prefix = if *distinct { "DISTINCT " } else { "" };
+        let mut label = format!("{name}({prefix}{})", labels.join(", "));
+        if inputs.iter().any(Expr::produces_draw) {
             return Err(analysis(
                 "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
-                [format!("\"{name}({label})\"")],
+                [format!("\"{label}\"")],
             ));
         }
-        Ok((format!("{name}({label})"), func, Some(x)))
+        let filter = if let Some(pred) = filter {
+            if contains(pred) || contains_window(pred) {
+                return Err(unsupported("agg-filter", "aggregate or window in FILTER"));
+            }
+            let (text, x) = self.expr(pred)?;
+            if x.produces_draw() {
+                return Err(analysis("INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC", [format!("\"{text}\"")]));
+            }
+            if x.ty != T::Boolean {
+                return Err(analysis("INVALID_AGGREGATE_FILTER.NOT_BOOLEAN", [format!("\"{text}\"")]));
+            }
+            label.push_str(&format!(" FILTER (WHERE {text})"));
+            Some(x)
+        } else {
+            None
+        };
+        if tuple {
+            let tuple = match &mut g.tuple {
+                None => g.tuple.insert(TupleCount { args: inputs, counts: vec![] }),
+                Some(t) if t.args == inputs => t,
+                Some(_) => return Err(unsupported("distinct-call", "multiple DISTINCT tuples")),
+            };
+            let id = if let Some((id, _)) = tuple.counts.iter().find(|(_, p)| *p == filter) {
+                *id
+            } else {
+                let id = self.read.budget.id()?;
+                tuple.counts.push((id, filter));
+                id
+            };
+            return Ok((label, Expr { kind: Kind::Ref(id), ty: T::Long, nullable: false }));
+        }
+        let call = AggCall::new(func, inputs.pop(), *distinct, filter)?;
+        let (id, result) = if let Some((id, _)) = g.calls.iter().find(|(_, c)| *c == call) {
+            (*id, call.result(*id))
+        } else {
+            let id = self.read.budget.id()?;
+            let result = call.result(id);
+            g.calls.push((id, call));
+            (id, result)
+        };
+        if *distinct && matches!(func, AggFunc::Min | AggFunc::Max) {
+            g.distinct_extrema.push(id);
+        }
+        Ok((label, result))
     }
 
     // Catalyst distinguishes a display label from Expression.sql (qualified
     // attributes and implicit casts). Refuse unverified diagnostic shapes.
     fn diagnostic_call(&mut self, e: &E) -> Result<(String, String)> {
         let unknown = || unsupported("aggregate-call", "unproved aggregate diagnostic");
-        let E::Function { name, args, .. } = e else { return Err(unknown()) };
+        let E::Function { name, args, distinct: false, filter: None } = e else { return Err(unknown()) };
         if function(name).is_none() {
             return Err(unknown());
         }
-        let (label, ..) = self.aggregate_arg(e)?;
+        let (label, _) = self.aggregate_slot(e, &mut Grouping::default())?;
         let sql = match &args[0] {
             E::Column { name: parts, plan_id } => {
                 let column = self.column(parts, *plan_id)?.ok_or_else(unknown)?;
@@ -226,7 +424,7 @@ impl Binder<'_> {
                 Ok(label)
             }
             E::Literal(l) if facts::integer(l).is_some() => Ok(types::literal(l)?.name),
-            E::Function { name, args, distinct: false }
+            E::Function { name, args, distinct: false, filter: None }
                 if args.len() == 2
                     && matches!(
                         name.to_ascii_lowercase().as_str(),
@@ -262,19 +460,7 @@ impl Binder<'_> {
         if let E::Function { name, .. } = e
             && function(name).is_some()
         {
-            let (label, func, arg) = self.aggregate_arg(e)?;
-            let (ty, nullable) = func
-                .signature(arg.as_ref())
-                .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {name} input")))?;
-            let call = AggCall { func, arg, ty: ty.clone(), nullable, proof: None };
-            let id = if let Some((id, _)) = g.calls.iter().find(|(_, c)| *c == call) {
-                *id
-            } else {
-                let id = self.read.budget.id()?;
-                g.calls.push((id, call));
-                id
-            };
-            return Ok(Some((label, Expr { kind: Kind::Ref(id), ty, nullable })));
+            return self.aggregate_slot(e, g).map(Some);
         }
         if let Some(a) = g.order_alias(e) {
             return Ok(Some((a.name.clone(), a.reference())));
@@ -466,7 +652,15 @@ impl Binder<'_> {
                 order.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
             }
         }
-        self.push_aggregate(keys, g.calls, g.output);
+        if let Some(tuple) = g.tuple {
+            self.expand_tuple(&mut keys, &mut g.calls, tuple)?;
+        }
+        self.push_aggregate(
+            keys,
+            g.calls,
+            g.output,
+            AggregateStage { distinct_extrema: g.distinct_extrema, ..Default::default() },
+        );
         // Project definitions are lazy. Only aliases needed by HAVING are
         // demanded before the filter; other scalar work stays above it.
         if !items.is_empty() {

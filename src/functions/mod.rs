@@ -904,11 +904,6 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             return Ok(Expr { kind: Kind::Lit(Literal::Date(days as i32)), ty: T::Date, nullable: true });
         }
     }
-    // A widened literal stays an atom. In particular, deep / 1 chains
-    // must not allocate a separate projection for each converted divisor.
-    if let (Kind::Lit(Literal::Int(i)), T::Double) = (&x.kind, t) {
-        return Expr::lit(Literal::Double(f64::from(*i)));
-    }
     let ansi = mode == Mode::Ansi;
     let mut fallible = false;
     let mut nullable = x.nullable;

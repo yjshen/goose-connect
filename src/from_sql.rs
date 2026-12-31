@@ -7,7 +7,10 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Whitespace};
 use tonic::Status;
 
-use crate::errors::{frontend, SparkExceptionKind::{Analysis, Arithmetic, Parse}};
+use crate::errors::{
+    SparkExceptionKind::{Analysis, Arithmetic, Parse},
+    frontend,
+};
 use crate::ir::{self, DataType, Expr, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, Statement};
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
 
@@ -48,7 +51,11 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         offset_clause = match (&b.token, prior.map(|t| &t.token)) {
             (Token::Word(w), Some(prev)) if w.keyword == K::OFFSET => match prev {
                 Token::RParen | Token::Number(..) | Token::SingleQuotedString(_) => Some(true),
-                Token::Word(w) if matches!(w.keyword, K::SELECT | K::AS | K::BY | K::WHERE | K::AND | K::OR) => None,
+                Token::Word(w)
+                    if matches!(w.keyword, K::SELECT | K::AS | K::BY | K::WHERE | K::AND | K::OR) =>
+                {
+                    None
+                }
                 // A keyword can introduce an expression containing a column
                 // called offset. Do not claim a Spark parser error here.
                 Token::Word(_) => Some(false),
@@ -59,7 +66,9 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         match &b.token {
             Token::LParen => depth += 1,
             Token::RParen => {
-                if matches!(offset_depth, Some((d, _)) if d == depth) { offset_depth = None; }
+                if matches!(offset_depth, Some((d, _)) if d == depth) {
+                    offset_depth = None;
+                }
                 depth = depth.saturating_sub(1);
             }
             Token::Word(w) if w.keyword == K::LIMIT => match offset_depth {
@@ -72,16 +81,25 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         let Some(a) = prior else { continue };
         match (&a.token, &b.token) {
             // A suffix can look like an alias. "10 Y" is still a named expression.
-            (Token::Number(..), Token::Word(w)) if a.span.end == b.span.start && w.quote_style.is_none()
-                && matches!(w.value.to_ascii_uppercase().as_str(), "Y" | "S" | "L" | "F" | "D" | "BD") =>
+            (Token::Number(..), Token::Word(w))
+                if a.span.end == b.span.start
+                    && w.quote_style.is_none()
+                    && matches!(
+                        w.value.to_ascii_uppercase().as_str(),
+                        "Y" | "S" | "L" | "F" | "D" | "BD"
+                    ) =>
             {
                 return Err(crate::unsupported("suffix", "sql numeric suffix"));
             }
-            (Token::Word(w), Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) | Token::Number(..))
-                if w.keyword == K::INTERVAL => return Err(crate::unsupported("interval", "sql INTERVAL")),
+            (
+                Token::Word(w),
+                Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) | Token::Number(..),
+            ) if w.keyword == K::INTERVAL => return Err(crate::unsupported("interval", "sql INTERVAL")),
             (Token::Word(x), Token::Word(y)) => match (x.keyword, y.keyword) {
                 (K::LIMIT, K::ALL) => return Err(crate::unsupported("limit-all", "sql LIMIT ALL")),
-                (K::IGNORE, K::NULLS) if !after_call => return Err(crate::unsupported("ignore-nulls", "sql IGNORE NULLS inside arguments")),
+                (K::IGNORE, K::NULLS) if !after_call => {
+                    return Err(crate::unsupported("ignore-nulls", "sql IGNORE NULLS inside arguments"));
+                }
                 _ => {}
             },
             _ => {}
@@ -179,7 +197,9 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     p.expect_token(&Token::EOF).map_err(syntax)?;
     Ok(match &stmt {
         S::Query(q) => Statement::Query(query(q)?),
-        S::CreateTable(t) if t.query.is_some() => return Err(crate::unsupported("ctas", "CREATE TABLE AS SELECT")),
+        S::CreateTable(t) if t.query.is_some() => {
+            return Err(crate::unsupported("ctas", "CREATE TABLE AS SELECT"));
+        }
         S::CreateView(v) if v.temporary => {
             if !v.columns.is_empty() {
                 return Err(unsup("temporary view column list"));
@@ -227,7 +247,10 @@ pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
 }
 
 fn object_name(name: &sql::ObjectName) -> Result<Vec<String>, Status> {
-    name.0.iter().map(|p| p.as_ident().map(|i| i.value.clone()).ok_or_else(|| unsup("dynamic name"))).collect()
+    name.0
+        .iter()
+        .map(|p| p.as_ident().map(|i| i.value.clone()).ok_or_else(|| unsup("dynamic name")))
+        .collect()
 }
 
 fn single_name(name: &sql::ObjectName) -> Result<String, Status> {
@@ -243,8 +266,12 @@ fn query(q: &sql::Query) -> Result<Plan, Status> {
     if q.with.as_ref().is_some_and(|w| w.recursive) {
         return Err(unsup("WITH RECURSIVE"));
     }
-    if q.fetch.is_some() || !q.locks.is_empty() || q.for_clause.is_some() || q.settings.is_some()
-        || q.format_clause.is_some() || !q.pipe_operators.is_empty()
+    if q.fetch.is_some()
+        || !q.locks.is_empty()
+        || q.for_clause.is_some()
+        || q.settings.is_some()
+        || q.format_clause.is_some()
+        || !q.pipe_operators.is_empty()
     {
         return Err(unsup("query modifier"));
     }
@@ -302,8 +329,11 @@ fn query(q: &sql::Query) -> Result<Plan, Status> {
 fn limit_value(e: &sql::Expr, name: &str) -> Result<i64, Status> {
     match expr(e)? {
         Expr::Literal(Literal::Int(n)) => Ok(n.into()),
-        Expr::Literal(Literal::Long(_)) => Err(frontend(Analysis, "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE",
-            [e.to_string(), name.into(), r#""BIGINT""#.into()])),
+        Expr::Literal(Literal::Long(_)) => Err(frontend(
+            Analysis,
+            "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE",
+            [e.to_string(), name.into(), r#""BIGINT""#.into()],
+        )),
         _ => Err(crate::unsupported("limit-expr", "sql non-integer LIMIT or OFFSET")),
     }
 }
@@ -321,7 +351,8 @@ fn set_expr(mut body: &sql::SetExpr) -> Result<Plan, Status> {
         S::Select(s) => select(s)?,
         S::Query(q) => query(q)?,
         S::Values(v) => {
-            let rows = v.rows.iter().map(|r| r.content.iter().map(expr).collect()).collect::<Result<_, _>>()?;
+            let rows =
+                v.rows.iter().map(|r| r.content.iter().map(expr).collect()).collect::<Result<_, _>>()?;
             Plan::new(Node::Values(rows))
         }
         _ => return Err(unsup("query body")),
@@ -361,7 +392,12 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     if !s.cluster_by.is_empty() || !s.distribute_by.is_empty() || !s.sort_by.is_empty() {
         return Err(unsup("CLUSTER BY, DISTRIBUTE BY or SORT BY"));
     }
-    if s.top.is_some() || s.into.is_some() || s.exclude.is_some() || s.prewhere.is_some() || !s.connect_by.is_empty() {
+    if s.top.is_some()
+        || s.into.is_some()
+        || s.exclude.is_some()
+        || s.prewhere.is_some()
+        || !s.connect_by.is_empty()
+    {
         return Err(unsup("SELECT modifier"));
     }
     let mut input = None;
@@ -370,7 +406,12 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
         input = Some(Box::new(match input {
             None => right,
             Some(left) => Plan::new(Node::Join {
-                left, right: Box::new(right), kind: JoinKind::Cross, on: None, using: vec![], natural: false,
+                left,
+                right: Box::new(right),
+                kind: JoinKind::Cross,
+                on: None,
+                using: vec![],
+                natural: false,
             }),
         }));
     }
@@ -386,7 +427,10 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
         }));
     }
     if let Some(cond) = &s.selection {
-        input = Some(Plan::boxed(Node::Filter { input: input.unwrap_or_else(one_row), cond: expr_at(cond, 0, &windows)? }));
+        input = Some(Plan::boxed(Node::Filter {
+            input: input.unwrap_or_else(one_row),
+            cond: expr_at(cond, 0, &windows)?,
+        }));
     }
 
     let exprs = s.projection.iter().map(|item| select_item(item, &windows)).collect::<Result<Vec<_>, _>>()?;
@@ -404,13 +448,18 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     } else {
         let group = group_by.iter().map(expr).collect::<Result<_, _>>()?;
         Plan::new(Node::Aggregate {
-            input: input.unwrap_or_else(one_row), group, aggs: exprs, keep_group: false,
+            input: input.unwrap_or_else(one_row),
+            group,
+            aggs: exprs,
+            keep_group: false,
             having: s.having.as_ref().map(|e| expr_at(e, 0, &windows)).transpose()?,
         })
     };
     match s.distinct {
         None | Some(sql::Distinct::All) => Ok(plan),
-        Some(sql::Distinct::Distinct) => Ok(Plan::new(Node::Distinct { input: Box::new(plan), columns: vec![] })),
+        Some(sql::Distinct::Distinct) => {
+            Ok(Plan::new(Node::Distinct { input: Box::new(plan), columns: vec![] }))
+        }
         Some(sql::Distinct::On(_)) => Err(unsup("DISTINCT ON")),
     }
 }
@@ -441,7 +490,12 @@ fn table_with_joins(t: &sql::TableWithJoins) -> Result<Plan, Status> {
             C::UsingAlias(..) => return Err(unsup("USING alias")),
         };
         left = Plan::new(Node::Join {
-            left: Box::new(left), right: Box::new(table_factor(&join.relation)?), kind, on, using, natural,
+            left: Box::new(left),
+            right: Box::new(table_factor(&join.relation)?),
+            kind,
+            on,
+            using,
+            natural,
         });
     }
     Ok(left)
@@ -450,17 +504,37 @@ fn table_with_joins(t: &sql::TableWithJoins) -> Result<Plan, Status> {
 fn table_factor(t: &sql::TableFactor) -> Result<Plan, Status> {
     use sql::TableFactor as F;
     let (plan, a) = match t {
-        F::Table { sample: Some(_), .. } | F::Derived { sample: Some(_), .. } => return Err(crate::unsupported("sample", "sql TABLESAMPLE")),
-        F::Table { name, args, alias, with_hints, version, with_ordinality, partitions, json_path, index_directives, inheritance, .. } => {
-            if !with_hints.is_empty() || version.is_some() || *with_ordinality || !partitions.is_empty()
-                || json_path.is_some() || !index_directives.is_empty() || inheritance.is_some()
+        F::Table { sample: Some(_), .. } | F::Derived { sample: Some(_), .. } => {
+            return Err(crate::unsupported("sample", "sql TABLESAMPLE"));
+        }
+        F::Table {
+            name,
+            args,
+            alias,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
+            index_directives,
+            inheritance,
+            ..
+        } => {
+            if !with_hints.is_empty()
+                || version.is_some()
+                || *with_ordinality
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || !index_directives.is_empty()
+                || inheritance.is_some()
             {
                 return Err(unsup("table modifier"));
             }
             let node = match args {
                 None => Node::Table { name: object_name(name)? },
                 Some(a) if a.settings.is_none() => Node::TableFunction {
-                    name: single_name(name)?.to_ascii_lowercase(), args: arguments(&a.args, 0, &[])?,
+                    name: single_name(name)?.to_ascii_lowercase(),
+                    args: arguments(&a.args, 0, &[])?,
                 },
                 Some(_) => return Err(unsup("table function settings")),
             };
@@ -506,11 +580,16 @@ fn select_item(item: &sql::SelectItem, windows: &Windows) -> Result<Expr, Status
     let expr = |e| expr_at(e, 0, windows);
     match item {
         I::UnnamedExpr(e) => expr(e),
-        I::ExprWithAlias { expr: e, alias } => Ok(Expr::Alias { expr: Box::new(expr(e)?), name: alias.value.clone() }),
+        I::ExprWithAlias { expr: e, alias } => {
+            Ok(Expr::Alias { expr: Box::new(expr(e)?), name: alias.value.clone() })
+        }
         I::ExprWithAliases { expr: e, aliases } => Ok(Expr::MultiAlias {
-            expr: Box::new(expr(e)?), names: aliases.iter().map(|a| a.value.clone()).collect(),
+            expr: Box::new(expr(e)?),
+            names: aliases.iter().map(|a| a.value.clone()).collect(),
         }),
-        I::Wildcard(opts) | I::QualifiedWildcard(_, opts) if *opts != Default::default() => Err(crate::unsupported("wildcard-modifier", "sql * EXCEPT or wildcard modifier")),
+        I::Wildcard(opts) | I::QualifiedWildcard(_, opts) if *opts != Default::default() => {
+            Err(crate::unsupported("wildcard-modifier", "sql * EXCEPT or wildcard modifier"))
+        }
         I::Wildcard(_) => star(None),
         I::QualifiedWildcard(W::ObjectName(name), _) => star(Some(name)),
         I::QualifiedWildcard(W::Expr(_), _) => Err(unsup("expression wildcard")),
@@ -518,7 +597,7 @@ fn select_item(item: &sql::SelectItem, windows: &Windows) -> Result<Expr, Status
 }
 
 fn call(name: &str, args: Vec<Expr>) -> Expr {
-    Expr::Function { name: name.into(), args, distinct: false }
+    Expr::Function { name: name.into(), args, distinct: false, filter: None }
 }
 
 fn negate(e: Expr, negated: bool) -> Expr {
@@ -527,13 +606,15 @@ fn negate(e: Expr, negated: bool) -> Expr {
 
 fn arguments(args: &[sql::FunctionArg], depth: usize, windows: &Windows) -> Result<Vec<Expr>, Status> {
     use sql::{FunctionArg as A, FunctionArgExpr as E};
-    args.iter().map(|a| match a {
-        A::Unnamed(E::Expr(e)) => expr_at(e, depth, windows),
-        A::Unnamed(E::Wildcard) => star(None),
-        A::Unnamed(E::QualifiedWildcard(name)) => star(Some(name)),
-        A::Unnamed(E::WildcardWithOptions(_)) => Err(unsup("wildcard modifier")),
-        _ => Err(crate::unsupported("named-arg", "named function argument")),
-    }).collect()
+    args.iter()
+        .map(|a| match a {
+            A::Unnamed(E::Expr(e)) => expr_at(e, depth, windows),
+            A::Unnamed(E::Wildcard) => star(None),
+            A::Unnamed(E::QualifiedWildcard(name)) => star(Some(name)),
+            A::Unnamed(E::WildcardWithOptions(_)) => Err(unsup("wildcard modifier")),
+            _ => Err(crate::unsupported("named-arg", "named function argument")),
+        })
+        .collect()
 }
 
 fn sort_order(key: &sql::OrderByExpr, depth: usize) -> Result<SortOrder, Status> {
@@ -575,20 +656,25 @@ fn window_frame(f: &sql::WindowFrame, depth: usize) -> Result<WindowFrame, Statu
             _ => {
                 let lo = f.start_bound.to_string();
                 let hi = f.end_bound.as_ref().unwrap_or(&B::CurrentRow).to_string();
-                return Err(frontend(Analysis, "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND",
-                    [format!("{} BETWEEN {lo} AND {hi}", f.units), hi, lo]));
+                return Err(frontend(
+                    Analysis,
+                    "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND",
+                    [format!("{} BETWEEN {lo} AND {hi}", f.units), hi, lo],
+                ));
             }
         })
     };
     Ok(WindowFrame {
-        range, lower: bound(&f.start_bound, true)?, upper: bound(f.end_bound.as_ref().unwrap_or(&B::CurrentRow), false)?,
+        range,
+        lower: bound(&f.start_bound, true)?,
+        upper: bound(f.end_bound.as_ref().unwrap_or(&B::CurrentRow), false)?,
     })
 }
 
 fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, Status> {
     use sql::FunctionArguments as Args;
-    if f.filter.is_some() {
-        return Err(crate::unsupported("agg-filter", "sql aggregate FILTER"));
+    if f.filter.is_some() && f.over.is_some() {
+        return Err(crate::unsupported("agg-filter", "FILTER in window aggregate"));
     }
     if !f.within_group.is_empty() {
         return Err(unsup("WITHIN GROUP"));
@@ -600,32 +686,50 @@ fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, 
         Args::None => (vec![], false),
         Args::Subquery(_) => return Err(unsup("function subquery")),
         Args::List(list) if list.clauses.is_empty() => (
-            arguments(&list.args, depth, windows)?, list.duplicate_treatment == Some(sql::DuplicateTreatment::Distinct),
+            arguments(&list.args, depth, windows)?,
+            list.duplicate_treatment == Some(sql::DuplicateTreatment::Distinct),
         ),
         Args::List(_) => return Err(unsup("function argument clause")),
     };
     let name = single_name(&f.name)?.to_ascii_lowercase();
     if matches!(name.as_str(), "unary_plus" | "unary_minus") {
-        return Err(frontend(Analysis, "UNRESOLVED_ROUTINE",
-            [name, "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]".into()]));
+        return Err(frontend(
+            Analysis,
+            "UNRESOLVED_ROUTINE",
+            [name, "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]".into()],
+        ));
     }
-    if let Some(treatment) = f.null_treatment && f.over.is_none() {
-        if !matches!(name.as_str(), "first" | "last" | "first_value" | "last_value" | "any_value") || args.len() != 1 {
+    if let Some(treatment) = f.null_treatment
+        && f.over.is_none()
+    {
+        if !matches!(name.as_str(), "first" | "last" | "first_value" | "last_value" | "any_value")
+            || args.len() != 1
+        {
             return Err(unsup("IGNORE or RESPECT NULLS on this aggregate"));
         }
         args.push(Expr::Literal(Literal::Boolean(treatment == sql::NullTreatment::IgnoreNulls)));
     }
-    let function = Expr::Function { name, args, distinct };
+    let filter = f.filter.as_ref().map(|e| expr_at(e, depth, windows).map(Box::new)).transpose()?;
+    let function = Expr::Function { name, args, distinct, filter };
     let spec = match &f.over {
         None => return Ok(function),
         Some(sql::WindowType::WindowSpec(s)) => window_spec(s, depth)?,
-        Some(sql::WindowType::NamedWindow(id)) => windows.iter()
+        Some(sql::WindowType::NamedWindow(id)) => windows
+            .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&id.value))
-            .ok_or_else(|| frontend(Analysis, "MISSING_WINDOW_SPECIFICATION",
-                [id.to_string(), "https://spark.apache.org/docs/4.3.0".into()]))?.1.clone(),
+            .ok_or_else(|| {
+                frontend(
+                    Analysis,
+                    "MISSING_WINDOW_SPECIFICATION",
+                    [id.to_string(), "https://spark.apache.org/docs/4.3.0".into()],
+                )
+            })?
+            .1
+            .clone(),
     };
     Ok(Expr::Window {
-        function: Box::new(function), spec: Box::new(spec),
+        function: Box::new(function),
+        spec: Box::new(spec),
         ignore_nulls: f.null_treatment.map(|t| t == sql::NullTreatment::IgnoreNulls),
     })
 }
@@ -667,8 +771,9 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
     }
     let expr = |e: &sql::Expr| expr_at(e, depth + 1, windows);
     Ok(match e {
-        E::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_user") =>
-            return Err(crate::unsupported("function-name", "CURRENT_USER literal function")),
+        E::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_user") => {
+            return Err(crate::unsupported("function-name", "CURRENT_USER literal function"));
+        }
         E::Identifier(i) => column(vec![i.value.clone()]),
         E::CompoundIdentifier(parts) => column(parts.iter().map(|i| i.value.clone()).collect()),
         E::Wildcard(_) => star(None)?,
@@ -717,9 +822,13 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             U::Plus => call("unary_plus", vec![expr(child)?]),
             U::Minus => {
                 // Fold the sign before choosing a width, including i32::MIN and i64::MIN.
-                if let E::Value(v) = child.as_ref() && let sql::Value::Number(n, false) = &v.value {
+                if let E::Value(v) = child.as_ref()
+                    && let sql::Value::Number(n, false) = &v.value
+                {
                     Expr::Literal(number(&format!("-{n}"))?)
-                } else if let E::Value(v) = child.as_ref() && let sql::Value::Number(n, true) = &v.value {
+                } else if let E::Value(v) = child.as_ref()
+                    && let sql::Value::Number(n, true) = &v.value
+                {
                     Expr::Literal(Literal::Long(format!("-{n}").parse().map_err(syntax)?))
                 } else {
                     call("unary_minus", vec![expr(child)?])
@@ -732,7 +841,9 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         // Nested represents explicit parentheses and starts a new one.
         E::IsNull(x) | E::IsNotNull(x) | E::Between { expr: x, .. }
             if matches!(&**x, E::IsNull(_) | E::IsNotNull(_) | E::Between { .. } | E::In { .. }) =>
-            return Err(syntax("chained SQL predicates")),
+        {
+            return Err(syntax("chained SQL predicates"));
+        }
         E::IsNull(x) => call("isnull", vec![expr(x)?]),
         E::IsNotNull(x) => call("isnotnull", vec![expr(x)?]),
         E::IsDistinctFrom(x, y) | E::IsNotDistinctFrom(x, y) => {
@@ -746,7 +857,9 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                         args.push(expr(item)?);
                     }
                 }
-                sql::InTarget::Subquery(_) => return Err(crate::unsupported("in-subquery", "sql IN subquery")),
+                sql::InTarget::Subquery(_) => {
+                    return Err(crate::unsupported("in-subquery", "sql IN subquery"));
+                }
                 _ => return Err(unsup("IN target")),
             }
             negate(call("in", args), *negated)
@@ -754,14 +867,17 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::Between { expr: x, low, high, negated } => {
             negate(call("between", vec![expr(x)?, expr(low)?, expr(high)?]), *negated)
         }
-        E::Like { expr: x, pattern, negated, any, escape_char } | E::ILike { expr: x, pattern, negated, any, escape_char } => {
+        E::Like { expr: x, pattern, negated, any, escape_char }
+        | E::ILike { expr: x, pattern, negated, any, escape_char } => {
             if escape_char.is_some() || *any {
                 return Err(unsup("LIKE ESCAPE or ANY"));
             }
             let op = if matches!(e, E::Like { .. }) { "like" } else { "ilike" };
             negate(call(op, vec![expr(x)?, expr(pattern)?]), *negated)
         }
-        E::RLike { expr: x, pattern, negated, .. } => negate(call("rlike", vec![expr(x)?, expr(pattern)?]), *negated),
+        E::RLike { expr: x, pattern, negated, .. } => {
+            negate(call("rlike", vec![expr(x)?, expr(pattern)?]), *negated)
+        }
         E::Case { operand, conditions, else_result, .. } => {
             // Spark 4.3 CaseKeyWhen expands the key into each EqualTo.
             // Each syntactic copy gets its own occurrence during binding.
@@ -791,7 +907,16 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 sql::DataType::Timestamp(_, sql::TimezoneInfo::WithTimeZone) => DataType::Timestamp,
                 _ => ir::parse_ddl(&data_type.to_string())?,
             };
-            Expr::Cast { expr: Box::new(expr(x)?), to, mode: if *kind == sql::CastKind::TryCast { ir::EvalMode::Try } else { ir::EvalMode::Unspecified }, keep_name: false }
+            Expr::Cast {
+                expr: Box::new(expr(x)?),
+                to,
+                mode: if *kind == sql::CastKind::TryCast {
+                    ir::EvalMode::Try
+                } else {
+                    ir::EvalMode::Unspecified
+                },
+                keep_name: false,
+            }
         }
         E::Function(f) => function(f, depth + 1, windows)?,
         // sqlparser gives these ordinary Spark calls their own AST nodes.
@@ -813,8 +938,12 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             // then prints as substring even when spelled SUBSTR.
             call(if *shorthand && *special { "substr" } else { "substring" }, args)
         }
-        E::Trim { expr: x, trim_where: None, trim_what: None, trim_characters: None } => call("trim", vec![expr(x)?]),
-        E::Struct { values, fields } if fields.is_empty() => call("struct", values.iter().map(expr).collect::<Result<_, _>>()?),
+        E::Trim { expr: x, trim_where: None, trim_what: None, trim_characters: None } => {
+            call("trim", vec![expr(x)?])
+        }
+        E::Struct { values, fields } if fields.is_empty() => {
+            call("struct", values.iter().map(expr).collect::<Result<_, _>>()?)
+        }
         E::Exists { .. } | E::Subquery(_) => return Err(crate::unsupported("subquery", "sql subquery")),
         E::GroupingSets(_) => return Err(unsup("GROUPING SETS")),
         E::Cube(_) => return Err(unsup("CUBE")),
@@ -830,12 +959,17 @@ fn number(s: &str) -> Result<Literal, Status> {
     if s.contains(['e', 'E']) {
         let value: f64 = s.parse().map_err(syntax)?;
         if !value.is_finite() {
-            return Err(frontend(Parse, "INVALID_NUMERIC_LITERAL_RANGE",
-                [s.into(), "DOUBLE".into(), f64::MIN.to_string(), f64::MAX.to_string()]));
+            return Err(frontend(
+                Parse,
+                "INVALID_NUMERIC_LITERAL_RANGE",
+                [s.into(), "DOUBLE".into(), f64::MIN.to_string(), f64::MAX.to_string()],
+            ));
         }
         return Ok(Literal::Double(value));
     }
-    if !s.contains('.') && let Ok(n) = s.parse::<i64>() {
+    if !s.contains('.')
+        && let Ok(n) = s.parse::<i64>()
+    {
         return Ok(match i32::try_from(n) {
             Ok(i) => Literal::Int(i),
             Err(_) => Literal::Long(n),
@@ -846,8 +980,11 @@ fn number(s: &str) -> Result<Literal, Status> {
     let scale = fraction.len();
     let precision = (digits + scale).max(1);
     if precision > 38 {
-        return Err(frontend(Arithmetic, "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
-            [precision.to_string(), "38".into()]));
+        return Err(frontend(
+            Arithmetic,
+            "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+            [precision.to_string(), "38".into()],
+        ));
     }
     let value = s.replace('.', "").parse().map_err(syntax)?;
     Ok(Literal::Decimal { value, precision: precision as u8, scale: scale as i8 })
@@ -858,10 +995,14 @@ fn number(s: &str) -> Result<Literal, Status> {
 // A dotted decimal is legal only at an isValidDecimal boundary.
 fn numeric_token(first: char, it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String, Status> {
     let mut token = first.to_string();
-    while let Some(c) = it.next_if(char::is_ascii_digit) { token.push(c); }
+    while let Some(c) = it.next_if(char::is_ascii_digit) {
+        token.push(c);
+    }
     if first != '.' && it.next_if_eq(&'.').is_some() {
         token.push('.');
-        while let Some(c) = it.next_if(char::is_ascii_digit) { token.push(c); }
+        while let Some(c) = it.next_if(char::is_ascii_digit) {
+            token.push(c);
+        }
     }
     let mut exponent = it.clone();
     if let Some(e @ ('e' | 'E')) = exponent.next() {
@@ -869,27 +1010,36 @@ fn numeric_token(first: char, it: &mut std::iter::Peekable<std::str::Chars<'_>>)
         if exponent.peek().is_some_and(char::is_ascii_digit) {
             token.push(e);
             token.extend(sign);
-            while let Some(c) = exponent.next_if(char::is_ascii_digit) { token.push(c); }
+            while let Some(c) = exponent.next_if(char::is_ascii_digit) {
+                token.push(c);
+            }
             *it = exponent;
         }
     }
     let mut tail = String::new();
-    while let Some(c) = it.next_if(|c| c.is_alphanumeric() || *c == '_') { tail.push(c); }
+    while let Some(c) = it.next_if(|c| c.is_alphanumeric() || *c == '_') {
+        tail.push(c);
+    }
     let integer = !token.contains(['.', 'e', 'E']);
     match tail.to_ascii_uppercase().as_str() {
-        "" if token.starts_with('.') && it.peek() == Some(&'.')
+        "" if token.starts_with('.')
+            && it.peek() == Some(&'.')
             && it.clone().nth(1).is_some_and(|c| c.is_ascii_alphabetic() || c == '_') =>
-            Err(frontend(Analysis, "INVALID_EXTRACT_BASE_FIELD_TYPE", [token, "DECIMAL".into()])),
+        {
+            Err(frontend(Analysis, "INVALID_EXTRACT_BASE_FIELD_TYPE", [token, "DECIMAL".into()]))
+        }
         "" => Ok(token),
         "L" if integer => Ok(token + "L"),
         "L" if token.contains('.') => Err(syntax("fractional long suffix")),
         "Y" | "S" if integer => Err(crate::unsupported("suffix", "sql numeric suffix")),
         "F" | "D" | "BD" => Err(crate::unsupported("suffix", "sql numeric suffix")),
-        _ if !tail.is_ascii() || token.contains(['+', '-']) =>
-            Err(crate::unsupported("sql-token", "ambiguous numeric token boundary")),
+        _ if !tail.is_ascii() || token.contains(['+', '-']) => {
+            Err(crate::unsupported("sql-token", "ambiguous numeric token boundary"))
+        }
         _ if token.starts_with('.') => Err(syntax("unexpected dot before identifier")),
-        _ if token.contains('.') =>
-            Err(frontend(Analysis, "INVALID_EXTRACT_BASE_FIELD_TYPE", [token, "DECIMAL".into()])),
+        _ if token.contains('.') => {
+            Err(frontend(Analysis, "INVALID_EXTRACT_BASE_FIELD_TYPE", [token, "DECIMAL".into()]))
+        }
         _ => Ok(format!("`{token}{tail}`")),
     }
 }
@@ -903,7 +1053,9 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
             for ch in char::decode_utf16(units) {
                 // The JVM UTF-8 encoder replaces each unpaired surrogate with '?'.
                 let c = ch.unwrap_or('?');
-                if c == '\'' { out.push(c); }
+                if c == '\'' {
+                    out.push(c);
+                }
                 out.push(c);
             }
             out.push('\'');
@@ -915,13 +1067,19 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
     let mut pending = None;
     while let Some(c) = it.next() {
         if c.is_whitespace() {
-            if pending.is_none() { out.push(' '); }
+            if pending.is_none() {
+                out.push(' ');
+            }
             continue;
         }
         if c == '-' && it.next_if_eq(&'-').is_some() {
             while let Some(ch) = it.next() {
-                if ch == '\\' && it.next_if_eq(&'\n').is_some() { continue; }
-                if matches!(ch, '\r' | '\n') { break; }
+                if ch == '\\' && it.next_if_eq(&'\n').is_some() {
+                    continue;
+                }
+                if matches!(ch, '\r' | '\n') {
+                    break;
+                }
             }
             out.push(' ');
             continue;
@@ -936,7 +1094,9 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
                     depth += 1;
                 } else if ch == '*' && it.next_if_eq(&'/').is_some() {
                     depth -= 1;
-                    if depth == 0 { break; }
+                    if depth == 0 {
+                        break;
+                    }
                 }
             }
             if depth != 0 {
@@ -952,7 +1112,9 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
             loop {
                 let Some(ch) = it.next() else { return Err(syntax("unterminated literal")) };
                 if ch == delim {
-                    if raw || it.next_if_eq(&delim).is_none() { break; }
+                    if raw || it.next_if_eq(&delim).is_none() {
+                        break;
+                    }
                 } else if !raw && ch == '\\' {
                     value.push(ch);
                     value.push(it.next().ok_or_else(|| syntax("incomplete escape"))?);
@@ -961,7 +1123,11 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
                 value.push(ch);
             }
             let units = pending.get_or_insert_with(Vec::new);
-            if raw { units.extend(value.encode_utf16()); } else { string_literal(&value, units)?; }
+            if raw {
+                units.extend(value.encode_utf16());
+            } else {
+                string_literal(&value, units)?;
+            }
             continue;
         }
         if pending.is_some() {
@@ -974,7 +1140,9 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
                 let Some(ch) = it.next() else { return Err(syntax("unterminated identifier")) };
                 out.push(ch);
                 if ch == c {
-                    if it.next_if_eq(&c).is_none() { break; }
+                    if it.next_if_eq(&c).is_none() {
+                        break;
+                    }
                     out.push(c);
                 }
             }
@@ -982,7 +1150,9 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
             out.push_str(&numeric_token(c, &mut it)?);
         } else if c.is_alphabetic() || c == '_' {
             let mut word = c.to_string();
-            while let Some(ch) = it.next_if(|x| x.is_alphanumeric() || *x == '_') { word.push(ch); }
+            while let Some(ch) = it.next_if(|x| x.is_alphanumeric() || *x == '_') {
+                word.push(ch);
+            }
             if !word.is_ascii() {
                 return Err(frontend(Parse, "INVALID_IDENTIFIER", [word]));
             }
@@ -997,15 +1167,22 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
                 let mut rest = it.clone();
                 while rest.next_if(|c| c.is_whitespace()).is_some() {}
                 let next: String = rest.by_ref().take(3).collect();
-                if next.eq_ignore_ascii_case("end") && !rest.peek().is_some_and(|x| x.is_alphanumeric() || *x == '_') {
+                if next.eq_ignore_ascii_case("end")
+                    && !rest.peek().is_some_and(|x| x.is_alphanumeric() || *x == '_')
+                {
                     word = format!("`{word}` AS `{next}`");
                     it = rest;
                 }
             }
             if matches!(it.peek(), Some('\"' | '\'')) {
                 match word.to_ascii_uppercase().as_str() {
-                    "B" | "E" | "N" => return Err(frontend(Parse, "UNSUPPORTED_TYPED_LITERAL",
-                        [word, "DATE, TIMESTAMP, TIMESTAMP_NTZ, TIMESTAMP_LTZ, INTERVAL, X".into()])),
+                    "B" | "E" | "N" => {
+                        return Err(frontend(
+                            Parse,
+                            "UNSUPPORTED_TYPED_LITERAL",
+                            [word, "DATE, TIMESTAMP, TIMESTAMP_NTZ, TIMESTAMP_LTZ, INTERVAL, X".into()],
+                        ));
+                    }
                     "X" => {}
                     _ => word.push(' '),
                 }
@@ -1058,7 +1235,10 @@ fn string_literal(text: &str, out: &mut Vec<u16>) -> Result<(), Status> {
             'r' => '\r',
             't' => '\t',
             'Z' => '\x1a',
-            '%' | '_' => { out.push(b'\\' as u16); c }
+            '%' | '_' => {
+                out.push(b'\\' as u16);
+                c
+            }
             other => other,
         };
         out.extend_from_slice(decoded.encode_utf16(&mut [0; 2]));
@@ -1080,8 +1260,11 @@ fn literal(value: &sql::Value) -> Result<Literal, Status> {
             }
             // Spark pads an odd number of hex digits on the left.
             let padded = if hex.len() % 2 == 1 { format!("0{hex}") } else { hex.clone() };
-            let bytes = (0..padded.len()).step_by(2).map(|i| u8::from_str_radix(&padded[i..i + 2], 16))
-                .collect::<Result<_, _>>().map_err(syntax)?;
+            let bytes = (0..padded.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&padded[i..i + 2], 16))
+                .collect::<Result<_, _>>()
+                .map_err(syntax)?;
             Literal::Binary(bytes)
         }
         V::Placeholder(_) => return Err(crate::unsupported("sql-parameters", "SQL parameter marker")),
@@ -1107,7 +1290,10 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
     let text = if ty == A::Date32 {
         text.split([' ', 'T']).next().unwrap()
     } else {
-        if text.split_once('.').is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 6) {
+        if text
+            .split_once('.')
+            .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 6)
+        {
             return Err(crate::unsupported("timestamp-precision", "timestamp requires nanosecond precision"));
         }
         if text.split_whitespace().count() > 2 {
@@ -1125,10 +1311,17 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
     let normalized;
     let fields: Vec<_> = text.split('-').collect();
     let digits = |v: &&str| (1..=2).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit());
-    if fields.len() <= 3 && fields[0].len() == 4 && fields[0].bytes().all(|b| b.is_ascii_digit())
+    if fields.len() <= 3
+        && fields[0].len() == 4
+        && fields[0].bytes().all(|b| b.is_ascii_digit())
         && fields[1..].iter().all(digits)
     {
-        normalized = format!("{}-{:0>2}-{:0>2}", fields[0], fields.get(1).unwrap_or(&"1"), fields.get(2).unwrap_or(&"1"));
+        normalized = format!(
+            "{}-{:0>2}-{:0>2}",
+            fields[0],
+            fields.get(1).unwrap_or(&"1"),
+            fields.get(2).unwrap_or(&"1")
+        );
     } else {
         normalized = text.to_owned();
     }
@@ -1183,11 +1376,13 @@ mod tests {
 
     #[test]
     fn select_order_limit() {
-        let filter = Plan::new(Node::Filter { input: Box::new(table("t")), cond: call(">", vec![col("a"), int(1)]) });
+        let filter =
+            Plan::new(Node::Filter { input: Box::new(table("t")), cond: call(">", vec![col("a"), int(1)]) });
         let plus = named(call("+", vec![col("b"), int(1)]), "c");
         let select = project(Some(filter), vec![col("a"), plus]);
         let sort = Plan::boxed(Node::Sort {
-            global: true, sql_ordinals: true,
+            global: true,
+            sql_ordinals: true,
             input: Box::new(select),
             order: vec![SortOrder { expr: int(2), desc: true, nulls_first: None }],
         });
@@ -1199,14 +1394,19 @@ mod tests {
             parse_query("SELECT DISTINCT a FROM t ORDER BY 1 NULLS LAST, b LIMIT 4 OFFSET 1").unwrap(),
             Plan::new(Node::Limit {
                 input: Plan::boxed(Node::Sort {
-                    global: true, sql_ordinals: true,
-                    input: Plan::boxed(Node::Distinct { input: Box::new(project(Some(table("t")), vec![col("a")])), columns: vec![] }),
+                    global: true,
+                    sql_ordinals: true,
+                    input: Plan::boxed(Node::Distinct {
+                        input: Box::new(project(Some(table("t")), vec![col("a")])),
+                        columns: vec![]
+                    }),
                     order: vec![
                         SortOrder { expr: int(1), desc: false, nulls_first: Some(false) },
                         SortOrder { expr: col("b"), desc: false, nulls_first: None },
                     ],
                 }),
-                limit: Some(4), offset: Some(1),
+                limit: Some(4),
+                offset: Some(1),
             })
         );
     }
@@ -1214,18 +1414,37 @@ mod tests {
     #[test]
     fn windows() {
         let inline = "PARTITION BY k ORDER BY t DESC NULLS FIRST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW";
-        let named = parse_query("SELECT 1 + sum(v) OVER w, first_value(v) IGNORE NULLS OVER w
-            FROM t WINDOW w AS (PARTITION BY k ORDER BY t DESC NULLS FIRST ROWS 2 PRECEDING)").unwrap();
-        assert_eq!(named, parse_query(&format!(
-            "SELECT 1 + sum(v) OVER ({inline}), first_value(v) IGNORE NULLS OVER ({inline}) FROM t"
-        )).unwrap());
-        let Expr::Window { spec, .. } = parse_expr(&format!("sum(v) OVER ({inline})")).unwrap() else { panic!() };
+        let named = parse_query(
+            "SELECT 1 + sum(v) OVER w, first_value(v) IGNORE NULLS OVER w
+            FROM t WINDOW w AS (PARTITION BY k ORDER BY t DESC NULLS FIRST ROWS 2 PRECEDING)",
+        )
+        .unwrap();
+        assert_eq!(
+            named,
+            parse_query(&format!(
+                "SELECT 1 + sum(v) OVER ({inline}), first_value(v) IGNORE NULLS OVER ({inline}) FROM t"
+            ))
+            .unwrap()
+        );
+        let Expr::Window { spec, .. } = parse_expr(&format!("sum(v) OVER ({inline})")).unwrap() else {
+            panic!()
+        };
         assert_eq!(spec.partition, vec![col("k")]);
         assert_eq!(spec.order, vec![SortOrder { expr: col("t"), desc: true, nulls_first: Some(true) }]);
-        assert_eq!(spec.frame, Some(WindowFrame {
-            range: false, lower: FrameBound::Offset { value: -2, scale: 0, preceding: true }, upper: FrameBound::CurrentRow,
-        }));
-        assert!(parse_query("SELECT sum(v) OVER missing FROM t").unwrap_err().message().contains("MISSING_WINDOW_SPECIFICATION"));
+        assert_eq!(
+            spec.frame,
+            Some(WindowFrame {
+                range: false,
+                lower: FrameBound::Offset { value: -2, scale: 0, preceding: true },
+                upper: FrameBound::CurrentRow,
+            })
+        );
+        assert!(
+            parse_query("SELECT sum(v) OVER missing FROM t")
+                .unwrap_err()
+                .message()
+                .contains("MISSING_WINDOW_SPECIFICATION")
+        );
         assert!(parse_query("SELECT sum(v) OVER w FROM t WINDOW w AS (), w AS ()").is_err());
     }
 
@@ -1233,22 +1452,34 @@ mod tests {
     fn group_and_having() {
         let count = call("count", vec![all()]);
         let expected = Plan::new(Node::Aggregate {
-            input: Box::new(table("t")), group: vec![int(1)], aggs: vec![col("k"), count.clone()],
-            keep_group: false, having: Some(call(">", vec![count.clone(), int(1)])),
+            input: Box::new(table("t")),
+            group: vec![int(1)],
+            aggs: vec![col("k"), count.clone()],
+            keep_group: false,
+            having: Some(call(">", vec![count.clone(), int(1)])),
         });
-        assert_eq!(parse_query("SELECT k, count(*) FROM t GROUP BY 1 HAVING count(*) > 1").unwrap(), expected);
+        assert_eq!(
+            parse_query("SELECT k, count(*) FROM t GROUP BY 1 HAVING count(*) > 1").unwrap(),
+            expected
+        );
         assert_eq!(
             parse_query("SELECT k AS x FROM t GROUP BY 1").unwrap(),
             Plan::new(Node::Aggregate {
-                input: Box::new(table("t")), group: vec![int(1)], aggs: vec![named(col("k"), "x")],
-                keep_group: false, having: None,
+                input: Box::new(table("t")),
+                group: vec![int(1)],
+                aggs: vec![named(col("k"), "x")],
+                keep_group: false,
+                having: None,
             })
         );
         assert_eq!(
             parse_query("SELECT count(*) HAVING true").unwrap(),
             Plan::new(Node::Aggregate {
-                input: Plan::boxed(Node::Empty { one_row: true }), group: vec![], aggs: vec![count],
-                keep_group: false, having: Some(Expr::Literal(Literal::Boolean(true))),
+                input: Plan::boxed(Node::Empty { one_row: true }),
+                group: vec![],
+                aggs: vec![count],
+                keep_group: false,
+                having: Some(Expr::Literal(Literal::Boolean(true))),
             })
         );
     }
@@ -1262,9 +1493,14 @@ mod tests {
                 input: Box::new(project(Some(table("u")), vec![col("k")])),
                 ctes: vec![
                     ("t".into(), one.clone()),
-                    ("u".into(), Plan::new(Node::Alias {
-                        input: Box::new(project(Some(table("t")), vec![all()])), name: "u".into(), columns: vec!["k".into()],
-                    })),
+                    (
+                        "u".into(),
+                        Plan::new(Node::Alias {
+                            input: Box::new(project(Some(table("t")), vec![all()])),
+                            name: "u".into(),
+                            columns: vec!["k".into()],
+                        })
+                    ),
                 ],
             })
         );
@@ -1278,8 +1514,12 @@ mod tests {
             assert_eq!(
                 parse_query(&format!("SELECT 1 {op} SELECT 2")).unwrap(),
                 Plan::new(Node::SetOp {
-                    left: Box::new(one.clone()), right: Box::new(project(None, vec![int(2)])),
-                    op: kind, all, by_name, allow_missing: false,
+                    left: Box::new(one.clone()),
+                    right: Box::new(project(None, vec![int(2)])),
+                    op: kind,
+                    all,
+                    by_name,
+                    allow_missing: false,
                 })
             );
         }
@@ -1288,24 +1528,40 @@ mod tests {
     #[test]
     fn joins() {
         let using = Plan::new(Node::Join {
-            left: Box::new(table("a")), right: Box::new(table("db.b")), kind: JoinKind::LeftOuter,
-            on: None, using: vec!["k".into(), "x".into()], natural: false,
+            left: Box::new(table("a")),
+            right: Box::new(table("db.b")),
+            kind: JoinKind::LeftOuter,
+            on: None,
+            using: vec!["k".into(), "x".into()],
+            natural: false,
         });
         let cross = Plan::new(Node::Join {
-            left: Box::new(using), right: Box::new(table("c")), kind: JoinKind::Cross,
-            on: None, using: vec![], natural: false,
+            left: Box::new(using),
+            right: Box::new(table("c")),
+            kind: JoinKind::Cross,
+            on: None,
+            using: vec![],
+            natural: false,
         });
         assert_eq!(
             parse_query("SELECT a.* FROM a LEFT JOIN db.b USING (k, x), c").unwrap(),
             project(Some(cross), vec![Expr::Star { target: Some(vec!["a".into()]), plan_id: None }])
         );
         let nested = Plan::new(Node::Join {
-            left: Box::new(table("b")), right: Box::new(table("c")), kind: JoinKind::Inner,
-            on: None, using: vec![], natural: true,
+            left: Box::new(table("b")),
+            right: Box::new(table("c")),
+            kind: JoinKind::Inner,
+            on: None,
+            using: vec![],
+            natural: true,
         });
         let semi = Plan::new(Node::Join {
-            left: Box::new(table("a")), right: Box::new(nested), kind: JoinKind::LeftSemi,
-            on: Some(call("==", vec![col("a.k"), col("b.k")])), using: vec![], natural: false,
+            left: Box::new(table("a")),
+            right: Box::new(nested),
+            kind: JoinKind::LeftSemi,
+            on: Some(call("==", vec![col("a.k"), col("b.k")])),
+            using: vec![],
+            natural: false,
         });
         assert_eq!(
             parse_query("SELECT * FROM a LEFT SEMI JOIN (b NATURAL JOIN c) ON a.k = b.k").unwrap(),
@@ -1315,13 +1571,26 @@ mod tests {
 
     #[test]
     fn arrays() {
-        assert_eq!(parse_expr("[1,2][0]").unwrap(), call("[]", vec![call("array", vec![int(1), int(2)]), int(0)]));
-        assert!(matches!(parse_expr("posexplode(a) AS (i, x)").unwrap(), Expr::MultiAlias { names, .. } if names == ["i", "x"]));
-        assert_eq!(parse_query("SELECT * FROM t LATERAL VIEW OUTER explode(a) v AS x").unwrap(),
-            project(Some(Plan::new(Node::LateralView {
-                input: Box::new(table("t")), generator: call("explode", vec![col("a")]),
-                qualifier: "v".into(), aliases: vec!["x".into()], outer: true,
-            })), vec![all()]));
+        assert_eq!(
+            parse_expr("[1,2][0]").unwrap(),
+            call("[]", vec![call("array", vec![int(1), int(2)]), int(0)])
+        );
+        assert!(
+            matches!(parse_expr("posexplode(a) AS (i, x)").unwrap(), Expr::MultiAlias { names, .. } if names == ["i", "x"])
+        );
+        assert_eq!(
+            parse_query("SELECT * FROM t LATERAL VIEW OUTER explode(a) v AS x").unwrap(),
+            project(
+                Some(Plan::new(Node::LateralView {
+                    input: Box::new(table("t")),
+                    generator: call("explode", vec![col("a")]),
+                    qualifier: "v".into(),
+                    aliases: vec!["x".into()],
+                    outer: true,
+                })),
+                vec![all()]
+            )
+        );
     }
 
     #[test]
@@ -1334,7 +1603,9 @@ mod tests {
         ]));
         assert_eq!(parse_query("VALUES (1, 'a'), (2, 'b')").unwrap(), values);
         let aliased = Plan::new(Node::Alias {
-            input: Box::new(values), name: "v".into(), columns: vec!["n".into(), "s".into()],
+            input: Box::new(values),
+            name: "v".into(),
+            columns: vec!["n".into(), "s".into()],
         });
         assert_eq!(
             parse_query("SELECT n FROM VALUES (1, 'a'), (2, 'b') AS v(n, s)").unwrap(),
@@ -1393,17 +1664,28 @@ mod tests {
         assert!(parse_expr("1.5a").unwrap_err().message().contains("INVALID_EXTRACT_BASE_FIELD_TYPE"));
         assert!(parse_expr(".1e").unwrap_err().message().contains("PARSE_SYNTAX_ERROR"));
         assert!(parse_expr("1$abc").unwrap_err().message().contains("U-sql-token"));
-        assert!(parse_query("SELECT 1 OFFSET (2) LIMIT 1").unwrap_err().message().contains("PARSE_SYNTAX_ERROR"));
-        assert!(parse_query("SELECT 1 OFFSET 2 LIMIT 1").unwrap_err().message().contains("PARSE_SYNTAX_ERROR"));
+        assert!(
+            parse_query("SELECT 1 OFFSET (2) LIMIT 1").unwrap_err().message().contains("PARSE_SYNTAX_ERROR")
+        );
+        assert!(
+            parse_query("SELECT 1 OFFSET 2 LIMIT 1").unwrap_err().message().contains("PARSE_SYNTAX_ERROR")
+        );
         assert!(parse_query("SELECT 'OFFSET 2 LIMIT 1', 1 AS `a'b` -- '\"").is_ok());
-        assert!(parse_expr(&"9".repeat(39)).unwrap_err().message().contains("DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"));
+        assert!(
+            parse_expr(&"9".repeat(39))
+                .unwrap_err()
+                .message()
+                .contains("DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION")
+        );
     }
 
     #[test]
     fn long_operator_chains() {
         let sql = "a - ".repeat(160) + "1";
         let e = parse_expr(&sql).unwrap();
-        assert!(matches!(e, Expr::Function { name, args, .. } if name == "-" && args.last() == Some(&int(1))));
+        assert!(
+            matches!(e, Expr::Function { name, args, .. } if name == "-" && args.last() == Some(&int(1)))
+        );
         let casts = format!("a{}", "::int".repeat(160));
         assert_eq!(parse_expr(&casts).unwrap_err().code(), Code::InvalidArgument);
         let union = "SELECT 1 UNION ALL ".repeat(1200) + "SELECT 2 ORDER BY 1";
@@ -1412,39 +1694,71 @@ mod tests {
 
     #[test]
     fn expressions() {
+        assert_eq!(
+            parse_expr("max(DISTINCT a) FILTER (WHERE a>1)").unwrap(),
+            Expr::Function {
+                name: "max".into(),
+                args: vec![col("a")],
+                distinct: true,
+                filter: Some(Box::new(call(">", vec![col("a"), int(1)]))),
+            }
+        );
         assert_eq!(parse_expr("a + 1 as b").unwrap(), named(call("+", vec![col("a"), int(1)]), "b"));
         assert_eq!(parse_expr("Db.T.`A.B`").unwrap(), col("Db.T.`A.B`"));
         assert_eq!(parse_expr("10 Y").unwrap(), named(int(10), "Y"));
-        assert_eq!(parse_expr("CASE WHEN a THEN 1 ELSE 2 END").unwrap(), call("when", vec![col("a"), int(1), int(2)]));
+        assert_eq!(
+            parse_expr("CASE WHEN a THEN 1 ELSE 2 END").unwrap(),
+            call("when", vec![col("a"), int(1), int(2)])
+        );
         assert_eq!(
             parse_expr("CASE a WHEN 1 THEN 2 END").unwrap(),
             call("when", vec![call("==", vec![col("a"), int(1)]), int(2)])
         );
-        assert_eq!(
-            parse_expr("a BETWEEN 1 AND 2").unwrap(),
-            call("between", vec![col("a"), int(1), int(2)])
-        );
-        for (s, is_try) in [("CAST(a AS decimal(10,2))", false), ("a::decimal(10,2)", false), ("TRY_CAST(a AS decimal(10,2))", true)] {
+        assert_eq!(parse_expr("a BETWEEN 1 AND 2").unwrap(), call("between", vec![col("a"), int(1), int(2)]));
+        for (s, is_try) in [
+            ("CAST(a AS decimal(10,2))", false),
+            ("a::decimal(10,2)", false),
+            ("TRY_CAST(a AS decimal(10,2))", true),
+        ] {
             assert_eq!(
                 parse_expr(s).unwrap(),
-                Expr::Cast { expr: Box::new(col("a")), to: DataType::Decimal(10, 2), mode: if is_try { ir::EvalMode::Try } else { ir::EvalMode::Unspecified }, keep_name: false }
+                Expr::Cast {
+                    expr: Box::new(col("a")),
+                    to: DataType::Decimal(10, 2),
+                    mode: if is_try { ir::EvalMode::Try } else { ir::EvalMode::Unspecified },
+                    keep_name: false
+                }
             );
         }
         assert_eq!(
             parse_expr("SUM(DISTINCT a)").unwrap(),
-            Expr::Function { name: "sum".into(), args: vec![col("a")], distinct: true }
+            Expr::Function { name: "sum".into(), args: vec![col("a")], distinct: true, filter: None }
         );
         for (op, fun) in [
-            ("DIV", "div"), ("==", "=="), ("<>", "!="), ("<=>", "<=>"), ("||", "concat"),
-            ("REGEXP", "rlike"), ("RLIKE", "rlike"), ("ILIKE", "ilike"), ("IS NOT DISTINCT FROM", "<=>"),
+            ("DIV", "div"),
+            ("==", "=="),
+            ("<>", "!="),
+            ("<=>", "<=>"),
+            ("||", "concat"),
+            ("REGEXP", "rlike"),
+            ("RLIKE", "rlike"),
+            ("ILIKE", "ilike"),
+            ("IS NOT DISTINCT FROM", "<=>"),
         ] {
-            assert_eq!(parse_expr(&format!("a {op} b")).unwrap(), call(fun, vec![col("a"), col("b")]), "{op}");
+            assert_eq!(
+                parse_expr(&format!("a {op} b")).unwrap(),
+                call(fun, vec![col("a"), col("b")]),
+                "{op}"
+            );
         }
     }
 
     #[test]
     fn commands() {
-        assert_eq!(parse_statement("SET a.b=c").unwrap(), Statement::Set { key: "a.b".into(), value: Some("c".into()) });
+        assert_eq!(
+            parse_statement("SET a.b=c").unwrap(),
+            Statement::Set { key: "a.b".into(), value: Some("c".into()) }
+        );
         assert_eq!(
             parse_statement(" sEt a.b = 'c=d' ; ").unwrap(),
             Statement::Set { key: "a.b".into(), value: Some("'c=d'".into()) }
@@ -1453,7 +1767,10 @@ mod tests {
         assert_eq!(parse_statement("RESET").unwrap(), Statement::Reset { key: None });
         assert_eq!(parse_statement("RESET a.b;").unwrap(), Statement::Reset { key: Some("a.b".into()) });
         assert_eq!(parse_statement("CLEAR   CACHE;").unwrap(), Statement::ClearCache);
-        assert_eq!(parse_statement("CACHE lazy TABLE db.`a.b`;").unwrap(), Statement::CacheTable { name: vec!["db".into(), "a.b".into()] });
+        assert_eq!(
+            parse_statement("CACHE lazy TABLE db.`a.b`;").unwrap(),
+            Statement::CacheTable { name: vec!["db".into(), "a.b".into()] }
+        );
         assert_eq!(
             parse_statement("UNCACHE TABLE IF EXISTS x").unwrap(),
             Statement::UncacheTable { name: vec!["x".into()], if_exists: true }
@@ -1461,20 +1778,31 @@ mod tests {
         assert_eq!(
             parse_statement("CREATE OR REPLACE TEMP VIEW v AS SELECT 1").unwrap(),
             Statement::CreateTempView {
-                name: "v".into(), global: false, replace: true, if_not_exists: false, query: project(None, vec![int(1)]),
+                name: "v".into(),
+                global: false,
+                replace: true,
+                if_not_exists: false,
+                query: project(None, vec![int(1)]),
             }
         );
         assert_eq!(
             parse_statement("CREATE TEMPORARY VIEW IF NOT EXISTS global AS SELECT 1").unwrap(),
             Statement::CreateTempView {
-                name: "global".into(), global: false, replace: false, if_not_exists: true, query: project(None, vec![int(1)]),
+                name: "global".into(),
+                global: false,
+                replace: false,
+                if_not_exists: true,
+                query: project(None, vec![int(1)]),
             }
         );
         assert_eq!(
             parse_statement("DROP TEMPORARY FUNCTION IF EXISTS db.f").unwrap(),
             Statement::DropFunction { name: ir::split_name("db.f").unwrap(), if_exists: true }
         );
-        assert_eq!(parse_statement("DROP TABLE IF EXISTS x").unwrap(), Statement::DropTable { name: vec!["x".into()], if_exists: true });
+        assert_eq!(
+            parse_statement("DROP TABLE IF EXISTS x").unwrap(),
+            Statement::DropTable { name: vec!["x".into()], if_exists: true }
+        );
         assert_eq!(
             parse_statement("DROP FUNCTION db.f").unwrap(),
             Statement::DropFunction { name: ir::split_name("db.f").unwrap(), if_exists: false }
@@ -1500,14 +1828,23 @@ mod tests {
 
     #[test]
     fn spark_predicate_precedence_and_pagination() {
-        assert_eq!(parse_expr("a BETWEEN b AND c = d").unwrap(),
-                   parse_expr("a BETWEEN b AND (c = d)").unwrap());
-        assert_eq!(parse_expr("a BETWEEN b AND c <=> d").unwrap(),
-                   parse_expr("a BETWEEN b AND (c <=> d)").unwrap());
-        assert_ne!(parse_expr("(a BETWEEN b AND c) = d").unwrap(),
-                   parse_expr("a BETWEEN b AND c = d").unwrap());
-        for s in ["SELECT 1 IS NULL IS NULL", "SELECT NULL BETWEEN 0 AND 1 IS NULL",
-                  "SELECT id FROM range(2) OFFSET 1 ROWS"] {
+        assert_eq!(
+            parse_expr("a BETWEEN b AND c = d").unwrap(),
+            parse_expr("a BETWEEN b AND (c = d)").unwrap()
+        );
+        assert_eq!(
+            parse_expr("a BETWEEN b AND c <=> d").unwrap(),
+            parse_expr("a BETWEEN b AND (c <=> d)").unwrap()
+        );
+        assert_ne!(
+            parse_expr("(a BETWEEN b AND c) = d").unwrap(),
+            parse_expr("a BETWEEN b AND c = d").unwrap()
+        );
+        for s in [
+            "SELECT 1 IS NULL IS NULL",
+            "SELECT NULL BETWEEN 0 AND 1 IS NULL",
+            "SELECT id FROM range(2) OFFSET 1 ROWS",
+        ] {
             assert!(parse_query(s).unwrap_err().message().contains("PARSE_SYNTAX_ERROR"));
         }
         parse_query("SELECT (1 IS NULL) IS NULL").unwrap();
@@ -1527,7 +1864,9 @@ mod tests {
             assert_eq!(err.code(), Code::InvalidArgument, "{s}: {err}");
             assert!(err.message().starts_with("[PARSE_SYNTAX_ERROR]"), "{s}: {err}");
         }
-        for s in ["a +", "a AS b c", "a,b", "a;", "DATE '2023-02-29'", "123456789012345678901234567890123456789"] {
+        for s in
+            ["a +", "a AS b c", "a,b", "a;", "DATE '2023-02-29'", "123456789012345678901234567890123456789"]
+        {
             assert_eq!(parse_expr(s).unwrap_err().code(), Code::InvalidArgument, "{s}");
         }
     }
@@ -1535,24 +1874,45 @@ mod tests {
     #[test]
     fn unsupported() {
         for s in [
-            "SET", "SET -v", "SET VAR a=1", "SET VARIABLE a=1",
-            "CREATE TEMP VIEW v(a) AS SELECT 1", "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t",
-            "WITH t(c INT) AS (SELECT 1) SELECT * FROM t", "SELECT 1 LIMIT ALL",
-            "SELECT a FROM t GROUP BY ALL", "SELECT a FROM t GROUP BY ROLLUP(a)", "SELECT a FROM t GROUP BY CUBE(a)",
-            "SELECT a FROM t GROUP BY GROUPING SETS ((a),())", "SELECT * EXCEPT (a) FROM t",
-            "SELECT * FROM t SORT BY a", "SELECT * FROM t DISTRIBUTE BY a", "SELECT * FROM t CLUSTER BY a",
+            "SET",
+            "SET -v",
+            "SET VAR a=1",
+            "SET VARIABLE a=1",
+            "CREATE TEMP VIEW v(a) AS SELECT 1",
+            "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t",
+            "WITH t(c INT) AS (SELECT 1) SELECT * FROM t",
+            "SELECT 1 LIMIT ALL",
+            "SELECT a FROM t GROUP BY ALL",
+            "SELECT a FROM t GROUP BY ROLLUP(a)",
+            "SELECT a FROM t GROUP BY CUBE(a)",
+            "SELECT a FROM t GROUP BY GROUPING SETS ((a),())",
+            "SELECT * EXCEPT (a) FROM t",
+            "SELECT * FROM t SORT BY a",
+            "SELECT * FROM t DISTRIBUTE BY a",
+            "SELECT * FROM t CLUSTER BY a",
             "SELECT * FROM t TABLESAMPLE (10 PERCENT)",
-            "SELECT * FROM t QUALIFY a = 1", "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a GROUPS CURRENT ROW)",
-            "SELECT * FROM t PIVOT (sum(a) FOR k IN (1, 2))", "SELECT a FROM t LIMIT k",
+            "SELECT * FROM t QUALIFY a = 1",
+            "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a GROUPS CURRENT ROW)",
+            "SELECT * FROM t PIVOT (sum(a) FOR k IN (1, 2))",
+            "SELECT a FROM t LIMIT k",
         ] {
             let err = parse_statement(s).unwrap_err();
             assert_eq!(err.code(), Code::Unimplemented, "{s}: {err}");
             assert!(err.message().contains("sql "), "{s}: {err}");
         }
         for s in [
-            "10Y", "1.5BD", "INTERVAL '1' DAY", "INTERVAL '1 day'", "first(a IGNORE NULLS)", "x LIKE 'a' ESCAPE '!'",
-            "(SELECT 1)", "EXISTS(SELECT 1)", "a IN (SELECT a FROM t)", "sum(a) OVER (ORDER BY a GROUPS CURRENT ROW)",
-            "max(a) FILTER (WHERE a>1)", "max(a) IGNORE NULLS", "percentile(0.5) WITHIN GROUP (ORDER BY a)",
+            "10Y",
+            "1.5BD",
+            "INTERVAL '1' DAY",
+            "INTERVAL '1 day'",
+            "first(a IGNORE NULLS)",
+            "x LIKE 'a' ESCAPE '!'",
+            "(SELECT 1)",
+            "EXISTS(SELECT 1)",
+            "a IN (SELECT a FROM t)",
+            "sum(a) OVER (ORDER BY a GROUPS CURRENT ROW)",
+            "max(a) IGNORE NULLS",
+            "percentile(0.5) WITHIN GROUP (ORDER BY a)",
         ] {
             let err = parse_expr(s).unwrap_err();
             assert_eq!(err.code(), Code::Unimplemented, "{s}: {err}");

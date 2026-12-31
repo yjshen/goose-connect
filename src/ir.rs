@@ -46,7 +46,11 @@ pub enum Literal {
     Long(i64),
     Float(f32),
     Double(f64),
-    Decimal { value: i128, precision: u8, scale: i8 },
+    Decimal {
+        value: i128,
+        precision: u8,
+        scale: i8,
+    },
     String(String),
     Binary(Vec<u8>),
     /// Days since 1970-01-01.
@@ -70,37 +74,71 @@ impl PartialEq for Literal {
             (Byte(a), Byte(b)) => a == b,
             (Short(a), Short(b)) => a == b,
             (Int(a), Int(b)) | (Date(a), Date(b)) => a == b,
-            (Long(a), Long(b)) | (Timestamp(a), Timestamp(b)) | (TimestampNtz(a), TimestampNtz(b))
+            (Long(a), Long(b))
+            | (Timestamp(a), Timestamp(b))
+            | (TimestampNtz(a), TimestampNtz(b))
             | (LocalTimestamp(a), LocalTimestamp(b)) => a == b,
             (Double(a), Double(b)) => a.to_bits() == b.to_bits(),
             (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
             (String(a), String(b)) => a == b,
             (Binary(a), Binary(b)) => a == b,
-            (Decimal { value: a, precision: p, scale: s }, Decimal { value: b, precision: q, scale: t }) =>
-                (a, p, s) == (b, q, t),
+            (Decimal { value: a, precision: p, scale: s }, Decimal { value: b, precision: q, scale: t }) => {
+                (a, p, s) == (b, q, t)
+            }
             _ => false,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvalMode { Unspecified, Legacy, Ansi, Try }
+pub enum EvalMode {
+    Unspecified,
+    Legacy,
+    Ansi,
+    Try,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Literal),
     /// Multi-part name (`t.a`, `a`), optionally pinned to a plan by `df["a"]`.
-    Column { name: Vec<String>, plan_id: Option<i64> },
+    Column {
+        name: Vec<String>,
+        plan_id: Option<i64>,
+    },
     /// `*`, `t.*`, or `df["*"]`.
-    Star { target: Option<Vec<String>>, plan_id: Option<i64> },
-    Alias { expr: Box<Expr>, name: String },
-    MultiAlias { expr: Box<Expr>, names: Vec<String> },
+    Star {
+        target: Option<Vec<String>>,
+        plan_id: Option<i64>,
+    },
+    Alias {
+        expr: Box<Expr>,
+        name: String,
+    },
+    MultiAlias {
+        expr: Box<Expr>,
+        names: Vec<String>,
+    },
     /// `keep_name`: the result keeps the child's column name (DataFrame `col.cast`),
     /// otherwise it is named `CAST(child AS TYPE)` (SQL CAST).
-    Cast { expr: Box<Expr>, to: DataType, mode: EvalMode, keep_name: bool },
+    Cast {
+        expr: Box<Expr>,
+        to: DataType,
+        mode: EvalMode,
+        keep_name: bool,
+    },
     /// Any function or operator by Spark's function name (`+`, `==`, `and`, `sum`, ...).
-    Function { name: String, args: Vec<Expr>, distinct: bool },
-    Window { function: Box<Expr>, spec: Box<WindowSpec>, ignore_nulls: Option<bool> },
+    Function {
+        name: String,
+        args: Vec<Expr>,
+        distinct: bool,
+        filter: Option<Box<Expr>>,
+    },
+    Window {
+        function: Box<Expr>,
+        spec: Box<WindowSpec>,
+        ignore_nulls: Option<bool>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,7 +162,11 @@ pub enum FrameBound {
     CurrentRow,
     /// Signed displacement in units of 10^-scale. Keep SQL PRECEDING separate
     /// from Connect's negative FOLLOWING for Spark's generated column name.
-    Offset { value: i128, scale: i8, preceding: bool },
+    Offset {
+        value: i128,
+        scale: i8,
+        preceding: bool,
+    },
 }
 
 impl FrameBound {
@@ -133,7 +175,12 @@ impl FrameBound {
             Expr::Literal(Literal::Int(n)) => (i128::from(n), 0),
             Expr::Literal(Literal::Long(n)) => (i128::from(n), 0),
             Expr::Literal(Literal::Decimal { value, scale, .. }) if scale >= 0 => (value, scale),
-            _ => return Err(crate::unsupported("window-call", "window frame offset other than an integer or decimal literal")),
+            _ => {
+                return Err(crate::unsupported(
+                    "window-call",
+                    "window frame offset other than an integer or decimal literal",
+                ));
+            }
         };
         Ok(Self::Offset { value: if preceding { -value } else { value }, scale, preceding })
     }
@@ -184,41 +231,123 @@ pub struct RawScan {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
-    Range { start: i64, end: i64, step: i64, partitions: Option<i32> },
+    Range {
+        start: i64,
+        end: i64,
+        step: i64,
+        partitions: Option<i32>,
+    },
     /// Arrow IPC stream and/or declared schema (schema alone: an empty relation).
-    LocalRelation { data: Option<Vec<u8>>, schema: Option<Vec<Field>> },
+    LocalRelation {
+        data: Option<Vec<u8>>,
+        schema: Option<Vec<Field>>,
+    },
     /// CTE, temporary view or GooseDB table, looked up in that order.
-    Table { name: Vec<String> },
+    Table {
+        name: Vec<String>,
+    },
     Files(std::sync::Arc<RawScan>),
     /// Table-valued function call in FROM (`range(10)`).
-    TableFunction { name: String, args: Vec<Expr> },
+    TableFunction {
+        name: String,
+        args: Vec<Expr>,
+    },
     /// No columns, one row (`SELECT 1` has no FROM) or zero rows.
-    Empty { one_row: bool },
+    Empty {
+        one_row: bool,
+    },
     /// Inline table; columns are named col1, col2, ...
     Values(Vec<Vec<Expr>>),
     /// `input: None` is a SELECT without FROM.
-    Project { input: Option<Box<Plan>>, exprs: Vec<Expr> },
-    LateralView { input: Box<Plan>, generator: Expr, qualifier: String, aliases: Vec<String>, outer: bool },
-    RepartitionByColumn { input: Box<Plan>, columns: Vec<Expr> },
-    Filter { input: Box<Plan>, cond: Expr },
-    Limit { input: Box<Plan>, limit: Option<i64>, offset: Option<i64> },
-    Sort { input: Box<Plan>, order: Vec<SortOrder>, global: bool, sql_ordinals: bool },
+    Project {
+        input: Option<Box<Plan>>,
+        exprs: Vec<Expr>,
+    },
+    LateralView {
+        input: Box<Plan>,
+        generator: Expr,
+        qualifier: String,
+        aliases: Vec<String>,
+        outer: bool,
+    },
+    RepartitionByColumn {
+        input: Box<Plan>,
+        columns: Vec<Expr>,
+    },
+    Filter {
+        input: Box<Plan>,
+        cond: Expr,
+    },
+    Limit {
+        input: Box<Plan>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    },
+    Sort {
+        input: Box<Plan>,
+        order: Vec<SortOrder>,
+        global: bool,
+        sql_ordinals: bool,
+    },
     /// SQL grouping positions stay unresolved until the SELECT list is available.
     /// `keep_group`: output the grouping expressions before `aggs` (DataFrame groupBy).
     /// `having`: SQL HAVING, may use aggregates and aliases of `aggs`.
-    Aggregate { input: Box<Plan>, group: Vec<Expr>, aggs: Vec<Expr>, keep_group: bool, having: Option<Expr> },
-    Join { left: Box<Plan>, right: Box<Plan>, kind: JoinKind, on: Option<Expr>, using: Vec<String>, natural: bool },
-    SetOp { left: Box<Plan>, right: Box<Plan>, op: SetOpKind, all: bool, by_name: bool, allow_missing: bool },
+    Aggregate {
+        input: Box<Plan>,
+        group: Vec<Expr>,
+        aggs: Vec<Expr>,
+        keep_group: bool,
+        having: Option<Expr>,
+    },
+    Join {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        kind: JoinKind,
+        on: Option<Expr>,
+        using: Vec<String>,
+        natural: bool,
+    },
+    SetOp {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        op: SetOpKind,
+        all: bool,
+        by_name: bool,
+        allow_missing: bool,
+    },
     /// `columns` empty: distinct over all columns; otherwise dropDuplicates(columns).
-    Distinct { input: Box<Plan>, columns: Vec<String> },
+    Distinct {
+        input: Box<Plan>,
+        columns: Vec<String>,
+    },
     /// Subquery / table alias; non-empty `columns` renames the output (`t(a, b)`).
-    Alias { input: Box<Plan>, name: String, columns: Vec<String> },
-    WithCtes { input: Box<Plan>, ctes: Vec<(String, Plan)> },
-    ToDf { input: Box<Plan>, names: Vec<String> },
-    Rename { input: Box<Plan>, pairs: Vec<(String, String)> },
-    Drop { input: Box<Plan>, exprs: Vec<Expr>, names: Vec<String> },
+    Alias {
+        input: Box<Plan>,
+        name: String,
+        columns: Vec<String>,
+    },
+    WithCtes {
+        input: Box<Plan>,
+        ctes: Vec<(String, Plan)>,
+    },
+    ToDf {
+        input: Box<Plan>,
+        names: Vec<String>,
+    },
+    Rename {
+        input: Box<Plan>,
+        pairs: Vec<(String, String)>,
+    },
+    Drop {
+        input: Box<Plan>,
+        exprs: Vec<Expr>,
+        names: Vec<String>,
+    },
     /// Each expression is an `Expr::Alias`; same-named columns are replaced in place.
-    WithColumns { input: Box<Plan>, exprs: Vec<Expr> },
+    WithColumns {
+        input: Box<Plan>,
+        exprs: Vec<Expr>,
+    },
 }
 
 impl Plan {
@@ -235,18 +364,46 @@ impl Plan {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Query(Plan),
-    CreateTempView { name: String, global: bool, replace: bool, if_not_exists: bool, query: Plan },
+    CreateTempView {
+        name: String,
+        global: bool,
+        replace: bool,
+        if_not_exists: bool,
+        query: Plan,
+    },
     /// DROP VIEW and DROP TEMPORARY VIEW.
-    DropView { name: Vec<String>, if_exists: bool },
-    DropTable { name: Vec<String>, if_exists: bool },
-    DropFunction { name: Vec<String>, if_exists: bool },
-    DropDatabase { name: Vec<String>, if_exists: bool },
+    DropView {
+        name: Vec<String>,
+        if_exists: bool,
+    },
+    DropTable {
+        name: Vec<String>,
+        if_exists: bool,
+    },
+    DropFunction {
+        name: Vec<String>,
+        if_exists: bool,
+    },
+    DropDatabase {
+        name: Vec<String>,
+        if_exists: bool,
+    },
     /// `SET k=v` (value is the raw text after `=`, trimmed, as Spark keeps it),
     /// `SET k` (value None).
-    Set { key: String, value: Option<String> },
-    Reset { key: Option<String> },
-    CacheTable { name: Vec<String> },
-    UncacheTable { name: Vec<String>, if_exists: bool },
+    Set {
+        key: String,
+        value: Option<String>,
+    },
+    Reset {
+        key: Option<String>,
+    },
+    CacheTable {
+        name: Vec<String>,
+    },
+    UncacheTable {
+        name: Vec<String>,
+        if_exists: bool,
+    },
     ClearCache,
 }
 
@@ -388,7 +545,10 @@ struct DdlParser<'a> {
 
 impl DdlParser<'_> {
     fn err(&self) -> Status {
-        Status::invalid_argument(format!("[PARSE_SYNTAX_ERROR] Syntax error in type string at token {}.", self.i))
+        Status::invalid_argument(format!(
+            "[PARSE_SYNTAX_ERROR] Syntax error in type string at token {}.",
+            self.i
+        ))
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -487,8 +647,11 @@ impl DdlParser<'_> {
                     let s = if self.eat_p(',') { self.num()? } else { 0 };
                     self.expect_p(')')?;
                     if p > 38 {
-                        return Err(crate::errors::frontend(crate::errors::SparkExceptionKind::Arithmetic,
-                            "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION", [p.to_string(), "38".into()]));
+                        return Err(crate::errors::frontend(
+                            crate::errors::SparkExceptionKind::Arithmetic,
+                            "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+                            [p.to_string(), "38".into()],
+                        ));
                     }
                     if p < 1 || !(0..=p).contains(&s) {
                         return Err(Status::invalid_argument(format!("invalid decimal({p},{s})")));
@@ -538,8 +701,11 @@ impl DdlParser<'_> {
                 T::Struct(fields)
             }
             _ => {
-                return Err(crate::errors::frontend(crate::errors::SparkExceptionKind::Parse,
-                    "UNSUPPORTED_DATATYPE", [format!("\"{}\"", word.to_uppercase())]));
+                return Err(crate::errors::frontend(
+                    crate::errors::SparkExceptionKind::Parse,
+                    "UNSUPPORTED_DATATYPE",
+                    [format!("\"{}\"", word.to_uppercase())],
+                ));
             }
         })
     }
@@ -555,8 +721,17 @@ mod tests {
 
     #[test]
     fn spark_types_missing_from_the_ir_are_numbered() {
-        for ddl in ["time", "time(6)", "interval year to month", "interval day to second",
-                    "geography(4326)", "geometry", "variant", "timestamp_ntz(9)", "array<variant>"] {
+        for ddl in [
+            "time",
+            "time(6)",
+            "interval year to month",
+            "interval day to second",
+            "geography(4326)",
+            "geometry",
+            "variant",
+            "timestamp_ntz(9)",
+            "array<variant>",
+        ] {
             let status = parse_ddl(ddl).unwrap_err();
             assert!(status.message().contains("[U-type]"), "{ddl}: {status}");
         }
@@ -595,7 +770,10 @@ mod tests {
             parse_ddl("array<struct<a:int,`b c`: string not null>>").unwrap(),
             T::Array(Box::new(T::Struct(vec![f("a", T::Int, true), f("b c", T::String, false)])), true)
         );
-        assert_eq!(parse_ddl("map<string, array<long>>").unwrap(), T::Map(Box::new(T::String), Box::new(T::Array(Box::new(T::Long), true)), true));
+        assert_eq!(
+            parse_ddl("map<string, array<long>>").unwrap(),
+            T::Map(Box::new(T::String), Box::new(T::Array(Box::new(T::Long), true)), true)
+        );
         assert_eq!(
             parse_ddl("a INT, b string NOT NULL COMMENT 'x'").unwrap(),
             T::Struct(vec![f("a", T::Int, true), f("b", T::String, false)])

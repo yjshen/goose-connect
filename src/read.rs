@@ -18,21 +18,11 @@ pub async fn execute_plan(
 ) -> Result<Response<ResponseStream>, Status> {
     let req = request.into_inner();
     let sess = server.session(&req.session_id)?;
-    let op_type = req
-        .plan
-        .and_then(|p| p.op_type)
-        .ok_or_else(|| Status::invalid_argument("missing plan"))?;
+    let op_type = req.plan.and_then(|p| p.op_type).ok_or_else(|| Status::invalid_argument("missing plan"))?;
     // PySpark requests reattachable execution by default. Successful streams
     // always send ResultComplete, and no responses are retained for replay.
     let op = req.operation_id.unwrap_or_else(|| server.new_id());
-    Ok(Response::new(stream(
-        server.backend.clone(),
-        sess,
-        req.session_id,
-        op,
-        op_type,
-        server.new_id(),
-    )))
+    Ok(Response::new(stream(server.backend.clone(), sess, req.session_id, op, op_type, server.new_id())))
 }
 
 pub async fn analyze_plan(
@@ -496,7 +486,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn run_query(q: emit::Executable) -> Result<Vec<RecordBatch>, Status> {
-        let server = test_server();
+        run_query_on(&test_server(), q)
+    }
+
+    pub(super) fn run_query_on(server: &Server, q: emit::Executable) -> Result<Vec<RecordBatch>, Status> {
         let sess = server.session("file")?;
         let op = Operation::snapshot(&sess)?;
         block_on(async {
@@ -544,8 +537,9 @@ pub(crate) mod tests {
             let e = run(&sql, &[]).unwrap_err();
             assert!(e.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{sql}: {e}");
         }
-        let b = run("SELECT n FROM (SELECT IF(id=0,NULL,id) n FROM range(3) LIMIT 2) WHERE n IS NOT NULL", &[])
-            .unwrap();
+        let b =
+            run("SELECT n FROM (SELECT IF(id=0,NULL,id) n FROM range(3) LIMIT 2) WHERE n IS NOT NULL", &[])
+                .unwrap();
         assert!(b[0].schema().field(0).is_nullable());
     }
 
@@ -558,20 +552,23 @@ pub(crate) mod tests {
             &[7, 9]
         );
         // S6 drops a trailing WHEN that agrees with ELSE.
-        let b = run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 9 ELSE 9 END FROM range(2)", &[]).unwrap();
+        let b =
+            run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 9 ELSE 9 END FROM range(2)", &[]).unwrap();
         assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int32Type>().values().as_ref(), &[9, 7]);
-        let err =
-            run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 8 ELSE 9 END FROM range(2)", &[]).unwrap_err();
+        let err = run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 8 ELSE 9 END FROM range(2)", &[])
+            .unwrap_err();
         assert!(err.message().starts_with("[DIVIDE_BY_ZERO]"), "{err}");
-        let b = run("SELECT CASE WHEN id=0 THEN 1e0 WHEN id=1 THEN -0e0 ELSE 0e0 END FROM range(3)", &[]).unwrap();
+        let b = run("SELECT CASE WHEN id=0 THEN 1e0 WHEN id=1 THEN -0e0 ELSE 0e0 END FROM range(3)", &[])
+            .unwrap();
         let v = b[0].column(0).as_any().downcast_ref::<arrow_array::Float64Array>().unwrap();
         assert!(v.value(1).is_sign_negative() && v.value(2).is_sign_positive());
     }
 
     #[test]
     fn conditional_rule_precedence_and_comparison_identity() {
-        let b = run("SELECT CASE WHEN 1 DIV id=2 THEN NULL WHEN true THEN NULL ELSE 2 END FROM range(2)", &[])
-            .unwrap();
+        let b =
+            run("SELECT CASE WHEN 1 DIV id=2 THEN NULL WHEN true THEN NULL ELSE 2 END FROM range(2)", &[])
+                .unwrap();
         assert_eq!(b[0].column(0).null_count(), 2);
         let contradiction = "SELECT id FROM range(3) WHERE 1 DIV id>0 AND (id<=0 AND 0<id)";
         assert_eq!(run(contradiction, &[]).unwrap()[0].num_rows(), 0);
@@ -758,7 +755,11 @@ pub(crate) mod tests {
             ("SELECT a FROM VALUES (0),(1),(2) t(a) WHERE a <> 0 AND (10 DIV a) BETWEEN 1 AND 100", 2),
             ("SELECT id FROM range(3) ORDER BY id=0 OR (1 DIV id BETWEEN 0 AND 2),id", 3),
         ] {
-            assert_eq!(run(sql, &[]).unwrap().iter().map(RecordBatch::num_rows).sum::<usize>(), rows, "{sql}");
+            assert_eq!(
+                run(sql, &[]).unwrap().iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows,
+                "{sql}"
+            );
         }
         let b = run(
             "SELECT id BETWEEN 1.0 AND 1 DIV id, 1.5 BETWEEN id AND 3, \
@@ -957,7 +958,12 @@ pub(crate) mod tests {
 
     #[test]
     fn unknown_syntax_is_a_numbered_rejection() {
-        for q in ["SELECT 1 >> 2", "FROM range(3) SELECT id", "SELECT 1 FROM", "SELECT id FROM IDENTIFIER('range')(3)"] {
+        for q in [
+            "SELECT 1 >> 2",
+            "FROM range(3) SELECT id",
+            "SELECT 1 FROM",
+            "SELECT id FROM IDENTIFIER('range')(3)",
+        ] {
             assert!(numbered(run(q, &[]).unwrap_err()).message().contains("U-sql-syntax"), "{q}");
         }
         let q = "SELECT CASE WHEN offset+1=1 THEN 2 END FROM (SELECT 0 AS offset) LIMIT 1";
@@ -982,7 +988,10 @@ pub(crate) mod tests {
             ("SELECT x FROM (SELECT 10 DIV id x FROM range(10) LIMIT 5) LIMIT 0", &[]),
         ] {
             let b = run(sql, &[]).unwrap();
-            assert_eq!(b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), expected);
+            assert_eq!(
+                b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(),
+                expected
+            );
         }
         let failure =
             run("SELECT x FROM (SELECT 10 DIV (id-1) x FROM range(10) LIMIT 5) LIMIT 2", &[]).unwrap_err();
@@ -999,7 +1008,8 @@ pub(crate) mod tests {
     fn filtered_caps_require_proof_of_totality() {
         let total = "SELECT x FROM (SELECT id+1 x FROM range(10) LIMIT 5) WHERE x>1 LIMIT 2";
         assert_eq!(run(total, &[]).unwrap()[0].num_rows(), 2);
-        let output_only = "SELECT x FROM (SELECT id,10 DIV (id-2) x FROM range(10) LIMIT 5) WHERE id>0 LIMIT 2";
+        let output_only =
+            "SELECT x FROM (SELECT id,10 DIV (id-2) x FROM range(10) LIMIT 5) WHERE id>0 LIMIT 2";
         assert!(run(output_only, &[]).unwrap_err().message().starts_with("[DIVIDE_BY_ZERO]"));
         for sql in [
             "SELECT x FROM (SELECT 10 DIV (id-2) x FROM range(10) LIMIT 5) WHERE x<0 LIMIT 2",
@@ -1081,7 +1091,8 @@ pub(crate) mod tests {
         let sql = "SELECT id FROM range(5) WHERE id=0 ORDER BY 10 DIV id";
         assert!(run(sql, &[]).unwrap_err().message().contains("[U-sort-key-lazy]"));
         for key in ["+id", "id+0", "id*1"] {
-            let sql = format!("SELECT IF(id=0,0,x) FROM (SELECT id,10 DIV id x FROM range(5) ORDER BY {key})");
+            let sql =
+                format!("SELECT IF(id=0,0,x) FROM (SELECT id,10 DIV id x FROM range(5) ORDER BY {key})");
             assert_eq!(run(&sql, &[]).unwrap()[0].num_rows(), 5);
         }
     }
@@ -1218,8 +1229,7 @@ pub(crate) mod tests {
                 mode,
                 keep_name: true,
             };
-            let p =
-                bind(Plan::new(Node::Project { input: None, exprs: vec![expr] }), &conf).unwrap();
+            let p = bind(Plan::new(Node::Project { input: None, exprs: vec![expr] }), &conf).unwrap();
             assert_eq!(p.plan.ops.last().unwrap().fallible(), expected);
         }
     }
@@ -1251,7 +1261,10 @@ pub(crate) mod tests {
         let b=run("SELECT CAST(CAST(x AS TIMESTAMP) AS BIGINT) FROM VALUES (9223372036854775807),(-9223372036854775808),(-1),(NULL) t(x)",&[]).unwrap();
         let values =
             b.iter().flat_map(|batch| batch.column(0).as_primitive::<arrow_array::types::Int64Type>().iter());
-        assert_eq!(values.collect::<Vec<_>>(), vec![Some(9223372036854), Some(-9223372036855), Some(-1), None]);
+        assert_eq!(
+            values.collect::<Vec<_>>(),
+            vec![Some(9223372036854), Some(-9223372036855), Some(-1), None]
+        );
     }
 
     #[test]
@@ -1275,8 +1288,12 @@ pub(crate) mod tests {
 
     #[test]
     fn decimal_narrowing_and_float_zero() {
-        let b = run("SELECT CAST(IF(id=0,0.99999999999999999,NULL) AS INT), \
-                     CAST(0.99999999999999999 AS BIGINT), CAST(-0e0 AS FLOAT) FROM range(2)", &[]).unwrap();
+        let b = run(
+            "SELECT CAST(IF(id=0,0.99999999999999999,NULL) AS INT), \
+                     CAST(0.99999999999999999 AS BIGINT), CAST(-0e0 AS FLOAT) FROM range(2)",
+            &[],
+        )
+        .unwrap();
         assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int32Type>().value(0), 1);
         assert_eq!(b[0].column(1).as_primitive::<arrow_array::types::Int64Type>().value(0), 0);
         assert!(b[0].column(2).as_primitive::<arrow_array::types::Float32Type>().value(0).is_sign_negative());
@@ -1361,7 +1378,10 @@ pub(crate) mod tests {
     #[test]
     fn strict_right_stops_at_each_nullable_argument() {
         let b = run("SELECT substring(IF(id=0,NULL,'xyz'), IF(id=1,NULL,1), CAST(IF(id<2,'bad','2') AS INT)) FROM range(3)", &[]).unwrap();
-        assert_eq!(b[0].column(0).as_string::<i32>().iter().collect::<Vec<_>>(), vec![None, None, Some("xy")]);
+        assert_eq!(
+            b[0].column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
+            vec![None, None, Some("xy")]
+        );
     }
 
     #[test]

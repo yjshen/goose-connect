@@ -162,15 +162,21 @@ pub enum AggFunc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AggProof {
-    pub rows: u64,
-    pub interval: (i128, i128),
+pub enum AggProof {
+    IntSum { rows: u64, interval: (i128, i128) },
+    IntAvg { rows: u64, interval: (i128, i128) },
+    DoubleSum { rows: u64, integer_origin: Option<(i128, i128)> },
+    DoubleAvg { rows: u64, integer_origin: Option<(i128, i128)> },
+    DecimalSum { rows: u64, magnitude: u128, precision: u8 },
+    FloatExtremum { rows: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggCall {
     pub func: AggFunc,
     pub arg: Option<Expr>,
+    pub distinct: bool,
+    pub filter: Option<Expr>,
     pub ty: T,
     pub nullable: bool,
     pub proof: Option<AggProof>,
@@ -191,11 +197,24 @@ impl Ordinal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Anchor(pub Id);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AggregateStage {
     pub bound_keys: usize,
+    // The inner grouping of a tuple COUNT must have total inputs, even via aliases.
+    pub tuple_keys: usize,
+    // Keep only the ids for FILTER totality after normalizing MIN/MAX.
+    pub distinct_extrema: Vec<Id>,
     pub anchor: Option<Anchor>,
     pub private_count: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalBounds {
+    AllNull,
+    Values(i64, i64),
+    NoFloatZero,
+    DecimalMagnitude(u128),
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,7 +222,7 @@ pub enum Op {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
     Scan(crate::sources::Scan),
-    Local { columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<Option<(i64, i64)>> },
+    Local { columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<LocalBounds> },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Project(Items),
     Aggregate { keys: Items, calls: Vec<(Id, AggCall)> },
@@ -222,7 +241,7 @@ impl Op {
             Self::Aggregate { keys, calls } => keys
                 .iter()
                 .map(|(_, x)| x)
-                .chain(calls.iter().filter_map(|(_, call)| call.arg.as_ref()))
+                .chain(calls.iter().flat_map(|(_, call)| call.filter.iter().chain(&call.arg)))
                 .collect(),
             Self::Filter(e) | Self::Let(_, e) => vec![e],
             Self::Values { rows, .. } => rows.iter().flatten().collect(),

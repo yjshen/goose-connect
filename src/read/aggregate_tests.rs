@@ -34,6 +34,7 @@ fn check(sql: &str, expected: &[&str]) {
 fn aggregate_golden_targets() {
     let mut names = std::collections::HashSet::new();
     for (prefix, cases) in [
+        ("count", &[6, 7, 8][..]),
         ("grouping_set", &[19, 23, 25][..]),
         ("group_by_ordinal", &[16, 17]),
         ("having", &[6, 7, 14, 25, 26, 27, 28, 38, 40, 41, 44, 49]),
@@ -244,17 +245,14 @@ fn aggregate_admission() {
         ("SELECT sum(x) FROM VALUES(9223372036854775807L),(1L),(-1L) t(x)", "aggregate-call"),
         ("SELECT avg(x) FROM VALUES(9007199254740993L),(-9007199254740992L) t(x)", "aggregate-call"),
         ("SELECT avg(0) FROM range(9007199254740993)", "aggregate-call"),
-        ("SELECT sum(1.2)", "aggregate-call"),
-        ("SELECT avg(2e0)", "aggregate-call"),
-        ("SELECT min(2e0)", "aggregate-call"),
-        ("SELECT max(CAST(1 AS FLOAT))", "aggregate-call"),
-        ("SELECT count(*) FROM range(4) GROUP BY id/2", "aggregate-call"),
-        ("SELECT DISTINCT CAST(id AS DOUBLE) FROM range(2)", "aggregate-call"),
+        ("SELECT avg(1.2)", "aggregate-call"),
+        ("SELECT avg(2e0) FROM range(3)", "aggregate-call"),
+        ("SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)", "aggregate-call"),
         ("SELECT count(*) FROM range(3) GROUP BY GROUPING SETS ((id),())", "sql-clause"),
         ("SELECT count(*) FROM range(3) GROUP BY CUBE(id)", "sql-clause"),
         ("SELECT count(*) FROM range(3) GROUP BY ROLLUP(id)", "sql-clause"),
-        ("SELECT count(DISTINCT id) FROM range(2)", "distinct-call"),
-        ("SELECT sum(id) FILTER(WHERE id>0) FROM range(3)", "agg-filter"),
+        ("SELECT count(DISTINCT id,id),sum(id) FROM range(2)", "distinct-call"),
+        ("SELECT sum(id) FILTER(WHERE 1 DIV id>0),max(1 DIV id) FROM range(3)", "agg-filter"),
         ("SELECT count(t.*) FROM range(2) t", "star"),
         (
             "SELECT count(*) FROM (SELECT k, CAST(s AS INT) c FROM VALUES (0,'bad'),(1,'1') t(k,s)) WHERE k>0",
@@ -665,4 +663,470 @@ fn local_import_preserves_scalar_widths_dates_and_timestamp_kind() {
     assert_eq!(b.column(2).as_primitive::<Date32Type>().value(0), 15289);
     assert_eq!(b.column(3).as_primitive::<TimestampMicrosecondType>().value(0), 456789);
     assert!(b.column(4).is_null(0));
+}
+
+fn threaded(rel: pb::Relation, threads: usize) -> Vec<RecordBatch> {
+    let options = goose_dataframe::DatabaseOptions::new().with_num_threads(threads);
+    let server = crate::tests::test_server_with_options(options);
+    let sess = server.session("extended").unwrap();
+    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "extended".into()).unwrap();
+    super::tests::run_query_on(&server, q).unwrap()
+}
+
+#[test]
+fn tuple_distinct_keeps_constants_empty_inputs_and_null_groups() {
+    check("SELECT id, count(DISTINCT id, id + 1) FROM range(0) GROUP BY id", &[]);
+    check("SELECT count(*) FROM (SELECT id, count(DISTINCT id, id + 1) FROM range(0) GROUP BY id)", &["0"]);
+    for threads in [1, 4] {
+        for (sql, expected) in [
+            ("SELECT count(DISTINCT 3,2)", "1"),
+            ("SELECT count(DISTINCT 2),count(DISTINCT 2,3)", "1\t1"),
+            ("SELECT count(DISTINCT 2),count(DISTINCT 3,2)", "1\t1"),
+            ("SELECT count(DISTINCT 3,2) FROM range(0)", "0"),
+            ("SELECT count(DISTINCT 3,2) FROM range(3) WHERE false", "0"),
+            ("SELECT count(DISTINCT 3,2) FROM range(3) WHERE id%3=5", "0"),
+            ("SELECT count(DISTINCT NULL,2)", "0"),
+            ("SELECT count(DISTINCT a,b) FROM VALUES (1,2),(2,1),(1,2),(NULL,1) t(a,b)", "2"),
+            ("SELECT count(DISTINCT b,a) FROM VALUES (1,2),(2,1),(1,2),(NULL,1) t(a,b)", "2"),
+            ("SELECT count(DISTINCT a,a) FROM VALUES (1),(2),(1),(NULL) t(a)", "2"),
+            (
+                "SELECT count(DISTINCT a,b),min(c),max(c) FILTER (WHERE p)
+                 FROM VALUES (1,2,4,true),(1,2,1,false),(2,3,7,true),(NULL,3,9,false) t(a,b,c,p)",
+                "2\t1\t7",
+            ),
+            ("SELECT count(DISTINCT a,b,c) FROM VALUES (1,2,3),(1,2,NULL),(1,2,4) t(a,b,c)", "2"),
+            (
+                "SELECT count(DISTINCT a,b),count(DISTINCT a+1),min(a),max(b)
+              FROM VALUES (1,2),(1,2),(2,NULL),(NULL,4) t(a,b)",
+                "1\t2\t1\t4",
+            ),
+            (
+                "SELECT count(DISTINCT a,b) FILTER (WHERE p),count(DISTINCT a,b) FILTER (WHERE NOT p),
+                     count(DISTINCT a) FILTER (WHERE p)
+              FROM VALUES (1,1,false),(1,1,true),(1,2,true),(2,2,NULL),(3,NULL,true) t(a,b,p)",
+                "2\t1\t2",
+            ),
+        ] {
+            let b = threaded(sql_relation(sql), threads);
+            assert_eq!(rows(&b), [expected], "{sql} with {threads} threads");
+            assert!(!b[0].schema().field(0).is_nullable());
+        }
+        let sql = "SELECT g,count(DISTINCT a,b),count(DISTINCT a) FROM VALUES
+                   (0,NULL,NULL),(0,NULL,NULL),(1,2,NULL),(1,NULL,2),(2,1,3),(2,1,3),(2,2,4)
+                   t(g,a,b) GROUP BY g ORDER BY g";
+        assert_eq!(rows(&threaded(sql_relation(sql), threads)), ["0\t0\t0", "1\t0\t1", "2\t2\t2"]);
+        let empty =
+            relation(R::LocalRelation(pb::LocalRelation { data: None, schema: Some("a int,b int".into()) }));
+        assert_eq!(rows(&threaded(aggregate(empty, &[], &["count(DISTINCT a,b)"]), threads)), ["0"]);
+    }
+}
+
+#[test]
+fn distinct_aggregate_signatures_and_connect_calls() {
+    check(
+        "SELECT count(DISTINCT x),sum(DISTINCT x),avg(DISTINCT x),min(DISTINCT x),max(DISTINCT x),
+            sum(x) FROM VALUES (1),(1),(2),(NULL) t(x)",
+        &["2\t3\t1.5\t1\t2\t4"],
+    );
+    check(
+        "SELECT count(DISTINCT x) FILTER (WHERE p),sum(DISTINCT x) FILTER (WHERE p),
+            avg(DISTINCT x) FILTER (WHERE p) FROM VALUES (1,true),(1,true),(2,false),(3,NULL) t(x,p)",
+        &["1\t1\t1.0"],
+    );
+    let b = run("SELECT min(DISTINCT id),max(DISTINCT id),min(id) FROM range(3)", &[]).unwrap();
+    assert_eq!(b[0].schema().field(0).name(), "min(DISTINCT id)");
+    assert_eq!(b[0].schema().field(1).name(), "max(DISTINCT id)");
+    let mut count = call("count", vec![frame_column("id", 10), expression("2")]);
+    let Some(pb::expression::ExprType::UnresolvedFunction(f)) = &mut count.expr_type else { panic!() };
+    f.is_distinct = true;
+    let rel = relation(R::Aggregate(Box::new(pb::Aggregate {
+        input: Some(Box::new(frame())),
+        group_type: pb::aggregate::GroupType::Groupby as i32,
+        aggregate_expressions: vec![count],
+        ..Default::default()
+    })));
+    let b = threaded(rel, 1);
+    assert_eq!(b[0].schema().field(0).name(), "count(DISTINCT id, 2)");
+    assert_eq!(rows(&b), ["3"]);
+}
+
+#[test]
+fn aggregate_filter_guards_every_operand_and_preserves_the_group() {
+    for (expr, label, value) in [
+        ("CAST(s AS INT)", "sum(CAST(s AS INT)) FILTER (WHERE valid)", "1"),
+        ("1e0+CAST(s AS DOUBLE)", "sum((1.0 + CAST(s AS DOUBLE))) FILTER (WHERE valid)", "2.0"),
+    ] {
+        let sql = format!(
+            "SELECT sum({expr}) FILTER (WHERE valid) FROM VALUES (true,'1'),(false,'bad') t(valid,s)"
+        );
+        let b = run(&sql, &[]).unwrap();
+        assert_eq!(b[0].schema().field(0).name(), label);
+        assert!(b[0].schema().field(0).is_nullable());
+        assert_eq!(rows(&b), [value]);
+    }
+    check(
+        "SELECT sum(CAST(s AS INT)) FILTER (WHERE valid) FROM VALUES (true,'1'),(false,'bad'),(NULL,'bad') t(valid,s)",
+        &["1"],
+    );
+    check("SELECT sum(1/d) FILTER (WHERE valid) FROM VALUES (true,2e0),(NULL,0e0) t(valid,d)", &["0.5"]);
+    check("SELECT sum(1/d) FILTER (WHERE valid) FROM VALUES (true,2e0),(false,0e0) t(valid,d)", &["0.5"]);
+    check(
+        "SELECT k,count(*) FILTER (WHERE p),count(x) FILTER (WHERE p),sum(x) FILTER (WHERE p),
+           min(x) FILTER (WHERE p),max(x) FILTER (WHERE p),avg(x) FILTER (WHERE p),sum(x) FILTER (WHERE q)
+           FROM VALUES (0,false,true,1),(0,NULL,true,2),(1,true,false,NULL),(1,true,false,3)
+           t(k,p,q,x) GROUP BY k ORDER BY k",
+        &["0\t0\t0\tNULL\tNULL\tNULL\tNULL\t3", "1\t2\t1\t3\t3\t3\t3.0\tNULL"],
+    );
+    check("SELECT sum(1 DIV id) FILTER (WHERE id<>0) FROM range(3)", &["1"]);
+    check(
+        "SELECT max(IF(p,CAST(s AS INT),0)) FILTER (WHERE q) FROM VALUES
+           (true,false,'bad'),(true,NULL,'bad'),(false,true,'bad'),(true,true,'3') t(p,q,s)",
+        &["3"],
+    );
+    check("SELECT max(1 DIV id) FILTER (WHERE id>0) FROM range(3)", &["1"]);
+    check(
+        "SELECT count(*) FILTER (WHERE CAST(NULL AS BOOLEAN)),max(1 DIV 0) FILTER (WHERE false)",
+        &["0\tNULL"],
+    );
+    check("SELECT count(*) FILTER (WHERE 1 DIV id>0),sum(id) FROM range(3) WHERE false", &["0\tNULL"]);
+    check("SELECT count(*) FROM (SELECT max(id) FILTER (WHERE 1 DIV id>0) FROM range(2))", &["1"]);
+    check(
+        "SELECT k FROM (SELECT k,sum(v) FILTER (WHERE 1/z > 0)
+         FROM VALUES (1,2,0),(1,3,0),(2,4,0) t(k,v,z) GROUP BY k) ORDER BY k",
+        &["1", "2"],
+    );
+    check("SELECT count(*) FILTER (WHERE CAST(s AS INT)>0) FROM VALUES ('1'),('0') t(s)", &["1"]);
+    for (sql, reason) in [
+        ("SELECT count(*) FILTER (WHERE 1 DIV id>0) FROM range(3)", "DIVIDE_BY_ZERO"),
+        ("SELECT count(1) FILTER (WHERE 1 DIV id>0) FROM range(2)", "DIVIDE_BY_ZERO"),
+        ("SELECT max(CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (true,'bad') t(p,s)", "CAST_INVALID_INPUT"),
+        ("SELECT sum(1/d) FILTER (WHERE p) FROM VALUES (true,0e0) t(p,d)", "DIVIDE_BY_ZERO"),
+        ("SELECT sum(id) FILTER (WHERE NULL) FROM range(2)", "INVALID_AGGREGATE_FILTER.NOT_BOOLEAN"),
+        ("SELECT min(id) FILTER (WHERE id) FROM range(2)", "INVALID_AGGREGATE_FILTER.NOT_BOOLEAN"),
+        (
+            "SELECT sum(id) FILTER (WHERE rand(3)>0.2) FROM range(2)",
+            "INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC",
+        ),
+        ("SELECT sum(id) FILTER (WHERE max(id)>0) FROM range(2)", "U-agg-filter"),
+        ("SELECT sum(id) FILTER (WHERE row_number() OVER (ORDER BY id)>0) FROM range(2)", "U-agg-filter"),
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(e.message().contains(&format!("[{reason}]")), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn float_keys_have_canonical_bits_but_extrema_keep_the_raw_value() {
+    use arrow_array::{Float32Array, Float64Array};
+    use arrow_schema::DataType as A;
+    for threads in [1, 4] {
+        for (ty, physical, spark) in [(A::Float32, "REAL", "FLOAT"), (A::Float64, "DOUBLE", "DOUBLE")] {
+            let local = || {
+                let values = vec![
+                    Some(-0.),
+                    Some(0.),
+                    Some(-f64::NAN),
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    None,
+                ];
+                let data: ArrayRef = if ty == A::Float32 {
+                    Arc::new(Float32Array::from_iter(values.into_iter().map(|v| v.map(|v| v as f32))))
+                } else {
+                    Arc::new(Float64Array::from(values))
+                };
+                let b = RecordBatch::try_from_iter([("x", data)]).unwrap();
+                relation(R::LocalRelation(pb::LocalRelation {
+                    data: Some(ipc(&b.schema(), &[b]).unwrap()),
+                    schema: None,
+                }))
+            };
+            // EXPLAIN ANALYZE on GooseDB c2f8d66 shows HashAggExec in both
+            // cases at 1 and 4 threads. Sorting raw x does not establish the
+            // ordering on the CASE key required by ordered_for_group_by.
+            for sorted in [false, true] {
+                let input = if sorted { ascending(local(), expression("x")) } else { local() };
+                let grouped = aggregate(input, &["x"], &["count(*)"]);
+                let sess = test_server().session("canonical").unwrap();
+                let q =
+                    emit::emit(bind_relation(&sess, grouped.clone()).unwrap(), "canonical".into()).unwrap();
+                assert!(q.sql.contains(&format!("THEN CAST(0 AS {physical}) WHEN is_nan(")), "{}", q.sql);
+                assert!(q.sql.contains("GROUP BY CASE WHEN "), "{}", q.sql);
+                assert_eq!(q.sql.contains("ORDER BY "), sorted, "{}", q.sql);
+                let b = threaded(grouped, threads);
+                assert_eq!(b[0].schema().field(0).data_type(), &ty);
+                let mut groups = rows(&b);
+                groups.sort();
+                assert_eq!(groups, ["-inf\t1", "0.0\t2", "NULL\t1", "NaN\t2", "inf\t1"]);
+            }
+            let b = threaded(aggregate(local(), &[], &["count(DISTINCT x)", "count(DISTINCT x,1)"]), threads);
+            assert_eq!(rows(&b), ["4\t4"]);
+            let sql = format!("SELECT x,min(x),max(x) FROM VALUES (CAST(-0e0 AS {spark})) t(x) GROUP BY x");
+            let b = threaded(sql_relation(&sql), threads);
+            assert_eq!(rows(&b), ["0.0\t-0.0\t-0.0"]);
+            let sql = format!(
+                "SELECT DISTINCT CAST(x AS {spark}) AS k FROM VALUES (-0e0),(0e0),(NULL) t(x) ORDER BY k"
+            );
+            assert_eq!(rows(&threaded(sql_relation(&sql), threads)), ["NULL", "0.0"]);
+        }
+    }
+    check("SELECT min(x), max(x) FROM VALUES (-1e0),(2e0) t(x)", &["-1.0\t2.0"]);
+    check(
+        "SELECT min(x), max(x) FROM (SELECT DISTINCT x FROM VALUES (-0e0),(0e0),(2e0) t(x))",
+        &["0.0\t2.0"],
+    );
+    check("SELECT min(CAST(id AS FLOAT)),max(CAST(id AS DOUBLE)) FROM range(4)", &["0.0\t3.0"]);
+    check("SELECT min(CAST(x AS DOUBLE)) FROM VALUES (0.0),(1.0) t(x)", &["0.0"]);
+    check(
+        "SELECT min(x),sum(x),avg(x) FROM VALUES (CAST(0 AS DOUBLE)),(CAST(2 AS DOUBLE)),
+             (CAST(4 AS DOUBLE)),(NULL) t(x)",
+        &["0.0\t6.0\t2.0"],
+    );
+}
+
+#[test]
+fn extended_diff_schemas_and_values() {
+    use arrow_schema::DataType as A;
+    for n in [5, 6] {
+        let sql = format!("SELECT (id+1)/2,count(*) FROM range({n}) GROUP BY (id+1)/2");
+        let b = run(&sql, &[]).unwrap();
+        assert_eq!(b[0].schema().field(0).name(), "((id + 1) / 2)");
+        assert_eq!(b[0].schema().field(0).data_type(), &A::Float64);
+        assert!(b[0].schema().field(0).is_nullable());
+        let mut actual = rows(&b);
+        if n == 5 {
+            actual.sort();
+        }
+        assert_eq!(actual, &["0.5\t1", "1.0\t1", "1.5\t1", "2.0\t1", "2.5\t1", "3.0\t1"][..n]);
+    }
+    for op in ["sum", "avg", "mean"] {
+        let b = run(&format!("SELECT {op}('2')"), &[]).unwrap();
+        let schema = b[0].schema();
+        assert_eq!(schema.field(0).name(), &format!("{op}(2)"));
+        assert_eq!(schema.field(0).data_type(), &A::Float64);
+        assert!(schema.field(0).is_nullable());
+        assert_eq!(rows(&b), ["2.0"]);
+    }
+    check("SELECT sum('1d'),mean('2.5F'),avg('Infinity')", &["1.0\t2.5\tinf"]);
+    for (value, reason) in [("bad", "CAST_INVALID_INPUT"), ("0x1p2", "U-hex-float")] {
+        let e = run(&format!("SELECT sum('{value}')"), &[]).unwrap_err();
+        assert!(e.message().contains(reason), "{e}");
+    }
+}
+
+#[test]
+fn two_row_double_reductions_include_special_values() {
+    for threads in [1, 4] {
+        for (input, expected) in [
+            ("VALUES (1e308),(1e308) t(x)", "inf\tinf"),
+            ("(SELECT CAST('Infinity' AS DOUBLE) x FROM range(2))", "inf\tinf"),
+            ("(SELECT CAST('NaN' AS DOUBLE) x FROM range(2))", "NaN\tNaN"),
+            ("VALUES (-0e0),(-0e0) t(x)", "0.0\t0.0"),
+        ] {
+            let sql = format!("SELECT sum(x),avg(x) FROM {input}");
+            assert_eq!(rows(&threaded(sql_relation(&sql), threads)), [expected], "{sql}, {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn bounded_reductions_and_decimals() {
+    use crate::ir::DataType as T;
+    use arrow_schema::DataType as A;
+    assert!(!types::is_fractional(&T::Decimal(10, 2)));
+    let sess = test_server().session("float").unwrap();
+    let sql = "SELECT sum(CAST(x AS FLOAT)) FROM VALUES (16777216),(1) t(x)";
+    let q = emit::emit(bind_relation(&sess, sql_relation(sql)).unwrap(), "float".into()).unwrap();
+    assert!(q.sql.contains("SUM(CAST("), "{}", q.sql);
+    assert_eq!(rows(&run_query(q).unwrap()), ["16777217.0"]);
+    check("SELECT sum(x),avg(x) FROM VALUES (1.5e0),(3e0) t(x)", &["4.5\t2.25"]);
+    check("SELECT sum(CAST(id AS DOUBLE)),avg(CAST(id AS FLOAT)) FROM range(5)", &["10.0\t2.0"]);
+    check(
+        "SELECT sum(CAST(1 AS DOUBLE)),avg(x) FROM (SELECT CAST(2 AS DOUBLE) x FROM range(5))",
+        &["5.0\t2.0"],
+    );
+    check("SELECT sum(DISTINCT x), avg(DISTINCT x) FROM VALUES (2e0),(2e0) t(x)", &["2.0\t2.0"]);
+    check("SELECT avg(CAST(id AS DOUBLE)),sum(CAST(id AS DOUBLE)) FROM range(0)", &["NULL\tNULL"]);
+    let b = run(
+        "SELECT min(x),max(x),sum(x),count(DISTINCT x),sum(DISTINCT x) FROM
+                 VALUES (12.50),(12.50),(-1.5),(NULL) t(x)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows(&b), ["-1.50\t12.50\t23.50\t2\t11.00"]);
+    assert_eq!(b[0].schema().field(0).data_type(), &A::Decimal128(4, 2));
+    for i in [2, 4] {
+        assert_eq!(b[0].schema().field(i).data_type(), &A::Decimal128(14, 2));
+        assert!(b[0].schema().field(i).is_nullable());
+    }
+    check(
+        "SELECT x,sum(x) FILTER (WHERE x>1.0) FROM VALUES (2.5),(2.5),(0.0),(NULL) t(x) GROUP BY x ORDER BY x",
+        &["NULL\tNULL", "0.0\tNULL", "2.5\t5.0"],
+    );
+    check("SELECT DISTINCT x FROM VALUES (1.25),(1.25),(NULL) t(x) ORDER BY x", &["NULL", "1.25"]);
+    check("SELECT sum(CAST(id AS DECIMAL(38,2))) FROM range(3)", &["3.00"]);
+    check("SELECT sum(CAST(1 AS DECIMAL(38,0))) FROM range(0)", &["NULL"]);
+    check("SELECT sum(CAST(9223372036854775807L AS DECIMAL(38,0)))", &["9223372036854775807"]);
+}
+
+#[test]
+fn unsafe_filter_evaluation_is_refused_before_execution() {
+    for sql in [
+        "SELECT AVG(CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
+        "SELECT AVG(CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
+        "SELECT SUM(CAST(s AS DECIMAL(5,0))) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
+        "SELECT SUM(CAST(s AS DECIMAL(5,0))) FILTER (WHERE p) FROM VALUES (false,100000),(true,1) t(p,s)",
+        "SELECT COUNT(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT(NOT x) FILTER (WHERE 1 DIV id > 0)
+         FROM (SELECT TRY_CAST('bad' AS BOOLEAN) x,id FROM range(2))",
+        "SELECT SUM(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT AVG(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT MIN(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT MAX(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT sum(id) FILTER (WHERE id > 0) OVER () FROM range(3)",
+        "SELECT MAX(1 + CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (true,'2147483647'),(true,'bad') t(p,s)",
+        "SELECT COUNT(*) FILTER (WHERE 1 + CAST(s AS INT) > 0) FROM VALUES ('2147483647'),('bad') t(s)",
+        "SELECT sum(1/CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (true,'2'),(false,'bad') t(p,s)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert_eq!(e.code(), tonic::Code::Unimplemented, "{sql}: {e}");
+        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+        assert_eq!(e.metadata().get("goose-phase").unwrap(), "plan", "{sql}");
+    }
+}
+
+#[test]
+fn filtered_shared_subtrees_and_competing_failures_are_refused() {
+    for measures in [
+        "SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q)",
+        "MAX(CAST(s AS INT)+1) FILTER (WHERE p), MIN(CAST(s AS INT)-1) FILTER (WHERE q)",
+        "MIN(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT))",
+        "COUNT(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT))",
+        "MAX(CAST(s AS INT)) FILTER (WHERE p), COUNT(*) FILTER (WHERE CAST(s AS INT)>0)",
+        "MAX(CAST(s AS INT)) FILTER (WHERE 1 DIV i>0)",
+        "MAX(CAST(s AS INT) + (1 DIV i)) FILTER (WHERE p)",
+        "COUNT(*) FILTER (WHERE CAST(s AS INT)>0 AND 1 DIV i>0)",
+        "COUNT(*) FILTER (WHERE 1 DIV i>0), COUNT(*) FILTER (WHERE CAST(s AS INT)>0)",
+        "COUNT(NULL) FILTER (WHERE 1 DIV i>0)",
+        "COUNT(CAST(NULL AS INT)) FILTER (WHERE 1 DIV i>0)",
+        "SUM(DISTINCT CAST(s AS INT)) FILTER (WHERE p)",
+        "MAX(DISTINCT CAST(s AS INT)) FILTER (WHERE p)",
+        "COUNT(DISTINCT i) FILTER (WHERE CAST(s AS INT)>0)",
+        "SUM(CAST(s AS INT)) FILTER (WHERE p), COUNT(DISTINCT i)",
+    ] {
+        let sql = format!("SELECT {measures} FROM VALUES (false,false,'bad',0),(true,true,'1',1) t(p,q,s,i)");
+        let e = run(&sql, &[]).expect_err(&sql);
+        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+    }
+    for sql in [
+        "SELECT max(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))",
+        "SELECT max(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3) ORDER BY x)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+    }
+    for sql in [
+        "SELECT count(1 DIV id) FILTER (WHERE id>0) FROM range(3)",
+        "SELECT count(DISTINCT 1 DIV id) FROM range(3)",
+        "SELECT count(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))",
+        "SELECT count(DISTINCT id,1 DIV id) FROM range(3)",
+        "SELECT count(DISTINCT x,id) FROM (SELECT id,1 DIV id AS x FROM range(3))",
+        "SELECT count(DISTINCT id,2) FILTER (WHERE 1 DIV id>0) FROM range(3)",
+        "SELECT count(DISTINCT a,b), count(DISTINCT a,c) FROM VALUES(1,2,3) t(a,b,c)",
+        "SELECT count(DISTINCT a,b), count(DISTINCT c) FROM VALUES(1,2,3) t(a,b,c)",
+        "SELECT count(DISTINCT id,2),count(*) FROM range(3)",
+        "SELECT count(DISTINCT id,2),sum(DISTINCT id) FROM range(3)",
+        "SELECT count(DISTINCT *) FROM range(3)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(
+            e.message().contains("[U-aggregate-call]") || e.message().contains("[U-distinct-call]"),
+            "{sql}: {e}"
+        );
+    }
+}
+
+#[test]
+fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
+    // Admission only. Never execute this range, even on an unexpected success.
+    let sess = test_server().session("decimal").unwrap();
+    for sql in [
+        "SELECT SUM(CAST(CAST(id % 100000000 AS DECIMAL(8,0)) AS DECIMAL(38,0))) FROM range(200000000000)",
+        "SELECT SUM(CAST(x AS DECIMAL(38,0))) FROM
+         (SELECT CAST(id % 100000000 AS DECIMAL(8,0)) x FROM range(200000000000))",
+    ] {
+        let read = bind_relation(&sess, sql_relation(sql)).unwrap();
+        let Err(e) = emit::emit(read, "decimal".into()) else { panic!("{sql}") };
+        assert_eq!(e.code(), tonic::Code::Unimplemented);
+        assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn numeric_proofs_never_assume_filter_selectivity_or_final_only_overflow_checks() {
+    for sql in [
+        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 WHEN 1 THEN 1 ELSE -1 END) FROM range(0,3,1,1)",
+        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 ELSE 1 END) FROM range(0,2,1,1)",
+        "SELECT sum(9223372036854775807L) FILTER (WHERE id=0) FROM range(2)",
+        "SELECT avg(DISTINCT x) FROM VALUES(9007199254740992L),(9007199254740993L) t(x)",
+        "SELECT sum(x) FROM VALUES(1e16),(1e0),(-1e16) t(x)",
+        "SELECT avg(x) FROM VALUES (CAST(0 AS DOUBLE)),(2e0),(CAST(4 AS DOUBLE)) t(x)",
+        "SELECT avg(1e0) FILTER (WHERE id=1) FROM range(3)",
+        "SELECT sum(1/d) FILTER (WHERE p) FROM VALUES (true,2e0),(false,0e0),(false,0e0) t(p,d)",
+        "SELECT avg(CAST(id AS DOUBLE)) FROM range(4000000000000000,4000000000000003)",
+        "SELECT max(CAST(x AS FLOAT)) FROM VALUES (-0e0),(0e0) t(x)",
+        "SELECT min(x) FILTER (WHERE x<>0e0) FROM VALUES (-0e0),(0e0) t(x)",
+        "SELECT sum(50000000000000000000000000000000000000) FROM range(2)",
+        "SELECT sum(49999999999999999999999999999999999999) FROM range(2)",
+        "SELECT sum(CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(2)",
+        "SELECT sum(99999999999999999999999999999999999999) FROM range(10)",
+        "SELECT avg(CAST(1 AS DECIMAL(33,25)))",
+        "SELECT avg(DISTINCT 1.2)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
+    }
+}
+
+#[test]
+fn aggregate_local_bounds_include_every_float_and_decimal_batch() {
+    use arrow_array::{Decimal128Array, Float64Array};
+    let batch = |x: f64, d: i128| {
+        RecordBatch::try_from_iter([
+            ("x", Arc::new(Float64Array::from(vec![x])) as ArrayRef),
+            ("d", Arc::new(Decimal128Array::from(vec![d]).with_precision_and_scale(38, 2).unwrap())),
+        ])
+        .unwrap()
+    };
+    let local = |second| {
+        let first = batch(-2.5, 150);
+        relation(R::LocalRelation(pb::LocalRelation {
+            data: Some(ipc(&first.schema(), &[first, second]).unwrap()),
+            schema: None,
+        }))
+    };
+    let rel = aggregate(local(batch(1.25, -175)), &[], &["min(x)", "max(x)", "sum(d)", "count(DISTINCT d)"]);
+    assert_eq!(rows(&threaded(rel, 4)), ["-2.5\t1.25\t-0.25\t2"]);
+    let sess = test_server().session("bounds").unwrap();
+    for measure in ["min(x)", "sum(d)"] {
+        let rel = aggregate(local(batch(-0.0, 5 * 10i128.pow(37))), &[], &[measure]);
+        let Err(e) = emit::emit(bind_relation(&sess, rel).unwrap(), "bounds".into()) else {
+            panic!("{measure}")
+        };
+        assert!(e.message().contains("[U-aggregate-call]"), "{e}");
+    }
+}
+
+#[test]
+fn filtered_foldable_null_subexpressions_are_refused() {
+    for sql in [
+        "SELECT COUNT((id > 0) = TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = TRY_CAST('bad' AS BOOLEAN)) FROM range(2)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+    }
+    // Literal NULL propagation is already folded locally just like Spark.
+    check("SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = CAST(NULL AS BOOLEAN)) FROM range(2)", &["NULL"]);
 }

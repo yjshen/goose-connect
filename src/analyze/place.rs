@@ -70,7 +70,7 @@ fn prune(ops: &mut Vec<Op>, output: &[Attr]) -> bool {
                     key.refs(&mut live);
                 }
                 for (_, call) in calls {
-                    if let Some(x) = &call.arg {
+                    for x in call.filter.iter().chain(&call.arg) {
                         x.refs(&mut live);
                     }
                 }
@@ -102,6 +102,28 @@ fn record(id: Id, x: &Expr, cols: &mut Columns, aliases: &mut HashMap<Id, Expr>)
     }
 }
 
+// Folding an exact integer cast to a floating literal loses the proof
+// needed by SUM/AVG and MIN/MAX. Simplify its operand but keep the cast
+// visible in measures, projected inputs and inline tables.
+fn simplify_value(
+    x: Expr,
+    aliases: &HashMap<Id, Expr>,
+    budget: &mut Budget,
+    aggregating: bool,
+) -> Result<Expr> {
+    match x {
+        Expr { kind: Kind::Call(b, mut args), ty, .. }
+            if aggregating
+                && b.def.id == F::Cast
+                && types::is_fractional(&ty)
+                && types::is_integral(&args[0].ty) =>
+        {
+            b.rebind(vec![simplify(args.remove(0), false, aliases, budget)?])
+        }
+        _ => simplify(x, false, aliases, budget),
+    }
+}
+
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
@@ -113,6 +135,7 @@ fn normalize(r: &mut Read) -> Result<()> {
     {
         return Err(unsupported("local", "fallible inline table"));
     }
+    let aggregating = !r.plan.aggregates.is_empty();
     let mut dropped_partial = false;
     loop {
         let before = r.plan.ops.clone();
@@ -129,31 +152,40 @@ fn normalize(r: &mut Read) -> Result<()> {
         let mut previous_sort = None;
         let mut random_rows = false;
         let mut skipped_groups = 0;
+        let mut empty_tuple = false;
         for (index, mut op) in iter.enumerate() {
-            if rows.static_max_rows == 0 {
+            if rows.static_max_rows == 0 && !empty_tuple {
                 // Nothing in a zero-row domain can be demanded until the
                 // next global finalizer. Cut the entire dead prefix, including
                 // fallible argument producers, at that exact boundary.
                 let Op::Aggregate { keys, calls } = &mut op else { continue };
-                if !keys.is_empty() {
+                let removed =
+                    skipped_groups + ops.iter().filter(|x| matches!(x, Op::Aggregate { .. })).count();
+                // Only a global finalizer needs an empty tuple grouping.
+                // A grouped finalizer stays empty, so prune both stages.
+                let stages = &r.plan.aggregates;
+                let stage = stages.get(removed).ok_or_else(|| Status::internal("missing aggregate stage"))?;
+                empty_tuple = stage.tuple_keys > 0
+                    && stages.get(removed + 1).is_some_and(|outer| outer.bound_keys == 0);
+                if !keys.is_empty() && !empty_tuple {
                     skipped_groups += 1;
                     continue;
                 }
-                let removed =
-                    skipped_groups + ops.iter().filter(|x| matches!(x, Op::Aggregate { .. })).count();
                 r.plan.aggregates.drain(..removed);
                 skipped_groups = 0;
                 let mut empty_cols = vec![];
-                for (_, call) in calls {
-                    if let Some(x) = &mut call.arg {
-                        if !x.atom() {
-                            *x = reference(r.budget.id()?, x);
-                        }
-                        if let Some(id) = x.id()
-                            && !empty_cols.iter().any(|(i, _)| *i == id)
-                        {
-                            empty_cols.push((id, x.ty.clone()));
-                        }
+                for x in keys
+                    .iter_mut()
+                    .map(|(_, x)| x)
+                    .chain(calls.iter_mut().flat_map(|(_, c)| c.filter.iter_mut().chain(&mut c.arg)))
+                {
+                    if !x.atom() {
+                        *x = reference(r.budget.id()?, x);
+                    }
+                    if let Some(id) = x.id()
+                        && !empty_cols.iter().any(|(i, _)| *i == id)
+                    {
+                        empty_cols.push((id, x.ty.clone()));
                     }
                 }
                 ops = vec![Op::Empty(empty_cols)];
@@ -161,12 +193,17 @@ fn normalize(r: &mut Read) -> Result<()> {
                 cols.clear();
                 facts::source(&ops[0], &mut cols);
                 aliases.clear();
+            } else {
+                empty_tuple = false;
             }
             match op {
                 Op::Aggregate { keys, mut calls } => {
                     for (_, call) in &mut calls {
+                        if let Some(pred) = call.filter.take() {
+                            call.filter = Some(simplify(pred, true, &aliases, &mut r.budget)?);
+                        }
                         if let Some(x) = call.arg.take() {
-                            call.arg = Some(simplify(x, false, &aliases, &mut r.budget)?);
+                            call.arg = Some(simplify_value(x, &aliases, &mut r.budget, true)?);
                         }
                     }
                     rows = facts::aggregate(&keys, &calls, rows, &mut cols, &mut random_rows).rows;
@@ -176,11 +213,11 @@ fn normalize(r: &mut Read) -> Result<()> {
                 }
                 Op::Project(mut items) => {
                     for (id, x) in &mut items {
-                        *x = simplify(
+                        *x = simplify_value(
                             std::mem::replace(x, Expr::null(T::Null)),
-                            false,
                             &aliases,
                             &mut r.budget,
+                            aggregating,
                         )?;
                         record(*id, x, &mut cols, &mut aliases);
                         if x.produces_draw() {
@@ -190,7 +227,7 @@ fn normalize(r: &mut Read) -> Result<()> {
                     ops.push(Op::Project(items));
                 }
                 Op::Let(id, x) => {
-                    let x = simplify(x, false, &aliases, &mut r.budget)?;
+                    let x = simplify_value(x, &aliases, &mut r.budget, aggregating)?;
                     record(id, &x, &mut cols, &mut aliases);
                     ops.push(Op::Let(id, x));
                 }
@@ -399,6 +436,40 @@ impl Placement<'_> {
     fn atom(&mut self, x: Expr) -> Result<Expr> {
         let x = self.lower(x, &[])?;
         if x.atom() { Ok(x) } else { self.slot(x) }
+    }
+
+    // Keys and aggregate predicates require a slot even for constants.
+    fn column(&mut self, x: Expr) -> Result<Expr> {
+        let x = self.lower(x, &[])?;
+        if x.id().is_some() { Ok(x) } else { self.slot(x) }
+    }
+
+    fn update(&mut self, c: &mut AggCall, rows: Rows) -> Result<()> {
+        c.filter = c.filter.take().map(|p| self.column(p)).transpose()?;
+        if let Some(x) = c.arg.take() {
+            c.arg = Some(
+                if let Some(id) = c.filter.as_ref().and_then(Expr::id)
+                    && (x.fallible() || infer(&x, &self.cols).partial)
+                {
+                    // Spark codegen can evaluate projected aggregate inputs
+                    // before FILTER (AggregateCodegenSupport.usedInputs).
+                    // A CASE here can protect only the update itself.
+                    let mut refs = HashSet::new();
+                    x.refs(&mut refs);
+                    if refs.iter().any(|id| self.cols.get(id).is_some_and(|f| f.partial)) {
+                        return Err(unsupported("agg-filter", "partial input may precede FILTER"));
+                    }
+                    let path = [(id, Test::True)];
+                    let x = self.lower(x, &path)?;
+                    let guarded = self.guarded(x, &path)?;
+                    self.slot(guarded)?
+                } else {
+                    self.atom(x)?
+                },
+            );
+        }
+        c.proof = facts::proof(c, rows, &self.cols)?;
+        Ok(())
     }
 
     fn slot(&mut self, x: Expr) -> Result<Expr> {
@@ -677,6 +748,56 @@ fn live_after_sort(tail: &[Op], output: &[Attr]) -> HashSet<Id> {
     live
 }
 
+// Count failure sites through aliases and extracted slots. Two sites are
+// enough to rule out a filtered stage, even within a single expression.
+fn check_updates(
+    keys: &Items,
+    calls: &[(Id, AggCall)],
+    stage: &AggregateStage,
+    cols: &Columns,
+) -> Result<()> {
+    let filtered = calls.iter().any(|(_, c)| c.filter.is_some());
+    let distinct = calls.iter().any(|(id, c)| c.distinct || stage.distinct_extrema.contains(id));
+    let partials = |f: facts::Fact| usize::from(f.partial) + usize::from(f.competing);
+    let mut partial_count = false;
+    let mut partial: usize = keys.iter().map(|(_, x)| partials(infer(x, cols))).sum();
+    for (_, c) in calls {
+        let predicate = c.filter.as_ref().map(|x| infer(x, cols)).unwrap_or_default();
+        if predicate.partial && predicate.may_fold_null {
+            return Err(unsupported("agg-filter", "foldable NULL may discard FILTER predicate"));
+        }
+        partial += partials(predicate);
+        if let Some(arg) = &c.arg {
+            let input = infer(arg, cols);
+            // AVG updates sum and count. Decimal SUM can also test the
+            // input twice, so Spark CSE can evaluate it before FILTER.
+            if c.filter.is_some()
+                && input.partial
+                && (c.func == AggFunc::Avg || c.func == AggFunc::Sum && matches!(arg.ty, T::Decimal(..)))
+            {
+                return Err(unsupported("agg-filter", "repeated aggregate input may precede FILTER"));
+            }
+            // Folding a nullable constant to NULL (directly or through strict
+            // propagation) can remove the aggregate and its fallible predicate.
+            if predicate.partial && input.may_fold_null {
+                return Err(unsupported("agg-filter", "constant NULL may discard its predicate"));
+            }
+            partial_count |= c.func == AggFunc::Count && input.partial;
+            partial += partials(input);
+        }
+    }
+    if stage.tuple_keys != 0 && partial > 0 {
+        return Err(unsupported("distinct-call", "fallible tuple grouping or aggregate input"));
+    }
+    if filtered && partial > 0 && (distinct || partial > 1) {
+        return Err(unsupported("agg-filter", "DISTINCT, shared or competing fallible updates"));
+    }
+    if partial_count {
+        return Err(unsupported("aggregate-call", "fallible COUNT input"));
+    }
+    Ok(())
+}
+
 fn schedule(r: &mut Read) -> Result<()> {
     clamp(&mut r.plan.ops);
     let mut ops = std::mem::take(&mut r.plan.ops).into_iter();
@@ -688,7 +809,7 @@ fn schedule(r: &mut Read) -> Result<()> {
         let mut refs = HashSet::new();
         for cell in rows.iter_mut().flatten().filter(|x| !x.atom()) {
             let value = std::mem::replace(cell, Expr::null(T::Null));
-            *cell = simplify(value, false, &aliases, &mut r.budget)?;
+            *cell = simplify_value(value, &aliases, &mut r.budget, !r.plan.aggregates.is_empty())?;
             cell.refs(&mut refs);
             if !refs.is_empty() {
                 return Err(unsupported("local", "unfolded shared input in VALUES"));
@@ -719,34 +840,20 @@ fn schedule(r: &mut Read) -> Result<()> {
     let mut ordinal = has_ordinal.then_some(Ordinal);
     let mut unique = has_ordinal;
     let mut random_order = false;
+    let mut stages = r.plan.aggregates.iter();
     while let Some(op) = ops.next() {
         if ordinal.is_none() && op.exprs().iter().any(|x| seeded(x)) {
             return Err(unsupported("seed-source", "source has no row ordinal"));
         }
         match op {
             Op::Aggregate { mut keys, mut calls } => {
-                for (_, call) in &calls {
-                    if call.func == AggFunc::Count
-                        && call.arg.as_ref().is_some_and(|x| infer(x, &p.cols).partial)
-                    {
-                        return Err(unsupported("aggregate-call", "fallible COUNT input"));
-                    }
-                }
+                let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate stage"))?;
+                check_updates(&keys, &calls, stage, &p.cols)?;
                 for (_, x) in &mut keys {
-                    *x = p.atom(std::mem::replace(x, Expr::null(T::Null)))?;
-                    // A bare integer in GROUP BY would be parsed as an ordinal.
-                    if x.id().is_none() {
-                        *x = p.slot(x.clone())?;
-                    }
+                    *x = p.column(std::mem::replace(x, Expr::null(T::Null)))?;
                 }
                 for (_, call) in &mut calls {
-                    call.arg = call.arg.take().map(|x| p.atom(x)).transpose()?;
-                    if matches!(call.func, AggFunc::Sum | AggFunc::Avg) {
-                        call.proof = Some(
-                            facts::proof(call, rows, &p.cols)
-                                .ok_or_else(|| unsupported("aggregate-call", "unproved aggregate bounds"))?,
-                        );
-                    }
+                    p.update(call, rows)?;
                 }
                 let next = facts::aggregate(&keys, &calls, rows, &mut p.cols, &mut p.random_rows);
                 rows = next.rows;
@@ -907,7 +1014,15 @@ fn schedule(r: &mut Read) -> Result<()> {
             let id = p.budget.id()?;
             calls.push((
                 id,
-                AggCall { func: AggFunc::CountStar, arg: None, ty: T::Long, nullable: false, proof: None },
+                AggCall {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                    distinct: false,
+                    filter: None,
+                    ty: T::Long,
+                    nullable: false,
+                    proof: None,
+                },
             ));
             stage.private_count = Some(id);
             count = Some(Anchor(id));
@@ -979,6 +1094,38 @@ fn verify_placed(r: &Read) -> Result<()> {
             Ok(())
         }
 
+        // A use under a predicate is not sufficient: a producer may already
+        // have run unconditionally. Check the actual CASE path of every
+        // partial definition, including any extracted child of the argument.
+        fn check_update(
+            &self,
+            arg: &Expr,
+            predicate: Id,
+            definitions: &HashMap<Id, &Expr>,
+            cols: &Columns,
+        ) -> Result<()> {
+            let mut refs = HashSet::new();
+            let mut visited = HashSet::new();
+            arg.refs(&mut refs);
+            while let Some(id) = refs.iter().next().copied() {
+                refs.remove(&id);
+                if !visited.insert(id) || !cols.get(&id).is_some_and(|f| f.partial) {
+                    continue;
+                }
+                let path =
+                    self.required.get(&id).ok_or_else(|| Status::internal("unguarded aggregate input"))?;
+                if path.first() != Some(&(predicate, Test::True)) {
+                    return Err(Status::internal("aggregate filter does not dominate input"));
+                }
+                refs.extend(path.iter().skip(1).map(|(id, _)| *id));
+                definitions
+                    .get(&id)
+                    .ok_or_else(|| Status::internal("missing aggregate input"))?
+                    .refs(&mut refs);
+            }
+            Ok(())
+        }
+
         fn enter(&self, path: &mut Path, id: Id, test: Test) -> Result<()> {
             if test == Test::True
                 && let Some(prefix) = self.prefixes.get(&id)
@@ -1007,8 +1154,11 @@ fn verify_placed(r: &Read) -> Result<()> {
                 return Err(Status::internal("reference type mismatch"));
             }
             Kind::Ref(id) => guards.check(*id, path)?,
-            Kind::Lit(l) if types::literal(l)?.ty != x.ty => {
-                return Err(Status::internal("literal type mismatch"));
+            Kind::Lit(l) => {
+                let expected = types::literal(l)?;
+                if expected.ty != x.ty || matches!(l, L::Null(_)) && !x.nullable {
+                    return Err(Status::internal("literal type mismatch"));
+                }
             }
             Kind::With(..) => return Err(Status::internal("unplaced shared input")),
             Kind::Guard(c, test, body) => {
@@ -1047,16 +1197,32 @@ fn verify_placed(r: &Read) -> Result<()> {
                     verify(arg, ids, seen, occurrences, calls, guards, &mut need)?;
                 }
             }
-            _ => {}
         }
         Ok(())
     }
     for (i, op) in r.plan.ops.iter().enumerate() {
-        for x in op.exprs() {
+        let inputs: Vec<_> = if let Op::Aggregate { keys, calls } = op {
+            keys.iter()
+                .map(|(_, x)| (x, None))
+                .chain(calls.iter().flat_map(|(_, c)| {
+                    c.filter
+                        .iter()
+                        .map(|x| (x, None))
+                        .chain(c.arg.iter().map(|x| (x, c.filter.as_ref().and_then(Expr::id))))
+                }))
+                .collect()
+        } else {
+            op.exprs().into_iter().map(|x| (x, None)).collect()
+        };
+        for (x, predicate) in inputs {
             if !has_ordinal && seeded(x) {
                 return Err(Status::internal("seeded expression without source ordinal"));
             }
             let mut path = Vec::new();
+            if let Some(id) = predicate {
+                guards.check_update(x, id, &definitions, &cols)?;
+                guards.enter(&mut path, id, Test::True)?;
+            }
             if let Op::Filter(term) = op {
                 // Only a previously passed filter can act as a pushdown barrier.
                 // Check it in the incoming domain, before granting any new facts.
@@ -1159,21 +1325,31 @@ fn verify_placed(r: &Read) -> Result<()> {
                 let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate metadata"))?;
                 if stage.bound_keys != keys.len()
                     || keys.is_empty() && calls.is_empty()
-                    || keys.iter().any(|(_, x)| x.id().is_none() || !super::aggregate::key_type(&x.ty))
+                    || stage.tuple_keys > keys.len()
+                    || stage.tuple_keys == 1
+                    || keys.iter().enumerate().any(|(idx, (_, x))| {
+                        x.id().is_none()
+                            || !(super::aggregate::key_type(&x.ty)
+                                || idx >= keys.len() - stage.tuple_keys && x.ty == T::Null)
+                    })
                 {
                     return Err(Status::internal("invalid grouping keys or cardinality"));
                 }
+                check_updates(keys, calls, stage, &cols)?;
                 for (_, c) in calls {
                     let arg = c.arg.as_ref();
                     if arg.is_some_and(|x| !x.atom())
                         || c.func.signature(arg) != Some((c.ty.clone(), c.nullable))
-                        || c.func == AggFunc::Count && arg.is_some_and(|x| infer(x, &cols).partial)
+                        || c.filter.as_ref().is_some_and(|x| x.ty != T::Boolean || x.id().is_none())
+                        || c.distinct
+                            && (!matches!(c.func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg)
+                                || arg.is_none_or(|x| !super::aggregate::key_type(&x.ty) && x.ty != T::Null))
                     {
                         return Err(Status::internal("invalid aggregate signature or operand"));
                     }
-                    if c.proof.is_some() != matches!(c.func, AggFunc::Sum | AggFunc::Avg)
-                        || c.proof != facts::proof(c, rows, &cols)
-                    {
+                    let expected = facts::proof(c, rows, &cols)
+                        .map_err(|_| Status::internal("unproved aggregate signature or bounds"))?;
+                    if expected != c.proof {
                         return Err(Status::internal("invalid aggregate proof"));
                     }
                 }
@@ -1192,7 +1368,7 @@ fn verify_placed(r: &Read) -> Result<()> {
                 // A synthetic COUNT is visible only to the renderer. No user
                 // expression, sort key, next stage or output may reference it.
                 if let Some(id) = stage.private_count {
-                    if !matches!(calls.last(), Some((i, c)) if *i == id && c.func == AggFunc::CountStar)
+                    if !matches!(calls.last(), Some((i, c)) if *i == id && c.func == AggFunc::CountStar && c.filter.is_none())
                         || !(stage.anchor == Some(Anchor(id)) || keys.is_empty() && calls.len() == 1)
                     {
                         return Err(Status::internal("invalid private aggregate count"));

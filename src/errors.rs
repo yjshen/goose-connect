@@ -163,6 +163,8 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "GROUP_BY_AGGREGATE" => (Some("42903"), "Aggregate functions are not allowed in GROUP BY, but found <sqlExpr>.", &["sqlExpr"]),
         "GROUP_BY_POS_AGGREGATE" => (Some("42903"), "GROUP BY <index> refers to an expression <aggExpr> that contains an aggregate function. Aggregate functions are not allowed in GROUP BY.", &["index", "aggExpr"]),
         "GROUP_BY_POS_OUT_OF_RANGE" => (Some("42805"), "GROUP BY position <index> is not in select list (valid range is [1, <size>]).", &["index", "size"]),
+        "INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC" => (Some("42903"), "The FILTER expression <filterExpr> in an aggregate function is invalid. Expected a deterministic FILTER expression.", &["filterExpr"]),
+        "INVALID_AGGREGATE_FILTER.NOT_BOOLEAN" => (Some("42903"), "The FILTER expression <filterExpr> in an aggregate function is invalid. Expected a FILTER expression of the BOOLEAN type.", &["filterExpr"]),
         "NESTED_AGGREGATE_FUNCTION" => (Some("42607"), "It is not allowed to use an aggregate function in the argument of another aggregate function. Please use the inner aggregate function in a sub-query.", &[]),
         "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION" => (Some("42845"), "Non-deterministic expression <sqlExpr> should not appear in the arguments of an aggregate function.", &["sqlExpr"]),
         "INVALID_WHERE_CONDITION" => (Some("42903"), "The WHERE condition <condition> contains invalid expressions: <expressionList>.\nRewrite the query to avoid window functions, aggregate functions, and generator functions in the WHERE clause.", &["condition", "expressionList"]),

@@ -1,5 +1,5 @@
 {
-  "U-aggregate-call": 6,
+  "U-aggregate-call": 3,
   "U-argument-count": 2,
   "U-arithmetic-operands": 50,
   "U-binary-literal": 59,
@@ -10,18 +10,17 @@
   "U-constructor": 295,
   "U-datetime-pattern": 6,
   "U-decimal-arithmetic-precision": 10,
-  "U-distinct-call": 3,
   "U-exact-decimal-guard-digit": 2,
   "U-field-extract": 1,
-  "U-function-name": 1395,
+  "U-function-name": 1401,
   "U-generator": 22,
   "U-group-all": 25,
   "U-in-subquery": 1,
   "U-interval": 601,
   "U-lateral-alias": 5,
-  "U-legacy-narrowing": 10,
+  "U-legacy-narrowing": 12,
   "U-literal": 4,
-  "U-local": 10,
+  "U-local": 2,
   "U-multi": 53,
   "U-multi-alias": 8,
   "U-named-arg": 10,
@@ -42,5 +41,5 @@
   "U-type": 254,
   "U-unary-minus": 4,
   "U-wildcard-modifier": 1,
-  "U-window-call": 21
+  "U-window-call": 24
 }

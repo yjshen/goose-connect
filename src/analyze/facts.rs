@@ -1,4 +1,4 @@
-//! Conservative integral domains and column provenance for the unary slice.
+//! Conservative numeric domains and column provenance for the unary slice.
 use super::place::{Rows, range_rows};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
@@ -15,6 +15,11 @@ pub(super) struct Fact {
     // Only a materialized, successful value contributes to SUM or AVG.
     // This bound never licenses eliding a scalar failure.
     contribution: Option<Interval>,
+    // Preserve numeric provenance separately from scalar integer intervals.
+    // A rounded floating cast must never prove integral arithmetic safe.
+    integer_origin: Option<Interval>,
+    decimal_magnitude: Option<u128>,
+    zero_safe: bool,
     pub unique: bool,
     pub group_key: Option<Id>,
     nonzero: bool,
@@ -24,6 +29,12 @@ pub(super) struct Fact {
     // Unlike pending evaluation risk, COUNT needs to know whether any
     // producer could fail even after a sort or filter has forced its slot.
     pub partial: bool,
+    // Extracted siblings or a parent and child can fail on different rows.
+    pub competing: bool,
+    // Track dependencies through slots even when a call is no longer foldable.
+    pub input_independent: bool,
+    // Expression is NULL, contains an unfolded nullable constant, or propagates one.
+    pub may_fold_null: bool,
     pub constant: bool,
 }
 
@@ -38,15 +49,7 @@ pub(super) fn integer(l: &L) -> Option<i128> {
 }
 
 pub(super) fn fits(t: &T, (lo, hi): Interval) -> bool {
-    let bits = match t {
-        T::Byte => 8,
-        T::Short => 16,
-        T::Int => 32,
-        T::Long => 64,
-        _ => return false,
-    };
-    let half = 1i128 << (bits - 1);
-    lo >= -half && hi < half
+    integral_domain(t).is_some_and(|(min, max)| lo >= min && hi <= max)
 }
 
 pub(super) struct SourceProperties {
@@ -103,6 +106,26 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
         Op::Values { rows, columns, .. } => {
             for (i, id) in columns.iter().enumerate() {
                 let mut f = Fact { nonnull: rows.iter().all(|r| !r[i].nullable), ..Fact::default() };
+                if aggregating && types::is_fractional(&rows[0][i].ty) {
+                    f.zero_safe = true;
+                    f.integer_origin = Some((0, 0));
+                    for x in rows.iter().map(|row| &row[i]) {
+                        if matches!(x.kind, Kind::Lit(L::Null(_))) {
+                            continue;
+                        }
+                        let cell = infer(x, &Columns::new());
+                        f.zero_safe &= cell.nonzero || cell.zero_safe;
+                        f.integer_origin = f
+                            .integer_origin
+                            .zip(cell.integer_origin)
+                            .map(|((l, h), (a, b))| (l.min(a), h.max(b)));
+                    }
+                }
+                if aggregating && matches!(rows[0][i].ty, T::Decimal(..)) {
+                    f.decimal_magnitude = rows.iter().try_fold(0u128, |max, r| {
+                        Some(max.max(infer(&r[i], &Columns::new()).decimal_magnitude?))
+                    });
+                }
                 let mut points = HashSet::new();
                 let mut unique = true;
                 let mut bounds = None;
@@ -136,8 +159,16 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
         }
         Op::Local { rows, columns, ranges, .. } => {
             for (id, range) in columns.iter().zip(ranges) {
-                let range = range.filter(|_| aggregating).map(|(l, h)| (i128::from(l), i128::from(h)));
-                cols.insert(*id, Fact { range, ..Fact::default() });
+                let mut fact = Fact::default();
+                if aggregating {
+                    match *range {
+                        LocalBounds::Values(l, h) => fact.range = Some((l.into(), h.into())),
+                        LocalBounds::NoFloatZero => fact.zero_safe = true,
+                        LocalBounds::DecimalMagnitude(n) => fact.decimal_magnitude = Some(n),
+                        LocalBounds::Unknown | LocalBounds::AllNull => {}
+                    }
+                }
+                cols.insert(*id, fact);
             }
             *rows
         }
@@ -149,7 +180,11 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
 pub(super) fn placed(x: &Expr, cols: &Columns) -> Fact {
     let mut f = infer(x, cols);
     f.risk = false;
-    if let Kind::Call(b, args) = &x.kind
+    let mut body = x;
+    while let Kind::Guard(_, _, child) = &body.kind {
+        body = child;
+    }
+    if let Kind::Call(b, args) = &body.kind
         && matches!(b.def.id, F::Quotient | F::Rem)
         && types::is_integral(&args[1].ty)
         && let Some((l, h)) = infer(&args[0], cols).range
@@ -160,40 +195,89 @@ pub(super) fn placed(x: &Expr, cols: &Columns) -> Fact {
     f
 }
 
-pub(super) fn proof(call: &AggCall, rows: Rows, cols: &Columns) -> Option<AggProof> {
-    let arg = call.arg.as_ref()?;
+fn integral_domain(t: &T) -> Option<Interval> {
+    let bits = match t {
+        T::Byte => 8,
+        T::Short => 16,
+        T::Int => 32,
+        T::Long => 64,
+        _ => return None,
+    };
+    let half = 1i128 << (bits - 1);
+    Some((-half, half - 1))
+}
+
+fn exact_double(n: u64, (l, h): Interval) -> bool {
+    n <= 1 << 53 && l <= h && i128::from(n) * l.abs().max(h.abs()) <= 1 << 53
+}
+
+// None is reserved for total aggregate signatures. Missing evidence for any
+// other signature is an error, both at placement and on independent replay.
+pub(super) fn proof(call: &AggCall, rows: Rows, cols: &Columns) -> Result<Option<AggProof>> {
+    let unproved = || crate::unsupported("aggregate-call", "unproved aggregate bounds");
+    let arg = call.arg.as_ref();
+    if call.func.signature(arg) != Some((call.ty.clone(), call.nullable)) {
+        return Err(unproved());
+    }
     let n = rows.static_max_rows;
-    if n == u64::MAX {
-        return None;
-    }
-    let input = infer(arg, cols);
-    let interval = if n == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
-        (0, 0)
-    } else if let Some(range) = input.range.or(input.contribution) {
-        range
-    } else {
-        let bits = match arg.ty {
-            T::Byte => 8,
-            T::Short => 16,
-            T::Int => 32,
-            T::Long => 64,
-            _ => return None,
-        };
-        let half = 1i128 << (bits - 1);
-        (-half, half - 1)
+    let input = arg.map(|x| infer(x, cols)).unwrap_or_default();
+    let evidence = match (call.func, arg.map(|x| &x.ty), &call.ty) {
+        (AggFunc::CountStar | AggFunc::Count, _, T::Long) => return Ok(None),
+        (AggFunc::Min | AggFunc::Max, _, ty) => {
+            if !types::is_fractional(ty) {
+                return Ok(None);
+            }
+            if n > 1 && !input.nonzero && !input.zero_safe {
+                return Err(unproved());
+            }
+            AggProof::FloatExtremum { rows: n }
+        }
+        (AggFunc::Sum, Some(T::Decimal(p, _)), T::Decimal(precision, _)) => {
+            let magnitude = input.decimal_magnitude.unwrap_or_else(|| 10u128.pow((*p).into()) - 1);
+            // Spark DecimalAggregates can remove a scale-preserving widening
+            // cast and sum unscaled values in a Long. Cover both accumulators
+            // without depending on whether placement split the cast into slots.
+            let max = (10u128.pow((*precision).into()) - 1).min(i64::MAX as u128);
+            if n == u64::MAX || n > 0 && magnitude > max / u128::from(n) {
+                return Err(unproved());
+            }
+            AggProof::DecimalSum { rows: n, magnitude, precision: *precision }
+        }
+        (AggFunc::Sum | AggFunc::Avg, Some(T::Float | T::Double), T::Double) => {
+            let integer_origin = if n <= 2 {
+                None
+            } else {
+                Some(input.integer_origin.filter(|r| exact_double(n, *r)).ok_or_else(unproved)?)
+            };
+            if call.func == AggFunc::Sum {
+                AggProof::DoubleSum { rows: n, integer_origin }
+            } else {
+                AggProof::DoubleAvg { rows: n, integer_origin }
+            }
+        }
+        (AggFunc::Sum | AggFunc::Avg, Some(t), _) if types::is_integral(t) => {
+            let interval = if n == 0 || matches!(arg.unwrap().kind, Kind::Lit(L::Null(_))) {
+                (0, 0)
+            } else {
+                input.range.or(input.contribution).or_else(|| integral_domain(t)).ok_or_else(unproved)?
+            };
+            let (l, h) = interval;
+            if n == u64::MAX || l > h || !fits(t, interval) {
+                return Err(unproved());
+            }
+            // Even the i64 endpoints times a u64 count fit in i128.
+            let count = i128::from(n);
+            match call.func {
+                AggFunc::Sum if fits(&T::Long, (count * l.min(0), count * h.max(0))) => {
+                    AggProof::IntSum { rows: n, interval }
+                }
+                AggFunc::Avg if exact_double(n, interval) => AggProof::IntAvg { rows: n, interval },
+                _ => return Err(unproved()),
+            }
+        }
+        _ => return Err(unproved()),
     };
-    let (l, h) = interval;
-    if l > h || !fits(&arg.ty, interval) {
-        return None;
-    }
-    let count = i128::from(n);
-    // i64 endpoints times a u64 count fit i128, including abs(i64::MIN).
-    let safe = match call.func {
-        AggFunc::Sum => fits(&T::Long, (count * l.min(0), count * h.max(0))),
-        AggFunc::Avg => count <= 1 << 53 && count * l.abs().max(h.abs()) <= 1 << 53,
-        _ => false,
-    };
-    safe.then_some(AggProof { rows: n, interval })
+    Ok(Some(evidence))
 }
 
 // An aggregate closes the child domain. No child IDs, ordering, or
@@ -211,8 +295,11 @@ pub(super) fn aggregate(
         // A unique input key remains unique in a composite grouping.
         f.unique |= keys.len() == 1;
         f.group_key = Some(*id);
+        // The physical grouping key canonicalizes both zero signs and NaNs.
+        f.zero_safe |= types::is_fractional(&x.ty);
         f.risk = false;
         f.partial = false;
+        f.competing = false;
         out.insert(*id, f);
     }
     for (id, c) in calls {
@@ -222,13 +309,26 @@ pub(super) fn aggregate(
                 (rows.static_max_rows <= i64::MAX as u64).then_some((0, i128::from(rows.static_max_rows)))
             }
             AggFunc::Min | AggFunc::Max => input.range,
-            AggFunc::Sum => proof(c, rows, cols).map(|p| {
-                let n = i128::from(p.rows);
-                (n * p.interval.0.min(0), n * p.interval.1.max(0))
-            }),
+            AggFunc::Sum => match proof(c, rows, cols) {
+                Ok(Some(AggProof::IntSum { rows, interval: (l, h) })) => {
+                    let n = i128::from(rows);
+                    Some((n * l.min(0), n * h.max(0)))
+                }
+                // Normalization can precede proof admission. Never infer an
+                // integer interval for a partial or non-integral reduction.
+                _ => None,
+            },
             AggFunc::Avg => None,
         };
-        out.insert(*id, Fact { range, nonnull: !c.nullable, volatile: input.volatile, ..Fact::default() });
+        let volatile = input.volatile || c.filter.as_ref().is_some_and(|p| infer(p, cols).volatile);
+        let mut fact = Fact { range, nonnull: !c.nullable, volatile, ..Fact::default() };
+        if matches!(c.func, AggFunc::Min | AggFunc::Max) {
+            fact.zero_safe = input.zero_safe;
+            fact.nonzero = input.nonzero;
+            fact.integer_origin = input.integer_origin;
+            fact.decimal_magnitude = input.decimal_magnitude;
+        }
+        out.insert(*id, fact);
     }
     // A volatile key changes group membership, including COUNT(*) and
     // measures with deterministic arguments. Preserve that dependency.
@@ -360,12 +460,20 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
         Kind::Ref(i) => {
             if let Some(c) = cols.get(i) {
                 f = *c;
-                f.nonnull |= !e.nullable;
             }
         }
         Kind::Lit(l) => {
+            let is_null = matches!(l, L::Null(_));
+            f.nonnull = !is_null;
+            f.may_fold_null = is_null;
             f.constant = true;
+            f.input_independent = true;
             f.range = integer(l).map(|n| (n, n));
+            f.decimal_magnitude = match l {
+                L::Decimal { value, .. } => Some(value.unsigned_abs()),
+                L::Null(T::Decimal(..)) => Some(0),
+                _ => None,
+            };
             f.nonzero = matches!(l,L::Float(v) if *v!=0.0)
                 || matches!(l,L::Double(v) if *v!=0.0)
                 || matches!(l,L::Decimal{value,..} if *value!=0);
@@ -379,19 +487,48 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f = infer(x, cols);
             f.nonnull = false;
             f.volatile |= cols.get(c).is_some_and(|v| v.volatile);
+            f.may_fold_null |= cols.get(c).is_some_and(|v| v.may_fold_null);
         }
         Kind::Call(b, args) => {
             let op = b.def.id;
             let a: Vec<_> = args.iter().map(|x| infer(x, cols)).collect();
             f.volatile = b.def.stability == Stability::Volatile || a.iter().any(|c| c.volatile);
             f.constant = b.foldable;
+            f.input_independent = a.iter().all(|c| c.input_independent);
+            f.may_fold_null = (f.input_independent && !f.nonnull) || a.iter().any(|c| c.may_fold_null);
             // Intermediates fit i128 because child domains always fit i64.
             f.range = interval(op, &a).filter(|r| fits(&e.ty, *r));
+            if op == F::Cast && types::is_fractional(&e.ty) {
+                let src = &args[0].ty;
+                if types::is_integral(src) {
+                    let limit = 1i128 << if e.ty == T::Float { 24 } else { 53 };
+                    f.integer_origin = a[0]
+                        .range
+                        .or_else(|| integral_domain(src))
+                        .filter(|(l, h)| *l >= -limit && *h <= limit);
+                    f.nonzero = a[0].nonzero;
+                    f.zero_safe = true;
+                } else if matches!(src, T::Decimal(..)) {
+                    f.zero_safe = true;
+                } else if src == &T::Float && e.ty == T::Double || src == &e.ty {
+                    f.nonzero = a[0].nonzero;
+                    f.zero_safe = a[0].zero_safe;
+                    f.integer_origin = a[0].integer_origin;
+                }
+            }
             if op == F::Cast
-                && types::is_fractional(&e.ty)
-                && (types::is_integral(&args[0].ty) || args[0].ty == T::Float && e.ty == T::Double)
+                && let T::Decimal(_, scale) = e.ty
             {
-                f.nonzero = a[0].nonzero;
+                let bound = match args[0].ty {
+                    T::Decimal(_, s) => a[0].decimal_magnitude.map(|m| (m, s)),
+                    _ => a[0].range.map(|(l, h)| (l.unsigned_abs().max(h.unsigned_abs()), 0)),
+                };
+                if let Some((m, s)) = bound
+                    && scale >= s
+                {
+                    f.decimal_magnitude =
+                        10u128.checked_pow((scale - s) as u32).and_then(|v| m.checked_mul(v));
+                }
             }
             let safe = match op {
                 F::Div if a[1].nonzero && !matches!(e.ty, T::Decimal(..)) => true,
@@ -405,8 +542,11 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                 }
                 _ => false,
             };
-            f.risk = b.fallible && !safe || a.iter().any(|c| c.risk);
-            f.partial = f.risk || a.iter().any(|c| c.partial);
+            let own_failure = b.fallible && !safe;
+            let failures = usize::from(own_failure) + a.iter().filter(|c| c.partial).count();
+            f.risk = own_failure || a.iter().any(|c| c.risk);
+            f.partial = failures > 0;
+            f.competing = failures > 1 || a.iter().any(|c| c.competing);
             if f.risk {
                 f.range = None;
             }

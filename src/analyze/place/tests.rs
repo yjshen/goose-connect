@@ -326,7 +326,7 @@ fn file_source_bounds_and_ordinal_are_independent() {
     for (op, min, max, ordinal) in [
         (scan(), 0, u64::MAX, false),
         (Op::Empty(vec![(1, T::Long)]), 0, 0, false),
-        (Op::Local { columns: vec![1], ord: 2, rows: 0, ranges: vec![None] }, 0, 0, true),
+        (Op::Local { columns: vec![1], ord: 2, rows: 0, ranges: vec![LocalBounds::Unknown] }, 0, 0, true),
     ] {
         let mut cols = Columns::new();
         let props = facts::source(&op, &mut cols);
@@ -454,7 +454,7 @@ fn aggregate_verifier_replays_scope_proofs_and_cardinality() {
         match change {
             0 => keys.clear(),
             1 => calls[0].1.proof = None,
-            2 => calls[1].1.proof.as_mut().unwrap().rows = 0,
+            2 => calls[1].1.proof = Some(AggProof::IntAvg { rows: 0, interval: (0, 2) }),
             3 => calls[0].1.arg = Some(nonatom.clone()),
             4 => keys[0].0 = 1,
             5 => calls[1].1.nullable = false,
@@ -512,7 +512,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
             })
             .unwrap()
     };
-    assert_eq!(proof(&r).rows, 3);
+    assert!(matches!(proof(&r), AggProof::IntSum { rows: 3, .. }));
     let filtered = || {
         let mut r = bind("SELECT sum(id) FROM range(20) WHERE id BETWEEN 0 AND 10");
         r.plan.ops[0] = scan();
@@ -526,7 +526,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
     let Op::Scan(input) = &mut r.plan.ops[0] else { panic!() };
     input.bounds = Some(crate::sources::ScanBounds { rows: 20, ranges: HashMap::new() });
     place(&mut r).unwrap();
-    assert_eq!(proof(&r), AggProof { rows: 20, interval: (0, 10) });
+    assert_eq!(proof(&r), AggProof::IntSum { rows: 20, interval: (0, 10) });
     verify_placed(&r).unwrap();
 }
 
@@ -593,6 +593,14 @@ fn fallible_inline_table_cannot_be_cut_from_a_dead_prefix() {
 }
 
 #[test]
+fn implicit_double_divisors_do_not_consume_slots() {
+    let mut r = bind(&format!("SELECT id{} AS x FROM range(4)", " / 1".repeat(30)));
+    place(&mut r).unwrap();
+    // The result uses one slot. Each widened divisor stays a literal.
+    assert_eq!(r.plan.ops.iter().filter(|op| matches!(op, Op::Let(..))).count(), 1);
+}
+
+#[test]
 fn partial_division_has_no_scalar_range() {
     for op in ["DIV", "%"] {
         let r = bind(&format!("SELECT 10 {op} (id-3) FROM range(8)"));
@@ -602,4 +610,249 @@ fn partial_division_has_no_scalar_range() {
         let f = infer(&items[0].1, &cols);
         assert!(f.risk && f.range.is_none(), "{op}: {f:?}");
     }
+}
+
+fn assert_filter_refusal(result: Result<()>) {
+    let err = result.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert!(err.message().contains("[U-agg-filter]"), "{err}");
+}
+
+#[test]
+fn aggregate_guard_verifier_checks_extracted_operands_and_filters() {
+    let mut r =
+        bind("SELECT sum(1e0+CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (true,'1'),(NULL,'bad') t(p,s)");
+    place(&mut r).unwrap();
+    let original = r.plan.clone();
+    let index = r.plan.ops.iter().position(|op| matches!(op, Op::Aggregate { .. })).unwrap();
+    let Op::Aggregate { calls, .. } = &r.plan.ops[index] else { panic!() };
+    let pred = calls[0].1.filter.as_ref().unwrap().id().unwrap();
+    let guarded: Vec<_> = r
+        .plan
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Op::Let(_, Expr { kind: Kind::Guard(id, Test::True, _), .. }) if *id == pred => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(guarded.len(), 2);
+    // Keep both guards, but make the parent fallible as well. The
+    // verifier must recover competing failures through the CAST slot.
+    let Op::Let(_, x) = &mut r.plan.ops[guarded[1]] else { panic!() };
+    let Kind::Guard(_, _, body) = &mut x.kind else { panic!() };
+    **body = F::Div.bind(body.call(F::Add).unwrap().to_vec(), &r.rules.ctx).unwrap();
+    assert_filter_refusal(verify_placed(&r));
+    for i in guarded {
+        r.plan = original.clone();
+        let Op::Let(_, x) = &mut r.plan.ops[i] else { panic!() };
+        let Kind::Guard(_, _, value) = &x.kind else { panic!() };
+        *x = *value.clone();
+        let error = verify_placed(&r).unwrap_err();
+        // Removing the outer guard can expose a guarded child before the
+        // verifier reaches the aggregate. Both checks enforce dominance.
+        assert!(
+            matches!(error.message(), "unguarded aggregate input" | "guard does not dominate use"),
+            "{error}"
+        );
+    }
+    for change in 0..4 {
+        r.plan = original.clone();
+        let Op::Aggregate { calls, .. } = &mut r.plan.ops[index] else { panic!() };
+        let call = &mut calls[0].1;
+        match change {
+            0 => call.filter = None,
+            1 => call.filter = Some(Expr::lit(L::Boolean(true)).unwrap()),
+            2 => call.filter = call.arg.clone(),
+            _ => call.distinct = true,
+        }
+        assert!(verify_placed(&r).is_err(), "invalid mutation {change}");
+    }
+}
+
+#[test]
+fn aggregate_verifier_rejects_repeated_partial_updates_under_filter() {
+    for (allowed, repeated, cast, values) in [
+        ("sum", "avg", "INT", "(false,'bad'),(true,'1')"),
+        ("sum", "avg", "DOUBLE", "(false,'bad'),(true,'1')"),
+        ("min", "sum", "DECIMAL(5,0)", "(false,100000),(true,1)"),
+    ] {
+        let sql = |func: &str, filter: &str| {
+            format!("SELECT {func}(CAST(s AS {cast})) {filter} FROM VALUES {values} t(p,s)")
+        };
+        let filter = "FILTER (WHERE p)";
+        assert_filter_refusal(place(&mut bind(&sql(repeated, filter))));
+
+        // Use the valid signature and proof of the unfiltered reduction,
+        // but the guarded slots of a single-use update.
+        let mut r = bind(&sql(allowed, filter));
+        place(&mut r).unwrap();
+        let mut other = bind(&sql(repeated, ""));
+        place(&mut other).unwrap();
+        let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
+        let Op::Aggregate { calls: unfiltered, .. } = other.plan.ops.last().unwrap() else { panic!() };
+        let call = &mut calls[0].1;
+        call.func = unfiltered[0].1.func;
+        call.ty = unfiltered[0].1.ty.clone();
+        call.proof = unfiltered[0].1.proof;
+        r.output[0].ty = call.ty.clone();
+        assert_filter_refusal(verify_placed(&r));
+    }
+}
+
+#[test]
+fn aggregate_verifier_tracks_nullable_constants_through_slots() {
+    for sql in [
+        "SELECT COUNT(TRY_CAST(s AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0)
+         FROM VALUES ('bad',0),('true',1) t(s,id)",
+        "SELECT COUNT((id > 0) = TRY_CAST(s AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0)
+         FROM VALUES ('bad',0),('true',1) t(s,id)",
+        "SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = TRY_CAST(s AS BOOLEAN))
+         FROM VALUES ('bad',0),('true',1) t(s,id)",
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        let mut replaced = false;
+        fn rewrite_try_cast(e: &mut Expr, replaced: &mut bool) {
+            match &mut e.kind {
+                Kind::Call(b, _) if b.def.id == crate::scalar::Func::Cast && e.ty == T::Boolean => {
+                    *e = b.rebind(vec![Expr::lit(L::String("bad".into())).unwrap()]).unwrap();
+                    *replaced = true;
+                }
+                Kind::Call(_, args) => {
+                    for arg in args {
+                        rewrite_try_cast(arg, replaced);
+                    }
+                }
+                Kind::Guard(_, _, body) => rewrite_try_cast(body, replaced),
+                _ => {}
+            }
+        }
+        for op in &mut r.plan.ops {
+            if let Op::Let(_, x) = op {
+                rewrite_try_cast(x, &mut replaced);
+            }
+        }
+        assert!(replaced, "{sql}");
+        assert_filter_refusal(verify_placed(&r));
+    }
+}
+
+#[test]
+fn aggregate_verifier_checks_decimal_intermediate_overflow() {
+    let mut r = bind("SELECT sum(CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(1)");
+    place(&mut r).unwrap();
+    let Op::Range { end, .. } = &mut r.plan.ops[0] else { panic!() };
+    *end = 2;
+    let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
+    let Some(AggProof::DecimalSum { rows, .. }) = &mut calls[0].1.proof else { panic!() };
+    *rows = 2;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "unproved aggregate signature or bounds");
+}
+
+#[test]
+fn aggregate_proofs_are_typed_and_mandatory() {
+    let mut r = bind("SELECT sum(1),avg(1),sum(2e0),avg(2e0),sum(1.5),max(1e0),count(*)");
+    place(&mut r).unwrap();
+    let Op::Aggregate { calls, .. } = r.plan.ops.last().unwrap() else { panic!() };
+    let proofs = calls.iter().map(|(_, c)| c.proof).collect::<Vec<_>>();
+    use AggProof::*;
+    assert!(matches!(
+        proofs.as_slice(),
+        [
+            Some(IntSum { .. }),
+            Some(IntAvg { .. }),
+            Some(DoubleSum { .. }),
+            Some(DoubleAvg { .. }),
+            Some(DecimalSum { .. }),
+            Some(FloatExtremum { .. }),
+            None
+        ]
+    ));
+    for (i, &expected) in proofs.iter().enumerate() {
+        for &proof in &proofs {
+            let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
+            calls[i].1.proof = proof;
+            assert_eq!(verify_placed(&r).is_ok(), expected == proof, "proof {i} {proof:?}");
+        }
+        let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
+        calls[i].1.proof = expected;
+    }
+}
+
+#[test]
+fn tuple_grouping_prunes_empty_groups_and_limits_null_keys_to_the_suffix() {
+    let mut empty = bind("SELECT id, count(DISTINCT id, id + 1) FROM range(0) GROUP BY id");
+    place(&mut empty).unwrap();
+    assert!(matches!(empty.plan.ops.as_slice(), [Op::Empty(_)]));
+    assert!(empty.plan.aggregates.is_empty());
+
+    let mut r = bind("SELECT count(DISTINCT NULL, id) FROM range(3) GROUP BY id");
+    place(&mut r).unwrap();
+    let keys = r
+        .plan
+        .ops
+        .iter_mut()
+        .find_map(|op| match op {
+            Op::Aggregate { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(keys[1].1.ty, T::Null);
+    keys[0].1 = keys[1].1.clone();
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid grouping keys or cardinality");
+}
+
+#[test]
+fn aggregate_tuple_rewrite_and_call_identity_survive_placement() {
+    for suffix in ["", " FROM range(0)", " FROM range(3) WHERE false"] {
+        let mut r = bind(&format!("SELECT count(DISTINCT 2), count(DISTINCT 3,2){suffix}"));
+        for placed in [false, true] {
+            if placed {
+                place(&mut r).unwrap();
+            }
+            assert_eq!(r.plan.aggregates.len(), 2);
+            let mut stages = r.plan.ops.iter().filter_map(|op| match op {
+                Op::Aggregate { keys, .. } => Some(keys),
+                _ => None,
+            });
+            let inner = stages.next().unwrap();
+            assert_eq!(inner.len(), 2);
+            assert!(inner.iter().all(|(_, x)| x.id().is_some() == placed));
+            assert!(stages.next().unwrap().is_empty());
+        }
+    }
+    let mut r = bind(
+        "SELECT min(DISTINCT i),min(i),sum(i),sum(DISTINCT i),
+        sum(i) FILTER (WHERE p),sum(i) FILTER (WHERE q),sum(i) FILTER (WHERE q)
+        FROM VALUES (1,true,false),(2,false,true) t(i,p,q)",
+    );
+    place(&mut r).unwrap();
+    let Op::Aggregate { calls, .. } = r.plan.ops.last().unwrap() else { panic!() };
+    assert_eq!(calls.len(), 5);
+    assert!(!calls[0].1.distinct);
+    assert_eq!(r.output[0].id, r.output[1].id);
+    assert_ne!(r.output[2].id, r.output[3].id);
+    assert_ne!(r.output[4].id, r.output[5].id);
+    assert_eq!(r.output[5].id, r.output[6].id);
+}
+
+#[test]
+fn filtered_foldable_null_propagation_and_forged_literal_nullability_are_rejected() {
+    for sql in [
+        "SELECT COUNT((id > 0) = TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = TRY_CAST('bad' AS BOOLEAN)) FROM range(2)",
+    ] {
+        let mut r = bind(sql);
+        let e = place(&mut r).unwrap_err();
+        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+    }
+
+    // Forged non-nullable NULL literal must be rejected independently by verify_placed.
+    let mut forged = bind("SELECT COUNT(1) FILTER (WHERE 1 DIV id > 0) FROM range(2)");
+    place(&mut forged).unwrap();
+    let Op::Aggregate { calls, .. } = forged.plan.ops.last_mut().unwrap() else { panic!() };
+    calls[0].1.arg = Some(Expr { kind: Kind::Lit(L::Null(T::Int)), ty: T::Int, nullable: false });
+    assert_eq!(verify_placed(&forged).unwrap_err().message(), "literal type mismatch");
 }

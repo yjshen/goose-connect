@@ -297,17 +297,10 @@ fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
     Ok(first)
 }
 
-// An empty interval after a successful integer scan means all NULLs.
-// Unknown is sticky across batches and cannot prove a zero contribution.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum IntegerBounds {
-    AllNull,
-    Values(i64, i64),
-    Unknown,
-}
-
-fn integer_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, range: &mut IntegerBounds) {
-    use IntegerBounds::*;
+// Bound successful values across every batch in the existing cardinality
+// pass. Unknown is sticky: a later all-null batch cannot restore evidence.
+fn local_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, range: &mut LocalBounds) {
+    use LocalBounds::*;
     use arrow_array::{cast::AsArray, types::*};
     use arrow_schema::DataType as A;
     if column.data_type() != ty || *range == Unknown {
@@ -317,7 +310,11 @@ fn integer_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, 
     let add = |range, v: i64| match range {
         AllNull => Values(v, v),
         Values(l, h) => Values(l.min(v), h.max(v)),
-        Unknown => Unknown,
+        _ => Unknown,
+    };
+    let float = |has_zero| match *range {
+        AllNull | NoFloatZero if !has_zero => NoFloatZero,
+        _ => Unknown,
     };
     *range = match ty {
         A::Int8 => {
@@ -330,6 +327,20 @@ fn integer_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, 
             .as_primitive_opt::<Int32Type>()
             .map(|a| a.iter().flatten().map(i64::from).fold(*range, add)),
         A::Int64 => column.as_primitive_opt::<Int64Type>().map(|a| a.iter().flatten().fold(*range, add)),
+        A::Float32 => {
+            column.as_primitive_opt::<Float32Type>().map(|a| float(a.iter().flatten().any(|v| v == 0.0)))
+        }
+        A::Float64 => {
+            column.as_primitive_opt::<Float64Type>().map(|a| float(a.iter().flatten().any(|v| v == 0.0)))
+        }
+        A::Decimal128(..) => column.as_primitive_opt::<Decimal128Type>().map(|a| {
+            let prev = match *range {
+                AllNull => 0,
+                DecimalMagnitude(n) => n,
+                _ => return Unknown,
+            };
+            DecimalMagnitude(a.iter().flatten().fold(prev, |m, v| m.max(v.unsigned_abs())))
+        }),
         _ => None,
     }
     .unwrap_or(Unknown);
@@ -398,14 +409,14 @@ impl Binder<'_> {
                     let schema = r.schema();
                     // The IPC stream is already in memory. Accumulate exact bounds
                     // across all batches in the existing schema/cardinality pass.
-                    ranges.resize(schema.fields().len(), IntegerBounds::AllNull);
+                    ranges.resize(schema.fields().len(), LocalBounds::AllNull);
                     for batch in &mut r {
                         let batch = batch?;
                         rows += batch.num_rows() as u64;
                         for ((range, column), field) in
                             ranges.iter_mut().zip(batch.columns()).zip(schema.fields())
                         {
-                            integer_bounds(column.as_ref(), field.data_type(), range);
+                            local_bounds(column.as_ref(), field.data_type(), range);
                         }
                     }
                     Ok(schema)
@@ -454,21 +465,21 @@ impl Binder<'_> {
                     | T::String
                     | T::Date
                     | T::Timestamp
-            ) && !matches!(&f.ty,T::Array(t,_) if matches!(**t,T::Double|T::Float|T::Int|T::Long))
+            ) && !(matches!(f.ty, T::Decimal(..)) && aggregate::key_type(&f.ty))
+                && !matches!(&f.ty,T::Array(t,_) if matches!(**t,T::Double|T::Float|T::Int|T::Long))
             {
                 return Err(unsupported("local", "unproved import type"));
             }
             attrs.push(self.attr(f.name.clone(), f.ty.clone(), f.nullable)?);
         }
         let ord = self.read.budget.id()?;
-        ranges.resize(fields.len(), IntegerBounds::Unknown);
+        ranges.resize(fields.len(), LocalBounds::Unknown);
         let ranges = ranges
             .into_iter()
             .zip(&fields)
             .map(|(range, field)| match range {
-                IntegerBounds::AllNull if types::is_integral(&field.ty) => Some((0, 0)),
-                IntegerBounds::Values(l, h) => Some((l, h)),
-                _ => None,
+                LocalBounds::AllNull if types::is_integral(&field.ty) => LocalBounds::Values(0, 0),
+                _ => range,
             })
             .collect();
         self.leaf(Op::Local { rows, ranges, columns: attrs.iter().map(|a| a.id).collect(), ord }, attrs);
@@ -514,7 +525,10 @@ impl Binder<'_> {
                     row[i] = Expr::null(t.clone())
                 }
                 if row[i].ty != t {
-                    if !types::is_integral(&row[i].ty) || !matches!(t, T::Long | T::Float | T::Double) {
+                    let decimal = matches!(t, T::Decimal(..)) && types::can_upcast(&row[i].ty, &t);
+                    if !decimal
+                        && !(types::is_integral(&row[i].ty) && matches!(t, T::Long | T::Float | T::Double))
+                    {
                         return Err(unsupported("local", "mixed VALUES types"));
                     }
                     row[i] = types::implicit_cast(row[i].clone(), &t, &self.read.rules.ctx)?;
@@ -911,7 +925,16 @@ impl Binder<'_> {
         self.scoped_expr(e, None)
     }
 
-    fn scoped_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
+    fn scoped_expr(&mut self, e: &E, group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
+        self.bind_expr(e, group, None)
+    }
+
+    fn bind_expr(
+        &mut self,
+        e: &E,
+        mut group: Option<&mut aggregate::Grouping>,
+        filtered_update: Option<AggFunc>,
+    ) -> Result<(String, Expr)> {
         self.read.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
             && let Some(slot) = self.group_slot(e, g)?
@@ -965,7 +988,7 @@ impl Binder<'_> {
                 })?;
                 Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()))
             }
-            E::Alias { name, expr } => Ok((name.clone(), self.scoped_expr(expr, group)?.1)),
+            E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group, filtered_update)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
                 use chrono::TimeZone;
                 let tz =
@@ -1030,11 +1053,20 @@ impl Binder<'_> {
                     ir::EvalMode::Try => Some(Mode::Try),
                     ir::EvalMode::Unspecified => None,
                 };
+                // ANSI string parsing is partial. Report the FILTER hazard
+                // even when scalar binding would reject String -> Decimal.
+                if filtered_update == Some(AggFunc::Sum)
+                    && matches!(to, T::Decimal(..))
+                    && x.ty == T::String
+                    && params.mode(ctx) == Mode::Ansi
+                {
+                    return Err(unsupported("agg-filter", "decimal parsing may precede FILTER"));
+                }
                 let op = if params.mode(ctx) == Mode::Try { "TRY_CAST" } else { "CAST" };
                 let name = format!("{op}({label} AS {})", types::spark_sql_type(to));
                 Ok((name, Func::Cast.definition().bind_with(vec![x], params, ctx)?))
             }
-            E::Function { name, args, distinct: false } => {
+            E::Function { name, args, distinct: false, filter: None } => {
                 let name = name.to_ascii_lowercase();
                 // UUID has no scalar implementation yet, but its projection
                 // would require the same materialization as an unseeded draw.
@@ -1105,6 +1137,7 @@ impl Binder<'_> {
                 Ok((label, x))
             }
             E::Window { .. } => Err(scalar::FuncKind::Window.reject("expression")),
+            E::Function { filter: Some(_), .. } => Err(unsupported("agg-filter", "FILTER outside aggregate")),
             E::Function { .. } => Err(unsupported("distinct-call", "distinct function")),
             E::MultiAlias { .. } => Err(unsupported("multi-alias", "multiple aliases")),
             E::Star { .. } => Err(unsupported("star", "unexpanded star argument")),
@@ -1292,17 +1325,17 @@ mod tests {
     fn unknown_integer_bounds_cannot_become_all_null() {
         use arrow_array::{Int64Array, UInt64Array};
         use arrow_schema::DataType as A;
-        let mut range = IntegerBounds::AllNull;
-        integer_bounds(&Int64Array::from(vec![None]), &A::Int64, &mut range);
-        assert_eq!(range, IntegerBounds::AllNull);
-        integer_bounds(&Int64Array::from(vec![4]), &A::Int64, &mut range);
-        assert_eq!(range, IntegerBounds::Values(4, 4));
-        integer_bounds(&Int64Array::from(vec![2]), &A::Int32, &mut range);
-        integer_bounds(&Int64Array::from(vec![1]), &A::Int64, &mut range);
-        assert_eq!(range, IntegerBounds::Unknown);
-        range = IntegerBounds::AllNull;
-        integer_bounds(&UInt64Array::from(vec![1]), &A::UInt64, &mut range);
-        assert_eq!(range, IntegerBounds::Unknown);
+        let mut range = LocalBounds::AllNull;
+        local_bounds(&Int64Array::from(vec![None]), &A::Int64, &mut range);
+        assert_eq!(range, LocalBounds::AllNull);
+        local_bounds(&Int64Array::from(vec![4]), &A::Int64, &mut range);
+        assert_eq!(range, LocalBounds::Values(4, 4));
+        local_bounds(&Int64Array::from(vec![2]), &A::Int32, &mut range);
+        local_bounds(&Int64Array::from(vec![1]), &A::Int64, &mut range);
+        assert_eq!(range, LocalBounds::Unknown);
+        range = LocalBounds::AllNull;
+        local_bounds(&UInt64Array::from(vec![1]), &A::UInt64, &mut range);
+        assert_eq!(range, LocalBounds::Unknown);
     }
     #[test]
     fn star_ordinal_and_duplicate_outputs() {

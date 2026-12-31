@@ -1,7 +1,7 @@
 //! Spark data types, literal serialization and signature helpers.
+use crate::ir::{DataType as T, Literal};
 use arrow_schema::{DataType as A, TimeUnit as ATU};
 use tonic::Status;
-use crate::ir::{DataType as T, Literal};
 
 pub(crate) struct RExpr {
     pub(crate) sql: String,
@@ -12,28 +12,44 @@ pub(crate) struct RExpr {
 
 /// Implicit conversions always use the enclosing session, even inside TRY.
 pub(crate) fn implicit_cast(
-    x: crate::logical::Expr, target: &T, ctx: &crate::logical::Ctx,
+    x: crate::logical::Expr,
+    target: &T,
+    ctx: &crate::logical::Ctx,
 ) -> crate::logical::Result<crate::logical::Expr> {
     if x.ty == *target {
         return Ok(x);
     }
-    crate::scalar::Func::Cast.definition()
-        .bind_with(vec![x], crate::scalar::Params::target(target.clone()), ctx)
+    // Keep implicitly widened divisors atomic in deep division chains.
+    // Explicit integer casts retain their provenance for aggregate proofs.
+    if let (crate::logical::Kind::Lit(Literal::Int(i)), T::Double) = (&x.kind, target) {
+        return crate::logical::Expr::lit(Literal::Double(f64::from(*i)));
+    }
+    crate::scalar::Func::Cast.definition().bind_with(
+        vec![x],
+        crate::scalar::Params::target(target.clone()),
+        ctx,
+    )
 }
 
 // Spark UpCastRule uses numeric precedence, not ANSI comparison coercion.
 pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
     match (from, to) {
-        (T::Null, _) | (T::Timestamp, T::Long) | (T::Long, T::Timestamp)
+        (T::Null, _)
+        | (T::Timestamp, T::Long)
+        | (T::Long, T::Timestamp)
         | (T::Date | T::Timestamp | T::TimestampNtz, T::Timestamp | T::TimestampNtz) => true,
         (T::Array(a, n), T::Array(b, m)) => (!n || *m) && can_upcast(a, b),
         (T::Map(k, a, n), T::Map(l, b, m)) => (!n || *m) && can_upcast(k, l) && can_upcast(a, b),
-        (T::Struct(a), T::Struct(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)|
-            (!x.nullable || y.nullable) && can_upcast(&x.ty, &y.ty)),
+        (T::Struct(a), T::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| (!x.nullable || y.nullable) && can_upcast(&x.ty, &y.ty))
+        }
         (T::Array(..) | T::Map(..) | T::Struct(..), _) => false,
         (_, T::String) => true,
         (T::Decimal(p, 0), i) if is_integral(i) => *p < integral_decimal(i).unwrap().0,
-        (_, T::Decimal(p, s)) => integral_decimal(from).is_some_and(|(q, t)| t <= *s && q as i8 - t <= *p as i8 - s),
+        (_, T::Decimal(p, s)) => {
+            integral_decimal(from).is_some_and(|(q, t)| t <= *s && q as i8 - t <= *p as i8 - s)
+        }
         (T::Decimal(..), _) => false,
         _ => from == to || is_numeric(from) && common_type(from, to, false).as_ref() == Some(to),
     }
@@ -88,7 +104,9 @@ pub fn common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
     Some(match (a, b) {
         (T::Null, t) | (t, T::Null) => t.clone(),
         (T::Array(x, nx), T::Array(y, ny)) => T::Array(Box::new(common_type(x, y, ansi)?), *nx || *ny),
-        (T::Map(k, x, nx), T::Map(l, y, ny)) => T::Map(Box::new(common_type(k, l, ansi)?), Box::new(common_type(x, y, ansi)?), *nx || *ny),
+        (T::Map(k, x, nx), T::Map(l, y, ny)) => {
+            T::Map(Box::new(common_type(k, l, ansi)?), Box::new(common_type(x, y, ansi)?), *nx || *ny)
+        }
         (T::Float, i) | (i, T::Float) if ansi && is_integral(i) => T::Double,
         (T::Decimal(..), f) | (f, T::Decimal(..)) if is_fractional(f) => T::Double,
         (x, y) if matches!(x, T::Decimal(..)) || matches!(y, T::Decimal(..)) => {
@@ -100,7 +118,11 @@ pub fn common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
             T::Decimal(p, s.min((38 - int) as i8))
         }
         (x, y) if rank(x).is_some() && rank(y).is_some() => {
-            if rank(x) > rank(y) { x.clone() } else { y.clone() }
+            if rank(x) > rank(y) {
+                x.clone()
+            } else {
+                y.clone()
+            }
         }
         (T::Date, T::Timestamp | T::TimestampNtz) => b.clone(),
         (T::Timestamp | T::TimestampNtz, T::Date) => a.clone(),
@@ -152,7 +174,12 @@ pub fn spark_sql_type(t: &T) -> String {
             "STRUCT<{}>",
             fields
                 .iter()
-                .map(|f| format!("{}: {}{}", f.name, spark_sql_type(&f.ty), if f.nullable { "" } else { " NOT NULL" }))
+                .map(|f| format!(
+                    "{}: {}{}",
+                    f.name,
+                    spark_sql_type(&f.ty),
+                    if f.nullable { "" } else { " NOT NULL" }
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -176,17 +203,27 @@ pub fn from_arrow(t: &A) -> Result<T, Status> {
         A::Date32 => T::Date,
         A::Timestamp(_, Some(_)) => T::Timestamp,
         A::Timestamp(_, None) => T::TimestampNtz,
-        A::List(f) | A::LargeList(f) | A::FixedSizeList(f, _) => T::Array(Box::new(from_arrow(f.data_type())?), f.is_nullable()),
+        A::List(f) | A::LargeList(f) | A::FixedSizeList(f, _) => {
+            T::Array(Box::new(from_arrow(f.data_type())?), f.is_nullable())
+        }
         A::Struct(fields) => T::Struct(
             fields
                 .iter()
-                .map(|f| Ok(crate::ir::Field { name: f.name().clone(), ty: from_arrow(f.data_type())?, nullable: f.is_nullable() }))
+                .map(|f| {
+                    Ok(crate::ir::Field {
+                        name: f.name().clone(),
+                        ty: from_arrow(f.data_type())?,
+                        nullable: f.is_nullable(),
+                    })
+                })
                 .collect::<Result<_, Status>>()?,
         ),
         A::Map(entries, _) => match entries.data_type() {
-            A::Struct(kv) if kv.len() == 2 => {
-                T::Map(Box::new(from_arrow(kv[0].data_type())?), Box::new(from_arrow(kv[1].data_type())?), kv[1].is_nullable())
-            }
+            A::Struct(kv) if kv.len() == 2 => T::Map(
+                Box::new(from_arrow(kv[0].data_type())?),
+                Box::new(from_arrow(kv[1].data_type())?),
+                kv[1].is_nullable(),
+            ),
             other => return Err(crate::unsupported("local", format!("GooseDB map entries {other}"))),
         },
         other => return Err(crate::unsupported("local", format!("GooseDB column type {other}"))),
@@ -222,7 +259,13 @@ pub fn to_arrow(t: &T, session_tz: &str) -> Result<A, Status> {
         T::Map(k, v, null) => {
             let entries = F::new(
                 "entries",
-                A::Struct(vec![F::new("key", to_arrow(k, session_tz)?, false), F::new("value", to_arrow(v, session_tz)?, *null)].into()),
+                A::Struct(
+                    vec![
+                        F::new("key", to_arrow(k, session_tz)?, false),
+                        F::new("value", to_arrow(v, session_tz)?, *null),
+                    ]
+                    .into(),
+                ),
                 false,
             );
             A::Map(std::sync::Arc::new(entries), false)
@@ -377,7 +420,9 @@ pub(crate) fn arith_type(op: &str, a: &T, b: &T, ansi: bool) -> Option<T> {
 /// Common type for comparison operands (Spark ANSI: string vs number casts the string).
 pub(crate) fn compare_type(a: &T, b: &T, ansi: bool) -> Option<T> {
     match (a, b) {
-        (s, n) | (n, s) if is_string(s) && is_numeric(n) => Some(if is_integral(n) { T::Long } else { T::Double }),
+        (s, n) | (n, s) if is_string(s) && is_numeric(n) => {
+            Some(if is_integral(n) { T::Long } else { T::Double })
+        }
         _ => common_type(a, b, ansi),
     }
 }

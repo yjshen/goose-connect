@@ -49,6 +49,9 @@ def legacy_days(s):
 
 # Each probe must return its exact numbered refusal. None counts as a Spark pass.
 REJECTIONS = {
+    # Spark codegen can hoist the common cast above both false predicates.
+    "U-agg-filter": "SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) "
+                    "FROM VALUES (false,false,'bad'),(true,true,'1') t(p,q,s)",
     "U-star": "SELECT count(t.*) FROM range(2) t",
     "U-binary-substring": binary_substring,
     "U-cast-chain": "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) f FROM "

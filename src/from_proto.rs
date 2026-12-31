@@ -6,7 +6,9 @@ use serde_json::Value;
 use tonic::Status;
 
 use crate::from_sql;
-use crate::ir::{DataType, Expr, Field, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, parse_ddl, split_name};
+use crate::ir::{
+    DataType, Expr, Field, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, parse_ddl, split_name,
+};
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
 use crate::pb::{self, expression, relation::RelType as R};
 use crate::sources::Provider;
@@ -56,7 +58,8 @@ fn as_nullable(ty: &mut DataType) {
 }
 
 fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, Status> {
-    let unsupported_reader = |what: String| crate::unsupported("proto-option", format!("DataFrameReader {what}"));
+    let unsupported_reader =
+        |what: String| crate::unsupported("proto-option", format!("DataFrameReader {what}"));
     if !d.predicates.is_empty() {
         return Err(unsupported_reader("JDBC predicates".into()));
     }
@@ -65,12 +68,17 @@ fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, S
     }
     let name = d.format.as_deref().filter(|s| !s.is_empty()).unwrap_or(default_format);
     let provider = crate::sources::SOURCES.lookup(name);
-    let mut schema = d.schema.as_deref().filter(|s| !s.is_empty())
+    let mut schema = d
+        .schema
+        .as_deref()
+        .filter(|s| !s.is_empty())
         .map(|s| match schema_type(s, provider)? {
             DataType::Struct(fields) => Ok(fields),
-            _ => Err(provider.and_then(|p| p.schema_error("file schema must be a struct"))
+            _ => Err(provider
+                .and_then(|p| p.schema_error("file schema must be a struct"))
                 .unwrap_or_else(|| unsupported_reader("file schema must be a struct".into()))),
-        }).transpose()?;
+        })
+        .transpose()?;
     if let Some(fields) = &mut schema {
         for f in fields {
             // Spark DataSource.resolveRelation defaults to forceNullable for batch files.
@@ -83,19 +91,21 @@ fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, S
     }
     let provider = provider.ok_or_else(|| crate::unsupported("format", name.to_ascii_lowercase()))?;
     provider.validate_options(&d.options, schema.as_deref())?;
-    Ok(Node::Files(crate::ir::RawScan {
-        format: provider.name(),
-        paths: d.paths.clone(),
-        options: d.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        schema,
-    }.into()))
+    Ok(Node::Files(
+        crate::ir::RawScan {
+            format: provider.name(),
+            paths: d.paths.clone(),
+            options: d.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            schema,
+        }
+        .into(),
+    ))
 }
 
 pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Plan, Status> {
     let plan = |child: &pb::Relation| plan_with_default(child, default_format);
-    let input = |child: &Option<Box<pb::Relation>>| {
-        plan(required(child.as_deref(), "input relation")?).map(Box::new)
-    };
+    let input =
+        |child: &Option<Box<pb::Relation>>| plan(required(child.as_deref(), "input relation")?).map(Box::new);
     use pb::{aggregate::GroupType, join::JoinType, read::ReadType, set_operation::SetOpType};
 
     let plan_id = rel.common.as_ref().and_then(|c| c.plan_id);
@@ -103,14 +113,19 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
         R::Read(r) => match required(r.read_type.as_ref(), "read type")? {
             ReadType::NamedTable(t) => {
                 if r.is_streaming || !t.options.is_empty() {
-                    return Err(crate::unsupported("proto-option", "relation Read.NamedTable with options or streaming"));
+                    return Err(crate::unsupported(
+                        "proto-option",
+                        "relation Read.NamedTable with options or streaming",
+                    ));
                 }
                 if t.unparsed_identifier.is_empty() {
                     return Err(Status::invalid_argument("missing table identifier"));
                 }
                 Node::Table { name: split_name(&t.unparsed_identifier)? }
             }
-            ReadType::DataSource(_) if r.is_streaming => return Err(crate::unsupported("proto-option", "streaming DataFrameReader")),
+            ReadType::DataSource(_) if r.is_streaming => {
+                return Err(crate::unsupported("proto-option", "streaming DataFrameReader"));
+            }
             ReadType::DataSource(d) => data_source(d, default_format)?,
         },
         R::Project(p) => Node::Project {
@@ -127,13 +142,23 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             if s.order.is_empty() {
                 return Err(Status::invalid_argument("missing sort order"));
             }
-            Node::Sort { global: s.is_global.unwrap_or(true), sql_ordinals: false, input: input(&s.input)?, order: s.order.iter().map(sort_order).collect::<Result<_, _>>()? }
+            Node::Sort {
+                global: s.is_global.unwrap_or(true),
+                sql_ordinals: false,
+                input: input(&s.input)?,
+                order: s.order.iter().map(sort_order).collect::<Result<_, _>>()?,
+            }
         }
         R::Range(r) => {
             if r.step == 0 {
                 return Err(crate::errors::zero_range_step());
             }
-            Node::Range { start: r.start.unwrap_or(0), end: r.end, step: r.step, partitions: r.num_partitions }
+            Node::Range {
+                start: r.start.unwrap_or(0),
+                end: r.end,
+                step: r.step,
+                partitions: r.num_partitions,
+            }
         }
         R::Aggregate(a) => {
             let kind = if a.pivot.is_some() {
@@ -141,7 +166,8 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             } else if !a.grouping_sets.is_empty() {
                 GroupType::GroupingSets
             } else {
-                GroupType::try_from(a.group_type).map_err(|_| Status::invalid_argument("invalid group type"))?
+                GroupType::try_from(a.group_type)
+                    .map_err(|_| Status::invalid_argument("invalid group type"))?
             };
             if kind != GroupType::Groupby {
                 return Err(crate::unsupported("proto-option", format!("relation Aggregate.{kind:?}")));
@@ -218,7 +244,8 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
         R::WithColumnsRenamed(r) => {
             #[allow(deprecated)]
             let pairs = if r.renames.is_empty() {
-                let mut pairs: Vec<_> = r.rename_columns_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut pairs: Vec<_> =
+                    r.rename_columns_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 pairs.sort_unstable();
                 pairs
             } else {
@@ -226,7 +253,9 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             };
             Node::Rename { input: input(&r.input)?, pairs }
         }
-        R::Drop(d) => Node::Drop { input: input(&d.input)?, exprs: exprs(&d.columns)?, names: d.column_names.clone() },
+        R::Drop(d) => {
+            Node::Drop { input: input(&d.input)?, exprs: exprs(&d.columns)?, names: d.column_names.clone() }
+        }
         R::WithColumns(w) => Node::WithColumns {
             input: input(&w.input)?,
             exprs: w.aliases.iter().map(alias).collect::<Result<_, _>>()?,
@@ -237,21 +266,26 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             }
             Node::LocalRelation { schema: l.schema.as_deref().map(schema).transpose()?, data: l.data.clone() }
         }
-        R::UnresolvedTableValuedFunction(f) => Node::TableFunction {
-            name: f.function_name.clone(), args: exprs(&f.arguments)?,
-        },
+        R::UnresolvedTableValuedFunction(f) => {
+            Node::TableFunction { name: f.function_name.clone(), args: exprs(&f.arguments)? }
+        }
         R::Sql(s) => {
             #[allow(deprecated)]
-            if !s.args.is_empty() || !s.pos_args.is_empty() || !s.named_arguments.is_empty() || !s.pos_arguments.is_empty() {
+            if !s.args.is_empty()
+                || !s.pos_args.is_empty()
+                || !s.named_arguments.is_empty()
+                || !s.pos_arguments.is_empty()
+            {
                 return Err(crate::unsupported("sql-parameters", "relation Sql with parameters"));
             }
             from_sql::parse_query(&s.query)?.node
         }
         R::Repartition(_) => return Err(crate::unsupported("repartition", "repartition by count")),
         R::RepartitionByExpression(r) => {
-            if !r.partition_exprs.iter().all(|e| matches!(&e.expr_type,
-                Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column()))
-            {
+            if !r.partition_exprs.iter().all(|e| {
+                matches!(&e.expr_type,
+                Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column())
+            }) {
                 return Err(crate::unsupported("repartition-expr", "repartition requires plain columns"));
             }
             Node::RepartitionByColumn { input: input(&r.input)?, columns: exprs(&r.partition_exprs)? }
@@ -281,17 +315,23 @@ fn expr(e: &pb::Expression) -> Result<Expr, Status> {
                 expr(required(x.extraction.as_deref(), "extraction key")?)?,
             ],
             distinct: false,
+            filter: None,
         },
         E::UnresolvedAttribute(a) => {
             if a.is_metadata_column() {
-                return Err(crate::unsupported("proto-option", "expression UnresolvedAttribute metadata column"));
+                return Err(crate::unsupported(
+                    "proto-option",
+                    "expression UnresolvedAttribute metadata column",
+                ));
             }
             Expr::Column { name: split_name(&a.unparsed_identifier)?, plan_id: a.plan_id }
         }
         E::UnresolvedStar(s) => {
             let target = match &s.unparsed_target {
                 Some(t) => {
-                    let name = t.strip_suffix(".*").filter(|n| !n.is_empty())
+                    let name = t
+                        .strip_suffix(".*")
+                        .filter(|n| !n.is_empty())
                         .ok_or_else(|| Status::invalid_argument("invalid star target"))?;
                     Some(split_name(name)?)
                 }
@@ -299,14 +339,29 @@ fn expr(e: &pb::Expression) -> Result<Expr, Status> {
             };
             Expr::Star { target, plan_id: s.plan_id }
         }
-        E::NamedArgumentExpression(_) => return Err(crate::unsupported("named-arg", "named function argument")),
+        E::NamedArgumentExpression(_) => {
+            return Err(crate::unsupported("named-arg", "named function argument"));
+        }
         E::UnresolvedFunction(f) => {
             if f.is_user_defined_function {
-                return Err(crate::unsupported("proto-option", "expression UnresolvedFunction user-defined function"));
+                return Err(crate::unsupported(
+                    "proto-option",
+                    "expression UnresolvedFunction user-defined function",
+                ));
             }
-            Expr::Function { name: f.function_name.clone(), args: exprs(&f.arguments)?, distinct: f.is_distinct }
+            Expr::Function {
+                name: f.function_name.clone(),
+                args: exprs(&f.arguments)?,
+                distinct: f.is_distinct,
+                filter: None,
+            }
         }
-        E::CallFunction(f) => Expr::Function { name: f.function_name.clone(), args: exprs(&f.arguments)?, distinct: false },
+        E::CallFunction(f) => Expr::Function {
+            name: f.function_name.clone(),
+            args: exprs(&f.arguments)?,
+            distinct: false,
+            filter: None,
+        },
         E::Window(w) => Expr::Window {
             function: Box::new(expr(required(w.window_function.as_deref(), "window function")?)?),
             spec: Box::new(WindowSpec {
@@ -323,7 +378,8 @@ fn expr(e: &pb::Expression) -> Result<Expr, Status> {
                 CastToType::Type(t) => data_type(t)?,
                 CastToType::TypeStr(s) => parse_ddl(s)?,
             };
-            let mode = EvalMode::try_from(c.eval_mode).map_err(|_| Status::invalid_argument("invalid cast mode"))?;
+            let mode =
+                EvalMode::try_from(c.eval_mode).map_err(|_| Status::invalid_argument("invalid cast mode"))?;
             Expr::Cast {
                 expr: Box::new(expr(required(c.expr.as_deref(), "cast expression")?)?),
                 to,
@@ -374,18 +430,22 @@ fn literal_expr(l: &expression::Literal) -> Result<Expr, Status> {
         return Ok(Expr::Literal(literal(l)?));
     };
     let args = a.elements.iter().map(literal_expr).collect::<Result<_, _>>()?;
-    let expr = Box::new(Expr::Function { name: "array".into(), args, distinct: false });
+    let expr = Box::new(Expr::Function { name: "array".into(), args, distinct: false, filter: None });
     #[allow(deprecated)]
     let to = match &l.data_type {
         Some(t) => data_type(t)?,
-        None => DataType::Array(Box::new(data_type(required(a.element_type.as_ref(), "array element type")?)?), true),
+        None => DataType::Array(
+            Box::new(data_type(required(a.element_type.as_ref(), "array element type")?)?),
+            true,
+        ),
     };
     Ok(Expr::Cast { expr, to, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
 }
 
 fn sort_order(o: &expression::SortOrder) -> Result<SortOrder, Status> {
     use expression::sort_order::{NullOrdering, SortDirection};
-    let direction = SortDirection::try_from(o.direction).map_err(|_| Status::invalid_argument("invalid sort direction"))?;
+    let direction = SortDirection::try_from(o.direction)
+        .map_err(|_| Status::invalid_argument("invalid sort direction"))?;
     let nulls_first = match NullOrdering::try_from(o.null_ordering) {
         Ok(NullOrdering::SortNullsUnspecified) => None,
         Ok(NullOrdering::SortNullsFirst) => Some(true),
@@ -405,8 +465,12 @@ fn literal(l: &expression::Literal) -> Result<Literal, Status> {
         L::Null(t) => Literal::Null(data_type(l.data_type.as_ref().unwrap_or(t))?),
         L::Binary(v) => Literal::Binary(v.clone()),
         L::Boolean(v) => Literal::Boolean(*v),
-        L::Byte(v) => Literal::Byte((*v).try_into().map_err(|_| Status::invalid_argument("byte out of range"))?),
-        L::Short(v) => Literal::Short((*v).try_into().map_err(|_| Status::invalid_argument("short out of range"))?),
+        L::Byte(v) => {
+            Literal::Byte((*v).try_into().map_err(|_| Status::invalid_argument("byte out of range"))?)
+        }
+        L::Short(v) => {
+            Literal::Short((*v).try_into().map_err(|_| Status::invalid_argument("short out of range"))?)
+        }
         L::Integer(v) => Literal::Int(*v),
         L::Long(v) => Literal::Long(*v),
         L::Float(v) => Literal::Float(*v),
@@ -517,7 +581,8 @@ fn schema(s: &str) -> Result<Vec<Field>, Status> {
 fn schema_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
     // Spark's JSON for a simple type is a JSON string (`"string"`), for others an object.
     if s.trim_start().starts_with(['{', '"']) {
-        let json = serde_json::from_str(s).map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
+        let json = serde_json::from_str(s)
+            .map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
         json_type(&json, provider)
     } else {
         ddl_type(s, provider)
@@ -594,7 +659,9 @@ mod tests {
 
     fn col(id: i64) -> pb::Expression {
         e(E::UnresolvedAttribute(expression::UnresolvedAttribute {
-            unparsed_identifier: "id".into(), plan_id: Some(id), ..Default::default()
+            unparsed_identifier: "id".into(),
+            plan_id: Some(id),
+            ..Default::default()
         }))
     }
 
@@ -608,7 +675,8 @@ mod tests {
     #[test]
     fn named_argument_is_numbered() {
         let named = e(E::NamedArgumentExpression(Box::new(pb::NamedArgumentExpression {
-            key: "expr".into(), value: Some(Box::new(col(1))),
+            key: "expr".into(),
+            value: Some(Box::new(col(1))),
         })));
         assert!(expr(&named).unwrap_err().message().contains("[U-named-arg]"));
     }
@@ -616,78 +684,125 @@ mod tests {
     #[test]
     fn project_filter_sort() {
         use expression::sort_order::{NullOrdering, SortDirection};
-        let project = rel(2, R::Project(Box::new(pb::Project { input: Some(range(1)), expressions: vec![col(1)] })));
-        let zero = e(E::Literal(expression::Literal { literal_type: Some(L::Integer(0)), ..Default::default() }));
+        let project =
+            rel(2, R::Project(Box::new(pb::Project { input: Some(range(1)), expressions: vec![col(1)] })));
+        let zero =
+            e(E::Literal(expression::Literal { literal_type: Some(L::Integer(0)), ..Default::default() }));
         let cond = e(E::UnresolvedFunction(expression::UnresolvedFunction {
-            function_name: ">".into(), arguments: vec![col(2), zero], ..Default::default()
+            function_name: ">".into(),
+            arguments: vec![col(2), zero],
+            ..Default::default()
         }));
-        let filter = rel(3, R::Filter(Box::new(pb::Filter { input: Some(Box::new(project)), condition: Some(cond) })));
-        let sort = rel(4, R::Sort(Box::new(pb::Sort {
-            input: Some(Box::new(filter)),
-            order: vec![expression::SortOrder {
-                child: Some(Box::new(col(3))),
-                direction: SortDirection::Descending as i32,
-                null_ordering: NullOrdering::SortNullsFirst as i32,
-            }],
-            is_global: None,
-        })));
+        let filter =
+            rel(3, R::Filter(Box::new(pb::Filter { input: Some(Box::new(project)), condition: Some(cond) })));
+        let sort = rel(
+            4,
+            R::Sort(Box::new(pb::Sort {
+                input: Some(Box::new(filter)),
+                order: vec![expression::SortOrder {
+                    child: Some(Box::new(col(3))),
+                    direction: SortDirection::Descending as i32,
+                    null_ordering: NullOrdering::SortNullsFirst as i32,
+                }],
+                is_global: None,
+            })),
+        );
 
         let id = |p| Expr::Column { name: vec!["id".into()], plan_id: Some(p) };
         let at = |p, node| Box::new(Plan { plan_id: Some(p), node });
         let input = at(1, Node::Range { start: 0, end: 10, step: 1, partitions: None });
         let input = at(2, Node::Project { input: Some(input), exprs: vec![id(1)] });
-        let cond = Expr::Function { name: ">".into(), args: vec![id(2), Expr::Literal(Literal::Int(0))], distinct: false };
+        let cond = Expr::Function {
+            name: ">".into(),
+            args: vec![id(2), Expr::Literal(Literal::Int(0))],
+            distinct: false,
+            filter: None,
+        };
         let input = at(3, Node::Filter { input, cond });
         let order = vec![SortOrder { expr: id(3), desc: true, nulls_first: Some(true) }];
-        assert_eq!(plan(&sort).unwrap(), *at(4, Node::Sort { input, order, global: true, sql_ordinals: false }));
+        assert_eq!(
+            plan(&sort).unwrap(),
+            *at(4, Node::Sort { input, order, global: true, sql_ordinals: false })
+        );
     }
 
     #[test]
     fn window_spec_and_boundaries() {
-        use expression::window::{WindowFrame as ProtoFrame, window_frame::{FrameBoundary, FrameType, frame_boundary::Boundary}};
+        use expression::window::{
+            WindowFrame as ProtoFrame,
+            window_frame::{FrameBoundary, FrameType, frame_boundary::Boundary},
+        };
         let bound = |b| Some(Box::new(FrameBoundary { boundary: Some(b) }));
-        let offset = e(E::Literal(expression::Literal { literal_type: Some(L::Long(-2)), ..Default::default() }));
+        let offset =
+            e(E::Literal(expression::Literal { literal_type: Some(L::Long(-2)), ..Default::default() }));
         let mut w = expression::Window {
             window_function: Some(Box::new(e(E::UnresolvedFunction(expression::UnresolvedFunction {
-                function_name: "sum".into(), arguments: vec![col(1)], ..Default::default()
+                function_name: "sum".into(),
+                arguments: vec![col(1)],
+                ..Default::default()
             })))),
             partition_spec: vec![col(1)],
             order_spec: vec![expression::SortOrder { child: Some(Box::new(col(2))), ..Default::default() }],
             frame_spec: Some(Box::new(ProtoFrame {
-                frame_type: FrameType::Range as i32, lower: bound(Boundary::Value(Box::new(offset))),
+                frame_type: FrameType::Range as i32,
+                lower: bound(Boundary::Value(Box::new(offset))),
                 upper: bound(Boundary::Unbounded(true)),
             })),
         };
-        let Expr::Window { function, spec, .. } = expr(&e(E::Window(Box::new(w.clone())))).unwrap() else { panic!() };
+        let Expr::Window { function, spec, .. } = expr(&e(E::Window(Box::new(w.clone())))).unwrap() else {
+            panic!()
+        };
         assert_eq!(*function, expr(w.window_function.as_deref().unwrap()).unwrap());
         assert_eq!(spec.partition, vec![expr(&col(1)).unwrap()]);
         assert_eq!(spec.order[0].expr, expr(&col(2)).unwrap());
-        assert_eq!(spec.frame, Some(WindowFrame {
-            range: true, lower: FrameBound::Offset { value: -2, scale: 0, preceding: false }, upper: FrameBound::Unbounded,
-        }));
+        assert_eq!(
+            spec.frame,
+            Some(WindowFrame {
+                range: true,
+                lower: FrameBound::Offset { value: -2, scale: 0, preceding: false },
+                upper: FrameBound::Unbounded,
+            })
+        );
         w.frame_spec.as_mut().unwrap().lower = None;
         assert_eq!(expr(&e(E::Window(Box::new(w)))).unwrap_err().code(), Code::InvalidArgument);
     }
 
     #[test]
     fn join_using() {
-        let join = rel(3, R::Join(Box::new(pb::Join {
-            left: Some(range(1)), right: Some(range(2)),
-            join_type: pb::join::JoinType::LeftOuter as i32,
-            using_columns: vec!["id".into()], ..Default::default()
-        })));
-        assert_eq!(plan(&join).unwrap().node, Node::Join {
-            left: Box::new(plan(&range(1)).unwrap()), right: Box::new(plan(&range(2)).unwrap()),
-            kind: JoinKind::LeftOuter, on: None, using: vec!["id".into()], natural: false,
-        });
+        let join = rel(
+            3,
+            R::Join(Box::new(pb::Join {
+                left: Some(range(1)),
+                right: Some(range(2)),
+                join_type: pb::join::JoinType::LeftOuter as i32,
+                using_columns: vec!["id".into()],
+                ..Default::default()
+            })),
+        );
+        assert_eq!(
+            plan(&join).unwrap().node,
+            Node::Join {
+                left: Box::new(plan(&range(1)).unwrap()),
+                right: Box::new(plan(&range(2)).unwrap()),
+                kind: JoinKind::LeftOuter,
+                on: None,
+                using: vec!["id".into()],
+                natural: false,
+            }
+        );
     }
 
     fn reader(format: &str, schema: &str, options: &[(&str, &str)]) -> Result<Node, Status> {
-        data_source(&pb::read::DataSource {
-            format: Some(format.into()), schema: Some(schema.into()), paths: vec!["data".into()],
-            options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            ..Default::default()
-        }, "parquet")
+        data_source(
+            &pb::read::DataSource {
+                format: Some(format.into()),
+                schema: Some(schema.into()),
+                paths: vec!["data".into()],
+                options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            },
+            "parquet",
+        )
     }
 
     #[test]
@@ -699,14 +814,24 @@ mod tests {
         assert_eq!(scan.format, "csv");
         assert_eq!(scan.paths, ["data"]);
         assert_eq!(scan.schema, Some(vec![Field { name: "a".into(), ty: T::Int, nullable: true }]));
-        let opts = [("HEADER", "True"), ("inferSchema", "true"), ("delimiter", "|"), ("nullValue", "NA"), ("quote", "'"), ("escape", "!")];
+        let opts = [
+            ("HEADER", "True"),
+            ("inferSchema", "true"),
+            ("delimiter", "|"),
+            ("nullValue", "NA"),
+            ("quote", "'"),
+            ("escape", "!"),
+        ];
         let Node::Files(scan) = reader("csv", "", &opts).unwrap() else { panic!() };
         assert!(scan.schema.is_none());
         assert_eq!(scan.options["delimiter"], "|");
         assert!(reader("json", "", &[("multiLine", "true")]).is_ok());
         assert_eq!(reader("csv", "", &[("header", "maybe")]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(reader("csv", "", &[("sep", "::")]).unwrap_err().code(), Code::Unimplemented);
-        assert_eq!(reader("csv", "", &[("lineSep", "|")]).unwrap_err().message(), "UNIMPLEMENTED [U-proto-option]: DataFrameReader option lineSep");
+        assert_eq!(
+            reader("csv", "", &[("lineSep", "|")]).unwrap_err().message(),
+            "UNIMPLEMENTED [U-proto-option]: DataFrameReader option lineSep"
+        );
         assert_eq!(reader("text", "x int", &[]).unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(reader("text", "", &[("lineSep", "")]).unwrap_err().code(), Code::InvalidArgument);
         let annotated = "v varchar(4) COMMENT 'x'";
@@ -723,8 +848,7 @@ mod tests {
             "type":"array","containsNull":false,"elementType":{"type":"map","valueContainsNull":false,
             "keyType":"string","valueType":{"type":"struct","fields":[
                 {"name":"x","nullable":false,"type":"integer"}]}}}}]}"#;
-        let Node::Files(scan) = reader("", json, &[("mergeSchema", "true")]).unwrap()
-            else { panic!() };
+        let Node::Files(scan) = reader("", json, &[("mergeSchema", "true")]).unwrap() else { panic!() };
         assert_eq!(scan.format, "parquet");
         assert_eq!(scan.options["mergeSchema"], "true");
         let expected = parse_ddl("a array<map<string,struct<x:int>>>").unwrap();
@@ -742,7 +866,10 @@ mod tests {
         };
         let field = |name: &str, ty, nullable| Field { name: name.into(), ty, nullable };
         let expected = |fields| Node::LocalRelation { data: None, schema: Some(fields) };
-        assert_eq!(local("a INT NOT NULL, b STRING"), expected(vec![field("a", T::Int, false), field("b", T::String, true)]));
+        assert_eq!(
+            local("a INT NOT NULL, b STRING"),
+            expected(vec![field("a", T::Int, false), field("b", T::String, true)])
+        );
         assert_eq!(local("timestamp_ntz"), expected(vec![field("value", T::TimestampNtz, true)]));
         let json = r#"{"type":"struct","fields":[
             {"name":"a","type":"integer","nullable":false,"metadata":{}},
@@ -753,7 +880,10 @@ mod tests {
             }}
         ]}"#;
         let map = T::Map(Box::new(T::String), Box::new(T::Decimal(10, 2)), true);
-        assert_eq!(local(json), expected(vec![field("a", T::Int, false), field("b", T::Array(Box::new(map), false), true)]));
+        assert_eq!(
+            local(json),
+            expected(vec![field("a", T::Int, false), field("b", T::Array(Box::new(map), false), true)])
+        );
     }
 
     #[test]
@@ -762,27 +892,52 @@ mod tests {
             let d = expression::literal::Decimal { value: s.into(), precision, scale };
             literal(&expression::Literal { literal_type: Some(L::Decimal(d)), ..Default::default() })
         };
-        assert_eq!(parse("-12.3", Some(8), Some(2)).unwrap(), Literal::Decimal { value: -1230, precision: 8, scale: 2 });
-        assert_eq!(parse("0.0010", None, None).unwrap(), Literal::Decimal { value: 10, precision: 4, scale: 4 });
-        assert_eq!(parse("1.2E+3", None, None).unwrap(), Literal::Decimal { value: 1200, precision: 4, scale: 0 });
+        assert_eq!(
+            parse("-12.3", Some(8), Some(2)).unwrap(),
+            Literal::Decimal { value: -1230, precision: 8, scale: 2 }
+        );
+        assert_eq!(
+            parse("0.0010", None, None).unwrap(),
+            Literal::Decimal { value: 10, precision: 4, scale: 4 }
+        );
+        assert_eq!(
+            parse("1.2E+3", None, None).unwrap(),
+            Literal::Decimal { value: 1200, precision: 4, scale: 0 }
+        );
         for s in ["", ".", "1.2.3", "--1", "1e", "1e9999", "1e-2147483648"] {
             assert_eq!(parse(s, None, None).unwrap_err().code(), Code::InvalidArgument);
         }
-        assert_eq!(parse("1.23", None, Some(1)).unwrap(), Literal::Decimal { value: 123, precision: 3, scale: 2 });
-        assert_eq!(parse("0E-8", Some(10), Some(0)).unwrap(), Literal::Decimal { value: 0, precision: 10, scale: 8 });
-        assert_eq!(parse("1E-12", Some(10), Some(0)).unwrap(), Literal::Decimal { value: 1, precision: 12, scale: 12 });
+        assert_eq!(
+            parse("1.23", None, Some(1)).unwrap(),
+            Literal::Decimal { value: 123, precision: 3, scale: 2 }
+        );
+        assert_eq!(
+            parse("0E-8", Some(10), Some(0)).unwrap(),
+            Literal::Decimal { value: 0, precision: 10, scale: 8 }
+        );
+        assert_eq!(
+            parse("1E-12", Some(10), Some(0)).unwrap(),
+            Literal::Decimal { value: 1, precision: 12, scale: 12 }
+        );
     }
 
     #[test]
     fn cast_type_str() {
         use expression::cast::{CastToType, EvalMode};
         let cast = e(E::Cast(Box::new(expression::Cast {
-            expr: Some(Box::new(col(1))), eval_mode: EvalMode::Try as i32,
+            expr: Some(Box::new(col(1))),
+            eval_mode: EvalMode::Try as i32,
             cast_to_type: Some(CastToType::TypeStr("decimal(12,3)".into())),
         })));
-        assert_eq!(expr(&cast).unwrap(), Expr::Cast {
-            expr: Box::new(expr(&col(1)).unwrap()), to: T::Decimal(12, 3), mode: crate::ir::EvalMode::Try, keep_name: true,
-        });
+        assert_eq!(
+            expr(&cast).unwrap(),
+            Expr::Cast {
+                expr: Box::new(expr(&col(1)).unwrap()),
+                to: T::Decimal(12, 3),
+                mode: crate::ir::EvalMode::Try,
+                keep_name: true,
+            }
+        );
     }
 
     #[test]
@@ -791,34 +946,64 @@ mod tests {
         let ty = |kind| pb::DataType { kind: Some(kind) };
         let decimal = ty(K::Decimal(Default::default()));
         let array = ty(K::Array(Box::new(dt::Array {
-            element_type: Some(Box::new(decimal)), contains_null: true, ..Default::default()
+            element_type: Some(Box::new(decimal)),
+            contains_null: true,
+            ..Default::default()
         })));
         let udt = ty(K::Udt(Box::new(dt::Udt { sql_type: Some(Box::new(array)), ..Default::default() })));
         let expected = T::Array(Box::new(T::Decimal(10, 0)), true);
         assert_eq!(data_type(&udt).unwrap(), expected);
-        let null = expression::Literal { literal_type: Some(L::Null(ty(K::Null(Default::default())))), data_type: Some(udt) };
+        let null = expression::Literal {
+            literal_type: Some(L::Null(ty(K::Null(Default::default())))),
+            data_type: Some(udt),
+        };
         assert_eq!(literal(&null).unwrap(), Literal::Null(expected));
         assert_eq!(data_type(&ty(K::Map(Box::default()))).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(data_type(&ty(K::Time(Default::default()))).unwrap_err().message(), "UNIMPLEMENTED [U-proto-option]: type Time");
+        assert_eq!(
+            data_type(&ty(K::Time(Default::default()))).unwrap_err().message(),
+            "UNIMPLEMENTED [U-proto-option]: type Time"
+        );
     }
 
     #[test]
     fn qualified_star_and_default_order() {
-        let star = e(E::UnresolvedStar(expression::UnresolvedStar { unparsed_target: Some("`a.b`.*".into()), plan_id: None }));
+        let star = e(E::UnresolvedStar(expression::UnresolvedStar {
+            unparsed_target: Some("`a.b`.*".into()),
+            plan_id: None,
+        }));
         assert_eq!(expr(&star).unwrap(), Expr::Star { target: Some(vec!["a.b".into()]), plan_id: None });
         let order = expression::SortOrder { child: Some(Box::new(col(1))), ..Default::default() };
-        assert_eq!(sort_order(&order).unwrap(), SortOrder { expr: expr(&col(1)).unwrap(), desc: false, nulls_first: None });
-        assert_eq!(expr(&e(E::SortOrder(Box::new(order)))).unwrap_err().message(), "UNIMPLEMENTED [U-proto-option]: expression SortOrder");
+        assert_eq!(
+            sort_order(&order).unwrap(),
+            SortOrder { expr: expr(&col(1)).unwrap(), desc: false, nulls_first: None }
+        );
+        assert_eq!(
+            expr(&e(E::SortOrder(Box::new(order)))).unwrap_err().message(),
+            "UNIMPLEMENTED [U-proto-option]: expression SortOrder"
+        );
     }
 
     #[test]
     fn unsupported_partitioning_and_hints() {
-        let non_column = e(E::Literal(expression::Literal { literal_type: Some(L::Integer(1)), ..Default::default() }));
+        let non_column =
+            e(E::Literal(expression::Literal { literal_type: Some(L::Integer(1)), ..Default::default() }));
         for (node, reason) in [
-            (R::Repartition(Box::new(pb::Repartition { input: Some(range(1)), num_partitions: 4, shuffle: None })), "repartition"),
-            (R::RepartitionByExpression(Box::new(pb::RepartitionByExpression {
-                input: Some(range(1)), partition_exprs: vec![col(1), non_column], num_partitions: None,
-            })), "repartition-expr"),
+            (
+                R::Repartition(Box::new(pb::Repartition {
+                    input: Some(range(1)),
+                    num_partitions: 4,
+                    shuffle: None,
+                })),
+                "repartition",
+            ),
+            (
+                R::RepartitionByExpression(Box::new(pb::RepartitionByExpression {
+                    input: Some(range(1)),
+                    partition_exprs: vec![col(1), non_column],
+                    num_partitions: None,
+                })),
+                "repartition-expr",
+            ),
             (R::Hint(Box::new(pb::Hint { input: Some(range(1)), ..Default::default() })), "hint"),
         ] {
             let err = plan(&rel(2, node)).unwrap_err();
@@ -832,12 +1017,22 @@ mod tests {
         let err = plan(&rel(1, R::Tail(Box::default()))).unwrap_err();
         assert_eq!(err.code(), Code::Unimplemented);
         assert_eq!(err.message(), "UNIMPLEMENTED [U-tail]: relation Tail");
-        let err = plan(&rel(1, R::Sql(pb::Sql { pos_arguments: vec![col(1)], ..Default::default() }))).unwrap_err();
+        let err =
+            plan(&rel(1, R::Sql(pb::Sql { pos_arguments: vec![col(1)], ..Default::default() }))).unwrap_err();
         assert_eq!(err.message(), "UNIMPLEMENTED [U-sql-parameters]: relation Sql with parameters");
         assert_eq!(plan(&rel(1, R::Filter(Box::default()))).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(plan(&rel(1, R::LocalRelation(Default::default()))).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(schema(r#"{"type":"array","containsNull":true}"#).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(schema(r#""string""#).unwrap(), vec![Field { name: "value".into(), ty: DataType::String, nullable: true }]);
+        assert_eq!(
+            plan(&rel(1, R::LocalRelation(Default::default()))).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            schema(r#"{"type":"array","containsNull":true}"#).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            schema(r#""string""#).unwrap(),
+            vec![Field { name: "value".into(), ty: DataType::String, nullable: true }]
+        );
         assert_eq!(expr(&e(E::Cast(Box::default()))).unwrap_err().code(), Code::InvalidArgument);
     }
 }
