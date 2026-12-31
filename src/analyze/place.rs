@@ -33,6 +33,9 @@ impl Rows {
     pub(super) fn exact(n: u64) -> Self {
         Self { static_min_rows: n, static_max_rows: n }
     }
+    fn binding(&self, count: Option<u64>, offset: u64) -> bool {
+        count.is_some_and(|n| n.saturating_add(offset) < self.static_max_rows)
+    }
     fn slice(&mut self, count: Option<u64>, offset: u64) {
         let take = |n: u64| n.saturating_sub(offset).min(count.unwrap_or(u64::MAX));
         self.static_min_rows = take(self.static_min_rows);
@@ -40,7 +43,10 @@ impl Rows {
     }
 }
 
-fn prune(ops: &mut Vec<Op>, output: &[Attr]) {
+fn prune(ops: &mut Vec<Op>, output: &[Attr]) -> bool {
+    let mut below_aggregate = false;
+    let mut below_filter = false;
+    let mut dropped_partial = false;
     let mut live: HashSet<_> = output.iter().map(|c| c.id).collect();
     for op in ops.iter_mut().rev() {
         match op {
@@ -48,17 +54,40 @@ fn prune(ops: &mut Vec<Op>, output: &[Attr]) {
                 for (id, x) in items.iter().rev() {
                     if live.contains(id) {
                         x.refs(&mut live);
+                    } else if below_filter && x.fallible() {
+                        dropped_partial = true;
                     }
                 }
                 items.retain(|(id, x)| live.contains(id) && x.id() != Some(*id));
             }
+            Op::Aggregate { keys, calls } => {
+                below_aggregate = true;
+                below_filter = false;
+                calls.retain(|(id, _)| live.contains(id));
+                live.clear();
+                // Even an unselected constant key determines the cardinality.
+                for (_, key) in keys {
+                    key.refs(&mut live);
+                }
+                for (_, call) in calls {
+                    if let Some(x) = &call.arg {
+                        x.refs(&mut live);
+                    }
+                }
+            }
+            Op::Empty(cols) => cols.retain(|(id, _)| live.contains(id)),
             Op::Sort(keys) => live.extend(keys.iter().map(|k| k.id)),
             Op::Let(id, _) if !live.contains(id) => *op = Op::Project(vec![]),
-            Op::Let(_, x) | Op::Filter(x) => x.refs(&mut live),
+            Op::Filter(x) => {
+                below_filter = below_aggregate;
+                x.refs(&mut live);
+            }
+            Op::Let(_, x) => x.refs(&mut live),
             _ => {}
         }
     }
     ops.retain(|op| !matches!(op, Op::Project(items) if items.is_empty()));
+    dropped_partial
 }
 
 fn empty(output: &[Attr]) -> Vec<Op> {
@@ -77,10 +106,18 @@ fn record(id: Id, x: &Expr, cols: &mut Columns, aliases: &mut HashMap<Id, Expr>)
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
 fn normalize(r: &mut Read) -> Result<()> {
+    // Inline tables are evaluated during Spark analysis, even under a
+    // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
+    if let Some(Op::Values { rows, .. }) = r.plan.ops.first()
+        && rows.iter().flatten().any(Expr::fallible)
+    {
+        return Err(unsupported("local", "fallible inline table"));
+    }
+    let mut dropped_partial = false;
     loop {
         let before = r.plan.ops.clone();
         r.budget.charge(before.len())?;
-        prune(&mut r.plan.ops, &r.output);
+        dropped_partial |= prune(&mut r.plan.ops, &r.output);
         // A counted consumer can stop after a prefix of passing rows.
         let last_slice = r.plan.ops.iter().rposition(|op| matches!(op, Op::Limit { .. }));
         let mut iter = std::mem::take(&mut r.plan.ops).into_iter();
@@ -90,8 +127,53 @@ fn normalize(r: &mut Read) -> Result<()> {
         let mut ops = vec![first];
         let mut aliases = HashMap::new();
         let mut previous_sort = None;
-        for (index, op) in iter.enumerate() {
+        let mut random_rows = false;
+        let mut skipped_groups = 0;
+        for (index, mut op) in iter.enumerate() {
+            if rows.static_max_rows == 0 {
+                // Nothing in a zero-row domain can be demanded until the
+                // next global finalizer. Cut the entire dead prefix, including
+                // fallible argument producers, at that exact boundary.
+                let Op::Aggregate { keys, calls } = &mut op else { continue };
+                if !keys.is_empty() {
+                    skipped_groups += 1;
+                    continue;
+                }
+                let removed =
+                    skipped_groups + ops.iter().filter(|x| matches!(x, Op::Aggregate { .. })).count();
+                r.plan.aggregates.drain(..removed);
+                skipped_groups = 0;
+                let mut empty_cols = vec![];
+                for (_, call) in calls {
+                    if let Some(x) = &mut call.arg {
+                        if !x.atom() {
+                            *x = reference(r.budget.id()?, x);
+                        }
+                        if let Some(id) = x.id()
+                            && !empty_cols.iter().any(|(i, _)| *i == id)
+                        {
+                            empty_cols.push((id, x.ty.clone()));
+                        }
+                    }
+                }
+                ops = vec![Op::Empty(empty_cols)];
+                r.import = None;
+                cols.clear();
+                facts::source(&ops[0], &mut cols);
+                aliases.clear();
+            }
             match op {
+                Op::Aggregate { keys, mut calls } => {
+                    for (_, call) in &mut calls {
+                        if let Some(x) = call.arg.take() {
+                            call.arg = Some(simplify(x, false, &aliases, &mut r.budget)?);
+                        }
+                    }
+                    rows = facts::aggregate(&keys, &calls, rows, &mut cols, &mut random_rows).rows;
+                    previous_sort = None;
+                    aliases.clear();
+                    ops.push(Op::Aggregate { keys, calls });
+                }
                 Op::Project(mut items) => {
                     for (id, x) in &mut items {
                         *x = simplify(
@@ -117,12 +199,12 @@ fn normalize(r: &mut Read) -> Result<()> {
                     if let Some(pass) = boolean(&x) {
                         if !pass {
                             rows = Rows::exact(0);
-                            break;
                         }
                         continue;
                     }
                     rows.static_min_rows = 0;
                     let predicate = infer(&x, &cols);
+                    random_rows |= predicate.volatile;
                     let all = last_slice.is_none_or(|i| i <= index + 1);
                     let can_move = !predicate.volatile && (!predicate.risk || all);
                     facts::refine(&x, &mut cols);
@@ -167,11 +249,11 @@ fn normalize(r: &mut Read) -> Result<()> {
                     }
                     rows.slice(count, offset);
                     if rows.static_max_rows == 0 {
-                        break;
+                        continue;
                     }
                     previous_sort = None;
-                    // A deterministic Project has no row demand of its own.
-                    // Compose slices across it before considering the Range cap.
+                    // Lift output-only projections, including a Project above Sort.
+                    // Direct aggregate results below Sort stay on its input side.
                     let split = ops
                         .iter()
                         .rposition(|op| match op {
@@ -197,11 +279,17 @@ fn normalize(r: &mut Read) -> Result<()> {
         }
         if rows.static_max_rows == 0 {
             r.plan.ops = empty(&r.output);
+            r.plan.aggregates.clear();
             r.import = None;
             return Ok(());
         }
         r.plan.ops = ops;
         if before == r.plan.ops {
+            // Spark can evaluate a local projection before pruning it under
+            // a filter. A dead prefix has already been replaced with Empty.
+            if dropped_partial && matches!(before.first(), Some(Op::Values { .. } | Op::Local { .. })) {
+                return Err(unsupported("local", "unproved eager local projection under aggregate"));
+            }
             return Ok(());
         }
     }
@@ -302,11 +390,15 @@ struct Placement<'a> {
 impl Placement<'_> {
     fn put(&mut self, id: Id, x: Expr) -> Expr {
         let atom = reference(id, &x);
-        let mut f = infer(&x, &self.cols);
-        f.risk = false;
+        let f = facts::placed(&x, &self.cols);
         self.cols.insert(id, f);
         self.ops.push(Op::Let(id, x));
         atom
+    }
+
+    fn atom(&mut self, x: Expr) -> Result<Expr> {
+        let x = self.lower(x, &[])?;
+        if x.atom() { Ok(x) } else { self.slot(x) }
     }
 
     fn slot(&mut self, x: Expr) -> Result<Expr> {
@@ -569,6 +661,22 @@ fn nullable_inputs<'a>(x: &'a Expr, attrs: &mut Vec<&'a Expr>) {
     }
 }
 
+// Collect every ID demanded after a Sort/Limit boundary (final outputs or any
+// downstream Project/Filter/Aggregate/Sort), leaving conditional intermediates
+// that are only consumed before Sort to their guarding expressions.
+fn live_after_sort(tail: &[Op], output: &[Attr]) -> HashSet<Id> {
+    let mut live: HashSet<_> = output.iter().map(|a| a.id).collect();
+    for op in tail {
+        for x in op.exprs() {
+            x.refs(&mut live);
+        }
+        if let Op::Sort(keys) = op {
+            live.extend(keys.iter().map(|k| k.id));
+        }
+    }
+    live
+}
+
 fn schedule(r: &mut Read) -> Result<()> {
     clamp(&mut r.plan.ops);
     let mut ops = std::mem::take(&mut r.plan.ops).into_iter();
@@ -588,7 +696,9 @@ fn schedule(r: &mut Read) -> Result<()> {
         }
     }
     let mut cols = Columns::new();
-    let facts::SourceProperties { mut rows, has_ordinal } = facts::source(&source, &mut cols);
+    let facts::SourceProperties { mut rows, has_ordinal } =
+        facts::input(&source, &mut cols, !r.plan.aggregates.is_empty());
+    let mut group_keys = HashSet::new();
     let mut p = Placement {
         budget: &mut r.budget,
         ops: vec![source],
@@ -606,15 +716,55 @@ fn schedule(r: &mut Read) -> Result<()> {
         seeds: HashSet::new(),
     };
     let mut order = vec![];
+    let mut ordinal = has_ordinal.then_some(Ordinal);
     let mut unique = has_ordinal;
     let mut random_order = false;
-    for op in ops {
-        if !has_ordinal && op.exprs().iter().any(|x| seeded(x)) {
+    while let Some(op) = ops.next() {
+        if ordinal.is_none() && op.exprs().iter().any(|x| seeded(x)) {
             return Err(unsupported("seed-source", "source has no row ordinal"));
         }
         match op {
+            Op::Aggregate { mut keys, mut calls } => {
+                for (_, call) in &calls {
+                    if call.func == AggFunc::Count
+                        && call.arg.as_ref().is_some_and(|x| infer(x, &p.cols).partial)
+                    {
+                        return Err(unsupported("aggregate-call", "fallible COUNT input"));
+                    }
+                }
+                for (_, x) in &mut keys {
+                    *x = p.atom(std::mem::replace(x, Expr::null(T::Null)))?;
+                    // A bare integer in GROUP BY would be parsed as an ordinal.
+                    if x.id().is_none() {
+                        *x = p.slot(x.clone())?;
+                    }
+                }
+                for (_, call) in &mut calls {
+                    call.arg = call.arg.take().map(|x| p.atom(x)).transpose()?;
+                    if matches!(call.func, AggFunc::Sum | AggFunc::Avg) {
+                        call.proof = Some(
+                            facts::proof(call, rows, &p.cols)
+                                .ok_or_else(|| unsupported("aggregate-call", "unproved aggregate bounds"))?,
+                        );
+                    }
+                }
+                let next = facts::aggregate(&keys, &calls, rows, &mut p.cols, &mut p.random_rows);
+                rows = next.rows;
+                ordinal = next.has_ordinal.then_some(Ordinal);
+                unique = keys.is_empty();
+                group_keys = keys.iter().map(|(id, _)| *id).collect();
+                p.pending.clear();
+                p.producers.clear();
+                p.guards.clear();
+                p.prefixes.clear();
+                p.filter_barrier = None;
+                p.prefix_risk = false;
+                random_order = false;
+                order.clear();
+                p.ops.push(Op::Aggregate { keys, calls });
+            }
             Op::Project(items) => {
-                if !has_ordinal && items.iter().any(|(_, x)| x.produces_draw()) {
+                if ordinal.is_none() && items.iter().any(|(_, x)| x.produces_draw()) {
                     return Err(unsupported("draw-scan", "volatile projection on a file scan"));
                 }
                 let mut pinned = false;
@@ -661,6 +811,27 @@ fn schedule(r: &mut Read) -> Result<()> {
                     unique |= f.unique;
                     random_order |= f.volatile;
                 }
+                unique |= covers_group(&keys, &group_keys, &p.cols);
+                if !group_keys.is_empty()
+                    && unique
+                    && matches!(ops.as_slice().first(), Some(Op::Limit { .. }))
+                {
+                    // HashAggregate materializes every result expression live across the
+                    // Sort/Limit boundary before Top-K. Intermediates referenced only by
+                    // IF/CASE before Sort stay lazy so their guards survive; outer
+                    // projections defined after Sort are not in pending and stay lazy.
+                    let live = live_after_sort(ops.as_slice(), &r.output);
+                    let mut ids: Vec<_> = p
+                        .pending
+                        .keys()
+                        .copied()
+                        .filter(|id| live.contains(id) && p.cols.get(id).is_some_and(|f| f.risk))
+                        .collect();
+                    ids.sort_unstable();
+                    for id in ids {
+                        p.force(id, &[])?;
+                    }
+                }
                 p.prefix_risk = false;
                 p.filter_barrier = None;
                 order = keys;
@@ -669,7 +840,7 @@ fn schedule(r: &mut Read) -> Result<()> {
             Op::Limit { count, offset, .. } => {
                 // D2-A. Only a counted stop strictly before the maximum
                 // can expose a failure after the last requested row.
-                let binding = count.is_some_and(|n| n.saturating_add(offset) < rows.static_max_rows);
+                let binding = rows.binding(count, offset);
                 if binding && p.prefix_risk {
                     return Err(unsupported("limit-prefix", "unproved stopping row for a partial input"));
                 }
@@ -678,8 +849,10 @@ fn schedule(r: &mut Read) -> Result<()> {
                     p.random_rows |= random_order;
                 }
                 let mut keys = order.clone();
-                if has_ordinal && (!unique || keys.is_empty()) {
-                    keys.push(SortKey { id: 0, desc: false, first: true });
+                if let Some(ord) = ordinal
+                    && (!unique || keys.is_empty())
+                {
+                    keys.push(SortKey { id: ord.id(), desc: false, first: true });
                 }
                 p.filter_barrier = None;
                 p.ops.push(Op::Limit { count, offset, order: keys });
@@ -721,8 +894,43 @@ fn schedule(r: &mut Read) -> Result<()> {
         }
         scan.columns.retain(|c| live.contains(&c.id));
     }
-    r.plan = Plan { ops: p.ops, order };
+    // Stage-local anchors are selected after liveness. A global aggregate
+    // with no remaining calls still needs a row-producing finalizer.
+    let mut stages = r.plan.aggregates.iter_mut();
+    for i in 0..p.ops.len() {
+        let (head, tail) = p.ops.split_at_mut(i + 1);
+        let Op::Aggregate { keys, calls } = &mut head[i] else { continue };
+        let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate stage"))?;
+        let needed = needs_anchor(tail);
+        let mut count = count_slot(calls);
+        if needed && count.is_none() || keys.is_empty() && calls.is_empty() {
+            let id = p.budget.id()?;
+            calls.push((
+                id,
+                AggCall { func: AggFunc::CountStar, arg: None, ty: T::Long, nullable: false, proof: None },
+            ));
+            stage.private_count = Some(id);
+            count = Some(Anchor(id));
+        }
+        if needed {
+            stage.anchor = count;
+        }
+    }
+    r.plan.ops = p.ops;
+    r.plan.order = order;
     Ok(())
+}
+
+fn count_slot(calls: &[(Id, AggCall)]) -> Option<Anchor> {
+    calls
+        .iter()
+        .find(|(_, c)| matches!(c.func, AggFunc::Count | AggFunc::CountStar))
+        .map(|(id, _)| Anchor(*id))
+}
+
+fn covers_group(order: &[SortKey], keys: &HashSet<Id>, cols: &Columns) -> bool {
+    !keys.is_empty()
+        && keys.iter().all(|id| order.iter().any(|k| cols.get(&k.id).and_then(|f| f.group_key) == Some(*id)))
 }
 
 fn seeded(x: &Expr) -> bool {
@@ -730,14 +938,25 @@ fn seeded(x: &Expr) -> bool {
 }
 
 fn needs_anchor(ops: &[Op]) -> bool {
-    ops.iter().flat_map(Op::exprs).any(|x| x.any(|b| b.body.any(|t| matches!(t, Tpl::Raise(..)))))
+    ops.iter()
+        .take_while(|op| !matches!(op, Op::Aggregate { .. }))
+        .flat_map(Op::exprs)
+        .any(|x| x.any(|b| b.body.any(|t| matches!(t, Tpl::Raise(..)))))
 }
 
 fn verify_placed(r: &Read) -> Result<()> {
-    let has_ordinal =
+    let mut stages = r.plan.aggregates.iter();
+    let mut rows = Rows::exact(0);
+    let mut group_keys = HashSet::new();
+    // Global definitions carry the physical types used by aggregate
+    // proofs. Only ids in the current scope are legal references.
+    let mut seen = HashMap::from([(0, &T::Long)]);
+    let mut has_ordinal =
         matches!(r.plan.ops.first(), Some(Op::Range { .. } | Op::One | Op::Local { .. } | Op::Values { .. }));
     let mut effective_order: &[SortKey] = &[];
     let mut unique = false;
+    let mut peer_rows = false;
+    let mut random_rows = false;
     let mut cols = Columns::new();
     let mut definitions = HashMap::new();
     let mut passed = HashSet::new();
@@ -776,6 +995,7 @@ fn verify_placed(r: &Read) -> Result<()> {
     fn verify(
         x: &Expr,
         ids: &HashSet<Id>,
+        seen: &HashMap<Id, &T>,
         occurrences: &mut HashSet<OccurrenceId>,
         calls: &mut HashSet<*const crate::scalar::Bound>,
         guards: &Guards,
@@ -783,14 +1003,28 @@ fn verify_placed(r: &Read) -> Result<()> {
     ) -> Result<()> {
         match &x.kind {
             Kind::Ref(id) if !ids.contains(id) => return Err(Status::internal("dangling reference")),
+            Kind::Ref(id) if seen.get(id) != Some(&&x.ty) => {
+                return Err(Status::internal("reference type mismatch"));
+            }
             Kind::Ref(id) => guards.check(*id, path)?,
+            Kind::Lit(l) if types::literal(l)?.ty != x.ty => {
+                return Err(Status::internal("literal type mismatch"));
+            }
             Kind::With(..) => return Err(Status::internal("unplaced shared input")),
             Kind::Guard(c, test, body) => {
                 if !ids.contains(c) {
                     return Err(Status::internal("dangling guard"));
                 }
+                let valid = match test {
+                    Test::Null | Test::NotNull => true,
+                    Test::NonZero => seen.get(c).is_some_and(|ty| types::is_numeric(ty)),
+                    Test::True | Test::NotTrue | Test::NotFalse => seen.get(c) == Some(&&T::Boolean),
+                };
+                if !valid || body.ty != x.ty {
+                    return Err(Status::internal("guard type mismatch"));
+                }
                 guards.enter(path, *c, *test)?;
-                verify(body, ids, occurrences, calls, guards, path)?;
+                verify(body, ids, seen, occurrences, calls, guards, path)?;
             }
             Kind::Call(b, a) => {
                 b.verify(a, &x.ty, x.nullable)?;
@@ -810,7 +1044,7 @@ fn verify_placed(r: &Read) -> Result<()> {
                     if arg.fallible() || arg.produces_draw() {
                         return Err(Status::internal("effectful operand needs a slot"));
                     }
-                    verify(arg, ids, occurrences, calls, guards, &mut need)?;
+                    verify(arg, ids, seen, occurrences, calls, guards, &mut need)?;
                 }
             }
             _ => {}
@@ -842,9 +1076,10 @@ fn verify_placed(r: &Read) -> Result<()> {
                 // A guarded terminal is NULL off-path. Only its truth as the
                 // entire predicate establishes the path for subsequent uses.
                 path = guards.required.get(&id).cloned().unwrap_or_default();
-                verify(terminal, &ids, &mut occurrences, &mut calls, &guards, &mut path)?;
+                verify(terminal, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
                 path.push((id, Test::True));
                 for &(slot, test) in &path {
+                    random_rows |= cols.get(&slot).is_some_and(|f| f.volatile);
                     if test == Test::True
                         && let Some(&expr) = definitions.get(&slot)
                     {
@@ -855,7 +1090,7 @@ fn verify_placed(r: &Read) -> Result<()> {
                 passed.insert(id);
                 continue;
             }
-            verify(x, &ids, &mut occurrences, &mut calls, &guards, &mut path)?;
+            verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
             if let Op::Let(id, _) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
@@ -877,10 +1112,31 @@ fn verify_placed(r: &Read) -> Result<()> {
             }
         }
         match op {
-            Op::Range { id, .. } if i == 0 && ids.insert(*id) => {}
+            Op::Range { id, .. } if i == 0 && ids.insert(*id) => {
+                seen.insert(*id, &T::Long);
+            }
             Op::One if i == 0 => {}
-            Op::Local { columns, ord, .. } | Op::Values { columns, ord, .. }
-                if i == 0 && ids.insert(*ord) && columns.iter().all(|id| ids.insert(*id)) => {}
+            Op::Local { columns, ord, ranges, .. } if i == 0 && ids.insert(*ord) => {
+                let import = r.import.as_ref().ok_or_else(|| Status::internal("missing local import"))?;
+                if columns.len() != import.fields.len()
+                    || ranges.len() != columns.len()
+                    || !columns.iter().all(|id| ids.insert(*id))
+                {
+                    return Err(Status::internal("invalid local columns"));
+                }
+                seen.insert(*ord, &T::Long);
+                seen.extend(columns.iter().copied().zip(import.fields.iter().map(|f| &f.ty)));
+            }
+            Op::Values { columns, ord, rows } if i == 0 && ids.insert(*ord) => {
+                if rows.is_empty()
+                    || rows.iter().any(|row| row.len() != columns.len())
+                    || !columns.iter().all(|id| ids.insert(*id))
+                {
+                    return Err(Status::internal("invalid VALUES columns"));
+                }
+                seen.insert(*ord, &T::Long);
+                seen.extend(columns.iter().copied().zip(rows[0].iter().map(|x| &x.ty)));
+            }
             Op::Scan(scan) if i == 0 => {
                 if scan.inputs.is_empty()
                     || !scan
@@ -894,16 +1150,85 @@ fn verify_placed(r: &Read) -> Result<()> {
                 {
                     return Err(Status::internal("invalid scan columns or row anchor"));
                 }
+                seen.extend(scan.columns.iter().map(|c| (c.id, &c.ty)));
             }
-            Op::Empty(cols) if i == 0 && cols.iter().all(|(id, _)| ids.insert(*id)) => {}
-            Op::Let(id, expr) if i > 0 && ids.insert(*id) => {
-                cols.insert(*id, infer(expr, &cols));
+            Op::Empty(cols) if i == 0 && cols.iter().all(|(id, _)| ids.insert(*id)) => {
+                seen.extend(cols.iter().map(|(id, t)| (*id, t)));
+            }
+            Op::Aggregate { keys, calls } if i > 0 => {
+                let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate metadata"))?;
+                if stage.bound_keys != keys.len()
+                    || keys.is_empty() && calls.is_empty()
+                    || keys.iter().any(|(_, x)| x.id().is_none() || !super::aggregate::key_type(&x.ty))
+                {
+                    return Err(Status::internal("invalid grouping keys or cardinality"));
+                }
+                for (_, c) in calls {
+                    let arg = c.arg.as_ref();
+                    if arg.is_some_and(|x| !x.atom())
+                        || c.func.signature(arg) != Some((c.ty.clone(), c.nullable))
+                        || c.func == AggFunc::Count && arg.is_some_and(|x| infer(x, &cols).partial)
+                    {
+                        return Err(Status::internal("invalid aggregate signature or operand"));
+                    }
+                    if c.proof.is_some() != matches!(c.func, AggFunc::Sum | AggFunc::Avg)
+                        || c.proof != facts::proof(c, rows, &cols)
+                    {
+                        return Err(Status::internal("invalid aggregate proof"));
+                    }
+                }
+                let needed = needs_anchor(&r.plan.ops[i + 1..]);
+                if needed != stage.anchor.is_some() || needed && stage.anchor != count_slot(calls) {
+                    return Err(Status::internal("invalid aggregate anchor"));
+                }
+                ids.clear();
+                for (id, ty) in
+                    keys.iter().map(|(i, x)| (*i, &x.ty)).chain(calls.iter().map(|(i, c)| (*i, &c.ty)))
+                {
+                    if seen.insert(id, ty).is_some() || !ids.insert(id) {
+                        return Err(Status::internal("reused aggregate definition"));
+                    }
+                }
+                // A synthetic COUNT is visible only to the renderer. No user
+                // expression, sort key, next stage or output may reference it.
+                if let Some(id) = stage.private_count {
+                    if !matches!(calls.last(), Some((i, c)) if *i == id && c.func == AggFunc::CountStar)
+                        || !(stage.anchor == Some(Anchor(id)) || keys.is_empty() && calls.len() == 1)
+                    {
+                        return Err(Status::internal("invalid private aggregate count"));
+                    }
+                    ids.remove(&id);
+                }
+                let next = facts::aggregate(keys, calls, rows, &mut cols, &mut random_rows);
+                rows = next.rows;
+                has_ordinal = next.has_ordinal;
+                group_keys = keys.iter().map(|(id, _)| *id).collect();
+                guards = Guards::default();
+                passed.clear();
+                definitions.clear();
+                effective_order = &[];
+                unique = keys.is_empty();
+            }
+            Op::Let(id, expr) if i > 0 && seen.insert(*id, &expr.ty).is_none() && ids.insert(*id) => {
+                if peer_rows && infer(expr, &cols).risk {
+                    return Err(Status::internal("fallible expression after peer limit"));
+                }
+                cols.insert(*id, facts::placed(expr, &cols));
             }
             Op::Sort(keys) if i > 0 && !keys.is_empty() && keys.iter().all(|k| ids.contains(&k.id)) => {
                 effective_order = keys;
-                unique = keys.iter().any(|k| cols.get(&k.id).is_some_and(|f| f.unique));
+                unique = keys.iter().any(|k| cols.get(&k.id).is_some_and(|f| f.unique))
+                    || covers_group(keys, &group_keys, &cols);
             }
-            Op::Limit { order, .. } if i > 0 => {
+            Op::Limit { count, offset, order } if i > 0 => {
+                if rows.binding(*count, *offset) || *offset > 0 {
+                    peer_rows |= !group_keys.is_empty() && !unique;
+                    for k in effective_order {
+                        random_rows |=
+                            cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?.volatile;
+                    }
+                }
+                rows.slice(*count, *offset);
                 let valid = match order.strip_prefix(effective_order) {
                     Some([]) => !has_ordinal || unique,
                     Some([SortKey { id: 0, desc: false, first: true }]) => has_ordinal,
@@ -913,18 +1238,24 @@ fn verify_placed(r: &Read) -> Result<()> {
                     return Err(Status::internal("invalid slice order"));
                 }
             }
-            Op::Filter(_) if i > 0 => {}
+            Op::Filter(_) if i > 0 => rows.static_min_rows = 0,
             Op::Boundary if i > 0 && has_ordinal => {}
             _ => return Err(Status::internal("invalid single-source pipeline")),
         }
         if i == 0 {
-            facts::source(op, &mut cols);
+            if ids.contains(&0) {
+                return Err(Status::internal("invalid source definition"));
+            }
+            rows = facts::input(op, &mut cols, !r.plan.aggregates.is_empty()).rows;
         }
     }
     if r.plan.ops.is_empty()
+        || stages.next().is_some()
         || r.plan.order != effective_order
         || ids.contains(&0)
-        || r.output.iter().any(|a| !ids.contains(&a.id) || guards.required.contains_key(&a.id))
+        || r.output.iter().any(|a| {
+            !ids.contains(&a.id) || seen.get(&a.id) != Some(&&a.ty) || guards.required.contains_key(&a.id)
+        })
         || r.plan.order.iter().any(|k| !ids.contains(&k.id))
     {
         return Err(Status::internal("dangling output"));

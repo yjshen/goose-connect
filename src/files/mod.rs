@@ -7,7 +7,7 @@ use crate::{
     errors::{SparkErrorSite, SparkExceptionKind, plain_analysis},
     ir::{DataType as T, Field, RawScan},
     logical::{Attr, Budget, Result},
-    sources::{BoundScan, NativeFunction, PreparedScan, Provider, Scan, ScanColumn, ScanInput},
+    sources::{BoundScan, NativeFunction, PreparedScan, Provider, Scan, ScanBounds, ScanColumn, ScanInput},
     unsupported,
 };
 use std::{
@@ -185,6 +185,7 @@ pub struct ParquetEvidence {
     files: Vec<LocalFile>,
     inferred: Option<Vec<Field>>,
     physical: Vec<HashMap<String, Field>>,
+    bounds: Vec<Option<parquet::Bounds>>,
 }
 
 pub fn discover(raw: &RawScan, cancelled: &AtomicBool) -> Result<ParquetEvidence> {
@@ -195,9 +196,11 @@ pub fn discover(raw: &RawScan, cancelled: &AtomicBool) -> Result<ParquetEvidence
     }
     let mut inferred = None;
     let mut physical = Vec::new();
+    let mut bounds = Vec::new();
     for file in &mut files {
         crate::backend::check_cancelled(cancelled)?;
-        let footer = parquet::schema(file)?;
+        let (footer, stats) = parquet::schema(file)?;
+        bounds.push(stats);
         // Stop at the first conflicting footer, before opening a later file.
         if raw.schema.is_none() {
             if let Some(expected) = &inferred {
@@ -211,7 +214,7 @@ pub fn discover(raw: &RawScan, cancelled: &AtomicBool) -> Result<ParquetEvidence
         physical
             .push(footer.into_iter().map(|f| (f.name.to_ascii_lowercase(), f)).collect::<HashMap<_, _>>());
     }
-    Ok(ParquetEvidence { files, inferred, physical })
+    Ok(ParquetEvidence { files, inferred, physical, bounds })
 }
 
 impl PreparedScan for PreparedParquet {
@@ -223,7 +226,7 @@ impl PreparedScan for PreparedParquet {
         let Evidence::LocalParquetFooters(data) = evidence else {
             return Err(Status::internal("missing Parquet footer evidence"));
         };
-        let ParquetEvidence { files, inferred, physical } = data.as_ref();
+        let ParquetEvidence { files, inferred, physical, bounds } = data.as_ref();
         let fields = self
             .0
             .schema
@@ -235,6 +238,7 @@ impl PreparedScan for PreparedParquet {
         }
         let mut columns = vec![];
         let mut attrs = vec![];
+        let mut ranges = HashMap::new();
         for field in fields {
             let id = budget.id()?;
             let mut names = Vec::with_capacity(files.len());
@@ -245,6 +249,27 @@ impl PreparedScan for PreparedParquet {
                     return Err(unsupported("parquet-schema-cast", &field.name));
                 }
                 names.push(found.map(|f| f.name.clone()));
+            }
+            // A missing projected column is a typed NULL in that file.
+            if crate::types::is_integral(&field.ty) {
+                let mut range = None;
+                for (name, file) in names.iter().zip(bounds) {
+                    let Some(file) = file else {
+                        range = None;
+                        break;
+                    };
+                    if name.is_none() || file.rows == 0 {
+                        continue;
+                    }
+                    let Some(&(l, h)) = file.ranges.get(&key) else {
+                        range = None;
+                        break;
+                    };
+                    range = Some(range.map_or((l, h), |(a, b): (i64, i64)| (a.min(l), b.max(h))));
+                }
+                if let Some(range) = range {
+                    ranges.insert(id, range);
+                }
             }
             columns.push(ScanColumn { id, ty: field.ty.clone(), names: names.into() });
             attrs.push(Attr {
@@ -264,7 +289,11 @@ impl PreparedScan for PreparedParquet {
             })
             .collect();
         let guards = files.iter().cloned().map(ExecutionGuard::LocalFileFingerprint).collect();
-        Ok(BoundScan { scan: Scan { inputs, columns, guards, row_anchor: None }, attrs })
+        let bounds = bounds
+            .iter()
+            .try_fold(0u64, |n, file| n.checked_add(file.as_ref()?.rows))
+            .map(|rows| ScanBounds { rows, ranges });
+        Ok(BoundScan { scan: Scan { inputs, columns, guards, row_anchor: None, bounds }, attrs })
     }
 }
 

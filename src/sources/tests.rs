@@ -46,6 +46,7 @@ impl PreparedScan for PreparedMock {
                 inputs: vec![ScanInput::NamedRelation(vec![self.0])].into(),
                 guards: Arc::default(),
                 columns: vec![ScanColumn { id, ty: T::Int, names: vec![Some("value".into())].into() }],
+                bounds: None,
                 row_anchor: None,
             },
             attrs: vec![Attr { id, name: "x".into(), ty: T::Int, nullable: true, qualifier: None }],

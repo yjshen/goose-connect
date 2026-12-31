@@ -106,6 +106,8 @@ fn bind_conf(path: &Path, ddl: Option<&str>, sql: &str, conf: &HashMap<String, S
     loop {
         match &mut leaf.node {
             Node::Project { input: Some(child), .. }
+            | Node::Aggregate { input: child, .. }
+            | Node::Distinct { input: child, .. }
             | Node::Filter { input: child, .. }
             | Node::Alias { input: child, .. }
             | Node::Limit { input: child, .. }
@@ -304,6 +306,9 @@ fn zero_row_groups_preserve_schema_and_skip_page_access() {
     assert!(q.sql.contains("WHERE FALSE"), "{}", q.sql);
     assert_eq!(run(q).unwrap()[0].num_rows(), 0);
     assert_eq!(query(&path, "SELECT 1 FROM t").unwrap()[0].num_rows(), 0);
+    let grouped = compile(&path, None, "SELECT 'a', count(*) FROM t GROUP BY 'a'").unwrap();
+    assert!(grouped.sql.contains("GROUP BY"), "{}", grouped.sql);
+    assert_eq!(run(grouped).unwrap()[0].num_rows(), 0);
     ints(&dir.path("part.parquet"), "required int32 a;", &[&[7]]);
     let batches = query(&dir.0, "SELECT a FROM t").unwrap();
     let values: Vec<_> =
@@ -1340,5 +1345,49 @@ async fn connect_refusal_metadata_records_the_failing_stage() {
         let status = error(stream.next().await.unwrap(), id);
         assert_eq!(status.metadata().get("goose-phase").unwrap(), phase);
         assert!(stream.next().await.is_none());
+    }
+}
+
+#[test]
+fn parquet_aggregates_use_footer_evidence_and_stage_local_anchors() {
+    let dir = Temp::new();
+    let path = dir.path("aggregate.parquet");
+    fn write_groups(path: &Path, groups: &[([i32; 2], [i64; 2])]) {
+        let mut w = writer(path, message("required int32 k; required int64 v;"), vec![]);
+        for (keys, values) in groups {
+            let mut rg = w.next_row_group().unwrap();
+            let mut k = rg.next_column().unwrap().unwrap();
+            let Int32ColumnWriter(c) = k.untyped() else { panic!() };
+            c.write_batch(keys, None, None).unwrap();
+            k.close().unwrap();
+            let mut v = rg.next_column().unwrap().unwrap();
+            let Int64ColumnWriter(c) = v.untyped() else { panic!() };
+            c.write_batch(values, None, None).unwrap();
+            v.close().unwrap();
+            rg.close().unwrap();
+        }
+        w.close().unwrap();
+    }
+    write_groups(&path, &[([1, 2], [10, 20]), ([1, 2], [-2, 21])]);
+    let count = compile(&path, None, "SELECT count(*) FROM t").unwrap();
+    assert!(count.sql.contains("1 AS _row FROM read_parquet"), "{}", count.sql);
+    assert_eq!(run(count).unwrap()[0].column(0).as_primitive::<Int64Type>().value(0), 4);
+    let result =
+        query(&path, "SELECT k,count(v),min(v),max(v),sum(v),avg(v) FROM t GROUP BY k ORDER BY k").unwrap();
+    let b = &result[0];
+    assert_eq!(b.column(0).as_primitive::<Int32Type>().values().as_ref(), &[1, 2]);
+    for (i, want) in [[2, 2], [-2, 20], [10, 21], [8, 41]].iter().enumerate() {
+        assert_eq!(b.column(i + 1).as_primitive::<Int64Type>().values().as_ref(), want);
+    }
+    assert_eq!(b.column(5).as_primitive::<Float64Type>().values().as_ref(), &[4.0, 20.5]);
+    let q = compile(&path, Some("missing int"), "SELECT 1 DIV count(missing) FROM t").unwrap();
+    error(run(q), "DIVIDE_BY_ZERO");
+
+    let extra = dir.path("more.parquet");
+    write_groups(&extra, &[([1, 2], [i64::MAX, 0])]);
+    let bounded = query(&dir.0, "SELECT sum(v) FROM t WHERE v BETWEEN 0 AND 10").unwrap();
+    assert_eq!(bounded[0].column(0).as_primitive::<Int64Type>().value(0), 10);
+    for op in ["sum", "avg"] {
+        error(compile(&dir.0, None, &format!("SELECT {op}(v) FROM t")), "U-aggregate-call");
     }
 }

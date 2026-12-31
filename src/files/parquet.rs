@@ -7,12 +7,18 @@ use crate::{
     unsupported,
 };
 use parquet::{
-    basic::{ConvertedType as C, LogicalType as L, TimeUnit, Type as P},
+    basic::{ColumnOrder, ConvertedType as C, LogicalType as L, SortOrder, TimeUnit, Type as P},
     errors::ParquetError,
-    file::metadata::ParquetMetaDataReader,
+    file::{
+        metadata::{ParquetMetaData, ParquetMetaDataReader},
+        statistics::Statistics,
+    },
     schema::types::ColumnDescriptor,
 };
-use std::{collections::HashSet, fs::File};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+};
 use tonic::Status;
 
 fn invalid() -> Status {
@@ -103,7 +109,87 @@ fn check_spark(value: &str, fields: &[Field]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn schema(file: &mut LocalFile) -> Result<Vec<Field>> {
+#[derive(Debug)]
+pub(super) struct Bounds {
+    pub rows: u64,
+    pub ranges: HashMap<String, (i64, i64)>,
+}
+
+// Every nonempty row group must contribute a signed bound. A missing
+// statistic leaves the type domain as the only admissible fallback.
+fn integer_range(metadata: &ParquetMetaData, j: usize) -> Option<(i64, i64)> {
+    let info = metadata.file_metadata();
+    let leaf = info.schema_descr().column(j);
+    let physical = leaf.physical_type();
+    if leaf.max_rep_level() != 0
+        || !matches!(
+            (physical, leaf.converted_type()),
+            (P::INT32, C::NONE | C::INT_8 | C::INT_16 | C::INT_32) | (P::INT64, C::NONE | C::INT_64)
+        )
+        || leaf.logical_type_ref().is_some_and(|t| !matches!(t, L::Integer(i) if i.is_signed))
+        || info.column_orders()?.get(j)? != &ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)
+    {
+        return None;
+    }
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    for group in metadata.row_groups().iter().filter(|g| g.num_rows() > 0) {
+        let chunk = group.columns().get(j)?;
+        if chunk.column_type() != physical || chunk.column_path() != leaf.path() {
+            return None;
+        }
+        let stats = chunk.statistics()?;
+        if let Some(nulls) = stats.null_count_opt() {
+            let rows = group.num_rows() as u64;
+            if nulls > rows || nulls > 0 && leaf.max_def_level() == 0 {
+                return None;
+            }
+            if nulls == rows {
+                if stats.min_bytes_opt().is_some() || stats.max_bytes_opt().is_some() {
+                    return None;
+                }
+                continue;
+            }
+        }
+        if !stats.min_is_exact() || !stats.max_is_exact() {
+            return None;
+        }
+        let (l, h) = match (physical, stats) {
+            (P::INT32, Statistics::Int32(s)) => (i64::from(*s.min_opt()?), i64::from(*s.max_opt()?)),
+            (P::INT64, Statistics::Int64(s)) => (*s.min_opt()?, *s.max_opt()?),
+            _ => return None,
+        };
+        if l > h {
+            return None;
+        }
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    Some(if lo > hi { (0, 0) } else { (lo, hi) })
+}
+
+fn bounds(metadata: &ParquetMetaData) -> Option<Bounds> {
+    let info = metadata.file_metadata();
+    let rows = metadata
+        .row_groups()
+        .iter()
+        .try_fold(0u64, |n, group| n.checked_add(u64::try_from(group.num_rows()).ok()?))?;
+    if rows != u64::try_from(info.num_rows()).ok()? {
+        return None;
+    }
+    // Row group chunks are indexed by leaf, not by top-level field.
+    // Only a unique, single-part path can identify a projected scalar.
+    let mut leaves = HashMap::new();
+    for (j, leaf) in info.schema_descr().columns().iter().enumerate() {
+        if let [name] = leaf.path().parts() {
+            leaves.entry(name.to_ascii_lowercase()).and_modify(|entry| *entry = None).or_insert(Some(j));
+        }
+    }
+    let ranges =
+        leaves.into_iter().filter_map(|(name, j)| Some((name, integer_range(metadata, j?)?))).collect();
+    Some(Bounds { rows, ranges })
+}
+
+pub(super) fn schema(file: &mut LocalFile) -> Result<(Vec<Field>, Option<Bounds>)> {
     let corrupt = || file.failure("FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER");
     let handle = File::open(&file.path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => file.failure("FAILED_READ_FILE.FILE_NOT_EXIST"),
@@ -171,12 +257,78 @@ pub(super) fn schema(file: &mut LocalFile) -> Result<Vec<Field>> {
     file.known_empty = info.num_rows() == 0
         && metadata.num_row_groups() > 0
         && metadata.row_groups().iter().all(|group| group.num_rows() == 0);
-    Ok(fields)
+    Ok((fields, bounds(&metadata)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn footer(fields: &str, rows: i64, order: ColumnOrder, stats: Vec<Statistics>) -> ParquetMetaData {
+        use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+        use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+        use std::sync::Arc;
+        let schema = parse_message_type(&format!("message test {{ {fields} }}")).unwrap();
+        let desc = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+        let chunks = stats
+            .into_iter()
+            .enumerate()
+            .map(|(j, s)| ColumnChunkMetaData::builder(desc.column(j)).set_statistics(s).build().unwrap())
+            .collect();
+        let group = RowGroupMetaData::builder(desc.clone())
+            .set_num_rows(2)
+            .set_column_metadata(chunks)
+            .build()
+            .unwrap();
+        let orders = vec![order; desc.num_columns()];
+        let info = FileMetaData::new(1, rows, None, None, desc, Some(orders));
+        ParquetMetaData::new(info, vec![group])
+    }
+
+    const SIGNED: ColumnOrder = ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED);
+
+    #[test]
+    fn bounds_identify_unique_top_level_leaves() {
+        let s = |n| Statistics::int64(Some(n), Some(n), None, Some(0), false);
+        let metadata = footer(
+            "required group g { required int64 a; required int64 v; } required int64 v;",
+            2,
+            SIGNED,
+            vec![s(1), s(2), s(3)],
+        );
+        assert_eq!(bounds(&metadata).unwrap().ranges, HashMap::from([("v".into(), (3, 3))]));
+        for fields in ["required int64 v; required int64 V;", "required int64 v; required int64 v;"] {
+            let metadata = footer(fields, 2, SIGNED, vec![s(1), s(2)]);
+            assert!(bounds(&metadata).unwrap().ranges.is_empty());
+        }
+    }
+
+    #[test]
+    fn bounds_require_signed_integer_semantics_and_consistent_counts() {
+        let s = Statistics::int32(Some(-2), Some(-1), None, Some(0), false);
+        for (field, order) in [
+            ("required int32 v (UINT_32);", SIGNED),
+            ("required int32 v (INTEGER(32,false));", SIGNED),
+            ("required int32 v (DATE);", SIGNED),
+            ("required int32 v;", ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)),
+            ("required int32 v;", ColumnOrder::UNDEFINED),
+        ] {
+            let metadata = footer(field, 2, order, vec![s.clone()]);
+            assert!(bounds(&metadata).unwrap().ranges.is_empty(), "{field} {order:?}");
+        }
+        let metadata = footer("required int32 v;", 3, SIGNED, vec![s]);
+        assert!(bounds(&metadata).is_none());
+        for nulls in [1, 2, 3] {
+            let stat = Statistics::int64(Some(3), Some(8), None, Some(nulls), false);
+            let metadata = footer("required int64 v;", 2, SIGNED, vec![stat]);
+            assert!(bounds(&metadata).unwrap().ranges.is_empty());
+        }
+        let nulls = Statistics::int64(None, None, None, Some(2), false);
+        let metadata = footer("required int64 v;", 2, SIGNED, vec![nulls.clone()]);
+        assert!(bounds(&metadata).unwrap().ranges.is_empty());
+        let metadata = footer("optional int64 v;", 2, SIGNED, vec![nulls]);
+        assert_eq!(bounds(&metadata).unwrap().ranges["v"], (0, 0));
+    }
 
     #[test]
     fn exact_decimal_precision_bounds() {

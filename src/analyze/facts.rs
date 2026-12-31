@@ -12,11 +12,18 @@ type Interval = (i128, i128);
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Fact {
     pub range: Option<Interval>,
+    // Only a materialized, successful value contributes to SUM or AVG.
+    // This bound never licenses eliding a scalar failure.
+    contribution: Option<Interval>,
     pub unique: bool,
+    pub group_key: Option<Id>,
     nonzero: bool,
     pub nonnull: bool,
     pub volatile: bool,
     pub risk: bool,
+    // Unlike pending evaluation risk, COUNT needs to know whether any
+    // producer could fail even after a sort or filter has forced its slot.
+    pub partial: bool,
     pub constant: bool,
 }
 
@@ -48,6 +55,10 @@ pub(super) struct SourceProperties {
 }
 
 pub(super) fn source(op: &Op, cols: &mut Columns) -> SourceProperties {
+    input(op, cols, false)
+}
+
+pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourceProperties {
     let n = match op {
         Op::One => 1,
         Op::Empty(columns) => {
@@ -56,8 +67,21 @@ pub(super) fn source(op: &Op, cols: &mut Columns) -> SourceProperties {
         }
         Op::Scan(scan) => {
             cols.extend(scan.columns.iter().map(|c| (c.id, Fact::default())));
+            // Keep scan scheduling independent of statistics outside aggregation.
+            let mut max = u64::MAX;
+            if aggregating && let Some(bounds) = &scan.bounds {
+                max = bounds.rows;
+                for c in &scan.columns {
+                    if let Some(&(l, h)) = bounds.ranges.get(&c.id) {
+                        let interval = (i128::from(l), i128::from(h));
+                        if fits(&c.ty, interval) {
+                            cols.get_mut(&c.id).unwrap().range = Some(interval);
+                        }
+                    }
+                }
+            }
             return SourceProperties {
-                rows: Rows { static_min_rows: 0, static_max_rows: u64::MAX },
+                rows: Rows { static_min_rows: 0, static_max_rows: max },
                 has_ordinal: false,
             };
         }
@@ -78,30 +102,145 @@ pub(super) fn source(op: &Op, cols: &mut Columns) -> SourceProperties {
         }
         Op::Values { rows, columns, .. } => {
             for (i, id) in columns.iter().enumerate() {
-                let vals = rows
-                    .iter()
-                    .map(|r| match &r[i].kind {
-                        Kind::Lit(l) => integer(l),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>();
                 let mut f = Fact { nonnull: rows.iter().all(|r| !r[i].nullable), ..Fact::default() };
-                if let Some(v) = vals {
-                    f.unique = v.iter().collect::<HashSet<_>>().len() == v.len();
-                    f.range = v.iter().min().zip(v.iter().max()).map(|(a, b)| (*a, *b));
+                let mut points = HashSet::new();
+                let mut unique = true;
+                let mut bounds = None;
+                for row in rows {
+                    let x = &row[i];
+                    if matches!(x.kind, Kind::Lit(L::Null(_))) {
+                        unique = false;
+                        continue;
+                    }
+                    let Some((l, h)) = infer(x, &Columns::new()).range else {
+                        bounds = None;
+                        unique = false;
+                        break;
+                    };
+                    unique &= l == h && points.insert(l);
+                    bounds = Some(bounds.map_or((l, h), |(a, b): Interval| (l.min(a), b.max(h))));
                 }
+                f.range = bounds.or_else(|| {
+                    rows.iter().all(|r| matches!(r[i].kind, Kind::Lit(L::Null(_)))).then_some((0, 0))
+                });
+                // Preserve the ordinary scalar slice's conservative proofs
+                // for nullable VALUES (including filter pushdown barriers).
+                if !aggregating && !f.nonnull {
+                    f.range = None;
+                }
+                f.unique = unique;
                 f.nonzero = f.range.is_some_and(|(l, h)| l > 0 || h < 0);
                 cols.insert(*id, f);
             }
             rows.len() as u64
         }
-        Op::Local { rows, columns, .. } => {
-            cols.extend(columns.iter().map(|id| (*id, Fact::default())));
+        Op::Local { rows, columns, ranges, .. } => {
+            for (id, range) in columns.iter().zip(ranges) {
+                let range = range.filter(|_| aggregating).map(|(l, h)| (i128::from(l), i128::from(h)));
+                cols.insert(*id, Fact { range, ..Fact::default() });
+            }
             *rows
         }
         _ => unreachable!("not a source"),
     };
     SourceProperties { rows: Rows::exact(n), has_ordinal: true }
+}
+
+pub(super) fn placed(x: &Expr, cols: &Columns) -> Fact {
+    let mut f = infer(x, cols);
+    f.risk = false;
+    if let Kind::Call(b, args) = &x.kind
+        && matches!(b.def.id, F::Quotient | F::Rem)
+        && types::is_integral(&args[1].ty)
+        && let Some((l, h)) = infer(&args[0], cols).range
+    {
+        let magnitude = l.abs().max(h.abs());
+        f.contribution = Some((-magnitude, magnitude));
+    }
+    f
+}
+
+pub(super) fn proof(call: &AggCall, rows: Rows, cols: &Columns) -> Option<AggProof> {
+    let arg = call.arg.as_ref()?;
+    let n = rows.static_max_rows;
+    if n == u64::MAX {
+        return None;
+    }
+    let input = infer(arg, cols);
+    let interval = if n == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+        (0, 0)
+    } else if let Some(range) = input.range.or(input.contribution) {
+        range
+    } else {
+        let bits = match arg.ty {
+            T::Byte => 8,
+            T::Short => 16,
+            T::Int => 32,
+            T::Long => 64,
+            _ => return None,
+        };
+        let half = 1i128 << (bits - 1);
+        (-half, half - 1)
+    };
+    let (l, h) = interval;
+    if l > h || !fits(&arg.ty, interval) {
+        return None;
+    }
+    let count = i128::from(n);
+    // i64 endpoints times a u64 count fit i128, including abs(i64::MIN).
+    let safe = match call.func {
+        AggFunc::Sum => fits(&T::Long, (count * l.min(0), count * h.max(0))),
+        AggFunc::Avg => count <= 1 << 53 && count * l.abs().max(h.abs()) <= 1 << 53,
+        _ => false,
+    };
+    safe.then_some(AggProof { rows: n, interval })
+}
+
+// An aggregate closes the child domain. No child IDs, ordering, or
+// non-null guarantees for nullable measures cross this boundary.
+pub(super) fn aggregate(
+    keys: &Items,
+    calls: &[(Id, AggCall)],
+    rows: Rows,
+    cols: &mut Columns,
+    random_rows: &mut bool,
+) -> SourceProperties {
+    let mut out = Columns::new();
+    for (id, x) in keys {
+        let mut f = infer(x, cols);
+        // A unique input key remains unique in a composite grouping.
+        f.unique |= keys.len() == 1;
+        f.group_key = Some(*id);
+        f.risk = false;
+        f.partial = false;
+        out.insert(*id, f);
+    }
+    for (id, c) in calls {
+        let input = c.arg.as_ref().map(|x| infer(x, cols)).unwrap_or_default();
+        let range = match c.func {
+            AggFunc::CountStar | AggFunc::Count => {
+                (rows.static_max_rows <= i64::MAX as u64).then_some((0, i128::from(rows.static_max_rows)))
+            }
+            AggFunc::Min | AggFunc::Max => input.range,
+            AggFunc::Sum => proof(c, rows, cols).map(|p| {
+                let n = i128::from(p.rows);
+                (n * p.interval.0.min(0), n * p.interval.1.max(0))
+            }),
+            AggFunc::Avg => None,
+        };
+        out.insert(*id, Fact { range, nonnull: !c.nullable, volatile: input.volatile, ..Fact::default() });
+    }
+    // A volatile key changes group membership, including COUNT(*) and
+    // measures with deterministic arguments. Preserve that dependency.
+    *random_rows |= out.values().any(|f| f.volatile);
+    if *random_rows {
+        for f in out.values_mut() {
+            f.volatile = true;
+        }
+    }
+    *cols = out;
+    let rows = if keys.is_empty() { Rows::exact(1) } else { Rows { static_min_rows: 0, ..rows } };
+    SourceProperties { rows, has_ordinal: false }
 }
 
 // A comparison contributes facts only on rows that passed the filter.
@@ -190,6 +329,15 @@ fn interval(op: F, a: &[Fact]) -> Option<Interval> {
     match op {
         F::Cast | F::Positive => Some((l, h)),
         F::Negative => Some((-h, -l)),
+        // A physical Range cap can exclude a zero that Spark evaluates
+        // before LIMIT. Only compose the bound for a fixed nonzero divisor.
+        // Successful contributions to an aggregate are handled by placed().
+        F::Quotient | F::Rem
+            if a.get(1).is_some_and(|d| d.nonzero && d.range.is_some_and(|(l, h)| l == h)) =>
+        {
+            let magnitude = l.abs().max(h.abs());
+            Some((-magnitude, magnitude))
+        }
         F::Abs => Some((if l <= 0 && h >= 0 { 0 } else { l.abs().min(h.abs()) }, l.abs().max(h.abs()))),
         _ => {
             let (u, v) = a.get(1)?.range?;
@@ -258,6 +406,10 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                 _ => false,
             };
             f.risk = b.fallible && !safe || a.iter().any(|c| c.risk);
+            f.partial = f.risk || a.iter().any(|c| c.partial);
+            if f.risk {
+                f.range = None;
+            }
             f.unique = match op {
                 F::Cast if types::is_fractional(&e.ty) => {
                     let bound = 1i128 << if e.ty == T::Double { 53 } else { 24 };
@@ -268,6 +420,7 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                     f.range.is_some()
                         && (0..2).any(|i| {
                             a[i].unique
+                                && a[1 - i].nonnull
                                 && a[1 - i].range.is_some_and(|(l, h)| l == h && (op != F::Mul || l != 0))
                         })
                 }

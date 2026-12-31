@@ -194,6 +194,16 @@ impl ScanColumn {
     }
 }
 
+/// Optional evidence for numeric aggregate admission, independent of order.
+/// Parquet assumes the writer reported truthful row counts and exact signed
+/// extrema for every contributing row group. We check footer consistency and
+/// file identity, but do not read data pages to validate the writer's claims.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanBounds {
+    pub rows: u64,
+    pub ranges: HashMap<Id, (i64, i64)>,
+}
+
 /// A scan is an unordered union of projected inputs with no implicit ordinal.
 /// Column IDs and physical anchor candidates survive projection pruning.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,6 +212,7 @@ pub struct Scan {
     pub guards: Arc<[ExecutionGuard]>,
     pub columns: Vec<ScanColumn>,
     pub row_anchor: Option<Id>,
+    pub bounds: Option<ScanBounds>,
 }
 
 pub struct BoundScan {

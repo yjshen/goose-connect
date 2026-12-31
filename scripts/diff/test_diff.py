@@ -361,7 +361,7 @@ class Gate(unittest.TestCase):
     def test_runner_includes_standalone_probes_by_default_and_by_name(self):
         reference = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         standalone = probes.REASONS.keys() | probes.CONTROLS.keys()
-        self.assertEqual(len(standalone), 46)
+        self.assertEqual(len(standalone), 47)
         self.assertNotIn("c_probe_source_root", standalone)
         with TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):
             out = Path(folder) / "observations.jsonl"
@@ -471,7 +471,12 @@ class Gate(unittest.TestCase):
     def test_unordered_grouped_opt_in_and_self_check(self):
         one = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         four = diff["read"](Path(__file__).with_name("snapshots") / "local4.jsonl")
-        for name in ("c_r3_group", "c_r3_groupmod"):
+        names = ("c_r3_group", "c_r3_groupmod")
+        one, four = ({k: ref[k] for k in names} for ref in (one, four))
+        with redirect_stdout(io.StringIO()):
+            diff["compare"](one, one, four, {})
+            diff["compare"](four, one, four, {})
+        for name in names:
             self.assertEqual(diff["classify"](name, one[name], one[name], four[name]), ("equal", None))
             self.assertEqual(diff["classify"](name, four[name], one[name], four[name]), ("equal", None))
         # Opt-in unordered grouped comparison still checks duplicates, schema, and signed zero.

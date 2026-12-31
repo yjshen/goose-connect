@@ -1,4 +1,5 @@
 //! Bind read plans bottom up without querying the engine or probing expressions.
+mod aggregate;
 mod facts;
 pub mod place;
 mod simplify;
@@ -251,6 +252,17 @@ fn check_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
     Ok(())
 }
 
+// AliasResolution keeps a direct named child's name only at the root.
+fn project_name(e: &E, label: String) -> String {
+    if let E::Cast { expr, .. } = e
+        && let E::Column { name, .. } = &**expr
+        && let Some(last) = name.last()
+    {
+        return last.clone();
+    }
+    label
+}
+
 fn matches_column(c: &Attr, name: &[String]) -> bool {
     match name {
         [n] => c.name.eq_ignore_ascii_case(n),
@@ -283,6 +295,44 @@ fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
         ));
     }
     Ok(first)
+}
+
+// An empty interval after a successful integer scan means all NULLs.
+// Unknown is sticky across batches and cannot prove a zero contribution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntegerBounds {
+    AllNull,
+    Values(i64, i64),
+    Unknown,
+}
+
+fn integer_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, range: &mut IntegerBounds) {
+    use IntegerBounds::*;
+    use arrow_array::{cast::AsArray, types::*};
+    use arrow_schema::DataType as A;
+    if column.data_type() != ty || *range == Unknown {
+        *range = Unknown;
+        return;
+    }
+    let add = |range, v: i64| match range {
+        AllNull => Values(v, v),
+        Values(l, h) => Values(l.min(v), h.max(v)),
+        Unknown => Unknown,
+    };
+    *range = match ty {
+        A::Int8 => {
+            column.as_primitive_opt::<Int8Type>().map(|a| a.iter().flatten().map(i64::from).fold(*range, add))
+        }
+        A::Int16 => column
+            .as_primitive_opt::<Int16Type>()
+            .map(|a| a.iter().flatten().map(i64::from).fold(*range, add)),
+        A::Int32 => column
+            .as_primitive_opt::<Int32Type>()
+            .map(|a| a.iter().flatten().map(i64::from).fold(*range, add)),
+        A::Int64 => column.as_primitive_opt::<Int64Type>().map(|a| a.iter().flatten().fold(*range, add)),
+        _ => None,
+    }
+    .unwrap_or(Unknown);
 }
 
 impl Binder<'_> {
@@ -340,12 +390,24 @@ impl Binder<'_> {
     }
     fn local(&mut self, data: Option<Vec<u8>>, schema: Option<Vec<ir::Field>>) -> Result<()> {
         let mut rows = 0;
+        let mut ranges = Vec::new();
         let physical = data
             .as_deref()
             .map(|d| {
                 StreamReader::try_new(d, None).and_then(|mut r| {
                     let schema = r.schema();
-                    rows = r.try_fold(0, |n, b| b.map(|batch| n + batch.num_rows() as u64))?;
+                    // The IPC stream is already in memory. Accumulate exact bounds
+                    // across all batches in the existing schema/cardinality pass.
+                    ranges.resize(schema.fields().len(), IntegerBounds::AllNull);
+                    for batch in &mut r {
+                        let batch = batch?;
+                        rows += batch.num_rows() as u64;
+                        for ((range, column), field) in
+                            ranges.iter_mut().zip(batch.columns()).zip(schema.fields())
+                        {
+                            integer_bounds(column.as_ref(), field.data_type(), range);
+                        }
+                    }
                     Ok(schema)
                 })
             })
@@ -357,6 +419,11 @@ impl Binder<'_> {
                 .fields()
                 .iter()
                 .map(|f| {
+                    if let arrow_schema::DataType::Timestamp(unit, _) = f.data_type()
+                        && *unit != arrow_schema::TimeUnit::Microsecond
+                    {
+                        return Err(unsupported("local", "timestamp precision requires microseconds"));
+                    }
                     Ok(ir::Field {
                         name: f.name().clone(),
                         ty: types::from_arrow(f.data_type())?,
@@ -375,22 +442,61 @@ impl Binder<'_> {
         }
         let mut attrs = vec![];
         for f in &fields {
-            if !matches!(f.ty, T::Boolean | T::Int | T::Long | T::Float | T::Double | T::String)
-                && !matches!(&f.ty,T::Array(t,_) if matches!(**t,T::Double|T::Float|T::Int|T::Long))
+            if !matches!(
+                f.ty,
+                T::Boolean
+                    | T::Byte
+                    | T::Short
+                    | T::Int
+                    | T::Long
+                    | T::Float
+                    | T::Double
+                    | T::String
+                    | T::Date
+                    | T::Timestamp
+            ) && !matches!(&f.ty,T::Array(t,_) if matches!(**t,T::Double|T::Float|T::Int|T::Long))
             {
                 return Err(unsupported("local", "unproved import type"));
             }
             attrs.push(self.attr(f.name.clone(), f.ty.clone(), f.nullable)?);
         }
         let ord = self.read.budget.id()?;
-        self.leaf(Op::Local { rows, columns: attrs.iter().map(|a| a.id).collect(), ord }, attrs);
+        ranges.resize(fields.len(), IntegerBounds::Unknown);
+        let ranges = ranges
+            .into_iter()
+            .zip(&fields)
+            .map(|(range, field)| match range {
+                IntegerBounds::AllNull if types::is_integral(&field.ty) => Some((0, 0)),
+                IntegerBounds::Values(l, h) => Some((l, h)),
+                _ => None,
+            })
+            .collect();
+        self.leaf(Op::Local { rows, ranges, columns: attrs.iter().map(|a| a.id).collect(), ord }, attrs);
         self.read.import = Some(Import { data, fields });
         Ok(())
     }
     fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
         let mut rows = rows
             .iter()
-            .map(|r| r.iter().map(|e| self.expr(e).map(|(_, x)| x)).collect::<Result<Vec<_>>>())
+            .map(|r| {
+                r.iter()
+                    .map(|e| {
+                        let (label, x) = self.expr(e)?;
+                        // Spark evaluates literal DIV in inline tables before pruning.
+                        if self.read.rules.ctx.mode == Mode::Ansi
+                            && let E::Function { name, args, .. } = e
+                            && name.eq_ignore_ascii_case("div")
+                            && matches!(args.as_slice(), [E::Literal(L::Int(_)), E::Literal(L::Int(0))])
+                        {
+                            return Err(plain_analysis(
+                                "INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION",
+                                [format!("\"{label}\"")],
+                            ));
+                        }
+                        Ok(x)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
             .collect::<Result<Vec<_>>>()?;
         let width = rows.first().map_or(0, Vec::len);
         if width == 0
@@ -421,7 +527,13 @@ impl Binder<'_> {
         Ok(())
     }
     fn node(&mut self, p: ir::Plan) -> Result<()> {
+        self.ordered_node(p, None)
+    }
+
+    // Only a directly adjacent sort can introduce private grouping slots.
+    fn ordered_node(&mut self, p: ir::Plan, mut sort: Option<(Vec<ir::SortOrder>, bool)>) -> Result<()> {
         self.read.budget.charge(1)?;
+        let direct = matches!(p.node, Node::Project { .. });
         match p.node {
             // Check at the leaf, before any expression binds. Providers report
             // their own reader-specific configuration errors.
@@ -467,7 +579,11 @@ impl Binder<'_> {
                 } else {
                     self.leaf(Op::One, vec![])
                 }
-                self.project(exprs, false)?;
+                if exprs.iter().any(aggregate::contains) {
+                    self.aggregate(vec![], exprs, false, None, sort.take(), p.plan_id)?;
+                } else {
+                    self.project(exprs, false)?;
+                }
             }
             Node::WithColumns { input, exprs } => {
                 self.node(*input)?;
@@ -497,97 +613,29 @@ impl Binder<'_> {
                 }
                 self.read.plan.ops.push(Op::Project(items));
             }
-            Node::Filter { input, cond } => {
-                self.node(*input)?;
-                let (name, x) = self.expr(&cond)?;
-                if x.ty != T::Boolean {
-                    let expr = format!(r#""{name}""#);
-                    let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
-                    return Err(analysis("DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", [expr.clone(), expr, ty]));
+            Node::Filter { mut input, cond } => {
+                let has_aggregate = aggregate::contains(&cond);
+                if has_aggregate
+                    && let Node::Aggregate { keep_group: true, having, .. } = &mut input.node
+                    && having.is_none()
+                {
+                    // A Connect filter directly above groupBy can request private measures.
+                    *having = Some(cond);
+                    self.node(*input)?;
+                } else {
+                    self.node(*input)?;
+                    if has_aggregate {
+                        return Err(self.invalid_aggregate("Filter", &cond)?);
+                    }
+                    let (name, x) = self.expr(&cond)?;
+                    self.filter(name, x)?;
                 }
-                self.read.plan.ops.push(Op::Filter(x));
             }
             Node::Sort { input, order, global, sql_ordinals } => {
-                let direct = matches!(input.node, Node::Project { .. });
-                self.node(*input)?;
-                if !direct && sql_ordinals {
-                    self.order_input.clear();
-                }
-                self.sql_order = sql_ordinals;
                 if !global {
                     return Err(unsupported("partition-sort", "partition-local sort"));
                 }
-                let mut keys = vec![];
-                let mut lets = vec![];
-                let mut needed = std::collections::HashSet::new();
-                let ordinal_error = |i: i64, size: usize| {
-                    analysis("ORDER_BY_POS_OUT_OF_RANGE", [i.to_string(), size.to_string()])
-                };
-                for k in order {
-                    let ordinal = match k.expr {
-                        E::Literal(L::Int(n)) => Some(
-                            usize::try_from(i64::from(n) - 1)
-                                .map_err(|_| ordinal_error(n.into(), self.read.output.len()))?,
-                        ),
-                        _ => None,
-                    };
-                    let id = if let Some(i) = ordinal {
-                        self.read
-                            .output
-                            .get(i)
-                            .ok_or_else(|| ordinal_error(i as i64 + 1, self.read.output.len()))?
-                            .id
-                    } else {
-                        if let E::Column { name, plan_id: None } = &k.expr {
-                            if name.iter().any(|part| !part.is_ascii()) {
-                                return Err(unsupported("case-collision", "non-ASCII column name"));
-                            }
-                            if !self
-                                .read
-                                .output
-                                .iter()
-                                .chain(&self.order_input)
-                                .any(|a| matches_column(a, name))
-                                && !self.hidden.iter().any(|a| matches_column(a, name))
-                            {
-                                return Err(unsupported("sort-key", "unresolved sort key"));
-                            }
-                        }
-                        // Connect can also order by an unselected input of
-                        // the immediately preceding Project.
-                        let x = if !sql_ordinals
-                            && direct
-                            && let E::Column { name, plan_id: None } = &k.expr
-                            && self.column(name, None)?.is_none()
-                            && let Some(attr) = lookup(&self.order_input, name)?
-                        {
-                            attr.reference()
-                        } else {
-                            self.expr(&k.expr)?.1
-                        };
-                        x.refs(&mut needed);
-                        if let Some(id) = x.id() {
-                            id
-                        } else {
-                            let id = self.read.budget.id()?;
-                            lets.push(Op::Let(id, x));
-                            id
-                        }
-                    };
-                    keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
-                }
-                self.sql_order = false;
-                // Add missing attributes to the child once, before any
-                // private keys. Read.output remains the SELECT list.
-                if let Some(Op::Project(items)) = self.read.plan.ops.last_mut() {
-                    for c in &self.order_input {
-                        if needed.contains(&c.id) && !items.iter().any(|(id, _)| *id == c.id) {
-                            items.push((c.id, c.reference()));
-                        }
-                    }
-                }
-                self.read.plan.ops.extend(lets);
-                self.read.plan.ops.push(Op::Sort(keys));
+                self.ordered_node(*input, Some((order, sql_ordinals)))?;
             }
             Node::Limit { input, limit, offset } => {
                 self.node(*input)?;
@@ -607,11 +655,20 @@ impl Binder<'_> {
                 }
                 self.read.plan.ops.push(Op::Limit { count, offset, order: vec![] });
             }
-            Node::Join { .. }
-            | Node::SetOp { .. }
-            | Node::WithCtes { .. }
-            | Node::Aggregate { .. }
-            | Node::Distinct { .. } => return Err(unsupported("multi", "join, set, CTE or aggregate")),
+            Node::Aggregate { input, group, aggs, keep_group, having } => {
+                self.node(*input)?;
+                self.aggregate(group, aggs, keep_group, having, sort.take(), p.plan_id)?;
+            }
+            Node::Distinct { input, columns } => {
+                if !columns.is_empty() {
+                    return Err(unsupported("multi", "subset deduplication requires FIRST"));
+                }
+                self.node(*input)?;
+                self.distinct()?;
+            }
+            Node::Join { .. } | Node::SetOp { .. } | Node::WithCtes { .. } => {
+                return Err(unsupported("multi", "join, set or CTE"));
+            }
             Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
             Node::Table { name } => self.scan(ScanKey::Table(name))?,
             Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
@@ -621,12 +678,87 @@ impl Binder<'_> {
                 return Err(unsupported("partition-columns", "repartition by columns"));
             }
             Node::TableFunction { name, .. } => return Err(unsupported("table-function", name)),
-            Node::Empty { .. } => return Err(unsupported("empty-source", "empty leaf")),
+            Node::Empty { one_row: true } => self.leaf(Op::One, vec![]),
+            Node::Empty { one_row: false } => self.leaf(Op::Empty(vec![]), vec![]),
         }
         if let Some(id) = p.plan_id {
             self.read.budget.charge(self.read.output.len())?;
             self.plans.insert(id, self.read.output.clone());
         }
+        if let Some((order, sql_ordinals)) = sort {
+            self.sort(order, sql_ordinals, direct)?;
+        }
+        Ok(())
+    }
+    fn sort(&mut self, order: Vec<ir::SortOrder>, sql_ordinals: bool, direct: bool) -> Result<()> {
+        if !direct && sql_ordinals {
+            self.order_input.clear();
+        }
+        self.sql_order = sql_ordinals;
+        let mut keys = vec![];
+        let mut lets = vec![];
+        let mut needed = std::collections::HashSet::new();
+        let ordinal_error =
+            |i: i64, size: usize| analysis("ORDER_BY_POS_OUT_OF_RANGE", [i.to_string(), size.to_string()]);
+        for k in order {
+            if aggregate::contains(&k.expr) {
+                return Err(self.invalid_aggregate("Sort", &k.expr)?);
+            }
+            let ordinal = match k.expr {
+                E::Literal(L::Int(n)) => Some(
+                    usize::try_from(i64::from(n) - 1)
+                        .map_err(|_| ordinal_error(n.into(), self.read.output.len()))?,
+                ),
+                _ => None,
+            };
+            let id = if let Some(i) = ordinal {
+                self.read.output.get(i).ok_or_else(|| ordinal_error(i as i64 + 1, self.read.output.len()))?.id
+            } else {
+                if let E::Column { name, plan_id: None } = &k.expr {
+                    if name.iter().any(|part| !part.is_ascii()) {
+                        return Err(unsupported("case-collision", "non-ASCII column name"));
+                    }
+                    if !self.read.output.iter().chain(&self.order_input).any(|a| matches_column(a, name))
+                        && !self.hidden.iter().any(|a| matches_column(a, name))
+                    {
+                        return Err(unsupported("sort-key", "unresolved sort key"));
+                    }
+                }
+                // Connect can also order by an unselected input of
+                // the immediately preceding Project.
+                let x = if !sql_ordinals
+                    && direct
+                    && let E::Column { name, plan_id: None } = &k.expr
+                    && self.column(name, None)?.is_none()
+                    && let Some(attr) = lookup(&self.order_input, name)?
+                {
+                    attr.reference()
+                } else {
+                    self.expr(&k.expr)?.1
+                };
+                x.refs(&mut needed);
+                if let Some(id) = x.id() {
+                    id
+                } else {
+                    let id = self.read.budget.id()?;
+                    lets.push(Op::Let(id, x));
+                    id
+                }
+            };
+            keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
+        }
+        self.sql_order = false;
+        // Add missing attributes to the child once, before any
+        // private keys. Read.output remains the SELECT list.
+        if let Some(Op::Project(items)) = self.read.plan.ops.last_mut() {
+            for c in &self.order_input {
+                if needed.contains(&c.id) && !items.iter().any(|(id, _)| *id == c.id) {
+                    items.push((c.id, c.reference()));
+                }
+            }
+        }
+        self.read.plan.ops.extend(lets);
+        self.read.plan.ops.push(Op::Sort(keys));
         Ok(())
     }
     fn scan(&mut self, key: ScanKey) -> Result<()> {
@@ -715,15 +847,8 @@ impl Binder<'_> {
                 }
                 continue;
             }
-            let (mut name, x) = self.expr(&e)?;
-            // AliasResolution keeps a direct named child's name only at the
-            // root. An explicit cast inside another expression stays visible.
-            if let E::Cast { expr, .. } = &e
-                && let E::Column { name: parts, .. } = &**expr
-                && let Some(last) = parts.last()
-            {
-                name = last.clone();
-            }
+            let (label, x) = self.expr(&e)?;
+            let name = project_name(&e, label);
             if matches!(e, E::Alias { .. }) {
                 self.lateral.push(name.clone());
             }
@@ -772,8 +897,27 @@ impl Binder<'_> {
         Ok(())
     }
 
+    fn filter(&mut self, name: String, x: Expr) -> Result<()> {
+        if x.ty != T::Boolean {
+            let expr = format!(r#""{name}""#);
+            let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
+            return Err(analysis("DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN", [expr.clone(), expr, ty]));
+        }
+        self.read.plan.ops.push(Op::Filter(x));
+        Ok(())
+    }
+
     fn expr(&mut self, e: &E) -> Result<(String, Expr)> {
+        self.scoped_expr(e, None)
+    }
+
+    fn scoped_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.read.budget.charge(1)?;
+        if let Some(g) = group.as_deref_mut()
+            && let Some(slot) = self.group_slot(e, g)?
+        {
+            return Ok(slot);
+        }
         match e {
             E::Column { name, plan_id } => {
                 let found = self.column(name, *plan_id)?;
@@ -821,7 +965,7 @@ impl Binder<'_> {
                 })?;
                 Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()))
             }
-            E::Alias { name, expr } => Ok((name.clone(), self.expr(expr)?.1)),
+            E::Alias { name, expr } => Ok((name.clone(), self.scoped_expr(expr, group)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
                 use chrono::TimeZone;
                 let tz =
@@ -877,7 +1021,7 @@ impl Binder<'_> {
                 Ok((name, Expr::lit(l.clone())?))
             }
             E::Cast { expr, to, mode, .. } => {
-                let (label, x) = self.expr(expr)?;
+                let (label, x) = self.scoped_expr(expr, group)?;
                 let ctx = &self.read.rules.ctx;
                 let mut params = Params::target(to.clone());
                 params.eval_mode = match mode {
@@ -910,11 +1054,19 @@ impl Binder<'_> {
                 {
                     return Err(unsupported("timestamp-unit", "datetime unit argument"));
                 }
+                // An unsupported aggregate or generator owns its argument
+                // scope. Do not diagnose its inputs as ungrouped scalars.
+                if group.is_some() && !expanded(&name) {
+                    let def = scalar::lookup(canonical_name(&name))?;
+                    if def.kind != scalar::FuncKind::Scalar {
+                        return Err(def.kind.reject(def.name));
+                    }
+                }
                 let mut names = vec![];
                 let mut args = args
                     .iter()
                     .map(|e| {
-                        let (n, x) = self.expr(e)?;
+                        let (n, x) = self.scoped_expr(e, group.as_deref_mut())?;
                         names.push(n);
                         Ok(x)
                     })
@@ -992,8 +1144,23 @@ fn select_string(index: Expr, values: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
 
 // Runtime replacements belong to analysis. A binder never allocates a
 // column or occurrence id and only sees a canonical operation.
+fn canonical_name(name: &str) -> &str {
+    match name {
+        "try_add" => "+",
+        "try_subtract" => "-",
+        "try_multiply" => "*",
+        "try_divide" => "/",
+        "try_mod" => "%",
+        _ => name,
+    }
+}
+
+fn expanded(name: &str) -> bool {
+    matches!(name, "between" | "nullif" | "nvl" | "ifnull" | "in" | "elt")
+}
+
 fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Result<Expr> {
-    if matches!(name, "between" | "nullif" | "nvl" | "ifnull" | "in" | "elt") {
+    if expanded(name) {
         let valid = match name {
             "between" => a.len() == 3,
             "in" | "elt" => a.len() >= 2,
@@ -1050,14 +1217,7 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
             kind: Kind::With(id, Box::new(value), Box::new(body)),
         });
     }
-    let canonical = match name {
-        "try_add" => "+",
-        "try_subtract" => "-",
-        "try_multiply" => "*",
-        "try_divide" => "/",
-        "try_mod" => "%",
-        _ => name,
-    };
+    let canonical = canonical_name(name);
     let def = scalar::lookup(canonical)?;
     for (i, x) in a.iter_mut().enumerate() {
         if def.folds_argument(i) && x.foldable() && !x.atom() {
@@ -1094,6 +1254,14 @@ mod tests {
     }
 
     #[test]
+    fn zero_column_distinct_never_becomes_global() {
+        let input = ir::Plan::boxed(Node::Empty { one_row: true });
+        let plan = ir::Plan::new(Node::Distinct { input, columns: vec![] });
+        let err = analyze(plan, &HashMap::new()).err().expect("empty DISTINCT must fail");
+        assert!(err.message().contains("[U-empty-project]"));
+    }
+
+    #[test]
     fn seeded_occurrences_and_per_call_modes_are_independent() {
         let r = analyze(
             crate::from_sql::parse_query("SELECT rand(7),rand(7),try_add(CAST('x' AS INT),1)").unwrap(),
@@ -1120,6 +1288,22 @@ mod tests {
         assert!(!call(2).fallible && items[2].1.fallible());
     }
 
+    #[test]
+    fn unknown_integer_bounds_cannot_become_all_null() {
+        use arrow_array::{Int64Array, UInt64Array};
+        use arrow_schema::DataType as A;
+        let mut range = IntegerBounds::AllNull;
+        integer_bounds(&Int64Array::from(vec![None]), &A::Int64, &mut range);
+        assert_eq!(range, IntegerBounds::AllNull);
+        integer_bounds(&Int64Array::from(vec![4]), &A::Int64, &mut range);
+        assert_eq!(range, IntegerBounds::Values(4, 4));
+        integer_bounds(&Int64Array::from(vec![2]), &A::Int32, &mut range);
+        integer_bounds(&Int64Array::from(vec![1]), &A::Int64, &mut range);
+        assert_eq!(range, IntegerBounds::Unknown);
+        range = IntegerBounds::AllNull;
+        integer_bounds(&UInt64Array::from(vec![1]), &A::UInt64, &mut range);
+        assert_eq!(range, IntegerBounds::Unknown);
+    }
     #[test]
     fn star_ordinal_and_duplicate_outputs() {
         let read = analyze(

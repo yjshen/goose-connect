@@ -151,14 +151,62 @@ pub struct SortKey {
     pub first: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggFunc {
+    CountStar,
+    Count,
+    Min,
+    Max,
+    Sum,
+    Avg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggProof {
+    pub rows: u64,
+    pub interval: (i128, i128),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggCall {
+    pub func: AggFunc,
+    pub arg: Option<Expr>,
+    pub ty: T,
+    pub nullable: bool,
+    pub proof: Option<AggProof>,
+}
+
+// Only an ordered source supplies the private column _0 for seeded
+// expressions and slice tie-breaking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ordinal;
+
+impl Ordinal {
+    pub fn id(self) -> Id {
+        0
+    }
+}
+
+// An anchor prevents eager evaluation of Raise. It never grants an ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor(pub Id);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregateStage {
+    pub bound_keys: usize,
+    pub anchor: Option<Anchor>,
+    pub private_count: Option<Id>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
     Scan(crate::sources::Scan),
-    Local { columns: Vec<Id>, ord: Id, rows: u64 },
+    Local { columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<Option<(i64, i64)>> },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Project(Items),
+    Aggregate { keys: Items, calls: Vec<(Id, AggCall)> },
     Filter(Expr),
     Sort(Vec<SortKey>),
     Limit { count: Option<u64>, offset: u64, order: Vec<SortKey> },
@@ -171,6 +219,11 @@ impl Op {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Self::Project(items) => items.iter().map(|(_, x)| x).collect(),
+            Self::Aggregate { keys, calls } => keys
+                .iter()
+                .map(|(_, x)| x)
+                .chain(calls.iter().filter_map(|(_, call)| call.arg.as_ref()))
+                .collect(),
             Self::Filter(e) | Self::Let(_, e) => vec![e],
             Self::Values { rows, .. } => rows.iter().flatten().collect(),
             _ => vec![],
@@ -185,6 +238,7 @@ impl Op {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub ops: Vec<Op>,
+    pub aggregates: Vec<AggregateStage>,
     pub order: Vec<SortKey>,
 }
 

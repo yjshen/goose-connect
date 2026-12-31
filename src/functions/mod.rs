@@ -9,7 +9,7 @@ use Tpl::*;
 use std::sync::Arc;
 use tonic::Status;
 
-use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind as Ex, analysis};
+use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind as Ex, analysis, plain_analysis};
 type Descriptor = (&'static str, Ex);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -886,6 +886,24 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
     if x.ty == T::Null {
         return Ok(Expr::null(t.clone()));
     }
+    // A canonical ISO date literal has no time zone or parsing ambiguity.
+    // Spark's string-to-date cast remains nullable even on a valid literal.
+    if let (Kind::Lit(Literal::String(s)), T::Date) = (&x.kind, t) {
+        let year = s.strip_prefix(['-', '+']).unwrap_or(s).split('-').next().unwrap();
+        if year.bytes().all(|c| c.is_ascii_digit())
+            && (s.starts_with('-') || year.len() > 4 || year == "0000")
+        {
+            return Err(unsupported("literal", "extended-year date literal"));
+        }
+        if s.len() == 10
+            && let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            && (1..=9999).contains(&chrono::Datelike::year(&date))
+            && date.format("%Y-%m-%d").to_string() == *s
+        {
+            let days = date.signed_duration_since(chrono::NaiveDate::default()).num_days();
+            return Ok(Expr { kind: Kind::Lit(Literal::Date(days as i32)), ty: T::Date, nullable: true });
+        }
+    }
     // A widened literal stays an atom. In particular, deep / 1 chains
     // must not allocate a separate projection for each converted divisor.
     if let (Kind::Lit(Literal::Int(i)), T::Double) = (&x.kind, t) {
@@ -951,6 +969,21 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         }
         (n, f) if is_numeric(n) && is_fractional(f) => false,
         (n, T::String) if is_integral(n) => false,
+        (n, T::Boolean) if is_numeric(n) => {
+            arg = Arg(0).op("<>", int(0).cast(n));
+            false
+        }
+        (T::String, T::Boolean) => {
+            class = "CAST_INVALID_INPUT";
+            nullable = true;
+            let matches = |pattern| Fn("regexp_matches", vec![Arg(0), text(pattern)]);
+            arg = matches(r"(?i)^[\x00-\x20\x7f]*(true|t|yes|y|1)[\x00-\x20\x7f]*$").branch(
+                Lit(Literal::Boolean(true)),
+                matches(r"(?i)^[\x00-\x20\x7f]*(false|f|no|n|0)[\x00-\x20\x7f]*$")
+                    .branch(Lit(Literal::Boolean(false)), null(t)),
+            );
+            true
+        }
         (T::Date, i) if is_integral(i) && mode == Mode::Legacy => return Ok(Expr::null(t.clone())),
         (T::Date, i) if is_integral(i) => {
             return Err(analysis(
@@ -1723,7 +1756,7 @@ fn bind_date_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
             Kind::Lit(Literal::String(v)) => match v.trim().parse::<i32>() {
                 Ok(n) => a[1] = Expr::lit(Literal::Int(n))?,
                 Err(_) => {
-                    return Err(analysis("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER", ["date_add".into()]));
+                    return Err(plain_analysis("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER", ["date_add".into()]));
                 }
             },
             _ => {
@@ -1962,6 +1995,18 @@ mod tests {
     use super::*;
     fn ctx() -> Ctx {
         Ctx { mode: Mode::Ansi, tz: "UTC".into(), now: 0, legacy_size_of_null: false }
+    }
+    #[test]
+    fn canonical_date_cast_rejects_extended_years() {
+        let date = |s: &str| cast(Expr::lit(Literal::String(s.into())).unwrap(), &T::Date, &ctx());
+        let x = date("2011-11-11").unwrap();
+        assert!(matches!(x.kind, Kind::Lit(Literal::Date(15289))) && x.nullable);
+        for s in ["0001-01-01", "9999-12-31"] {
+            assert!(matches!(date(s).unwrap().kind, Kind::Lit(Literal::Date(_))));
+        }
+        for s in ["0000-01-01", "-0001-01-01", "10000-01-01", "+10000-01-01"] {
+            assert!(date(s).unwrap_err().message().contains("[U-literal]"), "{s}");
+        }
     }
     #[test]
     fn operator_kind_selects_the_rejection_without_name_dispatch() {

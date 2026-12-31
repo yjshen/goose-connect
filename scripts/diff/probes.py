@@ -49,6 +49,7 @@ def legacy_days(s):
 
 # Each probe must return its exact numbered refusal. None counts as a Spark pass.
 REJECTIONS = {
+    "U-star": "SELECT count(t.*) FROM range(2) t",
     "U-binary-substring": binary_substring,
     "U-cast-chain": "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) f FROM "
                     "(SELECT IF(rand()<0.5e0,16777217L,16777219L) x FROM range(1)) a) b",

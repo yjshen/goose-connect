@@ -157,6 +157,16 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved.", &["objectName"]),
         "COLUMN_ALREADY_EXISTS" => (Some("42711"), "The column <columnName> already exists. Choose another name or rename the existing column.", &["columnName"]),
         "CANNOT_RESOLVE_STAR_EXPAND" => (Some("42704"), "Cannot resolve <targetString>.* given input columns <columns>. Please check that the specified table or struct exists and is accessible in the input columns.", &["targetString", "columns"]),
+        "MISSING_GROUP_BY" => (Some("42803"), "The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses.", &[]),
+        "MISSING_AGGREGATION" => (Some("42803"), "The non-aggregating expression <expression> is based on columns which are not participating in the GROUP BY clause.\nAdd the columns or the expression to the GROUP BY, aggregate the expression, or use <expressionAnyValue> if you do not care which of the values within a group is returned.", &["expression", "expressionAnyValue"]),
+        "GROUP_BY_AGGREGATE" => (Some("42903"), "Aggregate functions are not allowed in GROUP BY, but found <sqlExpr>.", &["sqlExpr"]),
+        "GROUP_BY_POS_AGGREGATE" => (Some("42903"), "GROUP BY <index> refers to an expression <aggExpr> that contains an aggregate function. Aggregate functions are not allowed in GROUP BY.", &["index", "aggExpr"]),
+        "GROUP_BY_POS_OUT_OF_RANGE" => (Some("42805"), "GROUP BY position <index> is not in select list (valid range is [1, <size>]).", &["index", "size"]),
+        "NESTED_AGGREGATE_FUNCTION" => (Some("42607"), "It is not allowed to use an aggregate function in the argument of another aggregate function. Please use the inner aggregate function in a sub-query.", &[]),
+        "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION" => (Some("42845"), "Non-deterministic expression <sqlExpr> should not appear in the arguments of an aggregate function.", &["sqlExpr"]),
+        "INVALID_WHERE_CONDITION" => (Some("42903"), "The WHERE condition <condition> contains invalid expressions: <expressionList>.\nRewrite the query to avoid window functions, aggregate functions, and generator functions in the WHERE clause.", &["condition", "expressionList"]),
+        "INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION" => (Some("42000"), "Invalid inline table. Failed to evaluate the SQL expression <sqlExpr>. Please check your syntax and ensure all required tables and columns are available.", &["sqlExpr"]),
+        "UNSUPPORTED_EXPR_FOR_OPERATOR" => (Some("42K0E"), "The query operator <operator> contains one or more unsupported expressions.\nConsider to rewrite it to avoid window functions, aggregate functions, and generator functions in the <operator> operator.\nInvalid expressions: [<invalidExprSqls>]", &["operator", "invalidExprSqls"]),
         "ORDER_BY_POS_OUT_OF_RANGE" => (Some("42805"), "ORDER BY position <index> is not in select list (valid range is [1, <size>]).", &["index", "size"]),
         "INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be equal to or greater than 0, but got <v>.", &["expr", "name", "v"]),
         "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT" => (Some("22003"), "The sum of the LIMIT clause and the OFFSET clause must not be greater than the maximum 32-bit integer value (2,147,483,647) but found limit = <limit>, offset = <offset>.", &["limit", "offset"]),
@@ -343,6 +353,105 @@ pub(crate) mod tests {
         assert_eq!(rpc.details.len(), 1);
         assert_eq!(rpc.details[0].type_url, "type.googleapis.com/google.rpc.ErrorInfo");
         ErrorInfo::decode(rpc.details[0].value.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn aggregate_analysis_wire_contract() {
+        use serde_json::json;
+        for (sql, class, state, kind, params) in [
+            ("SELECT id FROM range(3) HAVING id>1", "MISSING_GROUP_BY", "42803", Analysis, json!({})),
+            (
+                "SELECT id FROM range(3) GROUP BY 1L",
+                "MISSING_AGGREGATION",
+                "42803",
+                Analysis,
+                json!({"expression":"\"id\"", "expressionAnyValue":"\"any_value(id)\""}),
+            ),
+            (
+                "SELECT 1 FROM range(3) GROUP BY max(id)",
+                "GROUP_BY_AGGREGATE",
+                "42903",
+                Analysis,
+                json!({"sqlExpr":"max(id)"}),
+            ),
+            (
+                "SELECT count(*) FROM range(3) GROUP BY 1",
+                "GROUP_BY_POS_AGGREGATE",
+                "42903",
+                PlainAnalysis,
+                json!({"index":"1","aggExpr":"count(1) AS `count(1)`"}),
+            ),
+            (
+                "SELECT id FROM range(3) GROUP BY 0",
+                "GROUP_BY_POS_OUT_OF_RANGE",
+                "42805",
+                PlainAnalysis,
+                json!({"index":"0","size":"1"}),
+            ),
+            ("SELECT sum(max(id)) FROM range(3)", "NESTED_AGGREGATE_FUNCTION", "42607", Analysis, json!({})),
+            (
+                "SELECT count(rand(7)) FROM range(3)",
+                "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
+                "42845",
+                Analysis,
+                json!({"sqlExpr":"\"count(rand(7))\""}),
+            ),
+            (
+                "SELECT 1 FROM range(3) WHERE max(id) > 1",
+                "INVALID_WHERE_CONDITION",
+                "42903",
+                Analysis,
+                json!({"condition":"\"(max(id) > 1)\"", "expressionList":"max(id)"}),
+            ),
+            (
+                "SELECT 1 FROM VALUES(1) t(x) WHERE max(x)>1 AND min(x)<2",
+                "INVALID_WHERE_CONDITION",
+                "42903",
+                Analysis,
+                json!({"condition":"\"((max(x) > 1) AND (min(x) < 2))\"", "expressionList":"max(t.x), min(t.x)"}),
+            ),
+            (
+                "SELECT count(*) FROM VALUES (1 DIV 0) t(x) WHERE false",
+                "INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION",
+                "42000",
+                PlainAnalysis,
+                json!({"sqlExpr":"\"(1 div 0)\""}),
+            ),
+            (
+                "SELECT id FROM range(3) ORDER BY max(id)+min(id)",
+                "UNSUPPORTED_EXPR_FOR_OPERATOR",
+                "42K0E",
+                Analysis,
+                json!({"operator":"Sort","invalidExprSqls":"\"max(id)\", \"min(id)\""}),
+            ),
+            (
+                "SELECT id FROM range(3) ORDER BY max(id)",
+                "UNSUPPORTED_EXPR_FOR_OPERATOR",
+                "42K0E",
+                Analysis,
+                json!({"operator":"Sort","invalidExprSqls":"\"max(id)\""}),
+            ),
+        ] {
+            let info = decode(crate::read::tests::run(sql, &[]).expect_err(sql));
+            assert_eq!(info.reason, kind.classes()[0], "{sql}");
+            assert_eq!(info.metadata["errorClass"], class, "{sql}");
+            assert_eq!(info.metadata["sqlState"], state, "{sql}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&info.metadata["messageParameters"]).unwrap(),
+                params,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn g_nonansi_date_38() {
+        let e = crate::read::tests::run(
+            "select date_add('2011-11-11', '1.2')",
+            &[("spark.sql.ansi.enabled", "false")],
+        )
+        .unwrap_err();
+        assert_same_error(e, plain_analysis("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER", ["date_add".into()]));
     }
 
     #[test]

@@ -132,12 +132,13 @@ pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
     crate::analyze::place::place(&mut r)?;
     let schema = schema(&r)?;
     let physical = r.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
-    let (guards, has_scan, anchor) = match r.plan.ops.first() {
-        Some(Op::Scan(scan)) => (scan.guards.to_vec(), true, scan.row_anchor),
-        _ => (vec![], false, Some(0)),
+    let (guards, has_scan, anchor, ordinal) = match r.plan.ops.first() {
+        Some(Op::Scan(scan)) => (scan.guards.to_vec(), true, scan.row_anchor.map(Anchor), None),
+        Some(Op::Empty(_)) => (vec![], false, None, None),
+        _ => (vec![], false, Some(Anchor(Ordinal.id())), Some(Ordinal)),
     };
-    let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor };
-    let inner = writer.pipeline(&r.plan.ops)?;
+    let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor, ordinal };
+    let inner = writer.pipeline(&r.plan)?;
     let mut seen = std::collections::HashSet::new();
     let columns = r
         .output
@@ -175,13 +176,16 @@ fn order(keys: &[SortKey]) -> String {
 
 struct Writer<'a> {
     nonce: &'a str,
-    anchor: Option<Id>,
+    anchor: Option<Anchor>,
+    ordinal: Option<Ordinal>,
     budget: &'a mut Budget,
     sites: Vec<Site>,
 }
 
 impl Writer<'_> {
-    fn pipeline(&mut self, ops: &[Op]) -> Result<String> {
+    fn pipeline(&mut self, plan: &Plan) -> Result<String> {
+        let ops = &plan.ops;
+        let mut stages = plan.aggregates.iter();
         let mut q = String::new();
         for (index, op) in ops.iter().enumerate() {
             q = match op {
@@ -223,7 +227,39 @@ impl Writer<'_> {
                         .iter()
                         .map(|(id, t)| Ok(format!("CAST(NULL AS {}) AS _{id}", goose_type(t)?)))
                         .collect::<Result<Vec<_>>>()?;
-                    format!("SELECT {} WHERE FALSE", cols.join(","))
+                    let columns = if cols.is_empty() { "1 AS _row".into() } else { cols.join(",") };
+                    format!("SELECT {columns} WHERE FALSE")
+                }
+                Op::Aggregate { keys, calls } => {
+                    let mut columns = vec![];
+                    let mut group = vec![];
+                    for (id, x) in keys {
+                        let key = self.expr(x)?;
+                        columns.push(format!("{key} AS _{id}"));
+                        group.push(key);
+                    }
+                    for (id, c) in calls {
+                        let arg = c.arg.as_ref().map(|x| self.expr(x)).transpose()?;
+                        let value = match (c.func, arg) {
+                            (AggFunc::CountStar, None) => "COUNT(*)".into(),
+                            (AggFunc::Count, Some(x)) => format!("COUNT({x})"),
+                            (AggFunc::Min, Some(x)) => format!("MIN({x})"),
+                            (AggFunc::Max, Some(x)) => format!("MAX({x})"),
+                            (AggFunc::Sum, Some(x)) => format!("CAST(SUM({x}) AS BIGINT)"),
+                            (AggFunc::Avg, Some(x)) => format!("AVG(CAST({x} AS DOUBLE))"),
+                            _ => return Err(Status::internal("invalid aggregate operand")),
+                        };
+                        columns.push(format!("{value} AS _{id}"));
+                    }
+                    self.ordinal = None;
+                    self.anchor =
+                        stages.next().ok_or_else(|| Status::internal("missing aggregate stage"))?.anchor;
+                    let by = if group.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" GROUP BY {}", group.join(", "))
+                    };
+                    format!("SELECT {} FROM ({q}) q{by}", columns.join(", "))
                 }
                 Op::Filter(cond) => format!("SELECT * FROM ({q}) q WHERE {}", self.expr(cond)?),
                 Op::Project(_) => return Err(Status::internal("unplaced projection")),
@@ -295,7 +331,10 @@ impl Writer<'_> {
                 format!("{}CAST({} AS {})", if *try_cast { "TRY_" } else { "" }, sub(e)?, goose_type(t)?)
             }
             Tpl::Seeded(seed) => {
-                format!("(CAST(abs(xxhash64({seed},_0) % 9007199254740992) AS DOUBLE) / 9007199254740992.0)")
+                let id = self.ordinal.ok_or_else(|| Status::internal("missing source ordinal"))?.id();
+                format!(
+                    "(CAST(abs(xxhash64({seed},_{id}) % 9007199254740992) AS DOUBLE) / 9007199254740992.0)"
+                )
             }
             Tpl::Raise(desc, params) => {
                 // Reserve the site before visiting any nested templates.
@@ -337,7 +376,7 @@ impl Writer<'_> {
                 }
                 // Keep even parameter-free failures row-dependent without
                 // letting a NULL anchor turn the whole marker into NULL.
-                let anchor = self.anchor.ok_or_else(|| Status::internal("missing row anchor"))?;
+                let Anchor(anchor) = self.anchor.ok_or_else(|| Status::internal("missing row anchor"))?;
                 format!(
                     "CAST(CAST(({msg} || '!' || substring(coalesce(CAST(_{anchor} AS VARCHAR), ''),1,0)) AS INTEGER) AS {ret})"
                 )
@@ -360,7 +399,13 @@ mod tests {
     #[test]
     fn raise_fails_even_for_string_output_and_null_parameters() {
         let mut budget = Budget::default();
-        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![], anchor: Some(0) };
+        let mut w = Writer {
+            nonce: "nonce",
+            budget: &mut budget,
+            sites: vec![],
+            anchor: Some(Anchor(0)),
+            ordinal: Some(Ordinal),
+        };
         let tpl = Tpl::Raise(
             SparkErrorSite::new("INTERNAL_ERROR", crate::errors::SparkExceptionKind::Internal),
             vec![Tpl::Arg(0)],
@@ -389,7 +434,13 @@ mod tests {
     #[test]
     fn reject_oversized_raise_before_execution() {
         let mut budget = Budget::default();
-        let mut w = Writer { nonce: "nonce", budget: &mut budget, sites: vec![], anchor: Some(0) };
+        let mut w = Writer {
+            nonce: "nonce",
+            budget: &mut budget,
+            sites: vec![],
+            anchor: Some(Anchor(0)),
+            ordinal: Some(Ordinal),
+        };
         let tpl = Tpl::Raise(
             SparkErrorSite::new(
                 "INVALID_ARRAY_INDEX",

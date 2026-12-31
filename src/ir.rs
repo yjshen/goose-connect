@@ -203,6 +203,7 @@ pub enum Node {
     Filter { input: Box<Plan>, cond: Expr },
     Limit { input: Box<Plan>, limit: Option<i64>, offset: Option<i64> },
     Sort { input: Box<Plan>, order: Vec<SortOrder>, global: bool, sql_ordinals: bool },
+    /// SQL grouping positions stay unresolved until the SELECT list is available.
     /// `keep_group`: output the grouping expressions before `aggs` (DataFrame groupBy).
     /// `having`: SQL HAVING, may use aggregates and aliases of `aggs`.
     Aggregate { input: Box<Plan>, group: Vec<Expr>, aggs: Vec<Expr>, keep_group: bool, having: Option<Expr> },

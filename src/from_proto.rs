@@ -203,8 +203,10 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             if d.within_watermark() {
                 return Err(crate::unsupported("proto-option", "relation Deduplicate within watermark"));
             }
-            let columns = if d.all_columns_as_keys() { vec![] } else { d.column_names.clone() };
-            Node::Distinct { input: input(&d.input)?, columns }
+            if d.all_columns_as_keys() != d.column_names.is_empty() {
+                return Err(crate::unsupported("proto-option", "inconsistent Deduplicate keys"));
+            }
+            Node::Distinct { input: input(&d.input)?, columns: d.column_names.clone() }
         }
         R::SubqueryAlias(a) => {
             if !a.qualifier.is_empty() {

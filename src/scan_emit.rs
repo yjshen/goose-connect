@@ -98,6 +98,7 @@ mod tests {
             inputs: vec![input("fixture".into()); 2].into(),
             guards: Arc::default(),
             columns: vec![ScanColumn { id: 1, ty: T::Int, names: vec![Some("x".repeat(524_288)); 2].into() }],
+            bounds: None,
             row_anchor: None,
         };
         assert!(render(&scan).unwrap_err().message().contains("[U-expansion]"));
@@ -105,6 +106,7 @@ mod tests {
             inputs: vec![input("x".repeat(Budget::LIMIT))].into(),
             guards: Arc::default(),
             columns: vec![],
+            bounds: None,
             row_anchor: None,
         };
         assert!(render(&scan).unwrap_err().message().contains("[U-expansion]"));

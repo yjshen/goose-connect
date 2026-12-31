@@ -308,23 +308,6 @@ fn limit_value(e: &sql::Expr, name: &str) -> Result<i64, Status> {
     }
 }
 
-// Return the zero-based index of an ordinal key. GROUP BY uses the expression
-// before projection, whereas ORDER BY can refer to the projected alias.
-pub(crate) fn ordinal(e: &Expr) -> Result<Option<usize>, Status> {
-    let n = match e {
-        Expr::Literal(Literal::Int(n)) => i64::from(*n),
-        Expr::Literal(Literal::Long(n)) => *n,
-        Expr::Literal(Literal::Decimal { value, scale: 0, .. }) if i64::try_from(*value).is_err() => {
-            return Err(syntax("ordinal out of range"));
-        }
-        _ => return Ok(None),
-    };
-    if n < 1 {
-        return Err(syntax("ordinal out of range"));
-    }
-    usize::try_from(n - 1).map(Some).map_err(syntax)
-}
-
 fn set_expr(mut body: &sql::SetExpr) -> Result<Plan, Status> {
     use sql::{SetExpr as S, SetOperator as O, SetQuantifier as Q};
 
@@ -419,18 +402,7 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     let plan = if group_by.is_empty() && s.having.is_none() {
         Plan::new(Node::Project { input, exprs })
     } else {
-        let mut group = Vec::new();
-        for key in group_by {
-            let mut e = expr(key)?;
-            if let Some(i) = ordinal(&e)? {
-                e = match exprs.get(i) {
-                    Some(Expr::Alias { expr, .. }) => *expr.clone(),
-                    Some(e) => e.clone(),
-                    None => return Err(syntax("GROUP BY ordinal out of range")),
-                };
-            }
-            group.push(e);
-        }
+        let group = group_by.iter().map(expr).collect::<Result<_, _>>()?;
         Plan::new(Node::Aggregate {
             input: input.unwrap_or_else(one_row), group, aggs: exprs, keep_group: false,
             having: s.having.as_ref().map(|e| expr_at(e, 0, &windows)).transpose()?,
@@ -1261,14 +1233,14 @@ mod tests {
     fn group_and_having() {
         let count = call("count", vec![all()]);
         let expected = Plan::new(Node::Aggregate {
-            input: Box::new(table("t")), group: vec![col("k")], aggs: vec![col("k"), count.clone()],
+            input: Box::new(table("t")), group: vec![int(1)], aggs: vec![col("k"), count.clone()],
             keep_group: false, having: Some(call(">", vec![count.clone(), int(1)])),
         });
         assert_eq!(parse_query("SELECT k, count(*) FROM t GROUP BY 1 HAVING count(*) > 1").unwrap(), expected);
         assert_eq!(
             parse_query("SELECT k AS x FROM t GROUP BY 1").unwrap(),
             Plan::new(Node::Aggregate {
-                input: Box::new(table("t")), group: vec![col("k")], aggs: vec![named(col("k"), "x")],
+                input: Box::new(table("t")), group: vec![int(1)], aggs: vec![named(col("k"), "x")],
                 keep_group: false, having: None,
             })
         );
@@ -1547,7 +1519,7 @@ mod tests {
 
     #[test]
     fn errors() {
-        for s in ["", "SELECT * FROM", "SELECT 1; SELECT 2", "SELECT a GROUP BY 0"] {
+        for s in ["", "SELECT * FROM", "SELECT 1; SELECT 2"] {
             let err = parse_statement(s).unwrap_err();
             assert_eq!(err.code(), Code::InvalidArgument, "{s}: {err}");
             assert!(err.message().starts_with("[PARSE_SYNTAX_ERROR]"), "{s}: {err}");
