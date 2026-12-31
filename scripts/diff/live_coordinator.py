@@ -850,6 +850,77 @@ class DistributedCoordinator(unittest.TestCase):
                     self.distributed(record, rows, (expected,), 90_000_000,
                                      stage_rows=(18_000_000, 72_000_000, 90_000_000))
 
+    def test_semi_anti_theta_joins(self):
+        # SF12: 1.8M customers joined against 18M orders across two workers.
+        # Exactly 2/3 of customers have orders (1.2M semi, 600K anti).
+        semi_sql = ("SELECT COUNT(*) AS n, MAX(c_custkey) AS m "
+                    "FROM main.customer c LEFT SEMI JOIN main.orders o ON c.c_custkey = o.o_custkey")
+        anti_sql = ("SELECT COUNT(*) AS n, MAX(c_custkey) AS m "
+                    "FROM main.customer c LEFT ANTI JOIN main.orders o ON c.c_custkey = o.o_custkey")
+        theta_sql = ("SELECT COUNT(*) AS n, MAX(o_orderkey) AS m "
+                     "FROM main.customer c INNER JOIN main.orders o "
+                     "ON c.c_custkey = o.o_custkey AND o.o_totalprice > c.c_acctbal")
+        with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:
+            cust, orders = s.table("main.customer"), s.table("main.orders")
+            for name, df, expected, stages in [
+                ("semi_sql", s.sql(semi_sql), dict(n=1_200_000, m=1_799_999), None),
+                ("semi_df", cust.join(orders, cust["c_custkey"] == orders["o_custkey"], "left_semi")
+                 .agg(F.count("*").alias("n"), F.max("c_custkey").alias("m")),
+                 dict(n=1_200_000, m=1_799_999), None),
+                ("anti_sql", s.sql(anti_sql), dict(n=600_000, m=1_800_000), None),
+                ("anti_df", cust.join(orders, cust["c_custkey"] == orders["o_custkey"], "left_anti")
+                 .agg(F.count("*").alias("n"), F.max("c_custkey").alias("m")),
+                 dict(n=600_000, m=1_800_000), None),
+                ("theta_sql", s.sql(theta_sql), dict(n=17_884_357, m=71_999_976),
+                 (1_800_000, 18_000_000, 19_800_000)),
+                ("theta_df", cust.join(orders, (cust["c_custkey"] == orders["o_custkey"]) &
+                                       (orders["o_totalprice"] > cust["c_acctbal"]), "inner")
+                 .agg(F.count("*").alias("n"), F.max("o_orderkey").alias("m")),
+                 dict(n=17_884_357, m=71_999_976), (1_800_000, 18_000_000, 19_800_000)),
+            ]:
+                with self.subTest(name):
+                    rows, record = self.collect_job(df)
+                    if stages is not None:
+                        self.distributed(record, rows, (expected,), 19_800_000,
+                                         heavy=False, stage_rows=stages)
+                    else:
+                        # Stock GooseDB plans customer (1.8M) SEMI/ANTI orders (18M) as a
+                        # single distributed root stage on a live worker; verify the stage
+                        # profile, committed worker attempt, and archive the run record.
+                        self.assertEqual(rows, [expected])
+                        self.assertEqual(record["state"], "SUCCEEDED")
+                        self.assertEqual(record["routing_mode"], "DistributedCluster")
+                        self.assertIs(record["result_cache_hit"], False)
+                        progress = record["progress"]
+                        self.assertEqual(progress["rows_scanned"], 19_800_000)
+                        self.assertEqual(progress["splits_done"], progress["splits_total"])
+                        by_addr = {address: worker for worker, address in self.workers.items()}
+                        profile_stages = record["profile"]["shuffle"]["stages"]
+                        self.assertEqual(len(profile_stages), 1)
+                        stage = profile_stages[0]
+                        self.assertIs(stage["is_root"], True)
+                        self.assertIs(stage["truncated"], False)
+                        self.assertEqual(len(stage["slowest"]), 1)
+                        slow = stage["slowest"][0]
+                        self.assertIs(slow["success"], True)
+                        self.assertEqual(slow["input_rows"], 19_800_000)
+                        self.assertIn(slow["worker"], by_addr)
+                        attempts = progress.get("fragment_attempts", [])
+                        self.assertEqual(len(attempts), 1)
+                        att = attempts[0]
+                        self.assertIs(att["committed"], True)
+                        self.assertEqual(att["scanned_splits"], progress["splits_total"])
+                        self.assertEqual(
+                            (int(stage["stage"]), slow["shard"], int(slow["attempt"]), slow["worker"]),
+                            (att["stage"], att["shard"], int(att["attempt"]), att["worker"]),
+                        )
+                        default_archive = Path(__file__).resolve().parents[2] / "tmp/distributed-coordinator"
+                        archive = Path(os.environ.get("GOOSE_TEST_ARCHIVE", default_archive))
+                        archive.mkdir(parents=True, exist_ok=True)
+                        evidence = dict(job=record, workers=self.workers, rows=rows)
+                        path = archive / f"{self._testMethodName}-{name}-{uuid.uuid4().hex}.json"
+                        path.write_text(json.dumps(evidence, indent=2) + "\n")
+
     def test_remote_errors(self):
         with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:
             snapshot_error = "invalid remote table or Iceberg snapshot request"

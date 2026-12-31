@@ -22,12 +22,20 @@ fn normalization_is_idempotent_and_preserves_schema() {
     ] {
         let mut r = bind(sql);
         let schema = crate::emit::schema(&r).unwrap();
-        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         let once = r.plan.clone();
-        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         assert_eq!(r.plan, once, "{sql}");
         assert_eq!(crate::emit::schema(&r).unwrap(), schema);
-        schedule(&mut r.plan, &mut r.budget, &r.rules.ctx, Boundary::default()).unwrap();
+        schedule(
+            &mut r.plan,
+            &mut r.budget,
+            &r.rules.ctx,
+            Boundary::default(),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .unwrap();
         verify_placed(&r).unwrap();
     }
 }
@@ -213,7 +221,7 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         "SELECT IF(1 DIV id>0,4,4), (id+9223372036854775807)*0, \
                        (id+1)=(id+1), NULL AND TRUE, 1 BETWEEN 0 AND 2 FROM range(2)",
     );
-    normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
+    normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
     let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     let values = items
         .iter()
@@ -224,11 +232,11 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         .collect::<Vec<_>>();
     assert_eq!(values, vec![L::Int(4), L::Long(0), L::Boolean(true), L::Null(T::Boolean), L::Boolean(true)]);
     let mut empty = bind("SELECT 1 DIV id FROM range(2) WHERE NULL AND TRUE");
-    normalize(&mut empty.plan, &mut empty.budget, &Columns::new()).unwrap();
+    normalize(&mut empty.plan, &mut empty.budget, &Columns::new(), false).unwrap();
     assert!(matches!(empty.plan.input, Input::Leaf(Leaf::Empty(_))));
     assert!(empty.plan.ops.is_empty());
     let mut live = bind("SELECT (1 DIV id)*0 FROM range(2)");
-    normalize(&mut live.plan, &mut live.budget, &Columns::new()).unwrap();
+    normalize(&mut live.plan, &mut live.budget, &Columns::new(), false).unwrap();
     assert!(live.plan.ops.iter().flat_map(Op::exprs).any(Expr::fallible));
 }
 
@@ -306,7 +314,7 @@ fn sort_commutation_respects_demand_and_partial_keys() {
         let mut r = bind(&format!(
             "SELECT id FROM (SELECT id FROM range(4) ORDER BY {key}) WHERE 10 DIV id>0 {tail}"
         ));
-        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         let filter = r.plan.ops.iter().position(|op| matches!(op, Op::Filter(_))).unwrap();
         let sort = r.plan.ops.iter().position(|op| matches!(op, Op::Sort(_))).unwrap();
         assert_eq!(filter < sort, commute);
@@ -319,7 +327,7 @@ fn unknown_sort_key_fails_closed() {
     let Some(Op::Sort(keys)) = r.plan.ops.last_mut() else { panic!() };
     keys[0].id = 999;
     assert_eq!(
-        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap_err().message(),
+        normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap_err().message(),
         "unknown sort key"
     );
 
@@ -688,7 +696,7 @@ fn fallible_inline_table_cannot_be_cut_from_a_dead_prefix() {
     rows[0][0] = F::Quotient
         .bind(vec![Expr::lit(L::Int(1)).unwrap(), Expr::lit(L::Int(0)).unwrap()], &r.rules.ctx)
         .unwrap();
-    let err = normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap_err();
+    let err = normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap_err();
     assert!(err.message().contains("[U-local]"));
 }
 
@@ -1339,6 +1347,30 @@ fn join_rows_are_a_checked_product() {
     assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::FullOuter, true), Rows::exact(3));
     assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), JoinKind::FullOuter, true), unknown);
     assert_eq!(Rows::exact(u64::MAX - 1).join(Rows::exact(1), JoinKind::FullOuter, true), unknown);
+    // LEFT SEMI / LEFT ANTI bounds are always capped by the left side.
+    assert_eq!(Rows::exact(0).join(unknown, JoinKind::LeftSemi, true), Rows::exact(0));
+    assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::LeftSemi, false), Rows::exact(0));
+    assert_eq!(Rows::exact(3).join(Rows::exact(2), JoinKind::LeftSemi, false), Rows::exact(3));
+    assert_eq!(
+        Rows::exact(3).join(Rows { static_min_rows: 0, static_max_rows: 2 }, JoinKind::LeftSemi, false),
+        Rows { static_min_rows: 0, static_max_rows: 3 }
+    );
+    assert_eq!(
+        Rows::exact(3).join(unknown, JoinKind::LeftSemi, true),
+        Rows { static_min_rows: 0, static_max_rows: 3 }
+    );
+    assert_eq!(Rows::exact(0).join(unknown, JoinKind::LeftAnti, true), Rows::exact(0));
+    assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::LeftAnti, true), Rows::exact(3));
+    assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::LeftAnti, false), Rows::exact(3));
+    assert_eq!(Rows::exact(3).join(Rows::exact(1), JoinKind::LeftAnti, false), Rows::exact(0));
+    assert_eq!(
+        Rows::exact(3).join(Rows { static_min_rows: 0, static_max_rows: 5 }, JoinKind::LeftAnti, false),
+        Rows { static_min_rows: 0, static_max_rows: 3 }
+    );
+    assert_eq!(
+        Rows::exact(3).join(unknown, JoinKind::LeftAnti, true),
+        Rows { static_min_rows: 0, static_max_rows: 3 }
+    );
     // An unknown product can never satisfy a finite SUM bound.
     let mut r = bind("SELECT sum(a.id) FROM range(3037000500) a CROSS JOIN range(3037000500) b");
     assert!(place(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
@@ -1439,6 +1471,164 @@ fn join_verifier_replays_rows_columns_and_nullability() {
         matches!(err.message(), "invalid join column" | "join column merges distinct definitions"),
         "{err}"
     );
+}
+
+#[test]
+fn semi_anti_and_theta_join_verifier_rejects_forged_plans() {
+    // 1. SEMI/ANTI cannot export right columns.
+    let mut r = bind("SELECT * FROM range(3) a LEFT SEMI JOIN range(2) b ON a.id = b.id");
+    place(&mut r).unwrap();
+    let Input::Join { columns, right, .. } = &mut r.plan.input else { panic!() };
+    let mut bad_right = right.output[0].clone();
+    bad_right.id = 9999;
+    columns.push(bad_right);
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "semi or anti join exports right columns");
+
+    // 2. CROSS join cannot carry a theta filter.
+    let mut r = bind("SELECT * FROM range(2) a CROSS JOIN range(2) b");
+    place(&mut r).unwrap();
+    let Input::Join { filter, rows, .. } = &mut r.plan.input else { panic!() };
+    *filter = Some(Expr::lit(L::Boolean(true)).unwrap());
+    *rows = Some(Rows { static_min_rows: 0, static_max_rows: 4 });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join kind does not match its keys");
+
+    // 3. Theta filter checks: non-boolean, dangling ref, parent ref,
+    //    forged non-nullability, Kind::With, Kind::Guard, fallible call.
+    let theta_base = || {
+        let mut r = bind(
+            "SELECT * FROM VALUES (CAST(NULL AS INT)), (1) a(x) \
+             INNER JOIN VALUES (2) b(y) ON a.x < b.y",
+        );
+        place(&mut r).unwrap();
+        r
+    };
+    let mut r = theta_base();
+    let Input::Join { filter, .. } = &mut r.plan.input else { panic!() };
+    *filter = Some(Expr::lit(L::Int(1)).unwrap());
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "non-boolean join filter");
+
+    let mut r = theta_base();
+    let Input::Join { filter, .. } = &mut r.plan.input else { panic!() };
+    *filter = Some(Expr { kind: Kind::Ref(99999), ty: T::Boolean, nullable: false });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling join filter reference");
+
+    // Parent join column id cannot appear inside filter (must be child ids only).
+    let mut r = theta_base();
+    let Input::Join { filter, columns, .. } = &mut r.plan.input else { panic!() };
+    let parent_id = columns[0].id;
+    *filter = Some(Expr { kind: Kind::Ref(parent_id), ty: T::Boolean, nullable: true });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling join filter reference");
+
+    // Forged non-nullability on nullable child ref inside filter.
+    let mut r = theta_base();
+    let ctx = r.rules.ctx.clone();
+    let Input::Join { filter, left, .. } = &mut r.plan.input else { panic!() };
+    let lid = left.output[0].id;
+    let forged_ref = Expr { kind: Kind::Ref(lid), ty: T::Int, nullable: false };
+    *filter = Some(F::IsNull.bind(vec![forged_ref], &ctx).unwrap());
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join filter reference nullability mismatch");
+
+    // Unplaced Kind::With inside filter.
+    let mut r = theta_base();
+    let Input::Join { filter, .. } = &mut r.plan.input else { panic!() };
+    let t = Expr::lit(L::Boolean(true)).unwrap();
+    *filter = Some(Expr { kind: Kind::With(8888, Box::new(t.clone()), Box::new(t)), ty: T::Boolean, nullable: false });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "unplaced shared input in join filter");
+
+    // Kind::Guard inside filter.
+    let mut r = theta_base();
+    let Input::Join { filter, left, .. } = &mut r.plan.input else { panic!() };
+    let lid = left.output[0].id;
+    *filter = Some(Expr {
+        kind: Kind::Guard(lid, Test::NotNull, Box::new(Expr::lit(L::Boolean(true)).unwrap())),
+        ty: T::Boolean,
+        nullable: true,
+    });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "guard in join filter");
+
+    // Fallible call inside filter.
+    let mut r = theta_base();
+    let ctx = r.rules.ctx.clone();
+    let Input::Join { filter, left, .. } = &mut r.plan.input else { panic!() };
+    let lref = left.output[0].reference();
+    let div = F::Div.bind(vec![Expr::lit(L::Int(1)).unwrap(), lref], &ctx).unwrap();
+    *filter = Some(F::Gt.bind(vec![div, Expr::lit(L::Double(0.0)).unwrap()], &ctx).unwrap());
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible or volatile join filter");
+
+    // Forged lossy cast chain inside filter.
+    let mut r = bind("SELECT l.id FROM range(16777217, 16777218) l LEFT SEMI JOIN range(16777217, 16777218) r ON l.id < r.id");
+    place(&mut r).unwrap();
+    let ctx = r.rules.ctx.clone();
+    let Input::Join { filter, left, right, .. } = &mut r.plan.input else { panic!() };
+    let to_f = crate::types::implicit_cast(left.output[0].reference(), &T::Float, &ctx).unwrap();
+    let to_d = crate::types::implicit_cast(to_f, &T::Double, &ctx).unwrap();
+    let rd = crate::types::implicit_cast(right.output[0].reference(), &T::Double, &ctx).unwrap();
+    *filter = Some(F::Lt.bind(vec![to_d, rd], &ctx).unwrap());
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "lossy cast chain");
+
+    // Forged empty right child output on unconditional SEMI.
+    let mut r = bind("SELECT l.id FROM range(2) l LEFT SEMI JOIN range(2) r");
+    place(&mut r).unwrap();
+    let Input::Join { right, .. } = &mut r.plan.input else { panic!() };
+    right.output.clear();
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join arity mismatch");
+
+    // Forged fallible VALUES cell rejected independently by verifier.
+    let mut r = bind("SELECT a FROM VALUES (1) t(a)");
+    place(&mut r).unwrap();
+    let ctx = r.rules.ctx.clone();
+    let Input::Leaf(Leaf::Values { rows, .. }) = &mut r.plan.input else { panic!() };
+    let bad = F::Div.bind(vec![Expr::lit(L::Int(1)).unwrap(), Expr::lit(L::Int(0)).unwrap()], &ctx).unwrap();
+    rows[0][0] = bad;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible inline table");
+
+    // Malformed empty-arg Call (both root and nested) fails verify_placed without panicking.
+    let mut r = theta_base();
+    let ctx = r.rules.ctx.clone();
+    let Input::Join { filter, .. } = &mut r.plan.input else { panic!() };
+    let t = Expr::lit(L::Boolean(true)).unwrap();
+    let Expr { kind: Kind::Call(and_bound, _), .. } = F::And.bind(vec![t.clone(), t], &ctx).unwrap() else {
+        panic!()
+    };
+    *filter = Some(Expr { kind: Kind::Call(and_bound, vec![]), ty: T::Boolean, nullable: false });
+    assert!(verify_placed(&r).is_err());
+
+    let mut r = theta_base();
+    let ctx = r.rules.ctx.clone();
+    let Input::Join { filter, left, .. } = &mut r.plan.input else { panic!() };
+    let lref = left.output[0].reference();
+    let one = Expr::lit(L::Int(1)).unwrap();
+    let mut try_params = crate::scalar::Params::default();
+    try_params.eval_mode = Some(Mode::Try);
+    let inner_add = F::Add.definition().bind_with(vec![lref.clone(), one.clone()], try_params.clone(), &ctx).unwrap();
+    let outer_add = F::Add.definition().bind_with(vec![inner_add.clone(), one], try_params, &ctx).unwrap();
+    let Expr { kind: Kind::Call(inner_b, _), ty: it, nullable: inull } = inner_add else { panic!() };
+    let Expr { kind: Kind::Call(outer_b, mut oargs), ty: ot, nullable: onull } = outer_add else { panic!() };
+    oargs[0] = Expr { kind: Kind::Call(inner_b, vec![]), ty: it, nullable: inull };
+    let bad_outer = Expr { kind: Kind::Call(outer_b, oargs), ty: ot, nullable: onull };
+    *filter = Some(F::Gt.bind(vec![bad_outer, Expr::lit(L::Int(0)).unwrap()], &ctx).unwrap());
+    let err = verify_placed(&r).unwrap_err();
+    assert_ne!(err.message(), "fallible or volatile join filter", "{err}");
+
+    // Over-depth forged filter fails closed on a 256 KiB stack.
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let mut r = bind("SELECT l.id FROM range(2) l LEFT SEMI JOIN range(2) r ON l.id < r.id");
+            place(&mut r).unwrap();
+            let ctx = r.rules.ctx.clone();
+            let Input::Join { filter, .. } = &mut r.plan.input else { panic!() };
+            let mut deep = filter.take().unwrap();
+            for _ in 0..(MAX_FILTER_DEPTH + 4) {
+                deep = F::Not.bind(vec![deep], &ctx).unwrap();
+            }
+            *filter = Some(deep);
+            let err = verify_placed(&r).unwrap_err();
+            assert!(err.message().contains("[U-expansion]"), "{err}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -1569,6 +1759,7 @@ fn deep_join_trees_drop_and_fail_closed_on_a_small_stack() {
                     left: Box::new(left),
                     right: Box::new(leaf()),
                     on: vec![],
+                    filter: None,
                     columns: vec![],
                     split: 0,
                     rows: None,
@@ -1621,4 +1812,104 @@ fn join_verifier_rejects_forged_scan_slices_and_reused_join_ids() {
     let (_, right, _, columns, _) = join_parts(&mut r);
     columns[1].id = right.output[0].id;
     assert_eq!(verify_placed(&r).unwrap_err().message(), "join column reuses a child definition");
+}
+
+#[test]
+fn deep_try_add_alias_dag_stays_linear_and_rejects_overflow_reassoc() {
+    use crate::ir::{Expr as E, Node, Plan};
+    let build_dag = |base: Plan, levels: usize| {
+        let mut p = base;
+        for _ in 0..levels {
+            let x = E::Column { name: vec!["x".into()], plan_id: None };
+            let call = E::Function {
+                name: "try_add".into(),
+                args: vec![x.clone(), x],
+                distinct: false,
+                filter: None,
+            };
+            p = Plan::new(Node::Project {
+                input: Some(Box::new(p)),
+                exprs: vec![E::Alias { expr: Box::new(call), name: "x".into() }],
+            });
+        }
+        p
+    };
+    // 30-level doubling DAG (2^30 expanded paths if traversed naively) must
+    // remain O(depth) via compositional Fact::add and fail closed once a
+    // reassociated constant sum can overflow i64.
+    let base_overflow = Plan::new(Node::Project {
+        input: Some(Plan::boxed(Node::Range { start: -1, end: 0, step: 1, partitions: None })),
+        exprs: vec![E::Alias {
+            expr: Box::new(E::Function {
+                name: "try_add".into(),
+                args: vec![
+                    E::Column { name: vec!["id".into()], plan_id: None },
+                    E::Literal(L::Long(4_611_686_018_427_387_904)),
+                ],
+                distinct: false,
+                filter: None,
+            }),
+            name: "x".into(),
+        }],
+    });
+    let mut r = crate::analyze::analyze(
+        build_dag(base_overflow, 30),
+        &Snapshot::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let err = place(&mut r).unwrap_err();
+    assert!(err.message().contains("[U-reassociate]"), "{err}");
+
+    // Same 30-level DAG without constants stays linear and succeeds when bounded.
+    let base_zero = Plan::new(Node::Project {
+        input: Some(Plan::boxed(Node::Range { start: 0, end: 1, step: 1, partitions: None })),
+        exprs: vec![E::Alias {
+            expr: Box::new(E::Column { name: vec!["id".into()], plan_id: None }),
+            name: "x".into(),
+        }],
+    });
+    let mut r = crate::analyze::analyze(
+        build_dag(base_zero, 30),
+        &Snapshot::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    place(&mut r).unwrap();
+    verify_placed(&r).unwrap();
+
+    // Mixed Add/Mul branches across UNION ALL preserve both chain facts independently.
+    let sql = "SELECT try_add(x, 1) FROM (\
+        SELECT try_multiply(id, 2) AS x FROM range(-1, 0) \
+        UNION ALL \
+        SELECT try_add(id, 9223372036854775807) AS x FROM range(-1, 0)\
+    )";
+    let mut r = bind(sql);
+    let err = place(&mut r).unwrap_err();
+    assert!(err.message().contains("[U-reassociate]"), "{err}");
+
+    // Forged slot literal mutating a safe placed arithmetic chain into an
+    // overflowing chain must be rejected independently by verify_placed.
+    let mut r = bind("SELECT try_add(try_add(id, 2), 1) FROM range(-1, 0)");
+    place(&mut r).unwrap();
+    verify_placed(&r).unwrap();
+    let mut mutated = false;
+    for op in &mut r.plan.ops {
+        if let Op::Let(Binding::Slot { expr, .. }) = op {
+            fn bump(e: &mut Expr, hit: &mut bool) {
+                match &mut e.kind {
+                    Kind::Lit(L::Long(v)) if *v == 2 => {
+                        *v = i64::MAX;
+                        *hit = true;
+                    }
+                    Kind::Call(_, args) => args.iter_mut().for_each(|a| bump(a, hit)),
+                    Kind::Guard(_, _, x) => bump(x, hit),
+                    _ => {}
+                }
+            }
+            bump(expr, &mut mutated);
+        }
+    }
+    assert!(mutated);
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "unsafe arithmetic chain");
 }

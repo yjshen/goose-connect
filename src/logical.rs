@@ -255,8 +255,8 @@ impl SetOrder {
     }
 }
 
-// A CROSS join has no keys; INNER has at least one key; OUTER joins may
-// have zero keys (Cartesian outer join, emitted with ON TRUE).
+// A CROSS join has no condition; INNER has an equi or theta condition;
+// OUTER, SEMI, and ANTI joins may be unconditional (emitted with ON TRUE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
@@ -264,6 +264,8 @@ pub enum JoinKind {
     LeftOuter,
     RightOuter,
     FullOuter,
+    LeftSemi,
+    LeftAnti,
 }
 
 impl JoinKind {
@@ -272,6 +274,9 @@ impl JoinKind {
     }
     pub fn pads_right(self) -> bool {
         matches!(self, Self::LeftOuter | Self::FullOuter)
+    }
+    pub fn drops_right(self) -> bool {
+        matches!(self, Self::LeftSemi | Self::LeftAnti)
     }
 }
 
@@ -297,13 +302,14 @@ pub enum Input {
         order: Option<SetOrder>,
     },
     // Fresh columns, positional over the visible prefixes left.output[..split]
-    // ++ right.output[..columns.len() - split]. Each child exports its private
-    // key columns after that prefix; no parent expression can reference them.
+    // ++ right.output[..columns.len() - split] (empty right prefix for SEMI/ANTI).
+    // Equi-join keys in `on` and optional total theta `filter` reference child ids.
     Join {
         kind: JoinKind,
         left: Box<Stage>,
         right: Box<Stage>,
         on: Vec<JoinCond>,
+        filter: Option<Expr>,
         columns: Vec<Attr>,
         split: usize,
         rows: Option<Rows>,

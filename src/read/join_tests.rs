@@ -171,14 +171,217 @@ fn null_safe_and_floating_keys_follow_spark() {
 
 #[test]
 fn unproved_joins_fail_closed() {
-    refused("SELECT * FROM range(2) a LEFT SEMI JOIN range(2) b ON a.id = b.id", "join");
-    refused("SELECT * FROM range(2) a LEFT ANTI JOIN range(2) b ON a.id = b.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < b.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id = a.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id = b.id OR a.id = 0", "join");
+    refused("SELECT * FROM range(2) a NATURAL LEFT SEMI JOIN range(2) b", "join");
+    refused("SELECT * FROM range(2) a NATURAL LEFT ANTI JOIN range(2) b", "join");
     refused("SELECT rand() FROM range(2) a JOIN range(2) b ON a.id = b.id", "join");
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < rand()", "join");
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < rand(1)", "join");
     refused("SELECT 1 / a.id FROM range(2) a JOIN range(2) b ON a.id = b.id", "join");
     refused("SELECT * FROM (SELECT 1 / id AS x FROM range(2)) a JOIN range(2) b ON a.x = b.id", "join");
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON 10 / a.id = b.id", "join");
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON (10 / 0 = 1) AND FALSE", "join");
+    refused(
+        "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON ((l.id > 0 AND 1 / 0 = 1) AND FALSE) = (r.id > 0)",
+        "join",
+    );
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id + b.id > 0", "join");
+    refused("SELECT * FROM VALUES (1) a(x) JOIN VALUES ('1') b(s) ON a.x < b.s", "join");
+    refused(
+        "SELECT l.id FROM range(16777217, 16777218) l LEFT SEMI JOIN range(16777217, 16777218) r \
+         ON CAST(CAST(l.id AS FLOAT) AS DOUBLE) < CAST(r.id AS DOUBLE)",
+        "cast-chain",
+    );
+    refused(
+        "SELECT l.id FROM (SELECT id, CAST(id AS FLOAT) f FROM range(16777217, 16777218)) l \
+         LEFT SEMI JOIN range(16777217, 16777218) r ON CAST(l.f AS DOUBLE) < CAST(r.id AS DOUBLE)",
+        "cast-chain",
+    );
+    refused(
+        "SELECT l.id FROM range(2) l LEFT SEMI JOIN range(2) r \
+         ON (CAST(l.id AS DOUBLE) + CAST(1.0 AS DOUBLE)) + CAST(2.0 AS DOUBLE) < CAST(r.id AS DOUBLE)",
+        "float-reassoc",
+    );
+    refused(
+        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
+         ON try_add(try_add(l.id, 9223372036854775807), 1) > r.id",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(-1, 0) l LEFT ANTI JOIN range(1) r \
+         ON (l.id + 9223372036854775807) + 1 = r.id",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
+         ON try_add(try_add(try_add(l.id, 9223372036854775806), 1), 1) > r.id",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(-1, 0) l LEFT ANTI JOIN range(1) r \
+         ON try_add(l.id, 9223372036854775807) + 1 = r.id",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         (SELECT try_add(id, 9223372036854775807) AS x FROM range(-1, 0)) r \
+         ON try_add(r.x, 1) > 0",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         (SELECT try_add(id, 4611686018427387904) AS x FROM range(-1, 0)) r \
+         ON try_add(r.x, r.x) > 0",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         (SELECT CAST(id AS DOUBLE) + CAST(1.0 AS DOUBLE) AS x FROM range(2)) r \
+         ON r.x + CAST(2.0 AS DOUBLE) > CAST(0.0 AS DOUBLE)",
+        "float-reassoc",
+    );
+    // Constantless Add/Mul chains (Spark canonicalizes Add/Multiply across
+    // different parenthesizations and SimplifyBinaryComparison folds <=> to TRUE).
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (2147483647, 1, -1) r(x, y, z) \
+         ON try_add(try_add(r.x, r.y), r.z) <=> try_add(r.x, try_add(r.y, r.z))",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (2147483647, 2, 0) r(x, y, z) \
+         ON try_multiply(try_multiply(r.x, r.y), r.z) <=> try_multiply(r.x, try_multiply(r.y, r.z))",
+        "reassociate",
+    );
+    // ConstantPropagation introduces constants into an arithmetic chain.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (-1, 1073741824) r(x, k) \
+         ON r.k = 1073741824 AND try_add(try_add(r.x, r.k), r.k) > 0",
+        "reassociate",
+    );
+    // PushFoldableIntoBranches and identity-eliminable ops (+0, *1) can expose chains.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(-1, 0) r \
+         ON try_add(IF(r.id < 0, try_add(r.id, 9223372036854775807), 0), 1) > l.id",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(1) r \
+         ON try_multiply(try_add(try_multiply(r.id, 3037000500), 0), 3037000500) = 0",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (1e-200) r(x) \
+         ON (IF(r.x > 0e0, r.x * 1e-200, 0e0) * 1e200) = (IF(r.x > 0e0, r.x * 1e200, 0e0) * 1e-200)",
+        "float-reassoc",
+    );
+    // Project-projected constants materialized by Spark LocalRelation early
+    // become ordinary attributes (not foldable) and must not bypass checks.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         (SELECT 2147483647 x, 1 y, -1 z FROM VALUES (0) t(n)) r \
+         ON try_add(try_add(r.x, r.y), r.z) <=> try_add(r.x, try_add(r.y, r.z))",
+        "reassociate",
+    );
+    // Uncollapsed Mul/Add wrapper range must not be underestimated when an
+    // inner chain is propagated across it.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         VALUES (1073741822, 2, 2), (0, 1, 0) r(x, k, z) \
+         ON try_add(try_add(try_multiply(try_add(r.x, 1), r.k), -1), r.z) > 0",
+        "reassociate",
+    );
+    // Multi-round reassociation (* -1 * -1 => * 1; + 1 + (-1) => + 0) exposes
+    // an inner Add/Mul chain across arbitrary intervening arithmetic.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(-1, 0) r \
+         ON try_add(try_multiply(try_multiply(try_add(r.id, 9223372036854775807), -1L), -1L), 1L) > 0",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(1) r \
+         ON try_multiply(try_add(try_add(try_multiply(r.id, 3037000500), 1L), -1L), 3037000500) = 0",
+        "reassociate",
+    );
+    // Equi-join keys moved into a child Project must not fold constant aliases
+    // before arithmetic-chain reassociation checks run.
+    refused(
+        "SELECT l.k FROM VALUES (2147483647) l(k) \
+         LEFT SEMI JOIN (SELECT -1 AS x FROM VALUES (0) t(n)) r \
+         ON l.k = try_add(try_add(r.x, 2147483647), 1)",
+        "reassociate",
+    );
+    // Symmetric uncollapsed Add->Mul wrapper range underestimation.
+    refused(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         VALUES (1073741822, 2, 2), (0, 0, 1) r(x, k, z) \
+         ON try_multiply(try_add(try_multiply(r.x, 2), r.k), r.z) > 0",
+        "reassociate",
+    );
+    // Pure-literal and non-literal foldable TRY operands extracted into private
+    // slots keep their foldable origin across verify_pipeline.
+    check(
+        "SELECT try_add(try_add(2147483647, 1), l.k) AS v \
+         FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
+        &["NULL"],
+    );
+    check(
+        "SELECT try_add(try_add(round(1), 1), l.k) AS v \
+         FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
+        &["3"],
+    );
+    check(
+        "SELECT try_add(try_add(try_cast(2147483648L AS INT), 1), l.k) AS v \
+         FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
+        &["NULL"],
+    );
+    check(
+        "SELECT IF(l.k > 0, try_add(try_add(round(1), 1), l.k), 0) AS v \
+         FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
+        &["3"],
+    );
+    // Conditional simplification (IF(c, -1, -1) -> -1) must not erase a live
+    // unsafe arithmetic chain before placement checks run, either in the same
+    // expression or across a Project/Join boundary.
+    refused(
+        "SELECT l.k FROM VALUES (2147483647) l(k) LEFT SEMI JOIN VALUES (1) r(k) \
+         ON l.k = try_add(try_add(IF(r.k > 0, -1, -1), 2147483647), 1)",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
+         (SELECT try_add(IF(id > 0, -1, -1), 2147483647) AS x FROM range(1)) r \
+         ON try_add(r.x, 1) > 0",
+        "reassociate",
+    );
+    // Simplification that shrinks an existing AddChain/MulChain bound (while
+    // still remaining a chain) must hull pre- and post-simplify chain bounds.
+    refused(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
+         (SELECT try_add(try_add(k, 9223372036854775807L), id) AS x \
+          FROM (SELECT IF(id > 0L, -1L, -1L) AS k, id FROM range(1)) t) r \
+         ON try_add(r.x, 1L) > 0L",
+        "reassociate",
+    );
+    refused(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
+         (SELECT try_multiply(try_multiply(k, 9223372036854775807L), id) AS x \
+          FROM (SELECT IF(id > 0L, 0L, 0L) AS k, id FROM range(1)) t) r \
+         ON try_multiply(r.x, 2L) = 0L",
+        "reassociate",
+    );
+    // Zero-valued AddChain multiplied by non-zero -1 * -1 must still propagate
+    // its AddChain (only a zero OTHER operand annihilates to 0/NULL).
+    refused(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN VALUES (-2147483647) r(k) \
+         ON try_add(try_multiply(try_multiply(try_add(r.k, 2147483647), -1), -1), 1) > 0",
+        "reassociate",
+    );
+    // Private literal control slots (e.g. TRY divisor `2`) preserve foldable
+    // provenance for outer non-Add/Mul foldable calls in verify_pipeline.
+    check(
+        "SELECT try_add(try_add(try_mod(round(5), 2), 1), l.k) AS v \
+         FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
+        &["3"],
+    );
 }
 
 fn range(n: i64) -> pb::Relation {
@@ -885,4 +1088,374 @@ fn natural_joins_follow_spark_multiset_semantics() {
     check("SELECT * FROM (SELECT 1 a) l NATURAL FULL JOIN (SELECT 2 b WHERE false) r", &["1\tNULL"]);
     let err = run("SELECT * FROM (SELECT 1 k) a NATURAL CROSS JOIN (SELECT 1 k) b", &[]).unwrap_err();
     assert!(err.message().contains("INCOMPATIBLE_JOIN_TYPES"), "{err}");
+}
+
+#[test]
+fn semi_and_anti_joins_follow_spark() {
+    // Equi, NULLs, duplicates, and null-safe `<=>`.
+    check(
+        "SELECT * FROM VALUES (1, 'a'), (2, 'b'), (2, 'c'), (CAST(NULL AS INT), 'n') l(id, v) \
+         LEFT SEMI JOIN VALUES (2), (2), (3), (CAST(NULL AS INT)) r(id) ON l.id = r.id",
+        &["2\tb", "2\tc"],
+    );
+    check(
+        "SELECT * FROM VALUES (1, 'a'), (2, 'b'), (2, 'c'), (CAST(NULL AS INT), 'n') l(id, v) \
+         LEFT ANTI JOIN VALUES (2), (2), (3), (CAST(NULL AS INT)) r(id) ON l.id = r.id",
+        &["1\ta", "NULL\tn"],
+    );
+    check(
+        "SELECT * FROM VALUES (1, 'a'), (CAST(NULL AS INT), 'n') l(id, v) \
+         SEMI JOIN VALUES (1), (CAST(NULL AS INT)) r(id) ON l.id <=> r.id",
+        &["1\ta", "NULL\tn"],
+    );
+    check(
+        "SELECT * FROM VALUES (1, 'a'), (CAST(NULL AS INT), 'n') l(id, v) \
+         ANTI JOIN VALUES (1), (CAST(NULL AS INT)) r(id) ON l.id <=> r.id",
+        &[],
+    );
+    // Unconditional SEMI / ANTI with non-empty and empty right sides.
+    check("SELECT * FROM VALUES (1), (2) l(id) LEFT SEMI JOIN VALUES (10) r(id)", &["1", "2"]);
+    check("SELECT * FROM VALUES (1), (2) l(id) LEFT ANTI JOIN VALUES (10) r(id)", &[]);
+    check(
+        "SELECT * FROM VALUES (1), (2) l(id) LEFT SEMI JOIN (SELECT 1 id WHERE false) r",
+        &[],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(id) LEFT ANTI JOIN (SELECT 1 id WHERE false) r",
+        &["1", "2"],
+    );
+    // Aggregate above unconditionally empty LEFT ANTI exercises zero-row cut cleanly.
+    check("SELECT count(*) FROM range(2) l LEFT ANTI JOIN range(2) r", &["0"]);
+    check("SELECT count(*) FROM range(2) l LEFT SEMI JOIN range(2) r", &["2"]);
+
+    // USING reorders matched left keys to the front and drops right columns and metadata.
+    let semi_u = run(
+        "SELECT * FROM VALUES (1, 10), (2, 20) l(x, id) LEFT SEMI JOIN VALUES (20, 200) r(id, y) USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&semi_u), [("id".into(), "Int32".into(), false), ("x".into(), "Int32".into(), false)]);
+    assert_eq!(rows(&semi_u), ["20\t2"]);
+    let anti_u = run(
+        "SELECT * FROM VALUES (1, 10), (2, 20) l(x, id) LEFT ANTI JOIN VALUES (20, 200) r(id, y) USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&anti_u), [("id".into(), "Int32".into(), false), ("x".into(), "Int32".into(), false)]);
+    assert_eq!(rows(&anti_u), ["10\t1"]);
+    let dup_u = run(
+        "SELECT * FROM VALUES (1, 20) l(x, id) LEFT SEMI JOIN VALUES (20, 200) r(id, y) USING (id, id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        schema_sig(&dup_u),
+        [
+            ("id".into(), "Int32".into(), false),
+            ("id".into(), "Int32".into(), false),
+            ("x".into(), "Int32".into(), false),
+        ]
+    );
+    assert_eq!(rows(&dup_u), ["20\t20\t1"]);
+
+    // Left's carried USING hidden metadata survives SEMI; right columns and metadata are gone.
+    check(
+        "SELECT b.id FROM ((SELECT 1 id, 10 x) a INNER JOIN (SELECT 1 id, 20 y) b USING (id)) \
+         LEFT SEMI JOIN (SELECT 1 id) c ON a.id = c.id",
+        &["1"],
+    );
+    for sql in [
+        "SELECT r.id FROM VALUES (1, 10) l(x, id) LEFT SEMI JOIN VALUES (10, 200) r(id, y) ON l.id = r.id",
+        "SELECT r.id FROM VALUES (1, 10) l(x, id) LEFT SEMI JOIN VALUES (10, 200) r(id, y) USING (id)",
+    ] {
+        let err = run(sql, &[]).unwrap_err();
+        assert!(err.message().contains("UNRESOLVED_COLUMN.WITH_SUGGESTION"), "{sql}: {err}");
+    }
+    let err = run(
+        "SELECT r.* FROM VALUES (1, 10) l(x, id) LEFT SEMI JOIN VALUES (10, 200) r(id, y) ON l.id = r.id",
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.message().contains("CANNOT_RESOLVE_STAR_EXPAND"), "{err}");
+
+    // Case-variant same-definition columns (`SELECT id, ID`) share one AttributeSet
+    // id in Spark 4.3.0, so USING removes both and ON resolves without ambiguity.
+    let case_semi = run(
+        "SELECT * FROM (SELECT id, ID FROM range(2)) l LEFT SEMI JOIN range(1) r USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&case_semi), [("id".into(), "Int64".into(), false)]);
+    assert_eq!(rows(&case_semi), ["0"]);
+    let case_anti = run(
+        "SELECT * FROM (SELECT id, ID FROM range(2)) l LEFT ANTI JOIN range(1) r USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&case_anti), [("id".into(), "Int64".into(), false)]);
+    assert_eq!(rows(&case_anti), ["1"]);
+    check(
+        "SELECT l.id FROM (SELECT id, ID FROM range(2)) l LEFT SEMI JOIN range(1) r ON l.id = r.id",
+        &["0"],
+    );
+    // Explicit SQL table alias column list `l(id, x)` allocates fresh ids per column
+    // (matching Spark Project [id#0L AS id#2L, id#0L AS x#3L]), so USING keeps `x`.
+    let alias_semi = run(
+        "SELECT * FROM (SELECT id, id FROM range(2)) l(id, x) LEFT SEMI JOIN range(1) r USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        schema_sig(&alias_semi),
+        [("id".into(), "Int64".into(), false), ("x".into(), "Int64".into(), false)]
+    );
+    assert_eq!(rows(&alias_semi), ["0\t0"]);
+    let alias_anti = run(
+        "SELECT * FROM (SELECT id, id FROM range(2)) l(id, x) LEFT ANTI JOIN range(1) r USING (id)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        schema_sig(&alias_anti),
+        [("id".into(), "Int64".into(), false), ("x".into(), "Int64".into(), false)]
+    );
+    assert_eq!(rows(&alias_anti), ["1\t1"]);
+
+    // Connect DataFrame plan_id (Spark 4.3.0 ColumnResolutionHelper):
+    // - independent left/right: l["id"] ok, r["id"] and r["*"] -> CANNOT_RESOLVE_DATAFRAME_COLUMN
+    // - self-semi/anti: a["id"] ok, a["*"] -> AMBIGUOUS_COLUMN_REFERENCE (ambiguity checked before liveness)
+    let semi_join = |l, r, cond| {
+        relation(R::Join(Box::new(pb::Join {
+            left: Some(Box::new(l)),
+            right: Some(Box::new(r)),
+            join_condition: cond,
+            join_type: pb::join::JoinType::LeftSemi as i32,
+            ..Default::default()
+        })))
+    };
+    let anti_join = |l, r, cond| {
+        relation(R::Join(Box::new(pb::Join {
+            left: Some(Box::new(l)),
+            right: Some(Box::new(r)),
+            join_condition: cond,
+            join_type: pb::join::JoinType::LeftAnti as i32,
+            ..Default::default()
+        })))
+    };
+    let l = with_id(range(3), 1);
+    let r = with_id(range(2), 2);
+    let j = semi_join(l.clone(), r.clone(), eq(column("id", 1), column("id", 2)));
+    assert_eq!(rows(&connect(select(j.clone(), vec![column("id", 1)])).unwrap()), ["0", "1"]);
+    let err = connect(select(j.clone(), vec![column("id", 2)])).unwrap_err();
+    assert!(err.message().contains("CANNOT_RESOLVE_DATAFRAME_COLUMN"), "{err}");
+    let err = connect(select(j, vec![star(2)])).unwrap_err();
+    assert!(err.message().contains("CANNOT_RESOLVE_DATAFRAME_COLUMN"), "{err}");
+    let self_semi = using_join(l.clone(), l.clone(), &["id"], pb::join::JoinType::LeftSemi);
+    assert_eq!(rows(&connect(select(self_semi.clone(), vec![column("id", 1)])).unwrap()), ["0", "1", "2"]);
+    let err = connect(select(self_semi, vec![star(1)])).unwrap_err();
+    assert!(err.message().contains("AMBIGUOUS_COLUMN_REFERENCE"), "{err}");
+    let self_anti = anti_join(l.clone(), l.clone(), None);
+    assert_eq!(rows(&connect(select(self_anti.clone(), vec![column("id", 1)])).unwrap()), Vec::<String>::new());
+    let err = connect(select(self_anti, vec![star(1)])).unwrap_err();
+    assert!(err.message().contains("AMBIGUOUS_COLUMN_REFERENCE"), "{err}");
+    let self_uncond = semi_join(l.clone(), l.clone(), None);
+    assert_eq!(rows(&connect(select(self_uncond, vec![column("id", 1)])).unwrap()), ["0", "1", "2"]);
+    // Cross-level star propagation (Spark 4.3.0 ColumnResolutionHelper):
+    // pruned/dropped copies in child subtrees do not cause ambiguity in outer joins.
+    let one_lit = expr(pb::expression::ExprType::Alias(Box::new(pb::expression::Alias {
+        expr: Some(Box::new(expr(pb::expression::ExprType::Literal(pb::expression::Literal {
+            literal_type: Some(pb::expression::literal::LiteralType::Integer(1)),
+            ..Default::default()
+        })))),
+        name: vec!["c".into()],
+        ..Default::default()
+    })));
+    let cross_pruned = raw_join(l.clone(), select(l.clone(), vec![one_lit.clone()]), None);
+    assert_eq!(
+        rows(&connect(select(cross_pruned, vec![star(1)])).unwrap()),
+        ["0", "0", "0", "1", "1", "1", "2", "2", "2"]
+    );
+    let b_semi_a = semi_join(r.clone(), l.clone(), None);
+    let outer_inner = raw_join(b_semi_a.clone(), l.clone(), None);
+    assert_eq!(
+        rows(&connect(select(outer_inner, vec![star(1)])).unwrap()),
+        ["0", "0", "1", "1", "2", "2"]
+    );
+    let nested_semi = semi_join(l.clone(), b_semi_a, None);
+    assert_eq!(rows(&connect(select(nested_semi, vec![star(1)])).unwrap()), ["0", "1", "2"]);
+    // Subtree star ambiguity persists even when an intermediate Project prunes its columns.
+    for inner in [
+        semi_join(l.clone(), l.clone(), None),
+        anti_join(l.clone(), l.clone(), None),
+        raw_join(l.clone(), l.clone(), None),
+    ] {
+        let pruned_ambig = select(inner, vec![one_lit.clone()]);
+        let outer = raw_join(l.clone(), pruned_ambig, None);
+        let err = connect(select(outer, vec![star(1)])).unwrap_err();
+        assert!(err.message().contains("AMBIGUOUS_COLUMN_REFERENCE"), "{err}");
+    }
+}
+
+#[test]
+fn theta_joins_follow_spark() {
+    // Non-equi across INNER, CROSS ... ON, LEFT/RIGHT/FULL OUTER, LEFT SEMI, LEFT ANTI.
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) INNER JOIN VALUES (2), (3) r(b) ON l.a < r.b",
+        &["1\t2", "1\t3", "2\t3"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) CROSS JOIN VALUES (2), (3) r(b) ON l.a < r.b",
+        &["1\t2", "1\t3", "2\t3"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) LEFT OUTER JOIN VALUES (2), (3) r(b) ON l.a < r.b",
+        &["1\t2", "1\t3", "2\t3", "3\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) RIGHT OUTER JOIN VALUES (2), (3) r(b) ON l.a < r.b",
+        &["1\t2", "1\t3", "2\t3"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) FULL OUTER JOIN VALUES (2), (3) r(b) ON l.a < r.b",
+        &["1\t2", "1\t3", "2\t3", "3\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) LEFT SEMI JOIN VALUES (2) r(b) ON l.a < r.b",
+        &["1"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) LEFT ANTI JOIN VALUES (2) r(b) ON l.a < r.b",
+        &["2", "3"],
+    );
+    // Mixed equi + theta, single-side predicates in ON, constant FALSE / NULL / TRUE.
+    check(
+        "SELECT * FROM VALUES (1, 10), (2, 20) l(a, x) LEFT OUTER JOIN VALUES (1, 100), (2, 5) r(b, y) \
+         ON l.a = r.b AND l.x < r.y",
+        &["1\t10\t1\t100", "2\t20\tNULL\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1, 10), (2, 20) l(a, x) FULL OUTER JOIN VALUES (1, 100), (2, 5) r(b, y) \
+         ON l.a = r.b AND l.x < r.y",
+        &["1\t10\t1\t100", "2\t20\tNULL\tNULL", "NULL\tNULL\t2\t5"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) LEFT OUTER JOIN VALUES (10), (20) r(b) ON l.a = 1",
+        &["1\t10", "1\t20", "2\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) LEFT OUTER JOIN VALUES (10), (20) r(b) ON r.b = 10",
+        &["1\t10", "2\t10"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) LEFT OUTER JOIN VALUES (10) r(b) ON FALSE",
+        &["1\tNULL", "2\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) LEFT OUTER JOIN VALUES (10) r(b) ON CAST(NULL AS BOOLEAN)",
+        &["1\tNULL", "2\tNULL"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) LEFT ANTI JOIN VALUES (10) r(b) ON CAST(NULL AS BOOLEAN)",
+        &["1", "2"],
+    );
+    // Disjunctions, BETWEEN, IN, NULLIF, CASE WHEN (including non-atom Kind::With inlining in non-ANSI).
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) INNER JOIN VALUES (1, 2), (3, 3) r(lo, hi) \
+         ON l.a BETWEEN r.lo AND r.hi",
+        &["1\t1\t2", "2\t1\t2", "3\t3\t3"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2), (3) l(a) INNER JOIN VALUES (1, 3) r(x, y) ON l.a IN (r.x, r.y)",
+        &["1\t1\t3", "3\t1\t3"],
+    );
+    check_with(
+        "SELECT * FROM VALUES (1), (2) l(a) INNER JOIN VALUES (1), (5) r(b) ON (l.a + r.b) BETWEEN 2 AND 3",
+        &[("spark.sql.ansi.enabled", "false")],
+        &["1\t1", "2\t1"],
+    );
+    // Foldable non-atomic BETWEEN / IN / nested With rebind Bound cleanly during inline_with.
+    check(
+        "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON abs(1e0) BETWEEN 0e0 AND 2e0",
+        &["0", "1", "2"],
+    );
+    check(
+        "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON abs(1e0) IN (1e0, 2e0)",
+        &["0", "1", "2"],
+    );
+    check(
+        "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON NULLIF(abs(1e0), 2e0) BETWEEN 0e0 AND 2e0",
+        &["0", "1", "2"],
+    );
+    // Proven non-zero BIGINT `%` and `pmod` omit unreachable Raise templates in theta ON.
+    check("SELECT l.id FROM range(3) l LEFT SEMI JOIN range(1, 2) r ON l.id % 2 < r.id", &["0", "2"]);
+    check("SELECT l.id FROM range(3) l LEFT SEMI JOIN range(1, 2) r ON pmod(l.id, 2) < r.id", &["0", "2"]);
+    // Same column in both equi `on` and theta `filter` deduplicates cleanly.
+    check(
+        "SELECT * FROM VALUES (1, 10), (2, 20) l(a, x) INNER JOIN VALUES (1, 1), (1, 2) r(b, c) \
+         ON l.a = r.b AND l.a <> r.c",
+        &["1\t10\t1\t2"],
+    );
+    // Carried USING hidden column referenced inside a subsequent theta filter.
+    check(
+        "SELECT a.x, b.y FROM ((SELECT 1 id, 10 x) a INNER JOIN (SELECT 1 id, 20 y) b USING (id)) \
+         LEFT SEMI JOIN (SELECT 2 k) c ON b.id < c.k",
+        &["10\t20"],
+    );
+    check(
+        "SELECT * FROM VALUES (1), (2) l(a) INNER JOIN VALUES (1), (3) r(b) \
+         ON CASE WHEN l.a = 1 THEN r.b = 3 ELSE r.b = 1 END",
+        &["1\t3", "2\t1"],
+    );
+    // Floating total-order theta comparisons via LocalRelation: NaN = -NaN, 1.0 < NaN, -0.0 = 0.0.
+    use arrow_array::{ArrayRef, Float64Array};
+    let dbl = |name: &str, vals: Vec<Option<f64>>, id: i64| {
+        let data: ArrayRef = Arc::new(Float64Array::from(vals));
+        let b = RecordBatch::try_from_iter([(name, data)]).unwrap();
+        with_id(
+            relation(R::LocalRelation(pb::LocalRelation {
+                data: Some(ipc(&b.schema(), &[b]).unwrap()),
+                schema: None,
+            })),
+            id,
+        )
+    };
+    let or_cond = function(
+        "or",
+        vec![
+            function("==", vec![column("a", 1), column("b", 2)]),
+            function("<", vec![column("a", 1), column("b", 2)]),
+        ],
+    );
+    let b = connect(raw_join(
+        dbl("a", vec![Some(-f64::NAN), Some(1.0)], 1),
+        dbl("b", vec![Some(f64::NAN), Some(2.0)], 2),
+        Some(or_cond),
+    ))
+    .unwrap();
+    assert_eq!(rows(&b), ["1.0\t2.0", "1.0\tNaN", "NaN\tNaN"]);
+    let lt_cond = function("<", vec![column("a", 1), column("b", 2)]);
+    let b = connect(raw_join(
+        dbl("a", vec![Some(-0.0)], 1),
+        dbl("b", vec![Some(0.0)], 2),
+        Some(lt_cond),
+    ))
+    .unwrap();
+    assert!(rows(&b).is_empty());
+    let neg_or_false = function(
+        "or",
+        vec![
+            function("==", vec![column("a", 1), column("b", 2)]),
+            expr(pb::expression::ExprType::Literal(pb::expression::Literal {
+                literal_type: Some(pb::expression::literal::LiteralType::Boolean(false)),
+                ..Default::default()
+            })),
+        ],
+    );
+    let b = connect(raw_join(
+        dbl("a", vec![Some(-0.0)], 1),
+        dbl("b", vec![Some(0.0)], 2),
+        Some(neg_or_false),
+    ))
+    .unwrap();
+    assert_eq!(rows(&b), ["-0.0\t0.0"]);
 }

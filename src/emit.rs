@@ -292,9 +292,23 @@ fn emit_stage(
             writer.anchor = order.map(|o| Anchor(o.branch)).or_else(|| columns.first().map(|c| Anchor(c.id)));
             q
         }
-        Input::Join { kind, left, right, on, columns, split, .. } => {
+        Input::Join { kind, left, right, on, filter, columns, split, .. } => {
             let mut q = Fragment { sql: "SELECT * FROM (".into(), remote_sites: vec![] };
-            let keys = [on.iter().map(|c| c.left).collect::<Vec<_>>(), on.iter().map(|c| c.right).collect()];
+            let mut keys =
+                [on.iter().map(|c| c.left).collect::<Vec<_>>(), on.iter().map(|c| c.right).collect()];
+            let mut qual = std::collections::HashMap::new();
+            if let Some(expr) = filter {
+                let mut refs = std::collections::HashSet::new();
+                expr.refs(&mut refs);
+                for (side, (child, prefix)) in [(left, "_l"), (right, "_r")].into_iter().enumerate() {
+                    for a in &child.output {
+                        if refs.contains(&a.id) {
+                            keys[side].push(a.id);
+                            qual.insert(a.id, prefix);
+                        }
+                    }
+                }
+            }
             let sides = [(left, &columns[..*split]), (right, &columns[*split..])];
             for (tag, (child, columns)) in sides.into_iter().enumerate() {
                 let branch = Branch { columns, tag: tag as u8, order: None, keys: &keys[tag] };
@@ -307,6 +321,8 @@ fn emit_stage(
                     (0, JoinKind::LeftOuter) => ") _l LEFT OUTER JOIN (",
                     (0, JoinKind::RightOuter) => ") _l RIGHT OUTER JOIN (",
                     (0, JoinKind::FullOuter) => ") _l FULL OUTER JOIN (",
+                    (0, JoinKind::LeftSemi) => ") _l LEFT SEMI JOIN (",
+                    (0, JoinKind::LeftAnti) => ") _l LEFT ANTI JOIN (",
                     _ => ") _r",
                 });
             }
@@ -317,10 +333,20 @@ fn emit_stage(
                     [("_l", c.left), ("_r", c.right)].map(|(q, id)| canonical(format!("{q}._{id}"), &c.ty));
                 conds.push(format!("{} {op} {}", l?, r?));
             }
+            if let Some(expr) = filter {
+                conds.push(format!("({})", writer.expr_in(expr, Some(&qual))?));
+            }
             if !conds.is_empty() {
                 q.sql.push_str(" ON ");
                 q.sql.push_str(&conds.join(" AND "));
-            } else if matches!(kind, JoinKind::LeftOuter | JoinKind::RightOuter | JoinKind::FullOuter) {
+            } else if matches!(
+                kind,
+                JoinKind::LeftOuter
+                    | JoinKind::RightOuter
+                    | JoinKind::FullOuter
+                    | JoinKind::LeftSemi
+                    | JoinKind::LeftAnti
+            ) {
                 q.sql.push_str(" ON TRUE");
             }
             writer.anchor = columns.first().map(|c| Anchor(c.id));
@@ -564,9 +590,19 @@ impl Writer<'_> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String> {
+        self.expr_in(e, None)
+    }
+
+    fn expr_in(&mut self, e: &Expr, qual: Option<&std::collections::HashMap<Id, &'static str>>) -> Result<String> {
         let sql = match &e.kind {
             Kind::With(..) => return Err(Status::internal("shared input survived placement")),
-            Kind::Ref(i) => format!("_{i}"),
+            Kind::Ref(i) => match qual {
+                Some(map) => {
+                    let side = map.get(i).ok_or_else(|| Status::internal("unknown join filter column"))?;
+                    format!("{side}._{i}")
+                }
+                None => format!("_{i}"),
+            },
             Kind::Lit(crate::ir::Literal::Null(_)) => format!("CAST(NULL AS {})", goose_type(&e.ty)?),
             Kind::Lit(crate::ir::Literal::Double(v)) if v.to_bits() == (-0.0f64).to_bits() => {
                 "CAST('-0' AS DOUBLE)".into()
@@ -576,6 +612,9 @@ impl Writer<'_> {
             }
             Kind::Lit(l) => literal(l)?.sql,
             Kind::Guard(cond, test, x) => {
+                if qual.is_some() {
+                    return Err(Status::internal("guard in join filter"));
+                }
                 let atom = format!("_{cond}");
                 let check = match test {
                     Test::NotNull => "IS NOT NULL",
@@ -585,11 +624,11 @@ impl Writer<'_> {
                     Test::NotTrue => "IS DISTINCT FROM TRUE",
                     Test::NotFalse => "IS DISTINCT FROM FALSE",
                 };
-                format!("CASE WHEN {atom} {check} THEN {} END", self.expr(x)?)
+                format!("CASE WHEN {atom} {check} THEN {} END", self.expr_in(x, qual)?)
             }
             Kind::Call(b, args) => {
                 let t = goose_type(&b.ret)?;
-                let sql = args.iter().map(|a| self.expr(a)).collect::<Result<Vec<_>>>()?;
+                let sql = args.iter().map(|a| self.expr_in(a, qual)).collect::<Result<Vec<_>>>()?;
                 let body = self.tpl(&b.body, &sql, args, &t)?;
                 format!("CAST({body} AS {t})")
             }

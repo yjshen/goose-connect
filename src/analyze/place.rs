@@ -1,6 +1,6 @@
 //! Rule S normalizes a bound plan. Rule E then schedules each live definition
 //! once, at its first point of demand. Neither pass queries the execution engine.
-use super::facts::{self, Columns, infer};
+use super::facts::{self, AddChain, Columns, Fact, MulChain, infer};
 use super::simplify::{boolean, factors, same_pred, simplify};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
@@ -45,6 +45,9 @@ fn place_stage(
     strict: bool,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
+    if let Input::Join { filter: Some(f), .. } = &plan.input {
+        check_expr_depth(f, 1)?;
+    }
     if strict && has_draw(plan) {
         return Err(unsupported("join", "volatile expression in a join read"));
     }
@@ -62,16 +65,43 @@ fn place_stage(
             }
             input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
         }
-        Input::Join { kind, left, right, on, columns, split, rows } => {
+        Input::Join { kind, left, right, on, filter, columns, split, rows } => {
             let l = place_stage(left, budget, ctx, depth + 1, strict)?;
             let r = place_stage(right, budget, ctx, depth + 1, strict)?;
-            *rows = Some(l.rows.join(r.rows, *kind, !on.is_empty()));
-            input = join_boundary(*kind, on, columns, *split, &l, &r)?;
+            if let Some(expr) = filter.take() {
+                let mut child_cols: Columns =
+                    l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
+                let forbidden = |x: &Expr| {
+                    x.any(|b| b.fallible || b.occurrence_id.is_some() || b.body.has_raise())
+                        || x.produces_draw()
+                        || seeded(x)
+                };
+                if forbidden(&expr) {
+                    return Err(unsupported("join", "fallible or volatile join condition"));
+                }
+                check_join_filter_values(&expr, &mut child_cols, 1)?;
+                let expr = simplify(expr, true, &HashMap::new(), budget)?;
+                check_expr_depth(&expr, 1)?;
+                if forbidden(&expr) {
+                    return Err(unsupported("join", "fallible or volatile join condition"));
+                }
+                let mut env = HashMap::new();
+                let expr = inline_with(expr, &mut env, budget, 1)?;
+                check_expr_depth(&expr, 1)?;
+                if forbidden(&expr) {
+                    return Err(unsupported("join", "fallible or volatile join condition"));
+                }
+                check_join_filter_values(&expr, &mut child_cols, 1)?;
+                *filter = Some(expr);
+            }
+            let has_cond = !on.is_empty() || filter.is_some();
+            *rows = Some(l.rows.join(r.rows, *kind, has_cond));
+            input = join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r)?;
         }
         Input::Leaf(_) => {}
     }
-    normalize(plan, budget, &input.columns)?;
-    let output = schedule(plan, budget, ctx, input)?;
+    let (deferred_arith, preserved_chains) = normalize(plan, budget, &input.columns, strict)?;
+    let output = schedule(plan, budget, ctx, input, deferred_arith, preserved_chains)?;
     if strict && (output.fallible || output.peer_rows) {
         return Err(unsupported("join", "fallible or peer-selected stage in a join read"));
     }
@@ -82,6 +112,106 @@ fn has_draw(plan: &Stage) -> bool {
     let draw = |e: &Expr| e.produces_draw() || seeded(e);
     plan.ops.iter().flat_map(Op::exprs).any(draw)
         || matches!(&plan.input, Input::Leaf(Leaf::Values { rows, .. }) if rows.iter().flatten().any(draw))
+        || matches!(&plan.input, Input::Join { filter: Some(f), .. } if draw(f))
+}
+
+const MAX_FILTER_DEPTH: usize = 64;
+
+fn check_filter_depth(depth: usize) -> Result<()> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err(unsupported("expansion", "join filter depth budget"));
+    }
+    Ok(())
+}
+
+fn check_expr_depth(e: &Expr, depth: usize) -> Result<()> {
+    check_filter_depth(depth)?;
+    match &e.kind {
+        Kind::Call(_, args) => {
+            for a in args {
+                check_expr_depth(a, depth + 1)?;
+            }
+        }
+        Kind::With(_, v, body) => {
+            check_expr_depth(v, depth + 1)?;
+            check_expr_depth(body, depth + 1)?;
+        }
+        Kind::Guard(_, _, body) => check_expr_depth(body, depth + 1)?,
+        Kind::Ref(_) | Kind::Lit(_) => {}
+    }
+    Ok(())
+}
+
+fn check_join_filter_values(e: &Expr, cols: &mut Columns, depth: usize) -> Result<()> {
+    check_filter_depth(depth)?;
+    check_value(e, cols)?;
+    match &e.kind {
+        Kind::Call(_, args) => {
+            for a in args {
+                check_join_filter_values(a, cols, depth + 1)?;
+            }
+        }
+        Kind::With(id, value, body) => {
+            check_join_filter_values(value, cols, depth + 1)?;
+            let fact = infer(value, cols);
+            let prev = cols.insert(*id, fact);
+            let res = check_join_filter_values(body, cols, depth + 1);
+            match prev {
+                Some(old) => {
+                    cols.insert(*id, old);
+                }
+                None => {
+                    cols.remove(id);
+                }
+            }
+            res?;
+        }
+        Kind::Guard(_, _, body) => check_join_filter_values(body, cols, depth + 1)?,
+        Kind::Ref(_) | Kind::Lit(_) => {}
+    }
+    Ok(())
+}
+
+fn inline_with(
+    e: Expr,
+    env: &mut HashMap<Id, Expr>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Expr> {
+    check_filter_depth(depth)?;
+    budget.charge(1)?;
+    match e.kind {
+        Kind::Ref(id) => match env.get(&id) {
+            Some(v) => {
+                budget.charge(v.size())?;
+                Ok(v.clone())
+            }
+            None => Ok(e),
+        },
+        Kind::With(id, value, body) => {
+            let value = inline_with(*value, env, budget, depth + 1)?;
+            let prev = env.insert(id, value);
+            let res = inline_with(*body, env, budget, depth + 1);
+            match prev {
+                Some(old) => {
+                    env.insert(id, old);
+                }
+                None => {
+                    env.remove(&id);
+                }
+            }
+            res
+        }
+        Kind::Call(b, args) => {
+            let args = args
+                .into_iter()
+                .map(|a| inline_with(a, env, budget, depth + 1))
+                .collect::<Result<_>>()?;
+            b.rebind(args)
+        }
+        Kind::Guard(..) => Err(unsupported("join", "guarded expression in join filter")),
+        Kind::Lit(_) => Ok(e),
+    }
 }
 
 fn check_draws(plan: &Stage) -> Result<()> {
@@ -176,12 +306,14 @@ pub(super) fn join_key_type(ty: &T) -> bool {
     ) || matches!(ty, T::Decimal(..)) && super::aggregate::key_type(ty)
 }
 
-// Exports a fresh column per visible child position. Equal ids are allowed
-// only for one child definition repeated on one side. Every private suffix
-// column is a key, and every key reads its own side's output.
+// Exports a fresh column per visible child position (left only for SEMI/ANTI).
+// Equal ids are allowed only for one child definition repeated on one side.
+// Every private suffix column on an exported side is a key; `on` and `filter`
+// read only child outputs.
 fn join_boundary(
     kind: JoinKind,
     on: &[JoinCond],
+    filter: Option<&Expr>,
     columns: &[Attr],
     split: usize,
     l: &VerifiedOutput,
@@ -191,17 +323,26 @@ fn join_boundary(
     if l.fallible || r.fallible || l.peer_rows || r.peer_rows {
         return invalid("fallible or peer-selected join input");
     }
-    if (kind == JoinKind::Cross && !on.is_empty()) || (kind == JoinKind::Inner && on.is_empty()) {
+    let has_cond = !on.is_empty() || filter.is_some();
+    if (kind == JoinKind::Cross && has_cond) || (kind == JoinKind::Inner && !has_cond) {
         return invalid("join kind does not match its keys");
+    }
+    if kind.drops_right() && split != columns.len() {
+        return invalid("semi or anti join exports right columns");
     }
     let visible = [split, columns.len().wrapping_sub(split)];
     let sides = [&l.columns, &r.columns];
-    if split > columns.len() || visible[0] > sides[0].len() || visible[1] > sides[1].len() {
+    if sides[0].is_empty()
+        || sides[1].is_empty()
+        || split > columns.len()
+        || visible[0] > sides[0].len()
+        || visible[1] > sides[1].len()
+    {
         return invalid("join arity mismatch");
     }
     let mut facts = Columns::new();
     let mut origin = HashMap::new();
-    let mut outputs: [HashMap<Id, &T>; 2] = Default::default();
+    let mut outputs: [HashMap<Id, (&T, bool)>; 2] = Default::default();
     for (side, child) in sides.iter().enumerate() {
         let start = if side == 0 { 0 } else { split };
         let padded = if side == 0 { kind.pads_left() } else { kind.pads_right() };
@@ -209,7 +350,7 @@ fn join_boundary(
             if outputs[1 - side].contains_key(&a.id) {
                 return invalid("join sides share a definition");
             }
-            outputs[side].insert(a.id, &a.ty);
+            outputs[side].insert(a.id, (&a.ty, a.nullable));
             if pos >= visible[side] {
                 continue;
             }
@@ -224,6 +365,9 @@ fn join_boundary(
         }
     }
     for (side, child) in sides.iter().enumerate() {
+        if side == 1 && kind.drops_right() {
+            continue;
+        }
         let shown: HashSet<_> = child[..visible[side]].iter().map(|(a, _)| a.id).collect();
         for (a, _) in &child[visible[side]..] {
             let key = |c: &JoinCond| if side == 0 { c.left } else { c.right };
@@ -234,13 +378,79 @@ fn join_boundary(
     }
     for c in on {
         if !join_key_type(&c.ty)
-            || outputs[0].get(&c.left) != Some(&&c.ty)
-            || outputs[1].get(&c.right) != Some(&&c.ty)
+            || outputs[0].get(&c.left).map(|(t, _)| *t) != Some(&c.ty)
+            || outputs[1].get(&c.right).map(|(t, _)| *t) != Some(&c.ty)
         {
             return invalid("invalid join key");
         }
     }
+    if let Some(expr) = filter {
+        let child_cols: Columns =
+            l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
+        verify_join_filter(expr, &outputs, &child_cols)?;
+    }
     Ok(Boundary { columns: facts, fallible: false, peer_rows: false })
+}
+
+fn verify_join_filter(
+    expr: &Expr,
+    outputs: &[HashMap<Id, (&T, bool)>; 2],
+    child_cols: &Columns,
+) -> Result<()> {
+    if expr.ty != T::Boolean {
+        return Err(Status::internal("non-boolean join filter"));
+    }
+    fn walk(
+        x: &Expr,
+        outputs: &[HashMap<Id, (&T, bool)>; 2],
+        child_cols: &Columns,
+        depth: usize,
+    ) -> Result<()> {
+        check_filter_depth(depth)?;
+        match &x.kind {
+            Kind::Ref(id) => {
+                let &(ty, nullable) = outputs[0]
+                    .get(id)
+                    .or_else(|| outputs[1].get(id))
+                    .ok_or_else(|| Status::internal("dangling join filter reference"))?;
+                if ty != &x.ty {
+                    return Err(Status::internal("join filter reference type mismatch"));
+                }
+                if nullable && !x.nullable {
+                    return Err(Status::internal("join filter reference nullability mismatch"));
+                }
+            }
+            Kind::Lit(l) => {
+                let expected = types::literal(l)?;
+                if expected.ty != x.ty || matches!(l, L::Null(_)) && !x.nullable {
+                    return Err(Status::internal("join filter literal type mismatch"));
+                }
+            }
+            Kind::With(..) => return Err(Status::internal("unplaced shared input in join filter")),
+            Kind::Guard(..) => return Err(Status::internal("guard in join filter")),
+            Kind::Call(b, args) => {
+                b.verify(args, &x.ty, x.nullable)?;
+                if b.fallible
+                    || b.occurrence_id.is_some()
+                    || b.body.has_raise()
+                    || x.produces_draw()
+                    || seeded(x)
+                {
+                    return Err(Status::internal("fallible or volatile join filter"));
+                }
+                for a in args {
+                    walk(a, outputs, child_cols, depth + 1)?;
+                }
+                if cast_chain(x, child_cols) {
+                    return Err(Status::internal("lossy cast chain"));
+                }
+                check_value(x, child_cols)
+                    .map_err(|_| Status::internal("invalid join filter value"))?;
+            }
+        }
+        Ok(())
+    }
+    walk(expr, outputs, child_cols, 1)
 }
 
 fn source_facts(
@@ -325,6 +535,28 @@ impl Rows {
                     self.static_min_rows.max(other.static_min_rows)
                 };
                 Self { static_min_rows: min, static_max_rows: max }
+            }
+            JoinKind::LeftSemi => {
+                if self.static_max_rows == 0 || other.static_max_rows == 0 {
+                    return Self::exact(0);
+                }
+                Self {
+                    static_min_rows: if !has_cond && other.static_min_rows > 0 {
+                        self.static_min_rows
+                    } else {
+                        0
+                    },
+                    static_max_rows: self.static_max_rows,
+                }
+            }
+            JoinKind::LeftAnti => {
+                if self.static_max_rows == 0 || (!has_cond && other.static_min_rows > 0) {
+                    return Self::exact(0);
+                }
+                if other.static_max_rows == 0 {
+                    return self;
+                }
+                Self { static_min_rows: 0, static_max_rows: self.static_max_rows }
             }
         }
     }
@@ -441,10 +673,91 @@ fn simplify_value(
     }
 }
 
+fn hull_add(a: Option<AddChain>, b: Option<AddChain>) -> Option<AddChain> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(AddChain {
+            neg: x.neg.min(y.neg),
+            pos: x.pos.max(y.pos),
+            non_legacy: x.non_legacy || y.non_legacy,
+            safe: x.safe && y.safe,
+            same_atom: (x.same_atom == y.same_atom).then_some(x.same_atom).flatten(),
+        }),
+        (Some(x), None) | (None, Some(x)) => Some(AddChain { same_atom: None, ..x }),
+        (None, None) => None,
+    }
+}
+
+fn hull_mul(a: Option<MulChain>, b: Option<MulChain>) -> Option<MulChain> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(MulChain {
+            mag: x.mag.max(y.mag),
+            non_legacy: x.non_legacy || y.non_legacy,
+            safe: x.safe && y.safe,
+            same_atom: (x.same_atom == y.same_atom).then_some(x.same_atom).flatten(),
+        }),
+        (Some(x), None) | (None, Some(x)) => Some(MulChain { same_atom: None, ..x }),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct ChainFacts {
+    add: Option<AddChain>,
+    mul: Option<MulChain>,
+    float_add: bool,
+    float_mul: bool,
+}
+
+impl ChainFacts {
+    fn merge(&mut self, f: &Fact) {
+        self.add = hull_add(self.add, f.add.map(|ch| AddChain { same_atom: None, ..ch }));
+        self.mul = hull_mul(self.mul, f.mul.map(|ch| MulChain { same_atom: None, ..ch }));
+        self.float_add |= f.float_add;
+        self.float_mul |= f.float_mul;
+    }
+
+    fn apply(&self, f: &mut Fact) {
+        f.add = hull_add(f.add, self.add);
+        f.mul = hull_mul(f.mul, self.mul);
+        f.float_add |= self.float_add;
+        f.float_mul |= self.float_mul;
+    }
+}
+
+fn preserve_chains(
+    id: Id,
+    pre: Option<Fact>,
+    cols: &mut Columns,
+    aliases: &mut HashMap<Id, Expr>,
+    preserved: &mut HashMap<Id, ChainFacts>,
+) {
+    if let Some(pre) = pre
+        && (pre.add.is_some() || pre.mul.is_some() || pre.float_add || pre.float_mul)
+    {
+        let post = &cols[&id];
+        if pre.add != post.add
+            || pre.mul != post.mul
+            || (pre.float_add && !post.float_add)
+            || (pre.float_mul && !post.float_mul)
+        {
+            preserved.entry(id).or_default().merge(&pre);
+        }
+    }
+    if let Some(saved) = preserved.get(&id) {
+        saved.apply(cols.get_mut(&id).unwrap());
+        aliases.remove(&id);
+    }
+}
+
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
-fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()> {
+fn normalize(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    set: &Columns,
+    strict: bool,
+) -> Result<(HashMap<Id, Status>, HashMap<Id, ChainFacts>)> {
     let source = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
     // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
@@ -455,6 +768,8 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
     }
     let aggregating = !plan.aggregates.is_empty();
     let mut dropped_partial = false;
+    let mut deferred_arith: HashMap<Id, Status> = HashMap::new();
+    let mut preserved_chains: HashMap<Id, ChainFacts> = HashMap::new();
     loop {
         // Only Empty can be pruned or introduced here. Never clone a subtree.
         let empty_columns = |source: &Input| match source {
@@ -522,11 +837,24 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
             }
             match op {
                 Op::Aggregate { keys, mut calls } => {
+                    for (_, key) in &keys {
+                        if strict && infer(key, &cols).risk {
+                            return Err(unsupported("join", "fallible expression in a join read"));
+                        }
+                    }
                     for (_, call) in &mut calls {
                         if let Some(pred) = call.filter.take() {
+                            if strict && infer(&pred, &cols).risk {
+                                return Err(unsupported("join", "fallible expression in a join read"));
+                            }
+                            check_arith_chain_within(&pred, &cols, None)?;
                             call.filter = Some(simplify(pred, true, &aliases, budget)?);
                         }
                         if let Some(x) = call.arg.take() {
+                            if strict && infer(&x, &cols).risk {
+                                return Err(unsupported("join", "fallible expression in a join read"));
+                            }
+                            check_arith_chain_within(&x, &cols, None)?;
                             call.arg = Some(simplify_value(x, &aliases, budget, true)?);
                         }
                     }
@@ -537,6 +865,16 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
                 }
                 Op::Let(Binding::Project(mut items)) => {
                     for (id, x) in &mut items {
+                        if strict && infer(x, &cols).risk {
+                            return Err(unsupported("join", "fallible expression in a join read"));
+                        }
+                        if let Err(err) = check_arith_chain_within(x, &cols, None) {
+                            if strict {
+                                return Err(err);
+                            }
+                            deferred_arith.entry(*id).or_insert(err);
+                        }
+                        let pre = (!x.foldable()).then(|| infer(x, &cols));
                         *x = simplify_value(
                             std::mem::replace(x, Expr::null(T::Null)),
                             &aliases,
@@ -544,6 +882,10 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
                             aggregating,
                         )?;
                         record(*id, x, &mut cols, &mut aliases);
+                        preserve_chains(*id, pre, &mut cols, &mut aliases, &mut preserved_chains);
+                        if deferred_arith.contains_key(id) {
+                            aliases.remove(id);
+                        }
                         if x.produces_draw() {
                             previous_sort = None;
                         }
@@ -551,11 +893,29 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
                     ops.push(Op::Let(Binding::Project(items)));
                 }
                 Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
+                    if strict && infer(&x, &cols).risk {
+                        return Err(unsupported("join", "fallible expression in a join read"));
+                    }
+                    if let Err(err) = check_arith_chain_within(&x, &cols, None) {
+                        if strict {
+                            return Err(err);
+                        }
+                        deferred_arith.entry(id).or_insert(err);
+                    }
+                    let pre = (!x.foldable()).then(|| infer(&x, &cols));
                     let x = simplify_value(x, &aliases, budget, aggregating)?;
                     record(id, &x, &mut cols, &mut aliases);
+                    preserve_chains(id, pre, &mut cols, &mut aliases, &mut preserved_chains);
+                    if deferred_arith.contains_key(&id) {
+                        aliases.remove(&id);
+                    }
                     ops.push(Op::slot(id, x));
                 }
                 Op::Filter(x) => {
+                    if strict && infer(&x, &cols).risk {
+                        return Err(unsupported("join", "fallible expression in a join read"));
+                    }
+                    check_arith_chain_within(&x, &cols, None)?;
                     let x = simplify(x, true, &aliases, budget)?;
                     if let Some(pass) = boolean(&x) {
                         if !pass {
@@ -587,7 +947,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
                     let mut unique = false;
                     for k in keys {
                         let f = cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?;
-                        if !unique && !f.constant {
+                        if !unique && (!f.constant || deferred_arith.contains_key(&k.id)) {
                             kept.push(k);
                             unique = f.unique;
                         }
@@ -642,7 +1002,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
         if rows.static_max_rows == 0 {
             *source = Input::Leaf(empty(&plan.output));
             plan.aggregates.clear();
-            return Ok(());
+            return Ok((HashMap::new(), HashMap::new()));
         }
         plan.ops = ops;
         if before_input == empty_columns(source) && before == plan.ops {
@@ -651,7 +1011,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
             if dropped_partial && matches!(source, Input::Leaf(Leaf::Values { .. } | Leaf::Local { .. })) {
                 return Err(unsupported("local", "unproved eager local projection under aggregate"));
             }
-            return Ok(());
+            return Ok((deferred_arith, preserved_chains));
         }
     }
 }
@@ -680,10 +1040,136 @@ fn common_factor(op: F, args: &[Expr]) -> bool {
     left.iter().any(|x| !x.produces_draw() && right.iter().any(|y| same_pred(x, y)))
 }
 
-// Consult a producer's syntax without substituting it into the executable.
-fn check_value(e: &Expr, cols: &Columns, producers: &HashMap<Id, Expr>) -> Result<()> {
+#[derive(Default)]
+struct FoldableSlots {
+    // Non-atomic foldable calls extracted into private slots (e.g. `round(1)`,
+    // `try_mod(round(5), s_div)`).
+    calls: HashSet<Id>,
+    // Private non-output literal control slots (e.g. TRY divisor `2`). Valid
+    // inside non-Add/Mul foldable calls, never directly as foldable Add/Mul
+    // operands (so forged constant columns cannot bypass chain checks).
+    lits: HashSet<Id>,
+}
+
+fn is_foldable_expr(e: &Expr, foldable_slots: Option<&FoldableSlots>, allow_lit_slots: bool) -> bool {
+    let Some(slots) = foldable_slots else {
+        return e.foldable();
+    };
+    fn scoped(
+        e: &Expr,
+        slots: &FoldableSlots,
+        constants: &mut Vec<Id>,
+        allow_lit_slots: bool,
+    ) -> bool {
+        match &e.kind {
+            Kind::Lit(_) => true,
+            Kind::Ref(id) => {
+                constants.contains(id)
+                    || slots.calls.contains(id)
+                    || (allow_lit_slots && slots.lits.contains(id))
+            }
+            Kind::Call(b, args) => {
+                let child_lits = !matches!(b.def.id, F::Add | F::Mul);
+                b.def.can_fold && args.iter().all(|a| scoped(a, slots, constants, child_lits))
+            }
+            Kind::With(id, value, body) if scoped(value, slots, constants, allow_lit_slots) => {
+                constants.push(*id);
+                let result = scoped(body, slots, constants, allow_lit_slots);
+                constants.pop();
+                result
+            }
+            _ => false,
+        }
+    }
+    scoped(e, slots, &mut Vec::new(), allow_lit_slots)
+}
+
+fn check_arith_chain(e: &Expr, cols: &Columns, foldable_slots: Option<&FoldableSlots>) -> Result<()> {
     let Kind::Call(b, a) = &e.kind else { return Ok(()) };
-    let producer = |i: usize| a[i].id().and_then(|id| producers.get(&id)).unwrap_or(&a[i]);
+    let op = b.def.id;
+    if matches!(op, F::Add | F::Mul) && !is_foldable_expr(e, foldable_slots, false) {
+        if types::is_fractional(&e.ty) {
+            let has_chain = a.iter().any(|arg| {
+                !is_foldable_expr(arg, foldable_slots, false) && {
+                    let c = infer(arg, cols);
+                    if op == F::Add { c.float_add } else { c.float_mul }
+                }
+            });
+            if has_chain {
+                return Err(unsupported("float-reassoc", "floating arithmetic chain"));
+            }
+        }
+        // Spark's ReorderAssociativeOperator, Add/Multiply canonicalization,
+        // and PushFoldableIntoBranches can regroup non-foldable integral
+        // Add/Mul chains (mixing ANSI/TRY modes and crossing Project/Join/
+        // conditional boundaries). Foldable expressions are evaluated bottom-up
+        // by ConstantFolding first; in verify_pipeline, `foldable_slots`
+        // tracks foldable calls and private literal control slots.
+        if types::is_integral(&e.ty) {
+            let has_chain = a.iter().any(|arg| {
+                !is_foldable_expr(arg, foldable_slots, false)
+                    && match op {
+                        F::Add => infer(arg, cols).add.is_some(),
+                        F::Mul => infer(arg, cols).mul.is_some(),
+                        _ => false,
+                    }
+            });
+            let unsafe_chain = has_chain
+                && match op {
+                    F::Add => infer(e, cols)
+                        .add
+                        .is_some_and(|c| c.non_legacy && !c.safe && c.same_atom.is_none()),
+                    F::Mul => infer(e, cols)
+                        .mul
+                        .is_some_and(|c| c.non_legacy && !c.safe && c.same_atom.is_none()),
+                    _ => false,
+                };
+            if unsafe_chain {
+                return Err(unsupported("reassociate", "unproved intermediate overflow"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_arith_chain_within(
+    e: &Expr,
+    cols: &Columns,
+    foldable_slots: Option<&FoldableSlots>,
+) -> Result<()> {
+    fn walk(e: &Expr, cols: &mut Columns, foldable_slots: Option<&FoldableSlots>) -> Result<()> {
+        check_arith_chain(e, cols, foldable_slots)?;
+        match &e.kind {
+            Kind::Call(_, a) => {
+                for x in a {
+                    walk(x, cols, foldable_slots)?;
+                }
+            }
+            Kind::Guard(_, _, x) => walk(x, cols, foldable_slots)?,
+            Kind::With(id, v, body) => {
+                walk(v, cols, foldable_slots)?;
+                let prev = cols.insert(*id, infer(v, cols));
+                let res = walk(body, cols, foldable_slots);
+                match prev {
+                    Some(f) => {
+                        cols.insert(*id, f);
+                    }
+                    None => {
+                        cols.remove(id);
+                    }
+                }
+                res?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut scoped = cols.clone();
+    walk(e, &mut scoped, foldable_slots)
+}
+
+fn check_value(e: &Expr, cols: &Columns) -> Result<()> {
+    let Kind::Call(b, a) = &e.kind else { return Ok(()) };
     let op = b.def.id;
     if matches!(op, F::And | F::Or)
         && infer(&a[0], cols).risk
@@ -699,22 +1185,7 @@ fn check_value(e: &Expr, cols: &Columns, producers: &HashMap<Id, Expr>) -> Resul
     if cast_chain(e, cols) {
         return Err(unsupported("cast-chain", "lossy intermediate widening cast"));
     }
-    if matches!(op, F::Add | F::Mul)
-        && b.params.mode(&b.ctx) != Mode::Try
-        && !(a[0].id().is_some() && a[0] == a[1])
-        && (0..a.len()).any(|i| {
-            matches!(&producer(i).kind, Kind::Call(child, _)
-                if child.def.id == op && child.params.mode(&child.ctx) == b.params.mode(&b.ctx))
-        })
-    {
-        if types::is_fractional(&e.ty) {
-            return Err(unsupported("float-reassoc", "floating arithmetic chain"));
-        }
-        if types::is_integral(&e.ty) && infer(e, cols).risk {
-            return Err(unsupported("reassociate", "unproved intermediate overflow"));
-        }
-    }
-    Ok(())
+    check_arith_chain(e, cols, None)
 }
 
 // SimplifyCasts can drop a lossy widening cast below another cast, even
@@ -750,9 +1221,18 @@ struct Placement<'a> {
     project: bool,
     seed_scope: HashSet<i64>,
     seeds: HashSet<i64>,
+    deferred_arith: HashMap<Id, Status>,
+    preserved_chains: HashMap<Id, ChainFacts>,
 }
 
 impl Placement<'_> {
+    fn insert_col(&mut self, id: Id, mut f: Fact) {
+        if let Some(saved) = self.preserved_chains.get(&id) {
+            saved.apply(&mut f);
+        }
+        self.cols.insert(id, f);
+    }
+
     fn put(&mut self, id: Id, x: Expr) -> Result<Expr> {
         let atom = reference(id, &x);
         if fails(&x, &self.cols) {
@@ -764,7 +1244,7 @@ impl Placement<'_> {
             self.fallible = true;
         }
         let f = facts::placed(&x, &self.cols);
-        self.cols.insert(id, f);
+        self.insert_col(id, f);
         self.ops.push(Op::slot(id, x));
         Ok(atom)
     }
@@ -841,6 +1321,9 @@ impl Placement<'_> {
     }
 
     fn force(&mut self, id: Id, path: &[(Id, Test)]) -> Result<()> {
+        if let Some(err) = self.deferred_arith.get(&id) {
+            return Err(err.clone());
+        }
         if let Some(x) = self.pending.remove(&id) {
             let fact = infer(&x, &self.cols);
             let demand = if fact.risk || x.produces_draw() { path } else { &[] };
@@ -857,7 +1340,7 @@ impl Placement<'_> {
     }
 
     fn lower(&mut self, e: Expr, path: &[(Id, Test)]) -> Result<Expr> {
-        check_value(&e, &self.cols, &self.producers)?;
+        check_value(&e, &self.cols)?;
         let (b, mut args) = match e.kind {
             Kind::Ref(id) => {
                 self.force(id, path)?;
@@ -939,7 +1422,7 @@ impl Placement<'_> {
     fn conjuncts(&mut self, x: Expr, terms: &mut Vec<Expr>) -> Result<()> {
         // Once split, an AND no longer exposes shared disjuncts to lower().
         if x.call(F::And).is_some() {
-            check_value(&x, &self.cols, &self.producers)?;
+            check_value(&x, &self.cols)?;
         }
         match x.kind {
             Kind::With(id, value, body) => {
@@ -1040,7 +1523,7 @@ impl Placement<'_> {
         ids.sort_unstable();
         for id in ids {
             let fact = infer(&self.pending[&id], &self.cols);
-            self.cols.insert(id, fact);
+            self.insert_col(id, fact);
         }
         Ok(())
     }
@@ -1134,7 +1617,14 @@ fn check_updates(
     Ok(())
 }
 
-fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, input: Boundary) -> Result<VerifiedOutput> {
+fn schedule(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    ctx: &Ctx,
+    input: Boundary,
+    deferred_arith: HashMap<Id, Status>,
+    preserved_chains: HashMap<Id, ChainFacts>,
+) -> Result<VerifiedOutput> {
     let source = &mut plan.input;
     let mut set_order = match source {
         Input::Set { order, .. } => *order,
@@ -1177,6 +1667,8 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, input: Boundary) -
         project: false,
         seed_scope: HashSet::new(),
         seeds: HashSet::new(),
+        deferred_arith,
+        preserved_chains,
     };
     let mut order = set_order.map(|o| o.keys().to_vec()).unwrap_or_default();
     let mut ordinal = has_ordinal.then_some(Ordinal);
@@ -1221,7 +1713,7 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, input: Boundary) -
                 p.project = true;
                 for (id, x) in items {
                     let fact = infer(&x, &p.cols);
-                    p.cols.insert(id, fact);
+                    p.insert_col(id, fact);
                     let produces_draw = x.produces_draw();
                     if !produces_draw {
                         p.producers.insert(id, x.clone());
@@ -1243,7 +1735,8 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, input: Boundary) -
                 }
             }
             Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
-                p.cols.insert(id, infer(&x, &p.cols));
+                let fact = infer(&x, &p.cols);
+                p.insert_col(id, fact);
                 p.pending.insert(id, x);
             }
             Op::Filter(x) => {
@@ -1458,6 +1951,9 @@ fn verify_stage(
     strict: bool,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
+    if let Input::Join { filter: Some(f), .. } = &plan.input {
+        check_expr_depth(f, 1)?;
+    }
     if strict && has_draw(plan) {
         return Err(Status::internal("volatile expression in a join read"));
     }
@@ -1474,17 +1970,18 @@ fn verify_stage(
             }
             boundary(columns, &l, &r, &plan.ops, &plan.output)?
         }
-        Input::Join { kind, left, right, on, columns, split, rows } => {
+        Input::Join { kind, left, right, on, filter, columns, split, rows } => {
             let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
             let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
-            if *rows != Some(l.rows.join(r.rows, *kind, !on.is_empty())) {
+            let has_cond = !on.is_empty() || filter.is_some();
+            if *rows != Some(l.rows.join(r.rows, *kind, has_cond)) {
                 return Err(Status::internal("invalid join row bounds"));
             }
             // Join columns start a new domain: no id any child stage defined.
             if columns.iter().any(|a| allocated.contains(&a.id)) {
                 return Err(Status::internal("join column reuses a child definition"));
             }
-            join_boundary(*kind, on, columns, *split, &l, &r)?
+            join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r)?
         }
     };
     let output = verify_pipeline(plan, imports, input, allocated, strict)?;
@@ -1519,6 +2016,8 @@ fn verify_pipeline(
     let mut random_rows = false;
     let mut cols = Columns::new();
     let mut definitions = HashMap::new();
+    let mut foldable_slots = FoldableSlots::default();
+    let output_ids: HashSet<Id> = plan.output.iter().map(|a| a.id).collect();
     let mut passed = HashSet::new();
     // Column zero is the private source ordinal. Only slicing may read it.
     let mut ids = HashSet::new();
@@ -1699,6 +2198,9 @@ fn verify_pipeline(
         Input::Leaf(Leaf::Values { columns, ord, rows }) => {
             // Cells have no access to the columns or ordinal they define.
             for x in rows.iter().flatten() {
+                if x.fallible() {
+                    return Err(Status::internal("fallible inline table"));
+                }
                 verify(x, &ids, &seen, &nullability, &mut occurrences, &mut calls, &guards, &mut vec![])?;
             }
             if *ord == 0
@@ -1810,10 +2312,20 @@ fn verify_pipeline(
             if cast_chain_within(x, &cols) {
                 return Err(Status::internal("lossy cast chain"));
             }
+            if check_arith_chain_within(x, &cols, Some(&foldable_slots)).is_err() {
+                return Err(Status::internal("unsafe arithmetic chain"));
+            }
             if let Op::Let(Binding::Slot { id, .. }) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
                     body = value;
+                }
+                if matches!(body.kind, Kind::Lit(_)) {
+                    if !output_ids.contains(id) {
+                        foldable_slots.lits.insert(*id);
+                    }
+                } else if !body.atom() && is_foldable_expr(body, Some(&foldable_slots), true) {
+                    foldable_slots.calls.insert(*id);
                 }
                 definitions.insert(*id, body);
                 if path.is_empty() {
@@ -1895,6 +2407,8 @@ fn verify_pipeline(
                 guards = Guards::default();
                 passed.clear();
                 definitions.clear();
+                foldable_slots.calls.clear();
+                foldable_slots.lits.clear();
                 effective_order.clear();
                 set_order = None;
                 unique = keys.is_empty();

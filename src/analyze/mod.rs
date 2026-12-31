@@ -401,38 +401,67 @@ struct Occurrence {
     metadata: Vec<Attr>,
     was_hidden: std::collections::HashSet<Id>,
     direct: bool,
+    dropped_by_join: bool,
+    ambiguous_star: bool,
 }
 
-// Split a bound conjunction into (left key, right key, null-safe) triples.
-// Each key reads only one side; anything else is a theta join (B4).
-fn equi_keys(x: Expr, origin: &[HashMap<Id, Id>; 2], keys: &mut Vec<(Expr, Expr, bool)>) -> Result<()> {
-    let theta = || unsupported("join", "non-equi join condition");
-    let Kind::Call(b, mut args) = x.kind else { return Err(theta()) };
-    match b.def.id {
-        Func::And => {
+// Split a bound conjunction into hash-joinable (left key, right key, null-safe)
+// triples plus residual theta conjuncts.
+fn split_on(
+    x: Expr,
+    origin: &[HashMap<Id, Id>; 2],
+    keys: &mut Vec<(Expr, Expr, bool)>,
+    residual: &mut Vec<Expr>,
+) {
+    let side = |e: &Expr| {
+        let mut refs = std::collections::HashSet::new();
+        e.refs(&mut refs);
+        (0..2).find(|&s| !refs.is_empty() && refs.iter().all(|id| origin[s].contains_key(id)))
+    };
+    if let Kind::Call(ref b, ref args) = x.kind {
+        if b.def.id == Func::And {
+            let Kind::Call(_, args) = x.kind else { unreachable!() };
             for term in args {
-                equi_keys(term, origin, keys)?;
+                split_on(term, origin, keys, residual);
             }
-            Ok(())
+            return;
         }
-        Func::Eq | Func::NullSafe => {
-            let side = |x: &Expr| {
-                let mut refs = std::collections::HashSet::new();
-                x.refs(&mut refs);
-                (0..2).find(|&s| !refs.is_empty() && refs.iter().all(|id| origin[s].contains_key(id)))
-            };
-            let r = args.pop().unwrap();
-            let l = args.pop().unwrap();
-            let pair = match (side(&l), side(&r)) {
-                (Some(0), Some(1)) => (l, r),
-                (Some(1), Some(0)) => (r, l),
-                _ => return Err(theta()),
-            };
-            keys.push((pair.0, pair.1, b.def.id == Func::NullSafe));
-            Ok(())
+        if matches!(b.def.id, Func::Eq | Func::NullSafe)
+            && args.len() == 2
+            && place::join_key_type(&args[0].ty)
+        {
+            match (side(&args[0]), side(&args[1])) {
+                (Some(0), Some(1)) => {
+                    let null_safe = b.def.id == Func::NullSafe;
+                    let Kind::Call(_, mut args) = x.kind else { unreachable!() };
+                    let r = args.pop().unwrap();
+                    let l = args.pop().unwrap();
+                    keys.push((l, r, null_safe));
+                    return;
+                }
+                (Some(1), Some(0)) => {
+                    let null_safe = b.def.id == Func::NullSafe;
+                    let Kind::Call(_, mut args) = x.kind else { unreachable!() };
+                    let l = args.pop().unwrap();
+                    let r = args.pop().unwrap();
+                    keys.push((l, r, null_safe));
+                    return;
+                }
+                _ => {}
+            }
         }
-        _ => Err(theta()),
     }
+    residual.push(x);
+}
+
+// Build a balanced AND tree so flattening and rebuilding residual join terms
+// cannot turn a balanced input into linear recursion depth.
+fn balance_and(mut terms: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+    if terms.len() == 1 {
+        return Ok(terms.pop().unwrap());
+    }
+    let right = terms.split_off(terms.len() / 2);
+    Func::And.bind(vec![balance_and(terms, ctx)?, balance_and(right, ctx)?], ctx)
 }
 
 // Move a key expression from join columns into its child's domain.
@@ -698,9 +727,8 @@ impl Binder<'_> {
             ir::JoinKind::LeftOuter => JoinKind::LeftOuter,
             ir::JoinKind::RightOuter => JoinKind::RightOuter,
             ir::JoinKind::FullOuter => JoinKind::FullOuter,
-            ir::JoinKind::LeftSemi | ir::JoinKind::LeftAnti => {
-                return Err(unsupported("join", "semi or anti join"));
-            }
+            ir::JoinKind::LeftSemi => JoinKind::LeftSemi,
+            ir::JoinKind::LeftAnti => JoinKind::LeftAnti,
         };
         if natural && base_kind == JoinKind::Cross {
             return Err(crate::errors::frontend(
@@ -708,6 +736,9 @@ impl Binder<'_> {
                 "INCOMPATIBLE_JOIN_TYPES",
                 ["NATURAL".into(), "CROSS".into()],
             ));
+        }
+        if natural && base_kind.drops_right() {
+            return Err(unsupported("join", "natural semi or anti join"));
         }
         // Carry each child's live USING/NATURAL hidden columns across the
         // join boundary by appending them to the child's exported prefix.
@@ -718,27 +749,51 @@ impl Binder<'_> {
         let mut columns = vec![];
         let mut visible_cols = [vec![], vec![]];
         let mut carried_hidden = [vec![], vec![]];
+        // Record plan_ids that have live DataFrame stars in BOTH child outputs
+        // at this join so Spark's subtree-local ambiguity persists even if an
+        // outer Project later prunes the ambiguous columns, without shadowing
+        // outer live copies when only one branch had a live star.
+        let both_live_stars: std::collections::HashSet<i64> = {
+            let live_stars = |stage: &Stage, plans: &Plans| -> std::collections::HashSet<i64> {
+                let ids: std::collections::HashSet<Id> = stage.output.iter().map(|a| a.id).collect();
+                plans
+                    .iter()
+                    .filter(|(_, occs)| {
+                        occs.iter().any(|o| o.attrs.iter().all(|a| ids.contains(&a.id)))
+                    })
+                    .map(|(&pid, _)| pid)
+                    .collect()
+            };
+            let ls = live_stars(&left, &left_plans);
+            let rs = live_stars(&right, &right_plans);
+            ls.intersection(&rs).copied().collect()
+        };
         // Per side: join id -> child id, and child id -> first join column.
         let mut origin = [HashMap::new(), HashMap::new()];
         for (side, (stage, plans)) in [(&left, left_plans), (&right, right_plans)].into_iter().enumerate() {
             let padded = if side == 0 { base_kind.pads_left() } else { base_kind.pads_right() };
+            let dropped = side == 1 && base_kind.drops_right();
             let mut first: HashMap<Id, Attr> = HashMap::new();
-            let mut same = HashMap::new();
+            let mut remapped: HashMap<Id, Id> = HashMap::new();
             for (pos, a) in stage.output.iter().enumerate() {
-                // One child definition repeated under one name stays one column.
+                // One child expression id keeps one join id even when case or
+                // qualifier differs (e.g. `SELECT id, ID`), preserving Spark's
+                // AttributeSet identity for USING removal and ON resolution.
                 let nullable = a.nullable || padded;
-                let key = (a.id, a.name.clone(), a.qualifier.clone());
-                let attr = match same.get(&key) {
-                    Some(attr) => Attr::clone(attr),
+                let id = match remapped.get(&a.id) {
+                    Some(&id) => id,
                     None => {
-                        let attr = Attr { id: self.budget.id()?, nullable, ..a.clone() };
-                        same.insert(key, attr.clone());
-                        origin[side].insert(attr.id, a.id);
-                        first.entry(a.id).or_insert_with(|| attr.clone());
-                        attr
+                        let id = self.budget.id()?;
+                        remapped.insert(a.id, id);
+                        origin[side].insert(id, a.id);
+                        id
                     }
                 };
-                columns.push(attr.clone());
+                let attr = Attr { id, nullable, ..a.clone() };
+                first.entry(a.id).or_insert_with(|| attr.clone());
+                if !dropped {
+                    columns.push(attr.clone());
+                }
                 if pos < vis_lens[side] {
                     visible_cols[side].push(attr);
                 } else {
@@ -746,7 +801,16 @@ impl Binder<'_> {
                 }
             }
             for (plan, occurrences) in plans {
-                for Occurrence { attrs, metadata, was_hidden, direct } in occurrences {
+                let mark_star_ambiguous = both_live_stars.contains(&plan);
+                for Occurrence {
+                    attrs,
+                    metadata,
+                    was_hidden,
+                    direct,
+                    dropped_by_join,
+                    ambiguous_star,
+                } in occurrences
+                {
                     self.budget.charge(attrs.len() + metadata.len())?;
                     let remap = |a: Attr| match first.get(&a.id) {
                         Some(to) => Attr { id: to.id, nullable: to.nullable, ..a },
@@ -764,12 +828,15 @@ impl Binder<'_> {
                         metadata,
                         was_hidden,
                         direct,
+                        dropped_by_join: dropped_by_join || dropped,
+                        ambiguous_star: ambiguous_star || mark_star_ambiguous,
                     });
                 }
             }
         }
         let split = left.output.len();
         let mut keys = vec![];
+        let mut residual = vec![];
         let mut coalesce_items = vec![];
         if !natural && using.is_empty() {
             self.output = visible_cols[0].iter().chain(&visible_cols[1]).cloned().collect();
@@ -783,7 +850,14 @@ impl Binder<'_> {
                     let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
                     return Err(analysis("JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", [format!(r#""{name}""#), ty]));
                 }
-                equi_keys(x, &origin, &mut keys)?;
+                if x.produces_draw() || place::seeded(&x) {
+                    return Err(unsupported("join", "volatile expression in a join read"));
+                }
+                split_on(x, &origin, &mut keys, &mut residual);
+            }
+            if base_kind.drops_right() {
+                self.output = visible_cols[0].clone();
+                self.using_hidden = carried_hidden[0].clone();
             }
             // Above the join, every branch occurrence is at depth one or more.
             for o in self.plans.values_mut().flatten() {
@@ -879,6 +953,9 @@ impl Binder<'_> {
                         newly_hidden_ids.insert(r.id);
                         new_hidden[1].push(r.clone());
                     }
+                    JoinKind::LeftSemi | JoinKind::LeftAnti => {
+                        merged_keys.push(l.clone());
+                    }
                     JoinKind::RightOuter => {
                         merged_keys.push(r.clone());
                         newly_hidden_ids.insert(l.id);
@@ -915,18 +992,33 @@ impl Binder<'_> {
                     output.push(a.clone());
                 }
             }
-            for a in &visible_cols[1] {
-                if !right_used_ids.contains(&a.id) {
-                    output.push(a.clone());
+            if !base_kind.drops_right() {
+                for a in &visible_cols[1] {
+                    if !right_used_ids.contains(&a.id) {
+                        output.push(a.clone());
+                    }
                 }
             }
             self.output = output;
             // Spark Analyzer appends this join's hidden keys before carried
             // child metadata so qualified `t.*` follows the exact Spark order.
+            // SEMI/ANTI drops all right-side columns and metadata, preserving left's.
             let [nh0, nh1] = new_hidden;
             let [ch0, ch1] = carried_hidden;
-            self.using_hidden = nh0.into_iter().chain(nh1).chain(ch0).chain(ch1).collect();
+            self.using_hidden = if base_kind.drops_right() {
+                ch0
+            } else {
+                nh0.into_iter().chain(nh1).chain(ch0).chain(ch1).collect()
+            };
         }
+        let filter = if residual.is_empty() {
+            None
+        } else {
+            let mut origin_both = origin[0].clone();
+            origin_both.extend(origin[1].iter().map(|(&k, &v)| (k, v)));
+            let terms: Vec<_> = residual.into_iter().map(|e| rebase(e, &origin_both)).collect();
+            Some(balance_and(terms, &self.rules.ctx)?)
+        };
         let mut on = vec![];
         for (l, r, null_safe) in keys {
             let ty = l.ty.clone();
@@ -951,14 +1043,15 @@ impl Binder<'_> {
             }
             on.push(JoinCond { left: ids[0], right: ids[1], null_safe, ty });
         }
+        let has_cond = !on.is_empty() || filter.is_some();
         let kind = match base_kind {
             JoinKind::Inner | JoinKind::Cross => {
-                if on.is_empty() { JoinKind::Cross } else { JoinKind::Inner }
+                if !has_cond { JoinKind::Cross } else { JoinKind::Inner }
             }
             other => other,
         };
         let (left, right) = (Box::new(left), Box::new(right));
-        self.input = Some(Input::Join { kind, left, right, on, columns, split, rows: None });
+        self.input = Some(Input::Join { kind, left, right, on, filter, columns, split, rows: None });
         if !coalesce_items.is_empty() {
             self.ops.push(Op::Let(Binding::Project(coalesce_items)));
         }
@@ -979,12 +1072,17 @@ impl Binder<'_> {
         self.output.iter().chain(&self.using_hidden).any(|a| a.id == id)
     }
 
-    // resolveDataFrameStarByPlanId: occurrences with a removed column drop
-    // out; more than one survivor is ambiguous, with no depth preference.
-    // USING/NATURAL hidden columns remain live for Connect DataFrame stars.
+    // resolveDataFrameStarByPlanId (ColumnResolutionHelper.scala:730-756):
+    // Any subtree that already detected a star ambiguity propagates it even
+    // across a later Project pruning; otherwise filter to live occurrences so
+    // pruned/dropped single copies do not shadow outer live copies.
     fn original(&self, id: i64, name: &[String]) -> Result<&[Attr]> {
+        let occurrences = self.occurrences(id, name)?;
+        if occurrences.iter().any(|o| o.ambiguous_star) {
+            return Err(ambiguous_frame(name));
+        }
         let live = |o: &&Occurrence| o.attrs.iter().all(|a| self.is_live(a.id));
-        let mut it = self.occurrences(id, name)?.iter().filter(live);
+        let mut it = occurrences.iter().filter(live);
         match (it.next(), it.next()) {
             (Some(one), None) => Ok(&one.attrs),
             (None, _) => Err(unresolved_frame(name)),
@@ -1156,7 +1254,9 @@ impl Binder<'_> {
             let in_output = self.output.iter().any(|a| a.id == attr.id);
             let in_hidden = self.using_hidden.iter().any(|a| a.id == attr.id);
             if !in_output && !in_hidden {
-                pruned = true;
+                if !occurrence.dropped_by_join {
+                    pruned = true;
+                }
             } else if in_output && !from_meta && !occurrence.was_hidden.contains(&attr.id) {
                 if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
                     found_vis.push((attr, occurrence.direct));
@@ -1432,7 +1532,23 @@ impl Binder<'_> {
                 // any inner USING/NATURAL hidden columns.
                 self.using_hidden.clear();
                 if !columns.is_empty() {
-                    self.rename(columns)?
+                    self.rename(columns)?;
+                    // Spark lowers an explicit table column alias list `t(c1, c2)`
+                    // into distinct column definitions. Allocate fresh ids for any
+                    // repeated definition so `(SELECT id, id) l(id, x)` has
+                    // pairwise-distinct ids without adding empty projects on VALUES.
+                    let mut seen = std::collections::HashSet::with_capacity(self.output.len());
+                    let mut items = vec![];
+                    for attr in &mut self.output {
+                        if !seen.insert(attr.id) {
+                            let id = self.budget.id()?;
+                            items.push((id, attr.reference()));
+                            attr.id = id;
+                        }
+                    }
+                    if !items.is_empty() {
+                        self.ops.push(Op::Let(Binding::Project(items)));
+                    }
                 }
                 for c in &mut self.output {
                     c.qualifier = Some(name.clone())
@@ -1497,6 +1613,8 @@ impl Binder<'_> {
                     metadata: self.using_hidden.clone(),
                     was_hidden: self.using_hidden.iter().map(|a| a.id).collect(),
                     direct: false,
+                    dropped_by_join: false,
+                    ambiguous_star: false,
                 }],
             );
         }

@@ -549,6 +549,10 @@ pub enum Tpl {
 }
 
 impl Tpl {
+    pub fn has_raise(&self) -> bool {
+        self.any(|t| matches!(t, Self::Raise(..)))
+    }
+
     pub fn any(&self, check: fn(&Self) -> bool) -> bool {
         check(self)
             || match self {
@@ -1962,10 +1966,13 @@ fn divide(n: &str, a: &[Expr], t: &T, mode: Mode) -> Result<Tpl> {
         }
     };
     // A literal nonzero divisor makes the zero and null arms unreachable.
-    // Omit them to avoid deep SELECT stacks for left-associated chains.
-    if matches!(n, "/" | "%")
-        && (matches!(a[1].kind,Kind::Lit(Literal::Double(v)) if v!=0.0)
-            || matches!(a[1].kind,Kind::Lit(Literal::Int(v)) if v!=0))
+    // Omit them to match `proven_divisor` (avoiding deep SELECT stacks and
+    // unreachable `Tpl::Raise` templates inside anchor-free join filters).
+    if matches!(n, "/" | "%" | "pmod")
+        && !matches!(t, T::Decimal(..))
+        && (matches!(a[1].kind, Kind::Lit(Literal::Double(v)) if v != 0.0)
+            || matches!(a[1].kind, Kind::Lit(Literal::Int(v)) if v != 0)
+            || matches!(a[1].kind, Kind::Lit(Literal::Long(v)) if v != 0))
     {
         return Ok(value);
     }
