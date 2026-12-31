@@ -2168,6 +2168,7 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
                 std::mem::replace(x, Expr::null(T::Null)),
                 false,
                 &HashMap::new(),
+                &mut facts::Columns::new(),
                 budget,
             )?;
         }

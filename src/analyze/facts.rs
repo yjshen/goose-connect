@@ -9,35 +9,6 @@ use std::collections::{HashMap, HashSet};
 pub(super) type Columns = HashMap<Id, Fact>;
 type Interval = (i128, i128);
 
-// O(1) compositional summaries of integral Add/Mul chains so Catalyst's
-// ReorderAssociativeOperator, Add/Multiply canonicalization, and branch
-// pushdown hazards survive Project, Set, Join, and conditional boundaries
-// without exponential DAG traversal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AddChain {
-    pub neg: i128,
-    pub pos: i128,
-    pub non_legacy: bool,
-    pub safe: bool,
-    // Some((id, mode)) iff every flattened leaf is the exact same non-volatile
-    // Ref(id) combined solely by same-mode Add (never merged across branches
-    // or identity wrappers). Any parenthesization of v + v + ... + v has
-    // identical overflow behavior.
-    pub same_atom: Option<(Id, Mode)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MulChain {
-    pub mag: u128,
-    pub non_legacy: bool,
-    pub safe: bool,
-    // Some((id, mode)) iff every flattened leaf is the exact same non-volatile
-    // Ref(id) combined solely by same-mode Mul (never merged across branches
-    // or identity wrappers). Any parenthesization of v * v * ... * v has
-    // identical overflow behavior.
-    pub same_atom: Option<(Id, Mode)>,
-}
-
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Fact {
     pub range: Option<Interval>,
@@ -53,10 +24,6 @@ pub(super) struct Fact {
     // Produced (through renames) by a widening cast that rounds. Spark can
     // drop it below a later cast (SimplifyCasts), even through a set.
     pub lossy_cast: bool,
-    pub add: Option<AddChain>,
-    pub mul: Option<MulChain>,
-    pub float_add: bool,
-    pub float_mul: bool,
     pub unique: bool,
     pub group_key: Option<Id>,
     nonzero: bool,
@@ -94,102 +61,10 @@ pub(super) struct SourceProperties {
     pub has_ordinal: bool,
 }
 
-fn merge_add(arms: &[Fact]) -> Option<AddChain> {
-    if !arms.iter().any(|c| c.add.is_some()) {
-        return None;
-    }
-    let (mut neg, mut pos, mut non_legacy, mut safe) = (0i128, 0i128, false, true);
-    for c in arms {
-        if let Some(ch) = c.add {
-            neg = neg.min(ch.neg);
-            pos = pos.max(ch.pos);
-            non_legacy |= ch.non_legacy;
-            safe &= ch.safe;
-        } else if let Some((lo, hi)) = c.range {
-            neg = neg.min(lo.min(0));
-            pos = pos.max(hi.max(0));
-        } else {
-            non_legacy = true;
-            safe = false;
-        }
-    }
-    Some(AddChain { neg, pos, non_legacy, safe, same_atom: None })
-}
-
-fn merge_mul(arms: &[Fact]) -> Option<MulChain> {
-    if !arms.iter().any(|c| c.mul.is_some()) {
-        return None;
-    }
-    let (mut mag, mut non_legacy, mut safe) = (1u128, false, true);
-    for c in arms {
-        if let Some(ch) = c.mul {
-            mag = mag.max(ch.mag);
-            non_legacy |= ch.non_legacy;
-            safe &= ch.safe;
-        } else if let Some((lo, hi)) = c.range {
-            mag = mag.max(lo.unsigned_abs().max(hi.unsigned_abs()).max(1));
-        } else {
-            non_legacy = true;
-            safe = false;
-        }
-    }
-    Some(MulChain { mag, non_legacy, safe, same_atom: None })
-}
-
-// Propagate an inner AddChain across a wrapping arithmetic op that Catalyst
-// could either eliminate across multiple rounds (e.g. * -1 * -1 => * 1) or
-// keep intact. Both the inner chain and the outer op's full result range are
-// merged so neither path can be underestimated.
-fn wrap_add(inputs: &[Fact], result: Option<Interval>) -> Option<AddChain> {
-    let mut ch = merge_add(inputs)?;
-    match result {
-        Some((lo, hi)) => {
-            ch.neg = ch.neg.min(lo.min(0));
-            ch.pos = ch.pos.max(hi.max(0));
-        }
-        None => {
-            ch.non_legacy = true;
-            ch.safe = false;
-        }
-    }
-    Some(ch)
-}
-
-fn wrap_mul(inputs: &[Fact], result: Option<Interval>) -> Option<MulChain> {
-    let mut ch = merge_mul(inputs)?;
-    match result {
-        Some((lo, hi)) => {
-            ch.mag = ch.mag.max(lo.unsigned_abs().max(hi.unsigned_abs()).max(1));
-        }
-        None => {
-            ch.non_legacy = true;
-            ch.safe = false;
-        }
-    }
-    Some(ch)
-}
-
-fn may_be_zero(arg: &Expr, c: &Fact) -> bool {
-    match &arg.kind {
-        Kind::Lit(L::Float(v)) => *v == 0.0,
-        Kind::Lit(L::Double(v)) => *v == 0.0,
-        _ => !c.nonzero,
-    }
-}
-
-fn may_be_one(arg: &Expr, c: &Fact) -> bool {
-    match &arg.kind {
-        Kind::Lit(L::Float(v)) => *v == 1.0,
-        Kind::Lit(L::Double(v)) => *v == 1.0,
-        _ => c.range.is_none_or(|(lo, hi)| lo <= 1 && 1 <= hi),
-    }
-}
-
 // A set defines new columns. Only facts true for both inputs survive;
 // uniqueness, grouping, and evaluation dependencies are domain-local.
 pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
     let hull = |a: Interval, b: Interval| (a.0.min(b.0), a.1.max(b.1));
-    let arms = [a, b];
     Fact {
         range: a.range.zip(b.range).map(|(a, b)| hull(a, b)),
         integer_origin: a.integer_origin.zip(b.integer_origin).map(|(a, b)| hull(a, b)),
@@ -198,10 +73,6 @@ pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
         nonzero: a.nonzero && b.nonzero,
         nonnull: !nullable,
         lossy_cast: a.lossy_cast || b.lossy_cast,
-        add: merge_add(&arms),
-        mul: merge_mul(&arms),
-        float_add: a.float_add || b.float_add,
-        float_mul: a.float_mul || b.float_mul,
         ..Fact::default()
     }
 }
@@ -220,10 +91,6 @@ pub(super) fn join_column(f: Fact, padded: bool) -> Fact {
         nonzero: f.nonzero,
         nonnull: f.nonnull && !padded,
         lossy_cast: f.lossy_cast,
-        add: f.add.map(|ch| AddChain { same_atom: None, ..ch }),
-        mul: f.mul.map(|ch| MulChain { same_atom: None, ..ch }),
-        float_add: f.float_add,
-        float_mul: f.float_mul,
         ..Fact::default()
     }
 }
@@ -740,242 +607,6 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f.competing = failures > 1 || a.iter().any(|c| c.competing);
             if f.risk {
                 f.range = None;
-            }
-            match op {
-                F::Positive => {
-                    f.add = a[0].add;
-                    f.mul = a[0].mul;
-                    f.float_add = a[0].float_add;
-                    f.float_mul = a[0].float_mul;
-                }
-                F::Negative => {
-                    if types::is_integral(&e.ty) {
-                        f.add = wrap_add(&[a[0]], f.range);
-                        f.mul = wrap_mul(&[a[0]], f.range);
-                    }
-                    f.float_add = a[0].float_add;
-                    f.float_mul = a[0].float_mul;
-                }
-                F::Cast if args[0].ty == e.ty => {
-                    f.add = a[0].add.map(|ch| AddChain { same_atom: None, ..ch });
-                    f.mul = a[0].mul.map(|ch| MulChain { same_atom: None, ..ch });
-                    f.float_add = a[0].float_add;
-                    f.float_mul = a[0].float_mul;
-                }
-                F::If | F::CaseWhen | F::Coalesce => {
-                    let arms: Vec<Fact> = match op {
-                        F::Coalesce => a.clone(),
-                        F::If => a.get(1..).unwrap_or(&[]).to_vec(),
-                        F::CaseWhen => {
-                            let last = a.len().saturating_sub(1);
-                            a.iter()
-                                .enumerate()
-                                .filter(|&(i, _)| i % 2 == 1 || (a.len() % 2 == 1 && i == last))
-                                .map(|(_, c)| *c)
-                                .collect()
-                        }
-                        _ => vec![],
-                    };
-                    f.add = merge_add(&arms);
-                    f.mul = merge_mul(&arms);
-                    f.float_add = arms.iter().any(|c| c.float_add);
-                    f.float_mul = arms.iter().any(|c| c.float_mul);
-                }
-                F::Sub if a.len() == 2 && args[0] != args[1] => {
-                    if types::is_integral(&e.ty) {
-                        f.add = wrap_add(&[a[0], a[1]], f.range);
-                        f.mul = wrap_mul(&[a[0], a[1]], f.range);
-                    }
-                    if may_be_zero(&args[1], &a[1]) {
-                        f.float_add = a[0].float_add;
-                        f.float_mul = a[0].float_mul;
-                    }
-                }
-                F::Div | F::Quotient if a.len() == 2 && args[0] != args[1] => {
-                    if types::is_integral(&e.ty) {
-                        f.add = wrap_add(&[a[0]], f.range);
-                        f.mul = wrap_mul(&[a[0]], f.range);
-                    }
-                    if may_be_one(&args[1], &a[1]) {
-                        f.float_add = a[0].float_add;
-                        f.float_mul = a[0].float_mul;
-                    }
-                }
-                F::Add if a.len() == 2 && types::is_fractional(&e.ty) => {
-                    f.float_add = true;
-                    if args[0] != args[1] {
-                        if may_be_zero(&args[1], &a[1]) {
-                            f.float_mul |= a[0].float_mul;
-                        }
-                        if may_be_zero(&args[0], &a[0]) {
-                            f.float_mul |= a[1].float_mul;
-                        }
-                    }
-                }
-                F::Mul if a.len() == 2 && types::is_fractional(&e.ty) => {
-                    f.float_mul = true;
-                    if args[0] != args[1] {
-                        if may_be_one(&args[1], &a[1]) {
-                            f.float_add |= a[0].float_add;
-                        }
-                        if may_be_one(&args[0], &a[0]) {
-                            f.float_add |= a[1].float_add;
-                        }
-                    }
-                }
-                F::Add if a.len() == 2 && types::is_integral(&e.ty) => {
-                    let (min_b, max_b) = integral_domain(&e.ty).unwrap();
-                    let mode = b.params.mode(&b.ctx);
-                    let mode_nl = mode != Mode::Legacy;
-                    let side = |arg: &Expr, c: &Fact| {
-                        if arg.foldable() {
-                            match c.range {
-                                Some((lo, hi)) => AddChain {
-                                    neg: lo.min(0),
-                                    pos: hi.max(0),
-                                    non_legacy: false,
-                                    safe: true,
-                                    same_atom: None,
-                                },
-                                None => AddChain {
-                                    neg: 0,
-                                    pos: 0,
-                                    non_legacy: false,
-                                    safe: false,
-                                    same_atom: None,
-                                },
-                            }
-                        } else if let Some(ch) = c.add {
-                            ch
-                        } else {
-                            let same_atom =
-                                (!c.volatile).then(|| arg.id().map(|id| (id, mode))).flatten();
-                            match c.range {
-                                Some((lo, hi)) => AddChain {
-                                    neg: lo.min(0),
-                                    pos: hi.max(0),
-                                    non_legacy: false,
-                                    safe: true,
-                                    same_atom,
-                                },
-                                None => AddChain {
-                                    neg: 0,
-                                    pos: 0,
-                                    non_legacy: false,
-                                    safe: false,
-                                    same_atom,
-                                },
-                            }
-                        }
-                    };
-                    let c0 = side(&args[0], &a[0]);
-                    let c1 = side(&args[1], &a[1]);
-                    let neg = c0.neg.checked_add(c1.neg);
-                    let pos = c0.pos.checked_add(c1.pos);
-                    let safe = c0.safe
-                        && c1.safe
-                        && neg.is_some_and(|n| n >= min_b)
-                        && pos.is_some_and(|p| p <= max_b);
-                    let same_atom = match (c0.same_atom, c1.same_atom) {
-                        (Some((id0, m0)), Some((id1, m1)))
-                            if id0 == id1 && m0 == mode && m1 == mode =>
-                        {
-                            Some((id0, mode))
-                        }
-                        _ => None,
-                    };
-                    f.add = Some(AddChain {
-                        neg: neg.unwrap_or(i128::MIN),
-                        pos: pos.unwrap_or(i128::MAX),
-                        non_legacy: c0.non_legacy || c1.non_legacy || mode_nl,
-                        safe,
-                        same_atom,
-                    });
-                    // Multi-round reassociation (e.g. + 1 + (-1)) can collapse
-                    // an outer Add to 0, exposing an inner MulChain; merge with
-                    // f.range so the uncollapsed value is never underestimated.
-                    if args[0] != args[1] {
-                        f.mul = wrap_mul(&[a[0], a[1]], f.range);
-                    }
-                }
-                F::Mul if a.len() == 2 && types::is_integral(&e.ty) => {
-                    let (_, max_b) = integral_domain(&e.ty).unwrap();
-                    let mode = b.params.mode(&b.ctx);
-                    let mode_nl = mode != Mode::Legacy;
-                    let side = |arg: &Expr, c: &Fact| {
-                        if arg.foldable() {
-                            match c.range {
-                                Some((lo, hi)) => MulChain {
-                                    mag: lo.unsigned_abs().max(hi.unsigned_abs()).max(1),
-                                    non_legacy: false,
-                                    safe: true,
-                                    same_atom: None,
-                                },
-                                None => MulChain {
-                                    mag: 0,
-                                    non_legacy: false,
-                                    safe: false,
-                                    same_atom: None,
-                                },
-                            }
-                        } else if let Some(ch) = c.mul {
-                            ch
-                        } else {
-                            let same_atom =
-                                (!c.volatile).then(|| arg.id().map(|id| (id, mode))).flatten();
-                            match c.range {
-                                Some((lo, hi)) => MulChain {
-                                    mag: lo.unsigned_abs().max(hi.unsigned_abs()).max(1),
-                                    non_legacy: false,
-                                    safe: true,
-                                    same_atom,
-                                },
-                                None => MulChain {
-                                    mag: 0,
-                                    non_legacy: false,
-                                    safe: false,
-                                    same_atom,
-                                },
-                            }
-                        }
-                    };
-                    let c0 = side(&args[0], &a[0]);
-                    let c1 = side(&args[1], &a[1]);
-                    let mag = c0.mag.checked_mul(c1.mag);
-                    let safe = c0.safe && c1.safe && mag.is_some_and(|m| m <= max_b as u128);
-                    let same_atom = match (c0.same_atom, c1.same_atom) {
-                        (Some((id0, m0)), Some((id1, m1)))
-                            if id0 == id1 && m0 == mode && m1 == mode =>
-                        {
-                            Some((id0, mode))
-                        }
-                        _ => None,
-                    };
-                    f.mul = Some(MulChain {
-                        mag: mag.unwrap_or(u128::MAX),
-                        non_legacy: c0.non_legacy || c1.non_legacy || mode_nl,
-                        safe,
-                        same_atom,
-                    });
-                    // Multi-round reassociation (e.g. * -1 * -1) can collapse
-                    // an outer Mul to 1, exposing an inner AddChain; merge with
-                    // f.range so the uncollapsed value is never underestimated.
-                    // Multiplication by a known-zero other operand annihilates
-                    // to 0/NULL and can never collapse to * 1.
-                    if args[0] != args[1] {
-                        let mut exposed = vec![];
-                        if a[1].range != Some((0, 0)) && a[0].add.is_some() {
-                            exposed.push(a[0]);
-                        }
-                        if a[0].range != Some((0, 0)) && a[1].add.is_some() {
-                            exposed.push(a[1]);
-                        }
-                        if !exposed.is_empty() {
-                            f.add = wrap_add(&exposed, f.range);
-                        }
-                    }
-                }
-                _ => {}
             }
             f.unique = match op {
                 F::Cast if types::is_fractional(&e.ty) => {

@@ -27,15 +27,7 @@ fn normalization_is_idempotent_and_preserves_schema() {
         normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         assert_eq!(r.plan, once, "{sql}");
         assert_eq!(crate::emit::schema(&r).unwrap(), schema);
-        schedule(
-            &mut r.plan,
-            &mut r.budget,
-            &r.rules.ctx,
-            Boundary::default(),
-            HashMap::new(),
-            HashMap::new(),
-        )
-        .unwrap();
+        schedule(&mut r.plan, &mut r.budget, &r.rules.ctx, Boundary::default()).unwrap();
         verify_placed(&r).unwrap();
     }
 }
@@ -127,8 +119,6 @@ fn admission_rejects_only_surviving_unproved_demand() {
             "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(id AS FLOAT) f FROM range(16777217,16777218))",
             "cast-chain",
         ),
-        ("SELECT x+(-1) FROM (SELECT id+9223372036854775807 x FROM range(1,2))", "reassociate"),
-        ("SELECT x+2e0 FROM (SELECT id+1e0 x FROM range(3))", "float-reassoc"),
         (
             "SELECT id FROM (SELECT id,CAST('bad' AS INT) x FROM range(1)) WHERE IF(id=0,NULL,1)=x",
             "notnull-guard",
@@ -150,10 +140,9 @@ fn admission_rejects_only_surviving_unproved_demand() {
              (SELECT IF(rand()<0.5e0,16777217L,16777219L) AS x FROM range(1)) a) b",
             "cast-chain",
         ),
-        ("SELECT x+1e0 FROM (SELECT r+2e0 x FROM (SELECT rand() r FROM range(2)))", "float-reassoc"),
         (
             "SELECT x+1 FROM (SELECT y+1 x FROM (SELECT IF(rand()<0.5e0,1L,2L) y FROM range(2)))",
-            "reassociate",
+            "random-guard",
         ),
         ("SELECT id FROM range(3) WHERE (10 DIV id > 5 OR id = 0) AND (id < 2 OR id = 0)", "boolean-factor"),
         (
@@ -166,8 +155,6 @@ fn admission_rejects_only_surviving_unproved_demand() {
         ("SELECT id FROM range(3) WHERE rand(1)>0.3", "seed-position"),
         ("SELECT IF(id=0,x,0),IF(id=1,x,0) FROM (SELECT id,1 DIV id x FROM range(2))", "shared-guard"),
         ("SELECT id FROM (SELECT id,1 DIV id x FROM range(3)) WHERE id>0 AND x>0", "notnull-guard"),
-        ("SELECT (id+9223372036854775807)+(-1) FROM range(3)", "reassociate"),
-        ("SELECT (id+1e0)+2e0 FROM range(3)", "float-reassoc"),
         ("SELECT CAST(CAST(id AS DOUBLE) AS BIGINT) FROM range(2)", "cast-chain"),
     ] {
         let result = super::super::analyze(
@@ -247,7 +234,7 @@ fn nullable_index_keeps_the_nonnullable_ansi_rejection() {
         .bind(vec![column, Expr::null(T::Int)], &Rules::new(&HashMap::new(), 0).unwrap().ctx)
         .unwrap();
     assert!(!e.nullable);
-    let e = simplify(e, false, &HashMap::new(), &mut Budget::default()).unwrap();
+    let e = simplify(e, false, &HashMap::new(), &mut Columns::new(), &mut Budget::default()).unwrap();
     assert!(e.call(F::ElementAt).is_some() && e.fallible());
 }
 
@@ -1815,7 +1802,7 @@ fn join_verifier_rejects_forged_scan_slices_and_reused_join_ids() {
 }
 
 #[test]
-fn deep_try_add_alias_dag_stays_linear_and_rejects_overflow_reassoc() {
+fn deep_try_add_alias_dag_and_arithmetic_chains_admit_linearly() {
     use crate::ir::{Expr as E, Node, Plan};
     let build_dag = |base: Plan, levels: usize| {
         let mut p = base;
@@ -1834,9 +1821,8 @@ fn deep_try_add_alias_dag_stays_linear_and_rejects_overflow_reassoc() {
         }
         p
     };
-    // 30-level doubling DAG (2^30 expanded paths if traversed naively) must
-    // remain O(depth) via compositional Fact::add and fail closed once a
-    // reassociated constant sum can overflow i64.
+    // 30-level doubling DAG (2^30 expanded paths if traversed naively) stays
+    // O(depth) and succeeds without any range-based arithmetic chain rejection.
     let base_overflow = Plan::new(Node::Project {
         input: Some(Plan::boxed(Node::Range { start: -1, end: 0, step: 1, partitions: None })),
         exprs: vec![E::Alias {
@@ -1858,58 +1844,102 @@ fn deep_try_add_alias_dag_stays_linear_and_rejects_overflow_reassoc() {
         &Default::default(),
     )
     .unwrap();
-    let err = place(&mut r).unwrap_err();
-    assert!(err.message().contains("[U-reassociate]"), "{err}");
-
-    // Same 30-level DAG without constants stays linear and succeeds when bounded.
-    let base_zero = Plan::new(Node::Project {
-        input: Some(Plan::boxed(Node::Range { start: 0, end: 1, step: 1, partitions: None })),
-        exprs: vec![E::Alias {
-            expr: Box::new(E::Column { name: vec!["id".into()], plan_id: None }),
-            name: "x".into(),
-        }],
-    });
-    let mut r = crate::analyze::analyze(
-        build_dag(base_zero, 30),
-        &Snapshot::default(),
-        &Default::default(),
-    )
-    .unwrap();
     place(&mut r).unwrap();
     verify_placed(&r).unwrap();
 
-    // Mixed Add/Mul branches across UNION ALL preserve both chain facts independently.
-    let sql = "SELECT try_add(x, 1) FROM (\
-        SELECT try_multiply(id, 2) AS x FROM range(-1, 0) \
-        UNION ALL \
-        SELECT try_add(id, 9223372036854775807) AS x FROM range(-1, 0)\
-    )";
-    let mut r = bind(sql);
-    let err = place(&mut r).unwrap_err();
-    assert!(err.message().contains("[U-reassociate]"), "{err}");
-
-    // Forged slot literal mutating a safe placed arithmetic chain into an
-    // overflowing chain must be rejected independently by verify_placed.
-    let mut r = bind("SELECT try_add(try_add(id, 2), 1) FROM range(-1, 0)");
-    place(&mut r).unwrap();
-    verify_placed(&r).unwrap();
-    let mut mutated = false;
-    for op in &mut r.plan.ops {
-        if let Op::Let(Binding::Slot { expr, .. }) = op {
-            fn bump(e: &mut Expr, hit: &mut bool) {
-                match &mut e.kind {
-                    Kind::Lit(L::Long(v)) if *v == 2 => {
-                        *v = i64::MAX;
-                        *hit = true;
-                    }
-                    Kind::Call(_, args) => args.iter_mut().for_each(|a| bump(a, hit)),
-                    Kind::Guard(_, _, x) => bump(x, hit),
-                    _ => {}
-                }
-            }
-            bump(expr, &mut mutated);
-        }
+    // Unbounded integral and floating-point chains are admitted directly with
+    // exact left-to-right semantics (no range-based U-reassociate / U-float-reassoc).
+    for sql in [
+        "SELECT (id + 9223372036854775807) + (-1) FROM range(3)",
+        "SELECT (id + 1e0) + 2e0 FROM range(3)",
+        "SELECT x + (-1) FROM (SELECT id + 9223372036854775807 x FROM range(1, 2))",
+        "SELECT x + 2e0 FROM (SELECT id + 1e0 x FROM range(3))",
+        "SELECT x + 1e0 FROM (SELECT r + 2e0 x FROM (SELECT rand() r FROM range(2)))",
+        "SELECT try_add(x, 1) FROM (\
+            SELECT try_multiply(id, 2) AS x FROM range(-1, 0) \
+            UNION ALL \
+            SELECT try_add(id, 9223372036854775807) AS x FROM range(-1, 0)\
+        )",
+        // Rule S Condition 3: overflowing constant subtrees never crash on empty input.
+        "SELECT (9223372036854775807L + 1L) + id FROM range(0)",
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        verify_placed(&r).unwrap();
     }
-    assert!(mutated);
-    assert_eq!(verify_placed(&r).unwrap_err().message(), "unsafe arithmetic chain");
+
+    // Integral x + 0 -> x identity preserves analyzed TRY output nullability.
+    let mut r = bind("SELECT try_add(id, 0L) AS v FROM range(2)");
+    assert!(r.plan.output[0].nullable, "analyzed TRY output must stay nullable");
+    place(&mut r).unwrap();
+    verify_placed(&r).unwrap();
+    assert!(r.plan.output[0].nullable, "placement must preserve analyzed TRY nullability");
+    assert!(
+        r.plan.ops.iter().all(|op| !matches!(op, Op::Let(Binding::Slot { expr, .. }) if expr.call(F::Add).is_some())),
+        "expected try_add(id, 0L) to simplify to id"
+    );
+
+    // Floating-point -0.0 + 0.0 must NOT be folded by integral + 0 identity.
+    let mut r = bind("SELECT CAST(id AS DOUBLE) + 0e0 AS v FROM range(2)");
+    place(&mut r).unwrap();
+    verify_placed(&r).unwrap();
+    assert!(
+        r.plan.ops.iter().any(|op| matches!(op, Op::Let(Binding::Slot { expr, .. }) if expr.call(F::Add).is_some())),
+        "float + 0e0 must remain unsimplified to preserve -0.0 + 0.0 = +0.0"
+    );
+
+    // Pin same()/same_pred() against unsound associative canonicalization:
+    // ((a + c) + b) = (a + (c + b)) must keep the live comparison operator
+    // instead of folding to TRUE for floats or TRY ints.
+    for (sql, cmp_op) in [
+        (
+            "SELECT ((a + c) + b) = (a + (c + b)) FROM (SELECT CAST(id AS DOUBLE) a, 1e0 b, -1e16 c FROM range(1))",
+            F::Eq,
+        ),
+        (
+            "SELECT try_add(try_add(x, y), z) <=> try_add(x, try_add(y, z)) \
+             FROM (SELECT CAST(id AS INT) x, CAST(id + 1 AS INT) y, CAST(id - 1 AS INT) z FROM range(1))",
+            F::NullSafe,
+        ),
+        (
+            "SELECT (n + (id + 9223372036854775807)) <=> ((id + 9223372036854775807) + n) \
+             FROM (SELECT id, try_add(id, 9223372036854775807) AS n FROM range(1, 2))",
+            F::NullSafe,
+        ),
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        verify_placed(&r).unwrap();
+        let kept_cmp = r.plan.ops.iter().any(|op| {
+            matches!(op, Op::Let(Binding::Slot { expr, .. }) if expr.call(cmp_op).is_some())
+        });
+        assert!(kept_cmp, "unsound associative comparison fold on: {sql}");
+    }
+    // Shared pending fallible operand under nullable+fallible commutation must
+    // not be folded to TRUE either; placement fails closed on guard dominance.
+    let mut r = bind(
+        "SELECT (n + bad) <=> (bad + n) \
+         FROM (SELECT try_add(id, 9223372036854775807) AS n, id + 9223372036854775807 AS bad FROM range(1, 2))",
+    );
+    let err = place(&mut r).unwrap_err();
+    assert!(err.message().contains("[U-shared-guard]"), "{err}");
+
+    // Even when simplify() is called with empty `cols` (unknown Ref facts),
+    // safe_commute() must fail closed and refuse to absorb `n + bad` with `bad + n`.
+    let r = bind(
+        "SELECT ((n + bad) IS NULL AND id = 1L) OR ((bad + n) IS NULL) \
+         FROM (SELECT id, try_add(id, 9223372036854775807) AS n, id + 9223372036854775807 AS bad FROM range(1, 2))",
+    );
+    let or_expr = r
+        .plan
+        .ops
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Op::Let(Binding::Project(items)) => items.first().map(|(_, e)| e.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let simplified = simplify(or_expr, false, &HashMap::new(), &mut Columns::new(), &mut Budget::default()).unwrap();
+    assert!(simplified.call(F::Or).is_some(), "empty cols must not absorb commuted Ref operands: {simplified:?}");
 }

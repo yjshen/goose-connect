@@ -1,6 +1,6 @@
 //! S4-S8. Only replace calls with values whose Spark result is proved here.
 //! In particular an unsuccessful fold always leaves the original call live.
-use super::facts::integer;
+use super::facts::{Columns, infer, integer};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
 use crate::scalar::Func as F;
@@ -136,8 +136,47 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
     number(v, t)
 }
 
+fn refs_known(e: &Expr, cols: &Columns) -> bool {
+    fn walk(e: &Expr, cols: &Columns, bound: &mut Vec<Id>) -> bool {
+        match &e.kind {
+            Kind::Ref(id) => bound.contains(id) || cols.contains_key(id),
+            Kind::Lit(_) => true,
+            Kind::Call(_, args) => args.iter().all(|a| walk(a, cols, bound)),
+            Kind::Guard(id, _, body) => (bound.contains(id) || cols.contains_key(id)) && walk(body, cols, bound),
+            Kind::With(id, value, body) => {
+                if !walk(value, cols, bound) {
+                    return false;
+                }
+                bound.push(*id);
+                let ok = walk(body, cols, bound);
+                bound.pop();
+                ok
+            }
+        }
+    }
+    walk(e, cols, &mut Vec::new())
+}
+
+// Two operands of a binary op can commute with identical evaluation and failure
+// visibility iff all referenced columns have known facts in `cols` and:
+// - For short-circuiting Boolean ops (And/Or): neither can fail.
+// - For non-Boolean binary ops: both cannot fail simultaneously, and neither
+//   nullable side can short-circuit a potentially failing sibling.
+fn safe_commute(op: F, l: &Expr, r: &Expr, cols: &Columns) -> bool {
+    if !refs_known(l, cols) || !refs_known(r, cols) {
+        return false;
+    }
+    let fl = infer(l, cols);
+    let fr = infer(r, cols);
+    if matches!(op, F::And | F::Or) {
+        !fl.risk && !fr.risk
+    } else {
+        !(fl.risk && fr.risk) && !(fl.risk && r.nullable) && !(fr.risk && l.nullable)
+    }
+}
+
 // Compare normalized operands without rewriting the evaluation order.
-fn same(x: &Expr, y: &Expr, aliases: &HashMap<Id, Expr>) -> bool {
+fn same(x: &Expr, y: &Expr, aliases: &HashMap<Id, Expr>, cols: &Columns) -> bool {
     let resolve = |e: &Expr| e.id().and_then(|id| aliases.get(&id));
     let x = resolve(x).unwrap_or(x);
     let y = resolve(y).unwrap_or(y);
@@ -147,7 +186,8 @@ fn same(x: &Expr, y: &Expr, aliases: &HashMap<Id, Expr>) -> bool {
     x == y
         || matches!((&x.kind, &y.kind), (Kind::Call(b, a), Kind::Call(c, d))
         if b == c && matches!(b.def.id, F::Add | F::Mul) && types::is_integral(&x.ty)
-            && a[0] == d[1] && a[1] == d[0])
+            && a[0] == d[1] && a[1] == d[0]
+            && safe_commute(b.def.id, &a[0], &a[1], cols))
 }
 
 // For OR, split each arm into conjuncts. For AND, split into disjuncts.
@@ -170,7 +210,7 @@ pub(super) fn factors(op: F, args: &[Expr]) -> [Vec<&Expr>; 2] {
     })
 }
 
-pub(super) fn same_pred(x: &Expr, y: &Expr) -> bool {
+fn same_pred_with(x: &Expr, y: &Expr, cols: Option<&Columns>) -> bool {
     if x == y {
         return true;
     }
@@ -179,28 +219,34 @@ pub(super) fn same_pred(x: &Expr, y: &Expr) -> bool {
         return false;
     }
     if b.def.id == c.def.id {
-        if a.iter().zip(d).all(|(l, r)| same_pred(l, r)) {
+        if a.iter().zip(d).all(|(l, r)| same_pred_with(l, r, cols)) {
             return true;
         }
         return matches!(b.def.id, F::Eq | F::Ne | F::NullSafe | F::Add | F::Mul | F::And | F::Or)
             && a.len() == 2
-            && same_pred(&a[0], &d[1])
-            && same_pred(&a[1], &d[0]);
+            && same_pred_with(&a[0], &d[1], cols)
+            && same_pred_with(&a[1], &d[0], cols)
+            && cols.is_none_or(|c| safe_commute(b.def.id, &a[0], &a[1], c));
     }
     matches!(
         (b.def.id, c.def.id),
         (F::Lt, F::Gt) | (F::Gt, F::Lt) | (F::Le, F::Ge) | (F::Ge, F::Le)
     ) && a.len() == 2
-        && same_pred(&a[0], &d[1])
-        && same_pred(&a[1], &d[0])
+        && same_pred_with(&a[0], &d[1], cols)
+        && same_pred_with(&a[1], &d[0], cols)
+        && cols.is_none_or(|c| safe_commute(b.def.id, &a[0], &a[1], c))
 }
 
-fn opposite(x: &Expr, y: &Expr, and: bool) -> bool {
+pub(super) fn same_pred(x: &Expr, y: &Expr) -> bool {
+    same_pred_with(x, y, None)
+}
+
+fn opposite(x: &Expr, y: &Expr, and: bool, cols: &Columns) -> bool {
     if x.produces_draw() || y.produces_draw() || x.fallible() || y.fallible() {
         return false;
     }
-    if x.call(F::Not).is_some_and(|a| same_pred(&a[0], y))
-        || y.call(F::Not).is_some_and(|a| same_pred(&a[0], x))
+    if x.call(F::Not).is_some_and(|a| same_pred_with(&a[0], y, Some(cols)))
+        || y.call(F::Not).is_some_and(|a| same_pred_with(&a[0], x, Some(cols)))
     {
         return true;
     }
@@ -208,9 +254,18 @@ fn opposite(x: &Expr, y: &Expr, and: bool) -> bool {
     if !b.def.id.comparison() || !c.def.id.comparison() {
         return false;
     }
-    let op = if a.len() == 2 && d.len() == 2 && same_pred(&a[0], &d[0]) && same_pred(&a[1], &d[1]) {
+    let op = if a.len() == 2
+        && d.len() == 2
+        && same_pred_with(&a[0], &d[0], Some(cols))
+        && same_pred_with(&a[1], &d[1], Some(cols))
+    {
         c.def.id
-    } else if a.len() == 2 && d.len() == 2 && same_pred(&a[0], &d[1]) && same_pred(&a[1], &d[0]) {
+    } else if a.len() == 2
+        && d.len() == 2
+        && same_pred_with(&a[0], &d[1], Some(cols))
+        && same_pred_with(&a[1], &d[0], Some(cols))
+        && safe_commute(b.def.id, &a[0], &a[1], cols)
+    {
         match c.def.id {
             F::Lt => F::Gt,
             F::Gt => F::Lt,
@@ -237,36 +292,56 @@ pub(super) fn simplify(
     e: Expr,
     predicate: bool,
     aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
     budget: &mut Budget,
 ) -> Result<Expr> {
-    let x = rewrite(e, predicate, aliases, budget)?;
+    let x = rewrite(e, predicate, aliases, cols, budget)?;
     if predicate && null(&x) { Expr::lit(L::Boolean(false)) } else { Ok(x) }
 }
 
-fn rewrite(e: Expr, predicate: bool, aliases: &HashMap<Id, Expr>, budget: &mut Budget) -> Result<Expr> {
+fn rewrite(
+    e: Expr,
+    predicate: bool,
+    aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
+    budget: &mut Budget,
+) -> Result<Expr> {
     let (b, mut a) = match e.kind {
         Kind::Ref(id) if aliases.get(&id).is_some_and(Expr::atom) => {
             budget.charge(aliases[&id].size())?;
             return Ok(aliases[&id].clone());
         }
         Kind::With(id, value, body) => {
-            let value = simplify(*value, false, aliases, budget)?;
-            if value.atom() {
+            let value = simplify(*value, false, aliases, cols, budget)?;
+            let prev = cols.insert(id, infer(&value, cols));
+            let res = if value.atom() {
                 let mut scoped = aliases.clone();
                 scoped.insert(id, value);
-                return simplify(*body, predicate, &scoped, budget);
+                simplify(*body, predicate, &scoped, cols, budget)
+            } else {
+                // Preserve sharing while allowing self-comparison against the
+                // original deterministic expression (e.g. the upper BETWEEN bound).
+                let mut scoped = aliases.clone();
+                scoped.insert(id, value.clone());
+                simplify(*body, predicate, &scoped, cols, budget).map(|body| {
+                    let mut refs = HashSet::new();
+                    body.refs(&mut refs);
+                    if !refs.contains(&id) {
+                        body
+                    } else {
+                        Expr { kind: Kind::With(id, Box::new(value), Box::new(body)), ..e }
+                    }
+                })
+            };
+            match prev {
+                Some(f) => {
+                    cols.insert(id, f);
+                }
+                None => {
+                    cols.remove(&id);
+                }
             }
-            // Preserve sharing while allowing self-comparison against the
-            // original deterministic expression (e.g. the upper BETWEEN bound).
-            let mut scoped = aliases.clone();
-            scoped.insert(id, value.clone());
-            let body = simplify(*body, predicate, &scoped, budget)?;
-            let mut refs = HashSet::new();
-            body.refs(&mut refs);
-            if !refs.contains(&id) {
-                return Ok(body);
-            }
-            return Ok(Expr { kind: Kind::With(id, Box::new(value), Box::new(body)), ..e });
+            return res;
         }
         Kind::Call(b, a) => (b, a),
         _ => return Ok(e),
@@ -277,7 +352,7 @@ fn rewrite(e: Expr, predicate: bool, aliases: &HashMap<Id, Expr>, budget: &mut B
         let pred = matches!(op, F::If | F::CaseWhen) && i < last && i % 2 == 0
             || predicate && matches!(op, F::And | F::Or)
             || predicate && e.ty == T::Boolean && matches!(op, F::If | F::CaseWhen);
-        *x = simplify(std::mem::replace(x, Expr::null(T::Null)), pred, aliases, budget)?;
+        *x = simplify(std::mem::replace(x, Expr::null(T::Null)), pred, aliases, cols, budget)?;
     }
     let truth = |v| Expr::lit(L::Boolean(v));
     // A non-nullable ANSI element_at with a NULL index must retain its
@@ -341,13 +416,13 @@ fn rewrite(e: Expr, predicate: bool, aliases: &HashMap<Id, Expr>, budget: &mut B
                     // A singleton keeps the common term's evaluation order.
                     // Two compounds may order their shared partial terms differently.
                     if let [term] = terms[i].as_slice()
-                        && terms[1 - i].iter().any(|u| same_pred(u, term))
+                        && terms[1 - i].iter().any(|u| same_pred_with(u, term, Some(cols)))
                     {
                         return Ok(a.remove(i));
                     }
                 }
             }
-            if ((!a[0].nullable && !a[1].nullable) || predicate && !stop) && opposite(&a[0], &a[1], !stop) {
+            if ((!a[0].nullable && !a[1].nullable) || predicate && !stop) && opposite(&a[0], &a[1], !stop, cols) {
                 return truth(stop);
             }
             for i in 0..2 {
@@ -388,7 +463,22 @@ fn rewrite(e: Expr, predicate: bool, aliases: &HashMap<Id, Expr>, budget: &mut B
             kept.push(otherwise);
             a = kept;
         }
-        F::Mul if types::is_integral(&e.ty) && a.iter().any(|x| lit(x).and_then(integer) == Some(1)) => {
+        F::Add
+            if types::is_integral(&e.ty)
+                && a.len() == 2
+                && a[0].ty == e.ty
+                && a[1].ty == e.ty
+                && a.iter().any(|x| lit(x).and_then(integer) == Some(0)) =>
+        {
+            return Ok(a.remove(usize::from(lit(&a[0]).and_then(integer) == Some(0))));
+        }
+        F::Mul
+            if types::is_integral(&e.ty)
+                && a.len() == 2
+                && a[0].ty == e.ty
+                && a[1].ty == e.ty
+                && a.iter().any(|x| lit(x).and_then(integer) == Some(1)) =>
+        {
             return Ok(a.remove(usize::from(lit(&a[0]).and_then(integer) == Some(1))));
         }
         F::Mul
@@ -400,7 +490,7 @@ fn rewrite(e: Expr, predicate: bool, aliases: &HashMap<Id, Expr>, budget: &mut B
             return Expr::lit(number(0, &e.ty).expect("integral zero"));
         }
         _ if op.comparison()
-            && same(&a[0], &a[1], aliases)
+            && same(&a[0], &a[1], aliases, cols)
             && !a[0].produces_draw()
             && (!a[0].nullable || op == F::NullSafe) =>
         {

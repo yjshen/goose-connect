@@ -1391,3 +1391,66 @@ fn parquet_aggregates_use_footer_evidence_and_stage_local_anchors() {
         error(compile(&dir.0, None, &format!("SELECT {op}(v) FROM t")), "U-aggregate-call");
     }
 }
+
+#[test]
+fn parquet_unbounded_arithmetic_chains_execute_left_to_right() {
+    let dir = Temp::new();
+    let path = dir.path("arith.parquet");
+    let mut w = writer(
+        &path,
+        message(
+            "required int64 a; required int64 b; required int64 c; \
+             required double d1; required double d2; required double d3;",
+        ),
+        vec![],
+    );
+    let mut rg = w.next_row_group().unwrap();
+    for vals in [[10_i64, -1], [20, i64::MAX], [30, 1]] {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let Int64ColumnWriter(c) = col.untyped() else { panic!() };
+        c.write_batch(&vals, None, None).unwrap();
+        col.close().unwrap();
+    }
+    for vals in [[1.0_f64, 1e16], [2.0, 1.0], [3.0, -1e16]] {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let DoubleColumnWriter(c) = col.untyped() else { panic!() };
+        c.write_batch(&vals, None, None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    w.close().unwrap();
+
+    // Unbounded Parquet columns work natively for integral & float chains.
+    let res = query(
+        &path,
+        "SELECT a + b + c, (a + 1) + 2, a * b * c, (d1 + d2) + d3, \
+                try_add(try_add(a, b), c), ((d1 + d3) + d2) = (d1 + (d3 + d2)) \
+         FROM t WHERE a > 0",
+    )
+    .unwrap();
+    let b = &res[0];
+    assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 60);
+    assert_eq!(b.column(1).as_primitive::<Int64Type>().value(0), 13);
+    assert_eq!(b.column(2).as_primitive::<Int64Type>().value(0), 6000);
+    assert_eq!(b.column(3).as_primitive::<Float64Type>().value(0), 6.0);
+    assert_eq!(b.column(4).as_primitive::<Int64Type>().value(0), 60);
+    assert!(b.column(5).as_boolean().value(0));
+
+    // Exact left-to-right semantics on extreme row (a=-1, b=MAX, c=1; d1=1e16, d2=1.0, d3=-1e16):
+    // (-1 + MAX) + 1 = MAX (not Spark's buggy NULL/overflow);
+    // ((1e16 + -1e16) + 1.0) = 1.0 != 0.0 = (1e16 + (-1e16 + 1.0)) (not Spark's buggy TRUE).
+    let extreme = query(
+        &path,
+        "SELECT (a + b) + c, try_add(try_add(a, b), c), ((d1 + d3) + d2) = (d1 + (d3 + d2)) \
+         FROM t WHERE a < 0",
+    )
+    .unwrap();
+    let eb = &extreme[0];
+    assert_eq!(eb.column(0).as_primitive::<Int64Type>().value(0), i64::MAX);
+    assert_eq!(eb.column(1).as_primitive::<Int64Type>().value(0), i64::MAX);
+    assert!(!eb.column(2).as_boolean().value(0));
+
+    // Strict left-to-right ANSI overflow on (c + MAX) + (-1) when c = 1
+    // (reassociated `1 + (MAX + (-1)) = MAX` would NOT overflow).
+    error(query(&path, "SELECT (c + 9223372036854775807) + (-1) FROM t WHERE a < 0"), "ARITHMETIC_OVERFLOW");
+}

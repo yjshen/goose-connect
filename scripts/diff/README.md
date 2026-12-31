@@ -286,12 +286,13 @@ The gate compares each master independently. A matching ANSI-on local[1]
 result witnesses a local[4] runtime error. Supply an additional trusted
 ANSI-on control with the --ansi-witness option. The no-ansi snapshot can
 corroborate a result but cannot verify B. Analysis and parse failures never
-qualify. A new failure against two successful masters is a C-regression.
-Mismatches, internal errors, error-class differences and unverified B cases
-remain blocking even if listed in the ledger.
+qualify. A new failure against two successful masters is a C-regression
+(except the closed D10 set for Spark's `ReorderAssociativeOperator` ANSI
+overflow-bypass bug). Mismatches, internal errors, error-class differences and
+unverified B cases remain blocking even if listed in the ledger.
 
 The [ledger](../../docs/divergences.md) tracks plan and runtime refusals and
-the closed D7, D8 and D9 sets. The comparator scans every Rust file under
+the closed D7, D8, D9 and D10 sets. The comparator scans every Rust file under
 `src/`. All refusals go through `crate::unsupported` in `src/reject.rs`,
 which calls the structured status constructor in `src/errors.rs`. Every
 rejection ID needs a live snapshot case or an exact standalone probe, with

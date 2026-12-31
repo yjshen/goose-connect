@@ -67,6 +67,9 @@ def error(exc):
     # Omit session-specific context and transient Catalyst expression IDs.
     message = re.sub(r"#\d+L?", "#", message.replace(cases.out, "<case>"))
     record = {"error": condition or type(exc).__name__, "message": message}
+    sqlstate = exc.getSqlState() if hasattr(exc, "getSqlState") else None
+    if isinstance(sqlstate, str) and sqlstate:
+        record["sqlstate"] = sqlstate
     if record["error"] == "UNIMPLEMENTED" and hasattr(rpc, "trailing_metadata"):
         record["phase"] = dict(rpc.trailing_metadata() or ()).get("goose-phase")
     return record

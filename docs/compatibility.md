@@ -52,7 +52,7 @@ For every query `goose-connect` answers without error or rejection, column names
 - Unbounded `collect()` and `toLocalIterator()` without a top-level `ORDER BY` guarantee the row multiset, including duplicates. `take`, `LIMIT` and `OFFSET` use the source ordinal for an unsorted prefix. Explicit sort peers can appear in any order.
 - `IF(NULL, 1, 2)` returns `2`. An untyped NULL predicate in `WHERE` or `CASE WHEN` still fails analysis.
 - Under full demand, a deterministic filter runs before a sort. The planner rechecks partial keys after filtering and rejects unproved comparator demand with `U-sort-key-lazy`.
-- **Value-sensitive rejections**: `U-cast-chain`, `U-float-reassoc`, `U-range-overflow`, `U-element-at-null-index`, `U-reassociate`. See the [ledger](divergences.md) for examples.
+- **Value-sensitive rejections**: `U-cast-chain`, `U-range-overflow`, `U-element-at-null-index`. See the [ledger](divergences.md) for examples.
 
 ---
 
@@ -71,6 +71,7 @@ For every query `goose-connect` answers without error or rejection, column names
 | **Short-circuited CSE hoisting** | `SELECT id <> 0 AND (1 / id + 1 / id) > 0 FROM range(1)` | Raises `DIVIDE_BY_ZERO` with default `skipForShortcutExpr=false` | Returns `FALSE` | Never hoists a fallible expression out of a short-circuited branch |
 | **Eager `ConvertToLocalRelation`** | `SELECT id FROM (SELECT id, 10 DIV id AS x FROM VALUES (0),(1) t(id)) WHERE id > 0` | May raise on unused row 0 during optimization | Returns `[1]` | Unused/filtered-out rows do not evaluate output-only expressions |
 | **Signed-zero `IF`/`CASE` branch folding** | `SELECT IF(id = 0, -0e0, 0e0), CASE WHEN id = 0 THEN -0e0 ELSE 0e0 END FROM range(2)` | Folds to `[-0.0, -0.0]` for `IF` and `[0.0, 0.0]` for `CASE` (Scala `Literal.equals` boxed `Any ==` bug) | Returns `[-0.0, 0.0]` for both | S6 requires bit-exact contextual equivalence (`to_bits()`), preserving `CAST(x AS STRING)` and `atan2(x, -1e0)` |
+| **Non-associative checked/`TRY` & float arithmetic** | `SELECT try_add(try_add(id, 9223372036854775807), 1) FROM range(-1, 0)` or `((a + c) + b) = (a + (c + b))` on `(1e16, 1e0, -1e16)` | `ReorderAssociativeOperator` folds `try_add(MAX, 1)` to `NULL` (or throws on `(id + MAX) + 1`); `Add.canonicalized` folds float/TRY comparisons to `TRUE` | Returns `9223372036854775807` and `FALSE` | Preserves strict left-to-right ANSI/TRY and IEEE-754 semantics instead of imitating Spark's pre-ANSI associativity bugs (see [eval-semantics.md](eval-semantics.md)) |
 
 ### 4.2 Where `goose-connect` Rejects or May Differ Where Spark Succeeds (Migration Hazards)
 
@@ -82,12 +83,13 @@ For every query `goose-connect` answers without error or rejection, column names
 | **Volatile-guarded fallible expression** | `SELECT IF(rand() < 0.5, 10 DIV id, 0) FROM range(1)` | Non-deterministic | Rejects with `[U-random-guard]` | Remove fallible op from random-guarded branch or use `try_*` |
 | **Fallible `VALUES` cells** | `SELECT * FROM VALUES (1, 1/0), (2, 1/1) t(a, b) WHERE a = 2` | Raises `INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION` | Rejects with `[U-local]` | Compute expressions in a `SELECT` over valid literals |
 | **Same-row competing division errors** | `SELECT (id + 9223372036854775807) DIV (id - 1) FROM range(1, 2)` | Codegen reports `DIVIDE_BY_ZERO`; interpreted reports `ARITHMETIC_OVERFLOW` | Follows Spark's interpreted contract (`ARITHMETIC_OVERFLOW`) | Do not depend on which error wins when two subexpressions fail on the same row |
+| **ANSI overflow bypassed by Spark `ReorderAssociativeOperator`** | `SELECT (id + 9223372036854775807) + (-1) FROM range(1, 2)` | Returns `9223372036854775807` (while `(id + 9223372036854775807) - 1` raises `ARITHMETIC_OVERFLOW`) | Raises `ARITHMETIC_OVERFLOW` (`D10-ansi-overflow-reassoc`) | Parenthesize constants explicitly (`id + (9223372036854775807 + (-1))`) or use `try_add` |
 
 ---
 
 ## 5. Nondeterministic & Partition-Dependent Functions
 
-A projection materializes each random draw once. A later expression reading that value stays lazy. Cast and reassociation checks still inspect its producer. If a fallible input or its evaluation depends on a draw, the planner returns `U-random-guard`.
+A projection materializes each random draw once. A later expression reading that value stays lazy. Cast-chain checks still inspect its producer. If a fallible input or its evaluation depends on a draw, the planner returns `U-random-guard`.
 
 - **`rand(seed)` / `randn(seed)`**: Spark initializes seeded RNG per physical partition (`XORShiftRandom(seed + partitionIndex)`), so Spark produces different values between `local[1]` and `local[4]`. With the experimental E1 extension, seeded rand uses Spark's partition-local XORShiftRandom stream. A default build uses xxhash64 of the seed and source ordinal. Its values differ even from single-partition Spark. D8 checks domain, sharing of equal seeds, schema and deterministic outputs for the 21 named SEEDED probes. It does not certify bit-for-bit equality.
 

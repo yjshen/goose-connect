@@ -45,10 +45,12 @@ For every successful query, the following guarantees apply.
 - Specified Spark semantics are preserved verbatim: decimal precision/rounding, `NaN = NaN`, `-0.0`, whitespace-trimming casts, ANSI overflow/cast rules.
 - **Value-changing Spark optimizer/execution quirks (rejected, never imitated)**:
   - `U-cast-chain`: lossy inner widening cast in `Cast(Cast(e, t1), t2)`.
-  - `U-float-reassoc`: floating-point `Add`/`Mul` chains compared via commutative canonical reordering.
   - `U-range-overflow`: extreme `Range` bounds whose end depends on codegen / partitioning.
   - `U-element-at-null-index`: `element_at` with NULL index where Spark's non-nullable path diverges between codegen and interpreted mode.
-  - `U-reassociate`: unproved fallible integral `Add`/`Mul` chains where Catalyst reassociation changes intermediate overflow (`(id + MAX) + (-1)` vs `(id + MAX) - 1`).
+- **Documented Spark 4.3.0 arithmetic & canonicalization bugs (never imitated; sound contract semantics preserved)**:
+  - Spark `ReorderAssociativeOperator` on ANSI/TRY integral `Add`/`Multiply` (including mixed-`evalMode` overwrite `TODO` bug) — see §3 below (`D10-ansi-overflow-reassoc`).
+  - Spark `Add.canonicalized` / `Multiply.canonicalized` asserting associativity for IEEE-754 floats and ANSI/TRY integers — see §3 below.
+  - Spark `SimplifyConditionals` signed-zero folding via Scala boxed `Literal.equals` — see §3 below (`D9-signed-zero-fold`).
 
 ---
 
@@ -73,7 +75,7 @@ An algebraic or plan rewrite belongs in Rule S **if and only if** all five hold:
 | S4 | **Null propagation & null-test elimination** | After S8 folding and alias resolution: `Bound.null_intolerant` call with literal `NULL` → typed `NULL`; `COALESCE` drops all literal `NULL`s and truncates after first non-nullable child; `IsNull(nonNull)` → `FALSE`, `IsNotNull(nonNull)` → `TRUE`, `EqualNullSafe(x, NULL)` → `IsNull(x)`. Measure: expr size. |
 | S5 | **Boolean absorption and predicate NULL rewrite** | Fold Boolean constants while preserving observable draws. Before splitting filter conjuncts, split both OR arms into conjuncts or both AND arms into disjuncts. A deterministic singleton included in the other arm absorbs it. Reject unproved common factors with partial terms as `U-boolean-factor`. After analysis, a Boolean NULL predicate becomes false. Only `IF` coerces a NullType predicate to Boolean. Each rewrite removes expression nodes. |
 | S6 | **Conditional pruning & equal branches** | Drop `WHEN FALSE \| NULL`; truncate after `WHEN TRUE`; `IF(c, a, a)` → `a` (deterministic `c`); `CASE` drops trailing deterministic conditions whose results are **contextually (bit-exact) equivalent** to the explicit/implicit `ELSE` (`expressions.scala:645-700`, tightened per Signed-Zero Contextual Equivalence below). Measure: expr size. |
-| S7 | **Exact integral zero annihilation** | `ReorderAssociativeOperator` (`expressions.scala:324-338`) ONLY: deterministic, integral, **non-nullable** `Mul` containing a literal `0` → `0`. Never extended to nullable, decimal, float, or `x - x`. Measure: expr size. |
+| S7 | **Exact integral algebraic identities & zero annihilation** | Same-type integral `x + 0` / `0 + x` → `x` and `x * 1` / `1 * x` → `x` (preserving analyzed output nullability), plus deterministic **non-nullable** integral `Mul` containing literal `0` → `0` (annihilator, which may elide an unused sibling failure). Never reassociates checked ANSI/TRY chains, never extends to nullable `* 0`, decimal, float (`-0.0 + 0.0 = +0.0`), or `x - x`. Measure: expr size. |
 | S8 | **Self-comparison & safe constant folding** | `e <=> e` → `TRUE` (deterministic `e`); `e = e` / `e <= e` / `e >= e` → `TRUE`, `e != e` / `e < e` / `e > e` → `FALSE` when deterministic and non-nullable (`expressions.scala:577-609`). Bottom-up constant folding runs ONLY on `Bound.foldable == true` expressions and **never raises**; failed folds remain unfolded. Measure: expr size. |
 | S9 | **Safe `IsNotNull` filter guard inference** | Prepend `IsNotNull(a)` before a null-intolerant top-level filter conjunct whenever `a`'s definition is **total or already pinned/evaluated** (covering source columns, volatile-Project items, AND total deterministic Project items). If `a` is a fallible unpinned deterministic item, prepending `IsNotNull(a)` would enlarge the need set (breaking condition 3), so reject narrowly (`U-notnull-guard`) rather than evaluate `a` eagerly. Measure: absent guard count (fires at most once per `(filter, attr)`). |
 
@@ -91,7 +93,33 @@ S6 equal-branch elimination (`IF(c, a, a) -> a` and `CASE` trailing branch pruni
 - **Prior art alignment**: Apache DataFusion (`datafusion/common/src/scalar/mod.rs:325-326`) compares floating-point literals by `to_bits()` in structural equality.
 - **Differential suite accounting**: Five historical probes (`c_cr3_negative_zero`, `c_cr3_negzero_df`, `c_cr3_negzero_if`, `c_cr3_sort_neg_zero`, `c_cr4_opus_case_nested_else_negz`) trigger this exact Spark `SimplifyConditionals` artifact; `goose-connect` preserves exact per-row IEEE sign bits (`D9-signed-zero-fold`) instead of imitating the broken fold.
 
-**Explicitly excluded from Rule S**: Catalyst's 6-batch physical schedule, `ConvertToLocalRelation`, CSE hoisting, and codegen flags. Unproved movement/reassociation hazards stay behind narrow rejections (`U-boolean-factor`, `U-reassociate`).
+### Spark 4.3.0 Arithmetic Reassociation & Canonicalization Bugs (Not Imitated)
+`goose-connect` evaluates integral (`ANSI`, `TRY`, `LEGACY`) and floating-point (`FLOAT`, `DOUBLE`) `Add`/`Multiply` chains strictly left-to-right according to their written AST, applying only exact identities (`+ 0`, `* 1`, non-nullable `* 0` for integral types) and per-node commutativity in equivalence checks (never associative flattening). We deliberately **do not** imitate three source-verified Spark `v4.3.0` Catalyst bugs inherited from pre-ANSI wrapping arithmetic:
+
+1. **Bug Q1 — `ReorderAssociativeOperator` assumes associativity for non-associative ANSI/TRY integer arithmetic** (`sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala:272-340`):
+   - Two's-complement wrapping arithmetic (`LEGACY` mode) is associative modulo $2^n$, so regrouping literals was sound when legacy mode was Spark's default. Checked overflow arithmetic (`ANSI` and `TRY`) is **not** associative, yet Spark `v4.3.0` still rewrites any deterministic integral `Add`/`Multiply` chain whenever `literals.nonEmpty`.
+   - Spark contradicts itself on semantically equivalent expressions:
+     - `SELECT (id + 9223372036854775807) + (-1) FROM range(1, 2)` returns `9223372036854775807` in Spark, while `SELECT (id + 9223372036854775807) - 1 FROM range(1, 2)` raises `ARITHMETIC_OVERFLOW`.
+     - `SELECT x + (-1) FROM (SELECT id + 9223372036854775807 AS x FROM range(1, 2))` returns `9223372036854775807` in Spark, while adding a second use `SELECT x + (-1), x FROM ...` disables `CollapseProject` and raises `ARITHMETIC_OVERFLOW`.
+     - `SELECT (id + 9223372036854775807) + 1 FROM range(-1, 0)` (and even on empty `range(0)`!) raises `ARITHMETIC_OVERFLOW` at plan time in Spark instead of returning `9223372036854775807` (or 0 rows).
+     - `SELECT try_add(try_add(id, 9223372036854775807), 1) FROM range(-1, 0)` returns `NULL` for every row in Spark instead of `9223372036854775807`.
+     - Single-literal regrouping: `(x + 1) + y` is rewritten to `(x + y) + 1`, altering intermediate overflow on `(x = INT_MAX, y = -1)`.
+   - **Live corroboration**: Running Spark 4.3.0 with `spark.sql.optimizer.excludedRules=org.apache.spark.sql.catalyst.optimizer.ReorderAssociativeOperator` makes `c_cr2_p4_12` and `c_cr2_p4_14` raise `ARITHMETIC_OVERFLOW` and makes `try_add(try_add(id, MAX), 1)` on `range(-1, 0)` return `9223372036854775807` — matching `goose-connect` verbatim.
+   - **Differential suite accounting**: Two historical probes (`c_cr2_p4_12`, `c_cr2_p4_14`) rely on Spark's overflow-bypassing reassociation; `goose-connect` raises `ARITHMETIC_OVERFLOW` (`SQLSTATE: 22003`) per the ANSI contract (`D10-ansi-overflow-reassoc`). Note that the reverse direction (`(id + MAX) + 1` or `try_add(try_add(id, MAX), 1)` on `id = -1`, where Spark fails/returns `NULL` and `goose-connect` returns `MAX`) also holds under left-to-right semantics.
+
+2. **Bug Q2 — `ReorderAssociativeOperator` overwrites inner `evalMode` across mixed ANSI/TRY/LEGACY chains** (`expressions.scala:276, 284, 306`):
+   - Spark's source contains an explicit `// TODO: do not reorder consecutive Add's or Multiply's with different failOnError flags`, because `flattenAdd`/`flattenMultiply` matches `Add(l, r, _)` ignoring inner `evalContext` and rebuilds the entire chain with the outer node's mode.
+   - `SELECT try_add(id + 9223372036854775807, 1) FROM range(-1, 0)` silently overwrites the inner ANSI `+` with `TRY` and folds to `NULL`; `SELECT try_add(id, 9223372036854775807) + 1 FROM range(-1, 0)` overwrites the inner `TRY` with ANSI and throws `ARITHMETIC_OVERFLOW` at plan time. `goose-connect` preserves every node's own `evalMode`.
+
+3. **Bug Q3 — `Add.canonicalized` / `Multiply.canonicalized` falsely assert associativity for IEEE-754 floats and checked/TRY integers** (`arithmetic.scala:482-495, 661-668`, `Expression.scala:1396-1448`):
+   - Both `Add` and `Multiply` mix in `CommutativeExpression.buildCanonicalizedPlan`, which flattens nested same-mode trees and sorts all leaves by `hashCode`, treating differently parenthesized chains as `semanticEquals` in `SimplifyBinaryComparison`, `SimplifyConditionals`, and `BooleanSimplification`.
+   - Live-verified wrong answers in Spark 4.3.0:
+     - Floating-point rounding: `((1e16 + (-1e16)) + 1.0) = (1e16 + ((-1e16) + 1.0))` evaluates to `1.0 = 0.0 = FALSE` under IEEE-754, yet Spark folds `=` to `TRUE`.
+     - Floating-point underflow (`PushFoldableIntoBranches` + `Multiply.canonicalized`): `(IF(x > 0e0, x * 1e-200, 0e0) * 1e200) = (IF(x > 0e0, x * 1e200, 0e0) * 1e-200)` at `x = 1e-200` evaluates to `0.0 = 1e-200 = FALSE`, yet Spark folds `=` to `TRUE`.
+     - Checked/TRY integers: `try_add(try_add(x, y), z) <=> try_add(x, try_add(y, z))` at `(2147483647, 1, -1)` evaluates to `NULL <=> 2147483647 = FALSE`, yet Spark folds `<=>` to `TRUE` (and collapses `IF(id > 0, left_assoc, right_assoc)` at `id = 0` to `left_assoc = NULL` instead of `2147483647`).
+   - `goose-connect`'s rewrite matchers (`same()` and `same_pred_with(..., Some(cols))`) allow only sound per-node commutativity (`a + b` vs `b + a` when all referenced facts are known and evaluation/failure order is provably unchanged), never associative flattening; unrestricted per-node `same_pred()` is confined to the fail-closed `U-boolean-factor` rejection check. Stock GooseDB preserves exact IEEE-754 evaluation order without reassociating floating-point arithmetic.
+
+**Explicitly excluded from Rule S**: Catalyst's 6-batch physical schedule, `ConvertToLocalRelation`, `CollapseProject`, `ConstantPropagation`, `PushFoldableIntoBranches`, `ReorderAssociativeOperator` chain regrouping, CSE hoisting, and codegen flags. Unproved Boolean factoring remains behind its narrow rejection (`U-boolean-factor`).
 
 ---
 
@@ -130,7 +158,7 @@ Every evaluation of an expression on a row produces either a Spark value or `⊥
 
 ### 4.3 Operator Value Need & Decisions D1 / D2
 - **Root**: all output columns on all output rows.
-- A **`Project`** pins only items whose syntax contains a volatile call (`produces_draw`). A materialized CTE protects those occurrences. A deterministic computation over a bound draw stays lazy and visible to cast-chain and reassociation checks. Its transitive `Fact::volatile` still participates in `U-random-guard` admission.
+- A **`Project`** pins only items whose syntax contains a volatile call (`produces_draw`). A materialized CTE protects those occurrences. A deterministic computation over a bound draw stays lazy and visible to cast-chain checks. Its transitive `Fact::volatile` still participates in `U-random-guard` admission.
 - **`Filter`**: top-level conjuncts evaluated strictly left-to-right; `c_j` is needed on row `r` iff `c_1 .. c_{j-1}` all evaluated to `TRUE` on `r`.
 - **`VALUES` / inline tables**: Spark evaluates inline-table cells upfront at analysis (`EvaluateUnresolvedInlineTable.scala:44-104`, `finishAnalysis.scala:92-106`), wrapping failures as `INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION` (`42000`). The analyzer admits proven valid literal cells and rejects fallible inline cells with **`U-local`**.
 - **Volatility admission (`U-random-guard`)**: Any fallible evaluation whose need or input depends (directly or transitively across operators) on a `Volatile` expression is rejected with `U-random-guard`.
@@ -204,7 +232,7 @@ Coupled directly to `Policy` in `src/functions/mod.rs` (zero drift between spec 
 Classify each differential case **per master**:
 - **Pass** iff each master is `equal`, `equivalent-error`, or `B-verified`.
 - A successful default `local[1]` run matching Goose's schema, nullability and rows can verify a `local[4]` runtime failure.
-- **`C-regression`** (blocking, 0 allowed): Goose raises where **both** `local[1]` and `local[4]` return values.
+- **`C-regression`** (blocking, 0 allowed): Goose raises where **both** `local[1]` and `local[4]` return values (except the explicitly audited closed-set `D10-ansi-overflow-reassoc` cases where Spark's `ReorderAssociativeOperator` bug bypassed ANSI overflow).
 - **`mismatch`** (blocking, 0 allowed; never waived by ledger): value, type, or nullability difference, or kernel-native `INTERNAL_ERROR` fallthrough.
 - **Analysis errors are NEVER `B`** (always blocking).
 

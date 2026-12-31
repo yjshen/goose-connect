@@ -196,128 +196,127 @@ fn unproved_joins_fail_closed() {
          LEFT SEMI JOIN range(16777217, 16777218) r ON CAST(l.f AS DOUBLE) < CAST(r.id AS DOUBLE)",
         "cast-chain",
     );
+    // Fallible ANSI arithmetic in a join condition is still rejected as [U-join],
+    // while provably total chains (e.g. range(-1, 0) where -1 + MAX + 1 = MAX) succeed.
     refused(
-        "SELECT l.id FROM range(2) l LEFT SEMI JOIN range(2) r \
-         ON (CAST(l.id AS DOUBLE) + CAST(1.0 AS DOUBLE)) + CAST(2.0 AS DOUBLE) < CAST(r.id AS DOUBLE)",
-        "float-reassoc",
+        "SELECT l.id FROM range(0, 2) l LEFT ANTI JOIN range(1) r \
+         ON (l.id + 9223372036854775807) + 1 = r.id",
+        "join",
     );
     refused(
-        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
-         ON try_add(try_add(l.id, 9223372036854775807), 1) > r.id",
-        "reassociate",
+        "SELECT l.id FROM range(0, 2) l LEFT ANTI JOIN range(1) r \
+         ON try_add(l.id, 9223372036854775807) + 1 = r.id",
+        "join",
     );
-    refused(
+    check(
         "SELECT l.id FROM range(-1, 0) l LEFT ANTI JOIN range(1) r \
          ON (l.id + 9223372036854775807) + 1 = r.id",
-        "reassociate",
+        &["-1"],
     );
-    refused(
-        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
-         ON try_add(try_add(try_add(l.id, 9223372036854775806), 1), 1) > r.id",
-        "reassociate",
-    );
-    refused(
+    check(
         "SELECT l.id FROM range(-1, 0) l LEFT ANTI JOIN range(1) r \
          ON try_add(l.id, 9223372036854775807) + 1 = r.id",
-        "reassociate",
+        &["-1"],
     );
-    refused(
+    // Total floating-point and TRY integral arithmetic chains execute directly
+    // with strict left-to-right semantics (without imitating Spark's buggy
+    // ReorderAssociativeOperator or Add/Multiply.canonicalized rewrites).
+    check(
+        "SELECT l.id FROM range(2) l LEFT SEMI JOIN range(2) r \
+         ON (CAST(l.id AS DOUBLE) + CAST(1.0 AS DOUBLE)) + CAST(2.0 AS DOUBLE) < CAST(r.id AS DOUBLE)",
+        &[],
+    );
+    check(
+        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
+         ON try_add(try_add(l.id, 9223372036854775807), 1) > r.id",
+        &["-1"],
+    );
+    check(
+        "SELECT l.id FROM range(-1, 0) l LEFT SEMI JOIN range(1) r \
+         ON try_add(try_add(try_add(l.id, 9223372036854775806), 1), 1) > r.id",
+        &["-1"],
+    );
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
          (SELECT try_add(id, 9223372036854775807) AS x FROM range(-1, 0)) r \
          ON try_add(r.x, 1) > 0",
-        "reassociate",
+        &["0"],
     );
-    refused(
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
          (SELECT try_add(id, 4611686018427387904) AS x FROM range(-1, 0)) r \
          ON try_add(r.x, r.x) > 0",
-        "reassociate",
+        &["0"],
     );
-    refused(
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
          (SELECT CAST(id AS DOUBLE) + CAST(1.0 AS DOUBLE) AS x FROM range(2)) r \
          ON r.x + CAST(2.0 AS DOUBLE) > CAST(0.0 AS DOUBLE)",
-        "float-reassoc",
+        &["0"],
     );
-    // Constantless Add/Mul chains (Spark canonicalizes Add/Multiply across
-    // different parenthesizations and SimplifyBinaryComparison folds <=> to TRUE).
-    refused(
+    // Exact left-to-right comparison (Spark Bug Q3 wrongly folds <=> and = to TRUE):
+    // try_add(try_add(MAX, 1), -1) = NULL != MAX = try_add(MAX, try_add(1, -1)).
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (2147483647, 1, -1) r(x, y, z) \
          ON try_add(try_add(r.x, r.y), r.z) <=> try_add(r.x, try_add(r.y, r.z))",
-        "reassociate",
+        &[],
     );
-    refused(
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (2147483647, 2, 0) r(x, y, z) \
          ON try_multiply(try_multiply(r.x, r.y), r.z) <=> try_multiply(r.x, try_multiply(r.y, r.z))",
-        "reassociate",
+        &[],
     );
-    // ConstantPropagation introduces constants into an arithmetic chain.
-    refused(
-        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (-1, 1073741824) r(x, k) \
-         ON r.k = 1073741824 AND try_add(try_add(r.x, r.k), r.k) > 0",
-        "reassociate",
+    // Exact IEEE-754 left-to-right comparison (Spark Bug Q3 wrongly folds to TRUE):
+    // (1e16 + -1e16) + 1.0 = 1.0 != 0.0 = 1e16 + (-1e16 + 1.0).
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (1e16, 1e0, -1e16) r(a, b, c) \
+         ON ((r.a + r.c) + r.b) = (r.a + (r.c + r.b))",
+        &[],
     );
-    // PushFoldableIntoBranches and identity-eliminable ops (+0, *1) can expose chains.
-    refused(
-        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(-1, 0) r \
-         ON try_add(IF(r.id < 0, try_add(r.id, 9223372036854775807), 0), 1) > l.id",
-        "reassociate",
-    );
-    refused(
-        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(1) r \
-         ON try_multiply(try_add(try_multiply(r.id, 3037000500), 0), 3037000500) = 0",
-        "reassociate",
-    );
-    refused(
+    // (1e-200 * 1e-200) * 1e200 = 0.0 != 1e-200 = (1e-200 * 1e200) * 1e-200.
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (1e-200) r(x) \
          ON (IF(r.x > 0e0, r.x * 1e-200, 0e0) * 1e200) = (IF(r.x > 0e0, r.x * 1e200, 0e0) * 1e-200)",
-        "float-reassoc",
+        &[],
     );
-    // Project-projected constants materialized by Spark LocalRelation early
-    // become ordinary attributes (not foldable) and must not bypass checks.
-    refused(
+    // Exact left-to-right TRY arithmetic across predicates, IF branches, and wrappers.
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN VALUES (-1, 1073741824) r(x, k) \
+         ON r.k = 1073741824 AND try_add(try_add(r.x, r.k), r.k) > 0",
+        &["0"],
+    );
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(-1, 0) r \
+         ON try_add(IF(r.id < 0, try_add(r.id, 9223372036854775807), 0), 1) > l.id",
+        &["0"],
+    );
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(1) r \
+         ON try_multiply(try_add(try_multiply(r.id, 3037000500), 0), 3037000500) = 0",
+        &["0"],
+    );
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
          (SELECT 2147483647 x, 1 y, -1 z FROM VALUES (0) t(n)) r \
          ON try_add(try_add(r.x, r.y), r.z) <=> try_add(r.x, try_add(r.y, r.z))",
-        "reassociate",
+        &[],
     );
-    // Uncollapsed Mul/Add wrapper range must not be underestimated when an
-    // inner chain is propagated across it.
-    refused(
-        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
-         VALUES (1073741822, 2, 2), (0, 1, 0) r(x, k, z) \
-         ON try_add(try_add(try_multiply(try_add(r.x, 1), r.k), -1), r.z) > 0",
-        "reassociate",
-    );
-    // Multi-round reassociation (* -1 * -1 => * 1; + 1 + (-1) => + 0) exposes
-    // an inner Add/Mul chain across arbitrary intervening arithmetic.
-    refused(
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(-1, 0) r \
          ON try_add(try_multiply(try_multiply(try_add(r.id, 9223372036854775807), -1L), -1L), 1L) > 0",
-        "reassociate",
+        &["0"],
     );
-    refused(
+    check(
         "SELECT l.id FROM range(1) l LEFT SEMI JOIN range(1) r \
          ON try_multiply(try_add(try_add(try_multiply(r.id, 3037000500), 1L), -1L), 3037000500) = 0",
-        "reassociate",
+        &["0"],
     );
-    // Equi-join keys moved into a child Project must not fold constant aliases
-    // before arithmetic-chain reassociation checks run.
-    refused(
+    check(
         "SELECT l.k FROM VALUES (2147483647) l(k) \
          LEFT SEMI JOIN (SELECT -1 AS x FROM VALUES (0) t(n)) r \
          ON l.k = try_add(try_add(r.x, 2147483647), 1)",
-        "reassociate",
+        &["2147483647"],
     );
-    // Symmetric uncollapsed Add->Mul wrapper range underestimation.
-    refused(
-        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
-         VALUES (1073741822, 2, 2), (0, 0, 1) r(x, k, z) \
-         ON try_multiply(try_add(try_multiply(r.x, 2), r.k), r.z) > 0",
-        "reassociate",
-    );
-    // Pure-literal and non-literal foldable TRY operands extracted into private
-    // slots keep their foldable origin across verify_pipeline.
     check(
         "SELECT try_add(try_add(2147483647, 1), l.k) AS v \
          FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
@@ -338,49 +337,63 @@ fn unproved_joins_fail_closed() {
          FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
         &["3"],
     );
-    // Conditional simplification (IF(c, -1, -1) -> -1) must not erase a live
-    // unsafe arithmetic chain before placement checks run, either in the same
-    // expression or across a Project/Join boundary.
-    refused(
+    check(
         "SELECT l.k FROM VALUES (2147483647) l(k) LEFT SEMI JOIN VALUES (1) r(k) \
          ON l.k = try_add(try_add(IF(r.k > 0, -1, -1), 2147483647), 1)",
-        "reassociate",
+        &["2147483647"],
     );
-    refused(
+    check(
         "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
          (SELECT try_add(IF(id > 0, -1, -1), 2147483647) AS x FROM range(1)) r \
          ON try_add(r.x, 1) > 0",
-        "reassociate",
+        &["0"],
     );
-    // Simplification that shrinks an existing AddChain/MulChain bound (while
-    // still remaining a chain) must hull pre- and post-simplify chain bounds.
-    refused(
-        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
-         (SELECT try_add(try_add(k, 9223372036854775807L), id) AS x \
-          FROM (SELECT IF(id > 0L, -1L, -1L) AS k, id FROM range(1)) t) r \
-         ON try_add(r.x, 1L) > 0L",
-        "reassociate",
-    );
-    refused(
-        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
-         (SELECT try_multiply(try_multiply(k, 9223372036854775807L), id) AS x \
-          FROM (SELECT IF(id > 0L, 0L, 0L) AS k, id FROM range(1)) t) r \
-         ON try_multiply(r.x, 2L) = 0L",
-        "reassociate",
-    );
-    // Zero-valued AddChain multiplied by non-zero -1 * -1 must still propagate
-    // its AddChain (only a zero OTHER operand annihilates to 0/NULL).
-    refused(
+    check(
         "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN VALUES (-2147483647) r(k) \
          ON try_add(try_multiply(try_multiply(try_add(r.k, 2147483647), -1), -1), 1) > 0",
-        "reassociate",
+        &["0"],
     );
-    // Private literal control slots (e.g. TRY divisor `2`) preserve foldable
-    // provenance for outer non-Add/Mul foldable calls in verify_pipeline.
     check(
         "SELECT try_add(try_add(try_mod(round(5), 2), 1), l.k) AS v \
          FROM VALUES (1) l(k) LEFT SEMI JOIN VALUES (1) r(k) ON l.k = r.k",
         &["3"],
+    );
+    // Restored positive coverage for wrapper-range and conditional-simplification chains.
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         VALUES (1073741822, 2, 2), (0, 1, 0) r(x, k, z) \
+         ON try_add(try_add(try_multiply(try_add(r.x, 1), r.k), -1), r.z) > 0",
+        &["0"],
+    );
+    // Row 1: ((1073741822 * 2) + 2) * 2 overflows INT -> NULL; row 2: 0 > 0 is FALSE.
+    check(
+        "SELECT l.id FROM range(1) l LEFT SEMI JOIN \
+         VALUES (1073741822, 2, 2), (0, 0, 1) r(x, k, z) \
+         ON try_multiply(try_add(try_multiply(r.x, 2), r.k), r.z) > 0",
+        &[],
+    );
+    check(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
+         (SELECT try_add(try_add(k, 9223372036854775807L), id) AS x \
+          FROM (SELECT IF(id > 0L, -1L, -1L) AS k, id FROM range(1)) t) r \
+         ON try_add(r.x, 1L) > 0L",
+        &["0"],
+    );
+    check(
+        "SELECT l.id FROM VALUES (0) l(id) LEFT SEMI JOIN \
+         (SELECT try_multiply(try_multiply(k, 9223372036854775807L), id) AS x \
+          FROM (SELECT IF(id > 0L, 0L, 0L) AS k, id FROM range(1)) t) r \
+         ON try_multiply(r.x, 2L) = 0L",
+        &["0"],
+    );
+    // S5 absorption must not commute a nullable operand with a fallible sibling
+    // (`n + bad` vs `bad + n`); instead of folding to `(bad + n) IS NULL` and
+    // introducing an unneeded overflow, placement fails closed via [U-boolean-factor].
+    refused(
+        "SELECT ((n + bad) IS NULL AND id = 1L) OR ((bad + n) IS NULL) \
+         FROM (SELECT id, try_add(id, 9223372036854775807) AS n, id + 9223372036854775807 AS bad \
+               FROM range(1, 2))",
+        "boolean-factor",
     );
 }
 

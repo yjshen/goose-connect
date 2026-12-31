@@ -138,7 +138,7 @@ change in row demand.
 | `ColumnPruning` | O114, O293, S96 | Replicated | N0 follows live ids backwards through aliases and internal sort keys. Stop at P2. Deleted fallible constants use D6-fold. |
 | `GenerateOptimization` | O115 | U-generator | No row-generating scalar in the registry. |
 | `CollapseRepartition` | O117 | U-repartition / U-partition-columns | Partition reshaping is outside this slice. |
-| `CollapseProject` | O118, O294 | Replicated | NP 1 substitutes eligible producers, accounting for use count and volatility. A volatile sibling keeps its own definition. |
+| `CollapseProject` | O118, O294 | Atomic aliases only | `normalize()` inlines only atomic aliases (`Ref`/`Lit`). Non-atomic `Project` expressions remain lazy via `Placement::pending` without cross-Project expression collapse. |
 | `OptimizeWindowFunctions` | O119 | U-window-call | Window expressions stop before placement. |
 | `CollapseWindow` | O120 | U-window-call | Window expressions stop before placement. |
 | `EliminateOffsets` | O121 | Replicated / U-limit-chain | Compose offsets only within the admitted slice shapes. An offset at or beyond the child bound produces an empty relation. Preserve earlier P2 work. |
@@ -151,17 +151,17 @@ change in row demand.
 | `NullPropagation` | O129, O290 | Replicated | Fold strict null operands, non-null tests and unreachable coalesce tails. Keep analyzed output nullability. |
 | `RewriteNonCorrelatedExists` | O132, O354 | U-subquery / U-in-subquery | Expression subqueries cannot enter P2. A derived table is a unary child. |
 | `NullDownPropagation` | O133 | Replicated | Split null tests over NOT and deterministic ordered comparisons. Casts keep their own nullability. |
-| `ConstantPropagation` | O134 | Comparison subset / U-transitive | Within each AND, the last existing literal binding wins before O138. Protect its defining equality, including null-safe equality. Substitute in other comparisons subject to null context. Revisit after O138 folds new literals. |
-| `FoldablePropagation` | O135 | Replicated | Propagate safe constant aliases into private keys before O264 and O284. Keep surviving failures at P4. Check discarded definitions for D6. |
+| `ConstantPropagation` | O134 | Excluded | Not in Rule S (`eval-semantics.md` §3). Equality predicates refine `facts::refine` bounds for placement without rewriting sibling comparison expressions. |
+| `FoldablePropagation` | O135 | Atomic aliases only | `normalize()` propagates atomic literal aliases through `aliases`; non-atomic foldable expressions are not substituted across operators. |
 | `OptimizeIn` | O136 | U-sql-expr / U-in-subquery | No membership expression in the bound scalar table. |
 | `OptimizeRand` | O137 | Replicated | Fold ordered comparisons outside the half-open random domain. Seed checks run before collapse. |
 | `ConstantFolding` | O138, S105 | Typed subset / D6-fold | Fold successful typed operations, including decimal scale reduction, division, float arithmetic and pmod. Keep an unproved call for the original eager or guarded evaluation. Refuse deletion of a potentially failing constant. |
 | `EliminateAggregateFilter` | O139 | U-multi / U-aggregate-call | Grouping and aggregate evaluation require a separate input scope. |
-| `ReorderAssociativeOperator` | O140 | Replicated / U-reassociate | Apply deterministic integral +0, 0+, *1 and 1*. Absorb zero only for non-null multiplication. Fold representable same-width, same-sign literal sums with one input after Project collapse. Refuse other mixed fallible chains. Simplified aliases participate in constraint inference. |
+| `ReorderAssociativeOperator` | O140 | Exact identities & `* 0` annihilator (`D10-ansi-overflow-reassoc`) | Rule S7 applies same-type integral `+ 0`, `0 +`, `* 1`, `1 *` identities and deterministic non-nullable `* 0` annihilation without regrouping chains. Does not imitate Spark's pre-ANSI reassociation bug on checked ANSI/TRY chains (`eval-semantics.md` §3). |
 | `LikeSimplification` | O141 | U-function-name / U-sql-expr | The required string functions or parser expressions cannot bind. |
 | `BooleanSimplification` | O142, S81 | Replicated / U-boolean-factor | Retain grouped conjunctions, handle negation and complements before NP 9, and refuse common factoring across fallible branches. |
 | `SimplifyConditionals` | O143 | Replicated | Truncate a later true branch before considering the equal-ELSE rule on a subsequent pass. IF has separate rewrites. |
-| `PushFoldableIntoBranches` | O144 | Replicated | Distribute supported unary calls and binary calls with a foldable sibling into at most one nonfoldable result plus constant results. An earlier unconditional failing fold stays in P4. |
+| `PushFoldableIntoBranches` | O144 | Excluded | Not in Rule S (`eval-semantics.md` §3). Keeps branch arithmetic in its written AST order rather than pushing foldable operands into `IF`/`CASE` arms. |
 | `SimplifyBinaryComparison` | O145 | Replicated | Use semantic equality, direct non-null conjuncts, and Boolean literal identities on either side. Null-safe comparison with Boolean literals requires a non-null other operand. |
 | `ReplaceNullWithFalseInPredicate` | O146 | Replicated | Replace Boolean NULL at predicate roots and descend through IF, AND and OR. Stop at NOT. |
 | `PruneFilters` | O147, S82 | Replicated | Drop TRUE. FALSE or NULL rejects all rows. Foldable failures still follow NP 6. |
@@ -347,42 +347,31 @@ overriding the optimizer iteration budget is U-max-iterations.
 
 `expressions.scala`
 
+Excluded from Rule S (`eval-semantics.md` §3). Equality predicates refine `facts::refine` bounds for placement without substituting literal bindings into sibling comparison expressions.
+
 | Line | Arm | Verdict | Treatment |
 | --- | --- | --- | --- |
-| 138 | `Filter` | Replicated | Start on Filter only. |
-| 168 | `no literal or comparison` | Replicated | Return no bindings. |
-| 170 | `EqualTo(AttributeReference, Literal)` | Replicated | Record a direct equality in either orientation if null is false or the attribute is non-null. |
-| 173 | `EqualTo(Literal, AttributeReference)` | Replicated | Record a direct equality in either orientation if null is false or the attribute is non-null. |
-| 176 | `EqualNullSafe(AttributeReference, Literal)` | Replicated | Track null-safe definitions in either orientation with the same null-context guard. |
-| 179 | `EqualNullSafe(Literal, AttributeReference)` | Replicated | Track null-safe definitions in either orientation with the same null-context guard. |
-| 182 | `And` | Replicated | Merge right-biased attribute bindings. Preserve the original AND grouping. |
-| 199 | `Or` | Replicated | Start fresh islands under OR. Do not export bindings. |
-| 209 | `Not` | Replicated | Disable null-as-false beneath NOT. |
-| 213 | `fallback` | Replicated | Other expression roots contribute no definitions. |
-| 227 | `(attr, (lit, _))` | Replicated | Keep the last defining predicate per id. |
-| 232 | `AttributeReference` | Replicated | Substitute a bound reference and rebind parents. |
-| 238 | `non-defining comparison` | Replicated | Only comparisons consume substitutions. Protect defining comparisons. |
-| 258 | `string attribute with literal` | Replicated | The admitted string collation is binary. |
-| 261 | `collation key` | N/A | No CollationKey expression in the slice. |
-| 264 | `fallback` | Replicated | Use ordinary typed equality for non-string operands. |
+| 138–264 | All arms (`Filter` equality binding & comparison substitution) | Excluded | Not replicated in Rule S; `facts::refine` tracks scalar intervals without rewriting sibling predicates. |
 
 ### ReorderAssociativeOperator
 
 `expressions.scala`
 
+Rule S7 applies same-type integral identities (`+ 0`, `0 +`, `* 1`, `1 *`) and deterministic non-nullable `* 0` annihilation without regrouping chains. Checked ANSI and `TRY` integer arithmetic is non-associative, and Spark's `ReorderAssociativeOperator` also contains an acknowledged `TODO` bug overwriting mixed `evalMode`s (`expressions.scala:306`). `goose-connect` preserves exact left-to-right AST evaluation instead of imitating the bug (see `eval-semantics.md` §3 and `D10-ansi-overflow-reassoc`).
+
 | Line | Arm | Verdict | Treatment |
 | --- | --- | --- | --- |
-| 276 | `flatten Add` | Replicated | Identify nested additions. Same-sign literals with one input can combine if the sum fits. Other mixed fallible chains stop at U-reassociate. |
-| 278 | `fallback` | Replicated | Retain a non-Add term. |
-| 284 | `flatten Multiply` | Replicated | Identify nested products. Mixed fallible chains with constants stop at U-reassociate. |
-| 286 | `fallback` | Replicated | Retain a non-Multiply term. |
-| 290 | `grouping keys` | Rejected U-multi | No grouping keys in the unary plan. |
-| 292 | `fallback` | Replicated | Use the empty grouping set. |
-| 296 | `Literal` | Replicated | Test a typed integer literal. |
-| 297 | `fallback` | Replicated | A nonliteral is never the identity. |
-| 302 | `LogicalPlan` | Replicated | Apply to deterministic integral expressions. |
-| 309 | `deterministic integral Add` | Replicated | Drop zero on either side and combine constants. U-reassociate protects intermediate overflow. |
-| 324 | `deterministic integral Multiply` | Replicated | Drop one on either side. Zero absorbs only non-null products. Retain the null path otherwise. |
+| 276 | `flatten Add` | Excluded (Spark bug) | Do not flatten or regroup `Add` chains across checked ANSI/TRY or mixed modes. |
+| 278 | `fallback` | N/A | Non-Add operands remain in their written position. |
+| 284 | `flatten Multiply` | Excluded (Spark bug) | Do not flatten or regroup `Multiply` chains across checked ANSI/TRY or mixed modes. |
+| 286 | `fallback` | N/A | Non-Multiply operands remain in their written position. |
+| 290 | `grouping keys` | Preserved | Aggregate grouping expressions are never flattened or reassociated. |
+| 292 | `fallback` | N/A | No chain flattening occurs. |
+| 296 | `Literal` | Identity only | Match exact integral `0` (for `Add` / non-nullable `Mul`) and `1` (for `Mul`). |
+| 297 | `fallback` | Preserved | Non-literal operands remain in their written order. |
+| 302 | `LogicalPlan` | Exact identities only | Apply S7 identities in `simplify.rs`. |
+| 309 | `deterministic integral Add` | Exact identity (`+ 0`) | Drop same-type integral `0` on either side without regrouping chains (`D10-ansi-overflow-reassoc`). |
+| 324 | `deterministic integral Multiply` | Exact identities (`* 1`, non-nullable `* 0`) | Drop same-type integral `1` on either side; absorb non-nullable deterministic `0` without regrouping chains. |
 
 ### BooleanSimplification
 
@@ -493,32 +482,11 @@ See `conditional_rule_precedence_and_comparison_identity` and `c_gen_boolean_001
 
 `expressions.scala`
 
+Excluded from Rule S (`eval-semantics.md` §3). Conditional branches retain their written AST order instead of pushing foldable unary or binary parents into `IF`/`CASE` arms.
+
 | Line | Arm | Verdict | Treatment |
 | --- | --- | --- | --- |
-| 723 | `null test` | Replicated | Distribute IS NULL and IS NOT NULL. |
-| 724 | `unary math` | N/A | No admitted math or string transformation in this family. |
-| 725 | `string transform` | N/A | No admitted math or string transformation in this family. |
-| 727 | `Cast` | Replicated | Rebind the cast separately in each arm. |
-| 728 | `TryEval` | N/A | TRY_CAST binds as Cast, with no TryEval wrapper. |
-| 729 | `date field` | N/A | No such unary expression in the admitted scalar table. |
-| 730 | `interval part` | N/A | No such unary expression in the admitted scalar table. |
-| 731 | `array set operation` | N/A | No such unary expression in the admitted scalar table. |
-| 732 | `extraction` | N/A | No such unary expression in the admitted scalar table. |
-| 733 | `other unary operator` | Replicated | Leave other unary parents outside. |
-| 738 | `LogicalPlan` | Replicated | Traverse upward. Charge expansion before copying a sibling. |
-| 740 | `unary over IF` | Replicated | Copy the unary parent to results only, with at most one nonconstant result. |
-| 746 | `unary over CASE` | Replicated | Copy the unary parent to results only, with at most one nonconstant result. |
-| 753 | `IF as left operand` | Replicated | Retain operand orientation. Distribute a successful constant sibling over results, including implicit ELSE. A failing unconditional sibling remains eager. |
-| 759 | `IF as right operand` | Replicated | Retain operand orientation. Distribute a successful constant sibling over results, including implicit ELSE. A failing unconditional sibling remains eager. |
-| 765 | `CASE as left operand` | Replicated | Retain operand orientation. Distribute a successful constant sibling over results, including implicit ELSE. A failing unconditional sibling remains eager. |
-| 772 | `CASE as right operand` | Replicated | Retain operand orientation. Distribute a successful constant sibling over results, including implicit ELSE. A failing unconditional sibling remains eager. |
-| 784 | `comparison or string predicate` | Replicated | Admit binary comparisons. String predicates and regex calls are outside the table. |
-| 786 | `BinaryArithmetic` | Replicated | Admit bound binary arithmetic, including division. |
-| 787 | `BinaryMathExpression` | N/A | No admitted member of this expression family. |
-| 788 | `date or timestamp arithmetic` | N/A | No admitted member of this expression family. |
-| 791 | `FindInSet / RoundBase` | N/A | No admitted member of this expression family. |
-| 792 | `BinaryPredicate(expr)` | N/A | No admitted member of this expression family. |
-| 794 | `fallback` | Replicated | Do not distribute other binary parents. |
+| 713–796 | All arms (unary and binary branch pushdown) | Excluded | Not replicated in Rule S. |
 
 ### NullPropagation
 
@@ -561,40 +529,11 @@ See `conditional_rule_precedence_and_comparison_identity` and `c_gen_boolean_001
 
 `expressions.scala`
 
+`normalize()` propagates atomic literal aliases (`Ref`/`Lit`) through `aliases` within a stage; non-atomic foldable expressions are not substituted across operators.
+
 | Line | Arm | Verdict | Treatment |
 | --- | --- | --- | --- |
-| 1027 | `Project` | Replicated | Save safe constant expressions by output id. Keep fallible sites for P4. |
-| 1041 | `Aggregate` | Rejected U-aggregate-call | No aggregate list. |
-| 1050 | `Expand` | N/A | No Expand or grouping-set projections. |
-| 1057 | `AttributeReference` | N/A | No Expand or grouping-set projections. |
-| 1067 | `UnaryNode` | Replicated | Carry constants across the permitted unary operators. |
-| 1085 | `Join` | Rejected U-multi | No join output or null-extension map. |
-| 1092 | `InnerLike / LeftExistence` | Rejected U-multi | No join output or null-extension map. |
-| 1093 | `LeftOuter / LeftSingle` | Rejected U-multi | No join output or null-extension map. |
-| 1094 | `RightOuter` | Rejected U-multi | No join output or null-extension map. |
-| 1095 | `FullOuter` | Rejected U-multi | No join output or null-extension map. |
-| 1096 | `fallback` | Rejected U-multi | No join output or null-extension map. |
-| 1099 | `(attr, _)` | Rejected U-multi | No join output or null-extension map. |
-| 1105 | `fallback` | Replicated | End propagation at unsupported boundaries and new inputs. |
-| 1116 | `AttributeReference` | Replicated | Replace only references whose ids are in the alias map. |
-| 1123 | `Alias` | Replicated | Collect proven foldable aliases. Keep unproved calls at their original site. |
-| 1132 | `Filter` | Replicated | Expose constants to filter normalization. |
-| 1133 | `SubqueryAlias` | Replicated | Qualifier changes preserve ids. |
-| 1135 | `Window` | Rejected U-window-call | Window input is outside the slice. |
-| 1136 | `Sample` | Rejected U-sample | Sample changes the demanded rows. |
-| 1137 | `GlobalLimit` | Replicated | Carry constant definitions across the row-count operator. |
-| 1138 | `LocalLimit` | Replicated | Carry constant definitions across the row-count operator. |
-| 1139 | `Offset` | Replicated | Carry constant definitions across the row-count operator. |
-| 1140 | `Generate` | Rejected U-generator | No expanded rows. |
-| 1141 | `Distinct` | Rejected U-multi | Distinct needs grouping. |
-| 1142 | `AppendColumns` | N/A | No object column append. |
-| 1143 | `AppendColumnsWithObject` | N/A | No object column append. |
-| 1144 | `RepartitionByExpression` | Rejected U-repartition-expr | No partition expression scopes. |
-| 1145 | `Repartition` | Rejected U-repartition | No explicit exchanges. |
-| 1146 | `RebalancePartitions` | N/A | No rebalance hint. |
-| 1147 | `Sort` | Replicated | Propagate into key definitions and remove constant keys. |
-| 1148 | `TypedFilter` | N/A | No typed Dataset closures. |
-| 1149 | `fallback` | Replicated | Stop on other plan families. |
+| 1027–1149 | All arms (plan-wide foldable alias propagation) | Atomic aliases only | Only atomic `Ref`/`Lit` aliases inline during `normalize()`; non-atomic foldable expressions remain at their binding site. |
 
 ### SimplifyCasts
 

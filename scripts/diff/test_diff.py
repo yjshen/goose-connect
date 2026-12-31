@@ -452,6 +452,39 @@ class Gate(unittest.TestCase):
         # If Spark ever fixes the fold, D9 becomes equal (triggering stale ledger)
         self.assertEqual(diff["classify"]("c_cr3_negzero_df", good, good, good), ("equal", None))
 
+        # D10: strict ANSI overflow where Spark ReorderAssociativeOperator bypasses it
+        ovf = {**error("ARITHMETIC_OVERFLOW", "[ARITHMETIC_OVERFLOW] overflow. Use 'try_add'."), "sqlstate": "22003"}
+        ovf_wrong_state = {**ovf, "sqlstate": "22012"}
+        ovf_no_state = error("ARITHMETIC_OVERFLOW", "[ARITHMETIC_OVERFLOW] overflow. Use 'try_add'.")
+        ovf_div_msg = {**error("ARITHMETIC_OVERFLOW", "[ARITHMETIC_OVERFLOW] overflow. Use 'try_divide'."), "sqlstate": "22003"}
+        wrong_err = {**error("DIVIDE_BY_ZERO", "[DIVIDE_BY_ZERO] div0."), "sqlstate": "22012"}
+        spark_12 = {
+            "result": {"schema": [["((id + 9223372036854775807) + -1)", "bigint", False]], "rows": [[9223372036854775807]]},
+            "ordered": True,
+        }
+        spark_14 = {
+            "result": {"schema": [["((9223372036854775807 + id) + CAST(-1 AS BIGINT))", "bigint", False]], "rows": [[9223372036854775807]]},
+            "ordered": True,
+        }
+        spark_wrong_val = {**spark_12, "result": {**spark_12["result"], "rows": [[17]]}}
+        spark_empty = {**spark_12, "result": {**spark_12["result"], "rows": []}}
+        spark_wrong_schema = {**spark_12, "result": {**spark_12["result"], "schema": [["x", "bigint", True]]}}
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf, spark_12, spark_12), ("D10", "D10-ansi-overflow-reassoc"))
+        self.assertEqual(diff["classify"]("c_cr2_p4_14", ovf, spark_14, spark_14), ("D10", "D10-ansi-overflow-reassoc"))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf_wrong_state, spark_12, spark_12), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf_no_state, spark_12, spark_12), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf_div_msg, spark_12, spark_12), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", wrong_err, spark_12, spark_12), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf, spark_12, spark_wrong_val), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf, spark_12, spark_empty), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf, spark_12, spark_wrong_schema), ("mismatch", None))
+        # Non-whitelisted case must still fail as C-regression
+        self.assertEqual(diff["classify"]("c_cr2_p4_99", ovf, spark_12, spark_12), ("C-regression", None))
+        # If Spark ever fixes ReorderAssociativeOperator, D10 becomes equivalent-error
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", ovf, ovf, ovf), ("equivalent-error", None))
+        # If Goose ever returns Spark's value, D10 becomes equal (stale ledger, not mismatch)
+        self.assertEqual(diff["classify"]("c_cr2_p4_12", spark_12, spark_12, spark_12), ("equal", None))
+
         idem_err = error("_LEGACY_ERROR_TEMP_2172", "Once strategy's idempotence is broken for batch Infer window group limit")
         ok_row = rows(1)
         ansi_wit = {**ok_row, "ansi": True}

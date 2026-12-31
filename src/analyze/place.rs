@@ -1,6 +1,6 @@
 //! Rule S normalizes a bound plan. Rule E then schedules each live definition
 //! once, at its first point of demand. Neither pass queries the execution engine.
-use super::facts::{self, AddChain, Columns, Fact, MulChain, infer};
+use super::facts::{self, Columns, infer};
 use super::simplify::{boolean, factors, same_pred, simplify};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
@@ -80,7 +80,7 @@ fn place_stage(
                     return Err(unsupported("join", "fallible or volatile join condition"));
                 }
                 check_join_filter_values(&expr, &mut child_cols, 1)?;
-                let expr = simplify(expr, true, &HashMap::new(), budget)?;
+                let expr = simplify(expr, true, &HashMap::new(), &mut child_cols, budget)?;
                 check_expr_depth(&expr, 1)?;
                 if forbidden(&expr) {
                     return Err(unsupported("join", "fallible or volatile join condition"));
@@ -100,8 +100,8 @@ fn place_stage(
         }
         Input::Leaf(_) => {}
     }
-    let (deferred_arith, preserved_chains) = normalize(plan, budget, &input.columns, strict)?;
-    let output = schedule(plan, budget, ctx, input, deferred_arith, preserved_chains)?;
+    normalize(plan, budget, &input.columns, strict)?;
+    let output = schedule(plan, budget, ctx, input)?;
     if strict && (output.fallible || output.peer_rows) {
         return Err(unsupported("join", "fallible or peer-selected stage in a join read"));
     }
@@ -657,6 +657,7 @@ fn record(id: Id, x: &Expr, cols: &mut Columns, aliases: &mut HashMap<Id, Expr>)
 fn simplify_value(
     x: Expr,
     aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
     budget: &mut Budget,
     aggregating: bool,
 ) -> Result<Expr> {
@@ -667,97 +668,16 @@ fn simplify_value(
                 && types::is_fractional(&ty)
                 && types::is_integral(&args[0].ty) =>
         {
-            b.rebind(vec![simplify(args.remove(0), false, aliases, budget)?])
+            b.rebind(vec![simplify(args.remove(0), false, aliases, cols, budget)?])
         }
-        _ => simplify(x, false, aliases, budget),
-    }
-}
-
-fn hull_add(a: Option<AddChain>, b: Option<AddChain>) -> Option<AddChain> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(AddChain {
-            neg: x.neg.min(y.neg),
-            pos: x.pos.max(y.pos),
-            non_legacy: x.non_legacy || y.non_legacy,
-            safe: x.safe && y.safe,
-            same_atom: (x.same_atom == y.same_atom).then_some(x.same_atom).flatten(),
-        }),
-        (Some(x), None) | (None, Some(x)) => Some(AddChain { same_atom: None, ..x }),
-        (None, None) => None,
-    }
-}
-
-fn hull_mul(a: Option<MulChain>, b: Option<MulChain>) -> Option<MulChain> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(MulChain {
-            mag: x.mag.max(y.mag),
-            non_legacy: x.non_legacy || y.non_legacy,
-            safe: x.safe && y.safe,
-            same_atom: (x.same_atom == y.same_atom).then_some(x.same_atom).flatten(),
-        }),
-        (Some(x), None) | (None, Some(x)) => Some(MulChain { same_atom: None, ..x }),
-        (None, None) => None,
-    }
-}
-
-#[derive(Clone, Copy, Default, Debug)]
-struct ChainFacts {
-    add: Option<AddChain>,
-    mul: Option<MulChain>,
-    float_add: bool,
-    float_mul: bool,
-}
-
-impl ChainFacts {
-    fn merge(&mut self, f: &Fact) {
-        self.add = hull_add(self.add, f.add.map(|ch| AddChain { same_atom: None, ..ch }));
-        self.mul = hull_mul(self.mul, f.mul.map(|ch| MulChain { same_atom: None, ..ch }));
-        self.float_add |= f.float_add;
-        self.float_mul |= f.float_mul;
-    }
-
-    fn apply(&self, f: &mut Fact) {
-        f.add = hull_add(f.add, self.add);
-        f.mul = hull_mul(f.mul, self.mul);
-        f.float_add |= self.float_add;
-        f.float_mul |= self.float_mul;
-    }
-}
-
-fn preserve_chains(
-    id: Id,
-    pre: Option<Fact>,
-    cols: &mut Columns,
-    aliases: &mut HashMap<Id, Expr>,
-    preserved: &mut HashMap<Id, ChainFacts>,
-) {
-    if let Some(pre) = pre
-        && (pre.add.is_some() || pre.mul.is_some() || pre.float_add || pre.float_mul)
-    {
-        let post = &cols[&id];
-        if pre.add != post.add
-            || pre.mul != post.mul
-            || (pre.float_add && !post.float_add)
-            || (pre.float_mul && !post.float_mul)
-        {
-            preserved.entry(id).or_default().merge(&pre);
-        }
-    }
-    if let Some(saved) = preserved.get(&id) {
-        saved.apply(cols.get_mut(&id).unwrap());
-        aliases.remove(&id);
+        _ => simplify(x, false, aliases, cols, budget),
     }
 }
 
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
-fn normalize(
-    plan: &mut Stage,
-    budget: &mut Budget,
-    set: &Columns,
-    strict: bool,
-) -> Result<(HashMap<Id, Status>, HashMap<Id, ChainFacts>)> {
+fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool) -> Result<()> {
     let source = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
     // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
@@ -768,8 +688,6 @@ fn normalize(
     }
     let aggregating = !plan.aggregates.is_empty();
     let mut dropped_partial = false;
-    let mut deferred_arith: HashMap<Id, Status> = HashMap::new();
-    let mut preserved_chains: HashMap<Id, ChainFacts> = HashMap::new();
     loop {
         // Only Empty can be pruned or introduced here. Never clone a subtree.
         let empty_columns = |source: &Input| match source {
@@ -847,15 +765,13 @@ fn normalize(
                             if strict && infer(&pred, &cols).risk {
                                 return Err(unsupported("join", "fallible expression in a join read"));
                             }
-                            check_arith_chain_within(&pred, &cols, None)?;
-                            call.filter = Some(simplify(pred, true, &aliases, budget)?);
+                            call.filter = Some(simplify(pred, true, &aliases, &mut cols, budget)?);
                         }
                         if let Some(x) = call.arg.take() {
                             if strict && infer(&x, &cols).risk {
                                 return Err(unsupported("join", "fallible expression in a join read"));
                             }
-                            check_arith_chain_within(&x, &cols, None)?;
-                            call.arg = Some(simplify_value(x, &aliases, budget, true)?);
+                            call.arg = Some(simplify_value(x, &aliases, &mut cols, budget, true)?);
                         }
                     }
                     rows = facts::aggregate(&keys, &calls, rows, &mut cols, &mut random_rows).rows;
@@ -868,24 +784,14 @@ fn normalize(
                         if strict && infer(x, &cols).risk {
                             return Err(unsupported("join", "fallible expression in a join read"));
                         }
-                        if let Err(err) = check_arith_chain_within(x, &cols, None) {
-                            if strict {
-                                return Err(err);
-                            }
-                            deferred_arith.entry(*id).or_insert(err);
-                        }
-                        let pre = (!x.foldable()).then(|| infer(x, &cols));
                         *x = simplify_value(
                             std::mem::replace(x, Expr::null(T::Null)),
                             &aliases,
+                            &mut cols,
                             budget,
                             aggregating,
                         )?;
                         record(*id, x, &mut cols, &mut aliases);
-                        preserve_chains(*id, pre, &mut cols, &mut aliases, &mut preserved_chains);
-                        if deferred_arith.contains_key(id) {
-                            aliases.remove(id);
-                        }
                         if x.produces_draw() {
                             previous_sort = None;
                         }
@@ -896,27 +802,15 @@ fn normalize(
                     if strict && infer(&x, &cols).risk {
                         return Err(unsupported("join", "fallible expression in a join read"));
                     }
-                    if let Err(err) = check_arith_chain_within(&x, &cols, None) {
-                        if strict {
-                            return Err(err);
-                        }
-                        deferred_arith.entry(id).or_insert(err);
-                    }
-                    let pre = (!x.foldable()).then(|| infer(&x, &cols));
-                    let x = simplify_value(x, &aliases, budget, aggregating)?;
+                    let x = simplify_value(x, &aliases, &mut cols, budget, aggregating)?;
                     record(id, &x, &mut cols, &mut aliases);
-                    preserve_chains(id, pre, &mut cols, &mut aliases, &mut preserved_chains);
-                    if deferred_arith.contains_key(&id) {
-                        aliases.remove(&id);
-                    }
                     ops.push(Op::slot(id, x));
                 }
                 Op::Filter(x) => {
                     if strict && infer(&x, &cols).risk {
                         return Err(unsupported("join", "fallible expression in a join read"));
                     }
-                    check_arith_chain_within(&x, &cols, None)?;
-                    let x = simplify(x, true, &aliases, budget)?;
+                    let x = simplify(x, true, &aliases, &mut cols, budget)?;
                     if let Some(pass) = boolean(&x) {
                         if !pass {
                             rows = Rows::exact(0);
@@ -947,7 +841,7 @@ fn normalize(
                     let mut unique = false;
                     for k in keys {
                         let f = cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?;
-                        if !unique && (!f.constant || deferred_arith.contains_key(&k.id)) {
+                        if !unique && !f.constant {
                             kept.push(k);
                             unique = f.unique;
                         }
@@ -1002,7 +896,7 @@ fn normalize(
         if rows.static_max_rows == 0 {
             *source = Input::Leaf(empty(&plan.output));
             plan.aggregates.clear();
-            return Ok((HashMap::new(), HashMap::new()));
+            return Ok(());
         }
         plan.ops = ops;
         if before_input == empty_columns(source) && before == plan.ops {
@@ -1011,7 +905,7 @@ fn normalize(
             if dropped_partial && matches!(source, Input::Leaf(Leaf::Values { .. } | Leaf::Local { .. })) {
                 return Err(unsupported("local", "unproved eager local projection under aggregate"));
             }
-            return Ok((deferred_arith, preserved_chains));
+            return Ok(());
         }
     }
 }
@@ -1040,134 +934,6 @@ fn common_factor(op: F, args: &[Expr]) -> bool {
     left.iter().any(|x| !x.produces_draw() && right.iter().any(|y| same_pred(x, y)))
 }
 
-#[derive(Default)]
-struct FoldableSlots {
-    // Non-atomic foldable calls extracted into private slots (e.g. `round(1)`,
-    // `try_mod(round(5), s_div)`).
-    calls: HashSet<Id>,
-    // Private non-output literal control slots (e.g. TRY divisor `2`). Valid
-    // inside non-Add/Mul foldable calls, never directly as foldable Add/Mul
-    // operands (so forged constant columns cannot bypass chain checks).
-    lits: HashSet<Id>,
-}
-
-fn is_foldable_expr(e: &Expr, foldable_slots: Option<&FoldableSlots>, allow_lit_slots: bool) -> bool {
-    let Some(slots) = foldable_slots else {
-        return e.foldable();
-    };
-    fn scoped(
-        e: &Expr,
-        slots: &FoldableSlots,
-        constants: &mut Vec<Id>,
-        allow_lit_slots: bool,
-    ) -> bool {
-        match &e.kind {
-            Kind::Lit(_) => true,
-            Kind::Ref(id) => {
-                constants.contains(id)
-                    || slots.calls.contains(id)
-                    || (allow_lit_slots && slots.lits.contains(id))
-            }
-            Kind::Call(b, args) => {
-                let child_lits = !matches!(b.def.id, F::Add | F::Mul);
-                b.def.can_fold && args.iter().all(|a| scoped(a, slots, constants, child_lits))
-            }
-            Kind::With(id, value, body) if scoped(value, slots, constants, allow_lit_slots) => {
-                constants.push(*id);
-                let result = scoped(body, slots, constants, allow_lit_slots);
-                constants.pop();
-                result
-            }
-            _ => false,
-        }
-    }
-    scoped(e, slots, &mut Vec::new(), allow_lit_slots)
-}
-
-fn check_arith_chain(e: &Expr, cols: &Columns, foldable_slots: Option<&FoldableSlots>) -> Result<()> {
-    let Kind::Call(b, a) = &e.kind else { return Ok(()) };
-    let op = b.def.id;
-    if matches!(op, F::Add | F::Mul) && !is_foldable_expr(e, foldable_slots, false) {
-        if types::is_fractional(&e.ty) {
-            let has_chain = a.iter().any(|arg| {
-                !is_foldable_expr(arg, foldable_slots, false) && {
-                    let c = infer(arg, cols);
-                    if op == F::Add { c.float_add } else { c.float_mul }
-                }
-            });
-            if has_chain {
-                return Err(unsupported("float-reassoc", "floating arithmetic chain"));
-            }
-        }
-        // Spark's ReorderAssociativeOperator, Add/Multiply canonicalization,
-        // and PushFoldableIntoBranches can regroup non-foldable integral
-        // Add/Mul chains (mixing ANSI/TRY modes and crossing Project/Join/
-        // conditional boundaries). Foldable expressions are evaluated bottom-up
-        // by ConstantFolding first; in verify_pipeline, `foldable_slots`
-        // tracks foldable calls and private literal control slots.
-        if types::is_integral(&e.ty) {
-            let has_chain = a.iter().any(|arg| {
-                !is_foldable_expr(arg, foldable_slots, false)
-                    && match op {
-                        F::Add => infer(arg, cols).add.is_some(),
-                        F::Mul => infer(arg, cols).mul.is_some(),
-                        _ => false,
-                    }
-            });
-            let unsafe_chain = has_chain
-                && match op {
-                    F::Add => infer(e, cols)
-                        .add
-                        .is_some_and(|c| c.non_legacy && !c.safe && c.same_atom.is_none()),
-                    F::Mul => infer(e, cols)
-                        .mul
-                        .is_some_and(|c| c.non_legacy && !c.safe && c.same_atom.is_none()),
-                    _ => false,
-                };
-            if unsafe_chain {
-                return Err(unsupported("reassociate", "unproved intermediate overflow"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_arith_chain_within(
-    e: &Expr,
-    cols: &Columns,
-    foldable_slots: Option<&FoldableSlots>,
-) -> Result<()> {
-    fn walk(e: &Expr, cols: &mut Columns, foldable_slots: Option<&FoldableSlots>) -> Result<()> {
-        check_arith_chain(e, cols, foldable_slots)?;
-        match &e.kind {
-            Kind::Call(_, a) => {
-                for x in a {
-                    walk(x, cols, foldable_slots)?;
-                }
-            }
-            Kind::Guard(_, _, x) => walk(x, cols, foldable_slots)?,
-            Kind::With(id, v, body) => {
-                walk(v, cols, foldable_slots)?;
-                let prev = cols.insert(*id, infer(v, cols));
-                let res = walk(body, cols, foldable_slots);
-                match prev {
-                    Some(f) => {
-                        cols.insert(*id, f);
-                    }
-                    None => {
-                        cols.remove(id);
-                    }
-                }
-                res?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    let mut scoped = cols.clone();
-    walk(e, &mut scoped, foldable_slots)
-}
-
 fn check_value(e: &Expr, cols: &Columns) -> Result<()> {
     let Kind::Call(b, a) = &e.kind else { return Ok(()) };
     let op = b.def.id;
@@ -1185,7 +951,7 @@ fn check_value(e: &Expr, cols: &Columns) -> Result<()> {
     if cast_chain(e, cols) {
         return Err(unsupported("cast-chain", "lossy intermediate widening cast"));
     }
-    check_arith_chain(e, cols, None)
+    Ok(())
 }
 
 // SimplifyCasts can drop a lossy widening cast below another cast, even
@@ -1221,18 +987,9 @@ struct Placement<'a> {
     project: bool,
     seed_scope: HashSet<i64>,
     seeds: HashSet<i64>,
-    deferred_arith: HashMap<Id, Status>,
-    preserved_chains: HashMap<Id, ChainFacts>,
 }
 
 impl Placement<'_> {
-    fn insert_col(&mut self, id: Id, mut f: Fact) {
-        if let Some(saved) = self.preserved_chains.get(&id) {
-            saved.apply(&mut f);
-        }
-        self.cols.insert(id, f);
-    }
-
     fn put(&mut self, id: Id, x: Expr) -> Result<Expr> {
         let atom = reference(id, &x);
         if fails(&x, &self.cols) {
@@ -1244,7 +1001,7 @@ impl Placement<'_> {
             self.fallible = true;
         }
         let f = facts::placed(&x, &self.cols);
-        self.insert_col(id, f);
+        self.cols.insert(id, f);
         self.ops.push(Op::slot(id, x));
         Ok(atom)
     }
@@ -1321,9 +1078,6 @@ impl Placement<'_> {
     }
 
     fn force(&mut self, id: Id, path: &[(Id, Test)]) -> Result<()> {
-        if let Some(err) = self.deferred_arith.get(&id) {
-            return Err(err.clone());
-        }
         if let Some(x) = self.pending.remove(&id) {
             let fact = infer(&x, &self.cols);
             let demand = if fact.risk || x.produces_draw() { path } else { &[] };
@@ -1523,7 +1277,7 @@ impl Placement<'_> {
         ids.sort_unstable();
         for id in ids {
             let fact = infer(&self.pending[&id], &self.cols);
-            self.insert_col(id, fact);
+            self.cols.insert(id, fact);
         }
         Ok(())
     }
@@ -1622,8 +1376,6 @@ fn schedule(
     budget: &mut Budget,
     ctx: &Ctx,
     input: Boundary,
-    deferred_arith: HashMap<Id, Status>,
-    preserved_chains: HashMap<Id, ChainFacts>,
 ) -> Result<VerifiedOutput> {
     let source = &mut plan.input;
     let mut set_order = match source {
@@ -1636,10 +1388,11 @@ fn schedule(
         // VALUES precedes every slot. Discharge foldable With keys here,
         // preserving the schema already derived from the original cells.
         let aliases = HashMap::new();
+        let mut empty_cols = Columns::new();
         let mut refs = HashSet::new();
         for cell in rows.iter_mut().flatten().filter(|x| !x.atom()) {
             let value = std::mem::replace(cell, Expr::null(T::Null));
-            *cell = simplify_value(value, &aliases, budget, !plan.aggregates.is_empty())?;
+            *cell = simplify_value(value, &aliases, &mut empty_cols, budget, !plan.aggregates.is_empty())?;
             cell.refs(&mut refs);
             if !refs.is_empty() {
                 return Err(unsupported("local", "unfolded shared input in VALUES"));
@@ -1667,8 +1420,6 @@ fn schedule(
         project: false,
         seed_scope: HashSet::new(),
         seeds: HashSet::new(),
-        deferred_arith,
-        preserved_chains,
     };
     let mut order = set_order.map(|o| o.keys().to_vec()).unwrap_or_default();
     let mut ordinal = has_ordinal.then_some(Ordinal);
@@ -1713,7 +1464,7 @@ fn schedule(
                 p.project = true;
                 for (id, x) in items {
                     let fact = infer(&x, &p.cols);
-                    p.insert_col(id, fact);
+                    p.cols.insert(id, fact);
                     let produces_draw = x.produces_draw();
                     if !produces_draw {
                         p.producers.insert(id, x.clone());
@@ -1736,7 +1487,7 @@ fn schedule(
             }
             Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
                 let fact = infer(&x, &p.cols);
-                p.insert_col(id, fact);
+                p.cols.insert(id, fact);
                 p.pending.insert(id, x);
             }
             Op::Filter(x) => {
@@ -2016,8 +1767,6 @@ fn verify_pipeline(
     let mut random_rows = false;
     let mut cols = Columns::new();
     let mut definitions = HashMap::new();
-    let mut foldable_slots = FoldableSlots::default();
-    let output_ids: HashSet<Id> = plan.output.iter().map(|a| a.id).collect();
     let mut passed = HashSet::new();
     // Column zero is the private source ordinal. Only slicing may read it.
     let mut ids = HashSet::new();
@@ -2312,20 +2061,10 @@ fn verify_pipeline(
             if cast_chain_within(x, &cols) {
                 return Err(Status::internal("lossy cast chain"));
             }
-            if check_arith_chain_within(x, &cols, Some(&foldable_slots)).is_err() {
-                return Err(Status::internal("unsafe arithmetic chain"));
-            }
             if let Op::Let(Binding::Slot { id, .. }) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
                     body = value;
-                }
-                if matches!(body.kind, Kind::Lit(_)) {
-                    if !output_ids.contains(id) {
-                        foldable_slots.lits.insert(*id);
-                    }
-                } else if !body.atom() && is_foldable_expr(body, Some(&foldable_slots), true) {
-                    foldable_slots.calls.insert(*id);
                 }
                 definitions.insert(*id, body);
                 if path.is_empty() {
@@ -2407,8 +2146,6 @@ fn verify_pipeline(
                 guards = Guards::default();
                 passed.clear();
                 definitions.clear();
-                foldable_slots.calls.clear();
-                foldable_slots.lits.clear();
                 effective_order.clear();
                 set_order = None;
                 unique = keys.is_empty();

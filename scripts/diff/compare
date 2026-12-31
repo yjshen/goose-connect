@@ -16,7 +16,7 @@ PEERS = dict(review4.peers())
 ROOT_TEST = "files::tests::configured_root_is_enforced_during_binding"
 
 HERE = Path(__file__).resolve().parent
-CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
+CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "D10", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
 # These guards inspect values at execution or during Arrow import.
 RUNTIME = {"U-scan-runtime", "U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
 # Explicit opt-in for unordered GROUP BY / FULL OUTER JOIN snapshots recorded
@@ -291,6 +291,34 @@ SIGNED_ZERO_FOLD = {
     },
 }
 
+# Strict left-to-right ANSI checked integer arithmetic (Route A):
+# Spark 4.3.0 ReorderAssociativeOperator (expressions.scala:272-340) applies
+# wrapping-mode associativity to non-associative ANSI/TRY integral Add/Multiply,
+# bypassing intermediate overflow on `(id + LONG_MAX) + (-1)` (while Spark
+# itself raises ARITHMETIC_OVERFLOW on `(id + LONG_MAX) - 1`, and raises
+# ARITHMETIC_OVERFLOW on both cases below when ReorderAssociativeOperator is
+# excluded via spark.sql.optimizer.excludedRules). Restrict D10 to these two
+# cases and pin BOTH exact ARITHMETIC_OVERFLOW (SQLSTATE 22003, try_add hint)
+# from Goose AND the exact expected Spark default schema, ordering, and row.
+ANSI_OVERFLOW_REASSOC = {
+    "c_cr2_p4_12": {
+        "spark": {
+            "result": {"schema": [["((id + 9223372036854775807) + -1)", "bigint", False]], "rows": [[9223372036854775807]]},
+            "ordered": True,
+        },
+        "sqlstate": "22003",
+        "message_hint": "Use 'try_add'",
+    },
+    "c_cr2_p4_14": {
+        "spark": {
+            "result": {"schema": [["((9223372036854775807 + id) + CAST(-1 AS BIGINT))", "bigint", False]], "rows": [[9223372036854775807]]},
+            "ordered": True,
+        },
+        "sqlstate": "22003",
+        "message_hint": "Use 'try_add'",
+    },
+}
+
 # Closed enum of audited Spark over-evaluation mechanisms that have no Spark
 # runtime config toggle (each case must still match its Spark-corroborated
 # schema, nullability, ordering, and rows bit-for-bit).
@@ -323,7 +351,7 @@ def ledger(path):
             continue
         fields = [field.strip() for field in line.strip("|").split("|")]
         reason, kind, shape, why, removal, cases = fields
-        if not all(fields) or reason in ids or not re.fullmatch(r"(U|M|D5|D6|D7|D8|D9)-[a-z0-9]+(-[a-z0-9]+)*", reason):
+        if not all(fields) or reason in ids or not re.fullmatch(r"(U|M|D5|D6|D7|D8|D9|D10)-[a-z0-9]+(-[a-z0-9]+)*", reason):
             raise ValueError(f"Invalid or duplicate ledger entry: {line}")
         ids.add(reason)
         for name in cases.split():
@@ -561,6 +589,22 @@ def classify(name, goose, one, four, ansi_off=None, *, witness=None, mechanism=N
         return rejected
     if len({r["ordered"] for r in (one, four, goose) if "result" in r}) > 1:
         raise ValueError(f"{name}: ordering metadata differs between runs")
+    if name in ANSI_OVERFLOW_REASSOC and "error" in goose and "result" in one and "result" in four:
+        exp = ANSI_OVERFLOW_REASSOC[name]
+        spark_exp = exp["spark"]
+        if (
+            goose.get("error") == "ARITHMETIC_OVERFLOW"
+            and goose.get("sqlstate") == exp["sqlstate"]
+            and goose.get("message", "").startswith("[ARITHMETIC_OVERFLOW]")
+            and exp["message_hint"] in goose.get("message", "")
+            and all(
+                r.get("ordered") == spark_exp["ordered"]
+                and outcome(r) == outcome(spark_exp)
+                for r in (one, four)
+            )
+        ):
+            return "D10", "D10-ansi-overflow-reassoc"
+        return "mismatch", None
     if "error" in goose and "result" in one and "result" in four:
         return "C-regression", None
     if name in PEERS:
