@@ -80,7 +80,7 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         lateral: vec![],
         generator_aliases: vec![],
     };
-    let plan = b.analyze_stage(p, 1)?;
+    let (plan, _) = *b.analyze_stage(p, 1)?;
     Ok(Read { plan, imports: b.imports, rules: b.rules, budget: b.budget })
 }
 
@@ -98,7 +98,7 @@ struct Binder<'a> {
     hidden: Vec<Attr>,
     order_input: Vec<Attr>,
     sql_order: bool,
-    plans: HashMap<i64, Vec<Attr>>,
+    plans: Plans,
     lateral: Vec<String>,
     generator_aliases: Vec<String>,
 }
@@ -239,8 +239,23 @@ pub(crate) fn float_name(value: f64, plain: String, scientific: String) -> Strin
     plain
 }
 
-fn unresolved_frame() -> Status {
-    analysis("CANNOT_RESOLVE_DATAFRAME_COLUMN", ["column".into()])
+fn unresolved_frame(name: &[String]) -> Status {
+    analysis("CANNOT_RESOLVE_DATAFRAME_COLUMN", [format!("\"{}\"", name.join("."))])
+}
+
+fn unresolved_column(name: &[String], scope: &[Attr]) -> Status {
+    let object = format!("`{}`", name.join("`.`"));
+    if scope.is_empty() {
+        analysis("UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", [object])
+    } else {
+        let suggestions =
+            scope.iter().take(5).map(|a| format!("`{}`", a.name)).collect::<Vec<_>>().join(", ");
+        analysis("UNRESOLVED_COLUMN.WITH_SUGGESTION", [object, suggestions])
+    }
+}
+
+fn ambiguous_frame(name: &[String]) -> Status {
+    plain_analysis("AMBIGUOUS_COLUMN_REFERENCE", [format!("\"{}\"", name.join("."))])
 }
 
 fn number(e: &E) -> Result<i64> {
@@ -289,17 +304,21 @@ fn lookup<'a>(scope: &'a [Attr], name: &[String]) -> Result<Option<&'a Attr>> {
     if let Some(f) = first
         && it.any(|a| a.id != f.id)
     {
+        // Spark lists each distinct candidate with its qualifier.
+        let quote = |parts: &mut dyn Iterator<Item = &String>| {
+            parts.map(|p| format!("`{p}`")).collect::<Vec<_>>().join(".")
+        };
+        let mut ids = std::collections::HashSet::new();
+        let mut candidates = scope
+            .iter()
+            .filter(|a| matches_column(a, name) && ids.insert(a.id))
+            .map(|a| quote(&mut a.qualifier.iter().chain([&a.name])))
+            .collect::<Vec<_>>();
+        // ambiguousReferenceError sorts the quoted names.
+        candidates.sort();
         return Err(plain_analysis(
             "AMBIGUOUS_REFERENCE",
-            [
-                name.join("."),
-                scope
-                    .iter()
-                    .filter(|a| matches_column(a, name))
-                    .map(|a| format!("`{}`", a.name))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ],
+            [quote(&mut name.iter()), format!("[{}]", candidates.join(", "))],
         ));
     }
     Ok(first)
@@ -355,6 +374,63 @@ fn local_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, ra
 }
 
 type Sort = (Vec<ir::SortOrder>, bool);
+// Each visible occurrence of a Connect plan_id. Only a self-join (the same
+// DataFrame in both join branches) has more than one.
+type Plans = HashMap<i64, Vec<Occurrence>>;
+
+// `direct` marks a join branch root while that join binds its condition:
+// ColumnResolutionHelper prefers one depth-0 candidate over deeper ones.
+#[derive(Clone, Debug)]
+struct Occurrence {
+    attrs: Vec<Attr>,
+    direct: bool,
+}
+
+// Split a bound conjunction into (left key, right key, null-safe) triples.
+// Each key reads only one side; anything else is a theta join (B4).
+fn equi_keys(x: Expr, origin: &[HashMap<Id, Id>; 2], keys: &mut Vec<(Expr, Expr, bool)>) -> Result<()> {
+    let theta = || unsupported("join", "non-equi join condition");
+    let Kind::Call(b, mut args) = x.kind else { return Err(theta()) };
+    match b.def.id {
+        Func::And => {
+            for term in args {
+                equi_keys(term, origin, keys)?;
+            }
+            Ok(())
+        }
+        Func::Eq | Func::NullSafe => {
+            let side = |x: &Expr| {
+                let mut refs = std::collections::HashSet::new();
+                x.refs(&mut refs);
+                (0..2).find(|&s| !refs.is_empty() && refs.iter().all(|id| origin[s].contains_key(id)))
+            };
+            let r = args.pop().unwrap();
+            let l = args.pop().unwrap();
+            let pair = match (side(&l), side(&r)) {
+                (Some(0), Some(1)) => (l, r),
+                (Some(1), Some(0)) => (r, l),
+                _ => return Err(theta()),
+            };
+            keys.push((pair.0, pair.1, b.def.id == Func::NullSafe));
+            Ok(())
+        }
+        _ => Err(theta()),
+    }
+}
+
+// Move a key expression from join columns into its child's domain.
+fn rebase(x: Expr, origin: &HashMap<Id, Id>) -> Expr {
+    let kind = match x.kind {
+        Kind::Ref(id) => Kind::Ref(origin.get(&id).copied().unwrap_or(id)),
+        Kind::Call(b, args) => Kind::Call(b, args.into_iter().map(|a| rebase(a, origin)).collect()),
+        Kind::With(id, v, body) => {
+            Kind::With(id, Box::new(rebase(*v, origin)), Box::new(rebase(*body, origin)))
+        }
+        Kind::Guard(id, t, body) => Kind::Guard(id, t, Box::new(rebase(*body, origin))),
+        lit @ Kind::Lit(_) => lit,
+    };
+    Expr { kind, ..x }
+}
 
 // A stage is a spine of unary nodes above one input. Strip the spine
 // iteratively so unary chains do not consume the stage recursion budget.
@@ -416,7 +492,8 @@ fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
 }
 
 impl Binder<'_> {
-    fn spine(&mut self, mut p: ir::Plan) -> Result<Spine> {
+    #[inline(never)]
+    fn spine(&mut self, mut p: ir::Plan) -> Result<Box<Spine>> {
         let mut ops = vec![];
         let mut sort = None;
         loop {
@@ -456,7 +533,7 @@ impl Binder<'_> {
                 Node::Distinct { input, columns } if columns.is_empty() => (input, Unary::Distinct),
                 node => {
                     p.node = node;
-                    return Ok(Spine { root: p, sort, ops });
+                    return Ok(Box::new(Spine { root: p, sort, ops }));
                 }
             };
             ops.push((id, op, sort.take()));
@@ -464,55 +541,242 @@ impl Binder<'_> {
         }
     }
 
-    fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Stage> {
+    // Also return the stage's plan_id scopes. Only a join exposes them to
+    // its parent; a set keeps them private (cross-Set plan_id refusal).
+    // Deep trees must fail closed on a 256 KiB stack, so this recursive
+    // frame stays small: every heavy step is a separate, non-inlined call.
+    fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Box<(Stage, Plans)>> {
         check_stage_depth(depth)?;
-        let Spine { root, sort, ops } = self.spine(p)?;
-        let plan_id = root.plan_id;
-        match root.into_node() {
+        let mut spine = self.spine(p)?;
+        let plan_id = spine.root.plan_id;
+        match std::mem::replace(&mut spine.root.node, Node::Empty { one_row: false }) {
             Node::SetOp { op: ir::SetOpKind::Union, all, by_name, allow_missing, left, right }
                 if !allow_missing || by_name =>
             {
-                let mut left = Box::new(self.analyze_stage(*left, depth + 1)?);
-                let mut right = Box::new(self.analyze_stage(*right, depth + 1)?);
-                if by_name {
-                    self.align_by_name(&mut left, &mut right, allow_missing)?;
-                }
-                self.union(left, right)?;
-                // UNION DISTINCT is Distinct(Union), with the same output attributes.
-                if !all {
-                    self.distinct()?;
-                }
-                self.finish_node(plan_id, sort, false)?;
+                let children = self.children(left, right, depth, false)?;
+                self.set_node(children, all, by_name, allow_missing, plan_id, spine.sort.take())?;
             }
-            node => self.source(node, plan_id, sort)?,
+            Node::Join { left, right, kind, on, using, natural } => {
+                let children = self.children(left, right, depth, true)?;
+                self.join(children, kind, on, &using, natural)?;
+                self.finish_node(plan_id, spine.sort.take(), false)?;
+            }
+            node => self.source(node, plan_id, spine.sort.take())?,
         }
-        for (id, op, sort) in ops.into_iter().rev() {
+        self.finish_stage(spine)
+    }
+
+    // A join plan_id may recur only as the same DataFrame in both branches;
+    // anywhere else (a chain, a set, an outer scope) it is a duplicate.
+    #[inline(never)]
+    fn children(
+        &mut self,
+        left: Box<ir::Plan>,
+        right: Box<ir::Plan>,
+        depth: usize,
+        join: bool,
+    ) -> Result<Box<[(Stage, Plans); 2]>> {
+        if !join {
+            let left = self.analyze_stage(*left, depth + 1)?;
+            let right = self.analyze_stage(*right, depth + 1)?;
+            return Ok(Box::new([*left, *right]));
+        }
+        let roots = [left.plan_id, right.plan_id];
+        let outer = std::mem::take(&mut self.plan_ids);
+        let left = self.analyze_stage(*left, depth + 1);
+        let left_ids = std::mem::take(&mut self.plan_ids);
+        let pair = left.and_then(|l| Ok(Box::new([*l, *self.analyze_stage(*right, depth + 1)?])));
+        let right_ids = std::mem::replace(&mut self.plan_ids, outer);
+        if left_ids.iter().chain(&right_ids).any(|id| self.plan_ids.contains(id)) {
+            return Err(unsupported("multi", "duplicate plan_id"));
+        }
+        let mut pair = pair?;
+        // A set hides its plan_ids, so a shared id must be visible in both
+        // branches. Occurrences, not this registry, keep the multiplicity.
+        let [(_, lp), (_, rp)] = &*pair;
+        if left_ids.iter().any(|id| right_ids.contains(id) && !(lp.contains_key(id) && rp.contains_key(id))) {
+            return Err(unsupported("multi", "duplicate plan_id"));
+        }
+        self.plan_ids.extend(left_ids.into_iter().chain(right_ids));
+        for ((_, plans), root) in pair.iter_mut().zip(roots) {
+            // A root id is unique in its branch: a repeat would be a duplicate.
+            for o in root.and_then(|id| plans.get_mut(&id)).into_iter().flatten() {
+                o.direct = true;
+            }
+        }
+        Ok(pair)
+    }
+
+    #[inline(never)]
+    fn set_node(
+        &mut self,
+        children: Box<[(Stage, Plans); 2]>,
+        all: bool,
+        by_name: bool,
+        allow_missing: bool,
+        plan_id: Option<i64>,
+        sort: Option<Sort>,
+    ) -> Result<()> {
+        let [(left, _), (right, _)] = *children;
+        let (mut left, mut right) = (Box::new(left), Box::new(right));
+        if by_name {
+            self.align_by_name(&mut left, &mut right, allow_missing)?;
+        }
+        self.union(left, right)?;
+        // UNION DISTINCT is Distinct(Union), with the same output attributes.
+        if !all {
+            self.distinct()?;
+        }
+        self.finish_node(plan_id, sort, false)
+    }
+
+    #[inline(never)]
+    fn finish_stage(&mut self, spine: Box<Spine>) -> Result<Box<(Stage, Plans)>> {
+        for (id, op, sort) in spine.ops.into_iter().rev() {
             self.unary(op, id, sort)?;
         }
         // Only query-wide resources and the duplicate-ID registry survive.
-        self.plans.clear();
+        let plans = std::mem::take(&mut self.plans);
         self.hidden.clear();
         self.order_input.clear();
         self.sql_order = false;
         self.lateral.clear();
         self.generator_aliases.clear();
-        Ok(Stage {
+        let stage = Stage {
             input: self.input.take().ok_or_else(|| Status::internal("missing stage input"))?,
             ops: std::mem::take(&mut self.ops),
             output: std::mem::take(&mut self.output),
             aggregates: std::mem::take(&mut self.aggregates),
             order: vec![],
-        })
+        };
+        Ok(Box::new((stage, plans)))
     }
 
-    fn original(&self, id: i64) -> Result<&[Attr]> {
+    // B1/B2: INNER and CROSS joins with conjunctive equi and null-safe keys.
+    // The output is every left column, then every right column, under fresh
+    // ids that keep each child's names and qualifiers. A plan_id resolves to
+    // the join column of the same child definition.
+    #[inline(never)]
+    fn join(
+        &mut self,
+        children: Box<[(Stage, Plans); 2]>,
+        kind: ir::JoinKind,
+        on: Option<E>,
+        using: &[String],
+        natural: bool,
+    ) -> Result<()> {
+        let [(mut left, left_plans), (mut right, right_plans)] = *children;
+        if !matches!(kind, ir::JoinKind::Inner | ir::JoinKind::Cross) {
+            return Err(unsupported("join", "outer, semi or anti join"));
+        }
+        if natural || !using.is_empty() {
+            return Err(unsupported("join", "USING or NATURAL join"));
+        }
+        let mut columns = vec![];
+        // Per side: join id -> child id, and child id -> first join column.
+        let mut origin = [HashMap::new(), HashMap::new()];
+        for (side, (stage, plans)) in [(&left, left_plans), (&right, right_plans)].into_iter().enumerate() {
+            let mut first: HashMap<Id, Attr> = HashMap::new();
+            let mut same = HashMap::new();
+            for a in &stage.output {
+                // One child definition repeated under one name stays one column.
+                let key = (a.id, a.name.clone(), a.qualifier.clone());
+                let attr = match same.get(&key) {
+                    Some(attr) => Attr::clone(attr),
+                    None => {
+                        let attr = Attr { id: self.budget.id()?, ..a.clone() };
+                        same.insert(key, attr.clone());
+                        origin[side].insert(attr.id, a.id);
+                        first.entry(a.id).or_insert_with(|| attr.clone());
+                        attr
+                    }
+                };
+                columns.push(attr);
+            }
+            for (plan, occurrences) in plans {
+                for Occurrence { attrs, direct } in occurrences {
+                    self.budget.charge(attrs.len())?;
+                    let attrs = attrs
+                        .into_iter()
+                        .map(|a| match first.get(&a.id) {
+                            Some(to) => Attr { id: to.id, ..a },
+                            // A pruned child column stays unreachable from here.
+                            None => a,
+                        })
+                        .collect();
+                    self.plans.entry(plan).or_default().push(Occurrence { attrs, direct });
+                }
+            }
+        }
+        let split = left.output.len();
+        self.output = columns;
+        let mut keys = vec![];
+        if let Some(on) = on {
+            if aggregate::contains(&on) {
+                return Err(unsupported("join", "aggregate in a join condition"));
+            }
+            let (name, x) = self.expr(&on)?;
+            if x.ty != T::Boolean {
+                let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
+                return Err(analysis("JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", [format!(r#""{name}""#), ty]));
+            }
+            equi_keys(x, &origin, &mut keys)?;
+        }
+        // Above the join, every branch occurrence is at depth one or more.
+        for o in self.plans.values_mut().flatten() {
+            o.direct = false;
+        }
+        let mut on = vec![];
+        for (l, r, null_safe) in keys {
+            let ty = l.ty.clone();
+            if !place::join_key_type(&ty) {
+                return Err(unsupported("join", "join key type"));
+            }
+            let mut ids = [0; 2];
+            for ((side, stage), x) in [&mut left, &mut right].into_iter().enumerate().zip([l, r]) {
+                if x.produces_draw() || place::seeded(&x) {
+                    return Err(unsupported("join", "volatile expression in a join read"));
+                }
+                let x = rebase(x, &origin[side]);
+                ids[side] = match x.id() {
+                    Some(id) => id,
+                    None => {
+                        let key = self.attr(format!("_key{}", on.len()), x.ty.clone(), x.nullable)?;
+                        stage.ops.push(Op::Let(Binding::Project(vec![(key.id, x)])));
+                        stage.output.push(key.clone());
+                        key.id
+                    }
+                };
+            }
+            on.push(JoinCond { left: ids[0], right: ids[1], null_safe, ty });
+        }
+        let kind = if on.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
+        let (left, right) = (Box::new(left), Box::new(right));
+        let columns = self.output.clone();
+        self.input = Some(Input::Join { kind, left, right, on, columns, split, rows: None });
+        Ok(())
+    }
+
+    fn occurrences(&self, id: i64, name: &[String]) -> Result<&[Occurrence]> {
         self.plans.get(&id).map(Vec::as_slice).ok_or_else(|| {
             if self.plan_ids.contains(&id) {
                 unsupported("multi", "cross-Set plan_id")
             } else {
-                unresolved_frame()
+                unresolved_frame(name)
             }
         })
+    }
+
+    // resolveDataFrameStarByPlanId: occurrences with a removed column drop
+    // out; more than one survivor is ambiguous, with no depth preference.
+    fn original(&self, id: i64, name: &[String]) -> Result<&[Attr]> {
+        let live = |o: &&Occurrence| o.attrs.iter().all(|a| self.output.iter().any(|x| x.id == a.id));
+        let mut it = self.occurrences(id, name)?.iter().filter(live);
+        match (it.next(), it.next()) {
+            (Some(one), None) => Ok(&one.attrs),
+            (None, _) => Err(unresolved_frame(name)),
+            (Some(_), Some(_)) => Err(ambiguous_frame(name)),
+        }
     }
 
     // ResolveUnion rewrites a by-name union into a positional one: the right
@@ -636,16 +900,35 @@ impl Binder<'_> {
                 {
                     return Ok(Some(first));
                 }
-                return lookup(&self.order_input, name);
+                // resolveExprsAndAddMissingAttrs resolves with throws=false:
+                // an ambiguous input name stays unresolved, never ambiguous.
+                check_names(self.order_input.iter().map(|a| &a.name))?;
+                let mut inputs = self.order_input.iter().filter(|a| matches_column(a, name));
+                let first = inputs.next();
+                return Ok(first.filter(|f| inputs.all(|a| a.id == f.id)));
             }
             return lookup(&self.output, name);
         };
-        let original = self.original(id)?;
-        let attr = lookup(original, name)?.ok_or_else(unresolved_frame)?;
-        if !self.output.iter().any(|a| a.id == attr.id) {
-            return Err(unsupported("missing-reference", "pruned DataFrame column"));
+        // ColumnResolutionHelper: resolve in every occurrence of the plan,
+        // keeping only attributes still in this node's output. One depth-0
+        // candidate beats deeper ones; any other tie is ambiguous.
+        let mut found: Vec<(&Attr, bool)> = vec![];
+        let mut pruned = false;
+        for occurrence in self.occurrences(id, name)? {
+            let Some(attr) = lookup(&occurrence.attrs, name)? else { continue };
+            if !self.output.iter().any(|a| a.id == attr.id) {
+                pruned = true;
+            } else if !found.iter().any(|(f, _)| f.id == attr.id) {
+                found.push((attr, occurrence.direct));
+            }
         }
-        Ok(Some(attr))
+        let mut direct = found.iter().filter(|(_, d)| *d);
+        match (found.as_slice(), direct.next(), direct.next()) {
+            ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Ok(Some(attr)),
+            ([], ..) if pruned => Err(unsupported("missing-reference", "pruned DataFrame column")),
+            ([], ..) => Err(unresolved_frame(name)),
+            _ => Err(ambiguous_frame(name)),
+        }
     }
 
     fn attr(&mut self, name: String, ty: T, nullable: bool) -> Result<Attr> {
@@ -820,6 +1103,7 @@ impl Binder<'_> {
         let ord = self.budget.id()?;
         self.leaf(Leaf::Values { columns: attrs.iter().map(|a| a.id).collect(), ord, rows }, attrs)
     }
+    #[inline(never)]
     fn source(&mut self, node: Node, id: Option<i64>, sort: Option<Sort>) -> Result<()> {
         match node {
             // Check at the leaf, before any expression binds. Providers report
@@ -865,8 +1149,8 @@ impl Binder<'_> {
                 return self.unary(Unary::Project(exprs), id, sort);
             }
             Node::Distinct { .. } => return Err(unsupported("multi", "subset deduplication requires FIRST")),
-            Node::Join { .. } | Node::SetOp { .. } | Node::WithCtes { .. } => {
-                return Err(unsupported("multi", "join, set or CTE"));
+            Node::SetOp { .. } | Node::WithCtes { .. } => {
+                return Err(unsupported("multi", "set or CTE"));
             }
             Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
             Node::Table { name } => self.scan(ScanKey::Table(name))?,
@@ -958,7 +1242,7 @@ impl Binder<'_> {
             if !self.plan_ids.insert(id) {
                 return Err(unsupported("multi", "duplicate plan_id"));
             }
-            self.plans.insert(id, self.output.clone());
+            self.plans.insert(id, vec![Occurrence { attrs: self.output.clone(), direct: false }]);
         }
         if let Some((order, sql_ordinals)) = sort {
             self.sort(order, sql_ordinals, direct)?;
@@ -1086,10 +1370,12 @@ impl Binder<'_> {
                 if let Some(plan) = plan_id {
                     // A DataFrame star denotes the complete original output,
                     // in its original order, even through a later projection.
-                    let original = self.original(plan)?;
+                    // Spark names the unresolved star by its expression SQL.
+                    let star = ["unresolveddataframestar()".to_string()];
+                    let original = self.original(plan, &star)?;
                     for attr in original {
                         if !self.output.iter().any(|a| a.id == attr.id) {
-                            return Err(unresolved_frame());
+                            return Err(unresolved_frame(&star));
                         }
                         out.push(attr.clone());
                     }
@@ -1123,7 +1409,7 @@ impl Binder<'_> {
             }
             let attr = if let E::Column { name: parts, plan_id } = &e {
                 // A plan-qualified reference carries the original node's qualifier.
-                let mut attr = self.column(parts, *plan_id)?.ok_or_else(unresolved_frame)?.clone();
+                let mut attr = self.column(parts, *plan_id)?.ok_or_else(|| unresolved_frame(parts))?.clone();
                 attr.name = name;
                 attr
             } else {
@@ -1224,21 +1510,7 @@ impl Binder<'_> {
                         ));
                     }
                 }
-                let a = found.ok_or_else(|| {
-                    let object = format!("`{}`", name.join("`.`"));
-                    if self.output.is_empty() {
-                        analysis("UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", [object])
-                    } else {
-                        let suggestions = self
-                            .output
-                            .iter()
-                            .take(5)
-                            .map(|a| format!("`{}`", a.name))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        analysis("UNRESOLVED_COLUMN.WITH_SUGGESTION", [object, suggestions])
-                    }
-                })?;
+                let a = found.ok_or_else(|| unresolved_column(name, &self.output))?;
                 Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()))
             }
             E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group, filtered_update)?.1)),

@@ -154,7 +154,10 @@ and two workers on loopback. The suite checks discovery with local scans
 disabled and verifies the exact results of two HTTP runs and both PySpark
 APIs. Each worker must have a successful scan with positive input rows.
 The two scans must total 18,000,000 rows and match completed worker log
-events by execution, stage, shard and attempt. The suite also checks
+events by execution, stage, shard and attempt. An `orders JOIN lineitem`
+aggregate, from SQL and the DataFrame API, must scan 90,000,000 rows on both
+workers and shuffle all of them into a join stage. A bounded `createDataFrame`
+joined with `orders` must run as one distributed job with no upload. The suite also checks
 missing tables, unmapped catalogs and a non-Iceberg snapshot request.
 
 Run the distributed acceptance gate 20 consecutive times on a host with

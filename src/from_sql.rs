@@ -1,7 +1,7 @@
 //! Spark SQL text -> IR, via sqlparser-rs's SparkSqlDialect.
 
 use sqlparser::ast as sql;
-use sqlparser::dialect::SparkSqlDialect;
+use sqlparser::dialect::{Dialect, SparkSqlDialect};
 use sqlparser::keywords::Keyword as K;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Whitespace};
@@ -13,6 +13,64 @@ use crate::errors::{
 };
 use crate::ir::{self, DataType, Expr, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, Statement};
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
+
+// SparkSqlDialect (sqlparser 0.64.0, pinned by Cargo.lock) plus Spark's
+// optional CROSS JOIN constraint: Spark 4.3.0 accepts CROSS JOIN ... ON and
+// ... USING (Step 0 probe). Every SparkSqlDialect override is delegated, and
+// `dialect()` reports SparkSqlDialect so every `dialect_of!` check agrees.
+#[derive(Debug)]
+struct Spark;
+
+macro_rules! delegate {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $ret { SparkSqlDialect.$name($($arg),*) })*
+    };
+}
+
+impl Dialect for Spark {
+    fn dialect(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<SparkSqlDialect>()
+    }
+
+    delegate! {
+        is_delimited_identifier_start(ch: char) -> bool;
+        supports_string_literal_column_alias(explicit: bool) -> bool;
+        supports_string_literal_table_alias(explicit: bool) -> bool;
+        supports_comparison_in_between_low_bound() -> bool;
+        identifier_quote_style(identifier: &str) -> Option<char>;
+        is_identifier_start(ch: char) -> bool;
+        is_identifier_part(ch: char) -> bool;
+        supports_filter_during_aggregation() -> bool;
+        supports_group_by_expr() -> bool;
+        supports_group_by_with_modifier() -> bool;
+        supports_lambda_functions() -> bool;
+        supports_select_wildcard_except() -> bool;
+        supports_struct_literal() -> bool;
+        supports_nested_comments() -> bool;
+        supports_create_table_using() -> bool;
+        supports_long_type_as_bigint() -> bool;
+        supports_values_as_table_factor() -> bool;
+        require_interval_qualifier() -> bool;
+        supports_bang_not_operator() -> bool;
+        supports_select_item_multi_column_alias() -> bool;
+        supports_cte_without_as() -> bool;
+        supports_map_literal_with_angle_brackets() -> bool;
+        supports_pipe_operator() -> bool;
+    }
+
+    fn parse_infix(
+        &self,
+        parser: &mut Parser,
+        expr: &sql::Expr,
+        precedence: u8,
+    ) -> Option<Result<sql::Expr, sqlparser::parser::ParserError>> {
+        SparkSqlDialect.parse_infix(parser, expr, precedence)
+    }
+
+    fn supports_cross_join_constraint(&self) -> bool {
+        true
+    }
+}
 
 fn syntax(e: impl std::fmt::Display) -> Status {
     Status::invalid_argument(format!("[PARSE_SYNTAX_ERROR] {e}"))
@@ -176,7 +234,7 @@ fn command(s: &str) -> Result<Option<Statement>, Status> {
     if let Some(rest) = keyword(s, "CACHE")
         && let Some(rest) = keyword(keyword(rest, "LAZY").unwrap_or(rest), "TABLE")
     {
-        let mut p = Parser::new(&SparkSqlDialect).try_with_sql(rest).map_err(syntax)?;
+        let mut p = Parser::new(&Spark).try_with_sql(rest).map_err(syntax)?;
         check_tokens(&p)?;
         let name = object_name(&p.parse_object_name(false).map_err(syntax)?)?;
         if p.peek_token_ref().token == Token::EOF {
@@ -186,7 +244,7 @@ fn command(s: &str) -> Result<Option<Statement>, Status> {
     }
     if let Some(rest) = keyword(s, "UNCACHE").and_then(|s| keyword(s, "TABLE")) {
         let after_if = keyword(rest, "IF").and_then(|s| keyword(s, "EXISTS"));
-        let mut p = Parser::new(&SparkSqlDialect).try_with_sql(after_if.unwrap_or(rest)).map_err(syntax)?;
+        let mut p = Parser::new(&Spark).try_with_sql(after_if.unwrap_or(rest)).map_err(syntax)?;
         check_tokens(&p)?;
         let name = p.parse_multipart_identifier().map_err(syntax)?.into_iter().map(|i| i.value).collect();
         return Ok(Some(Statement::UncacheTable { name, if_exists: after_if.is_some() }));
@@ -202,7 +260,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
         return Ok(stmt);
     }
     let normalized = spark_strings(sql)?;
-    let mut p = Parser::new(&SparkSqlDialect).try_with_sql(&normalized).map_err(syntax)?;
+    let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
     check_tokens(&p)?;
     while p.consume_token(&Token::SemiColon) {}
     // sqlparser consumes GLOBAL but does not retain it on CreateView.
@@ -271,7 +329,7 @@ pub fn parse_query(sql: &str) -> Result<Plan, Status> {
 #[allow(dead_code, reason = "Connect expression parsing is not wired up yet")]
 pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
     let normalized = spark_strings(sql)?;
-    let mut p = Parser::new(&SparkSqlDialect).try_with_sql(&normalized).map_err(syntax)?;
+    let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
     check_tokens(&p)?;
     let item = p.parse_select_item().map_err(syntax)?;
     p.expect_token(&Token::EOF).map_err(syntax)?;
@@ -437,20 +495,11 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     {
         return Err(unsup("SELECT modifier"));
     }
+    // AstBuilder.visitFromClause folds `a, b JOIN c` as (a CROSS JOIN b) JOIN c:
+    // each comma relation joins the prefix before its own JOIN clauses apply.
     let mut input = None;
     for table in &s.from {
-        let right = table_with_joins(table)?;
-        input = Some(Box::new(match input {
-            None => right,
-            Some(left) => Plan::new(Node::Join {
-                left,
-                right: Box::new(right),
-                kind: JoinKind::Cross,
-                on: None,
-                using: vec![],
-                natural: false,
-            }),
-        }));
+        input = Some(Box::new(table_with_joins(table, input)?));
     }
     // WHERE or HAVING without FROM still has one input row.
     let one_row = || Plan::boxed(Node::Empty { one_row: true });
@@ -501,10 +550,21 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     }
 }
 
-fn table_with_joins(t: &sql::TableWithJoins) -> Result<Plan, Status> {
+fn table_with_joins(t: &sql::TableWithJoins, prefix: Option<Box<Plan>>) -> Result<Plan, Status> {
     use sql::{JoinConstraint as C, JoinOperator as J};
 
-    let mut left = table_factor(&t.relation)?;
+    let relation = table_factor(&t.relation)?;
+    let mut left = match prefix {
+        None => relation,
+        Some(left) => Plan::new(Node::Join {
+            left,
+            right: Box::new(relation),
+            kind: JoinKind::Cross,
+            on: None,
+            using: vec![],
+            natural: false,
+        }),
+    };
     for join in &t.joins {
         if join.global {
             return Err(unsup("GLOBAL JOIN"));
@@ -577,8 +637,17 @@ fn table_factor(t: &sql::TableFactor) -> Result<Plan, Status> {
             };
             (Plan::new(node), alias)
         }
+        // AstBuilder.visitAliasedQuery names an unaliased subquery, so its
+        // inner qualifiers never leak to the enclosing scope.
+        F::Derived { lateral: false, subquery, alias: None, .. } => {
+            return Ok(Plan::new(Node::Alias {
+                input: Box::new(query(subquery)?),
+                name: "__auto_generated_subquery_name".into(),
+                columns: vec![],
+            }));
+        }
         F::Derived { lateral: false, subquery, alias, .. } => (query(subquery)?, alias),
-        F::NestedJoin { table_with_joins: nested, alias } => (table_with_joins(nested)?, alias),
+        F::NestedJoin { table_with_joins: nested, alias } => (table_with_joins(nested, None)?, alias),
         F::Pivot { .. } | F::Unpivot { .. } => return Err(unsup("PIVOT or UNPIVOT")),
         F::Derived { lateral: true, .. } | F::Function { lateral: true, .. } => return Err(unsup("LATERAL")),
         _ => return Err(unsup("table factor")),

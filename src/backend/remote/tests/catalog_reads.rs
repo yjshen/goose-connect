@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::Expr as E;
 use crate::logical::Budget;
 
 const TABLE: &str = "SELECT x FROM main.orders";
@@ -719,33 +720,103 @@ async fn remote_sites_track_exact_identifiers_through_nested_sets() {
     assert_eq!(requests[6].headers()[OWNER], "node-1");
 }
 
-#[tokio::test]
-async fn coordinator_rejects_multiple_or_mixed_imports_before_submission() {
-    let (server, log) = mock(mapped_config(), probe());
+fn union_all(left: Box<Plan>, right: Box<Plan>) -> Plan {
+    Plan::new(Node::SetOp {
+        left,
+        right,
+        op: ir::SetOpKind::Union,
+        all: true,
+        by_name: false,
+        allow_missing: false,
+    })
+}
+
+fn local_plan(batch: &RecordBatch) -> Box<Plan> {
+    Plan::boxed(Node::LocalRelation {
+        data: Some(ipc(&batch.schema(), &[batch.clone()]).unwrap()),
+        schema: None,
+    })
+}
+
+// Emit, then start: an import left after emission is refused before submission.
+async fn mixed(server: &Server, p: Plan) -> Result<Executable, Status> {
     let op = Operation::new(default_conf()).unwrap();
-    let local = || Plan::boxed(Node::LocalRelation { data: Some(data()), schema: None });
-    for right in [local(), Box::new(from_sql::parse_query(TABLE).unwrap())] {
-        let p = Plan::new(Node::SetOp {
-            left: local(),
-            right,
-            op: ir::SetOpKind::Union,
-            all: true,
-            by_name: false,
-            allow_missing: false,
-        });
-        let map = server.backend.discover(&op, sources::collect(&p, &op.conf.settings)).await;
-        let read = analyze::analyze(p, &op.conf, &map).unwrap();
-        // Two imports are refused at emission; a mixed read at start.
-        let err = match server.backend.emit(read, "test".into(), &op.cancelled) {
-            Ok(q) => {
-                assert!(!q.sql.contains("VALUES"));
-                server.backend.start(&op, server.session("union").unwrap(), q).await.err().unwrap()
-            }
-            Err(e) => e,
-        };
-        assert!(err.message().contains("[U-source]") && err.message().contains("import"), "{err}");
+    let map = server.backend.discover(&op, sources::collect(&p, &op.conf.settings)).await;
+    let q = server.backend.emit(analyze::analyze(p, &op.conf, &map)?, "test".into(), &op.cancelled)?;
+    if q.imports.is_empty() {
+        return Ok(q);
     }
-    check_requests(&log, &[SUBMIT, RESULTS, STATUS]);
+    assert!(!q.sql.contains("VALUES"));
+    Err(server.backend.start(&op, server.session("mixed").unwrap(), q).await.err().unwrap())
+}
+
+#[tokio::test]
+async fn coordinator_rejects_multiple_imports_before_submission() {
+    let (server, log) = mock(mapped_config(), vec![]);
+    let err = mixed(&server, union_all(local_plan(&batch(3)), local_plan(&batch(3)))).await.err().unwrap();
+    assert!(err.message().contains("[U-source]") && err.message().contains("import"), "{err}");
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn one_bounded_local_relation_inlines_beside_remote_scans() {
+    let (server, log) = concurrent_probes(mapped_config());
+    let table = || Box::new(from_sql::parse_query(TABLE).unwrap());
+    let q = mixed(&server, union_all(local_plan(&batch(32)), table())).await.unwrap();
+    assert!(
+        q.imports.is_empty() && q.sql.starts_with("WITH __gc_local_test(v0,__ord) AS (VALUES ("),
+        "{}",
+        q.sql
+    );
+    let [site] = &q.remote_sites[..] else { panic!("{:?}", q.remote_sites) };
+    assert!(site.table_span.start > q.sql.find(") SELECT").unwrap());
+    assert_eq!(&q.sql[site.table_span.clone()], r#""orders""#);
+    let requests_before = log.lock().unwrap().len();
+    let op = Operation::new(default_conf()).unwrap();
+    server.backend.start(&op, server.session("t").unwrap(), q).await.unwrap().finish().await.unwrap();
+    let requests = log.lock().unwrap();
+    assert!(requests.iter().all(|r| !r.url().path().contains("uploads")));
+    assert!(request_body(&requests[requests_before])["inputs"].is_null());
+    drop(requests);
+
+    // 33 rows, more than 8 KiB in 32 rows, any string column (even all
+    // NULL), or a second import: each falls back to an upload and is refused before submission.
+    let wide = RecordBatch::try_from_iter(
+        (0..40).map(|i| (format!("c{i}"), Arc::new(Int64Array::from_iter_values(0..32)) as ArrayRef)),
+    )
+    .unwrap();
+    let wide_sql = format!("SELECT {} FROM main.orders", vec!["x"; 40].join(", "));
+    let text =
+        RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(vec!["a"])) as ArrayRef)]).unwrap();
+    // Fable #25: a string column is refused by type, even when all NULL.
+    let nulls = RecordBatch::try_from_iter([
+        ("v", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+        ("s", Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef),
+    ])
+    .unwrap();
+    let three = union_all(local_plan(&batch(1)), local_plan(&batch(1)));
+    for p in [
+        union_all(
+            local_plan(&nulls),
+            Box::new(from_sql::parse_query("SELECT x, CAST(x AS STRING) FROM main.orders").unwrap()),
+        ),
+        union_all(local_plan(&batch(33)), table()),
+        union_all(local_plan(&wide), Box::new(from_sql::parse_query(&wide_sql).unwrap())),
+        union_all(
+            local_plan(&text),
+            Box::new(from_sql::parse_query("SELECT CAST(x AS STRING) FROM main.orders").unwrap()),
+        ),
+        union_all(Box::new(three), table()),
+    ] {
+        let before = log.lock().unwrap().len();
+        let err = mixed(&server, p).await.err().unwrap();
+        assert!(err.message().contains("[U-source]") && err.message().contains("import"), "{err}");
+        // Only discovery probes (one job each); no upload and no execution job.
+        let requests = log.lock().unwrap();
+        assert!(requests[before..].iter().all(|r| !r.url().path().contains("uploads")));
+        let posts = requests[before..].iter().filter(|r| r.method() == Method::POST).count();
+        assert_eq!(posts * 3, requests.len() - before);
+    }
 }
 
 const TWO: &str = "SELECT x FROM main.orders UNION ALL SELECT x FROM main.ns.items";
@@ -1008,4 +1079,107 @@ async fn discovery_runs_at_most_eight_probes_at_once() {
     assert!(map.values().all(Result::is_ok));
     assert_eq!(peak.load(Ordering::SeqCst), 8);
     assert_eq!(log.lock().unwrap().len(), 36);
+}
+
+#[tokio::test]
+async fn remote_join_tracks_both_table_spans_and_runs_as_one_job() {
+    let (server, log, q) =
+        two_tables("SELECT i.x FROM main.orders o JOIN main.ns.items i ON o.x = i.x WHERE o.x > 0").await;
+    assert_eq!(q.guards.len(), 2);
+    let [left, right] = &q.remote_sites[..] else { panic!("{:?}", q.remote_sites) };
+    assert_eq!((left.guard_index, right.guard_index), (0, 1));
+    assert_eq!(&q.sql[left.table_span.clone()], r#""orders""#);
+    assert_eq!(&q.sql[right.table_span.clone()], r#""items""#);
+    assert!(q.sql.contains(") _l INNER JOIN (") && q.sql.contains(") _r ON _l._"), "{}", q.sql);
+    let op = Operation::new(default_conf()).unwrap();
+    server.backend.start(&op, server.session("join").unwrap(), q).await.unwrap().finish().await.unwrap();
+    let requests = log.lock().unwrap();
+    let posts = requests.iter().filter(|r| r.method() == Method::POST).collect::<Vec<_>>();
+    // Two discovery probes, then a single execution job without uploads.
+    assert_eq!(posts.len(), 3);
+    assert!(request_body(posts[2])["inputs"].is_null());
+    assert!(requests.iter().all(|r| !r.url().path().contains("uploads")));
+}
+
+#[tokio::test]
+async fn bounded_local_relation_joins_a_remote_table_inline() {
+    let (server, log) = concurrent_probes(mapped_config());
+    let column = |q: &str| E::Column { name: vec![q.into(), "x".into()], plan_id: None };
+    let alias = |input, name: &str| Plan::boxed(Node::Alias { input, name: name.into(), columns: vec![] });
+    // The mock Coordinator answers with one BIGINT column x.
+    let join = |local: &RecordBatch| {
+        let join = Plan::boxed(Node::Join {
+            left: alias(local_plan(local), "l"),
+            right: alias(Box::new(from_sql::parse_query("SELECT * FROM main.orders").unwrap()), "o"),
+            kind: ir::JoinKind::Inner,
+            on: Some(E::Function {
+                name: "==".into(),
+                args: vec![column("l"), column("o")],
+                distinct: false,
+                filter: None,
+            }),
+            using: vec![],
+            natural: false,
+        });
+        Plan::new(Node::Project { input: Some(join), exprs: vec![column("o")] })
+    };
+    let q = mixed(&server, join(&batch(32))).await.unwrap();
+    assert!(q.imports.is_empty() && q.sql.starts_with("WITH __gc_local_test("), "{}", q.sql);
+    let [site] = &q.remote_sites[..] else { panic!() };
+    assert_eq!(&q.sql[site.table_span.clone()], r#""orders""#);
+    let op = Operation::new(default_conf()).unwrap();
+    server.backend.start(&op, server.session("t").unwrap(), q).await.unwrap().finish().await.unwrap();
+    assert!(log.lock().unwrap().iter().all(|r| !r.url().path().contains("uploads")));
+    let err = mixed(&server, join(&batch(33))).await.err().unwrap();
+    assert!(err.message().contains("[U-source]") && err.message().contains("import"), "{err}");
+}
+
+#[tokio::test]
+async fn inline_local_relation_shifts_every_join_table_span() {
+    let (server, log) = concurrent_probes(mapped_config());
+    let column = |q: &str| E::Column { name: vec![q.into(), "x".into()], plan_id: None };
+    let alias = |input, name: &str| Plan::boxed(Node::Alias { input, name: name.into(), columns: vec![] });
+    let table = |sql: &str, name| alias(Box::new(from_sql::parse_query(sql).unwrap()), name);
+    let inner = |left, right, l: &str, r: &str| {
+        Plan::boxed(Node::Join {
+            left,
+            right,
+            kind: ir::JoinKind::Inner,
+            on: Some(E::Function {
+                name: "==".into(),
+                args: vec![column(l), column(r)],
+                distinct: false,
+                filter: None,
+            }),
+            using: vec![],
+            natural: false,
+        })
+    };
+    // local JOIN orders JOIN items: the inline CTE prefix shifts both sites.
+    let join = inner(
+        inner(alias(local_plan(&batch(4)), "l"), table("SELECT * FROM main.orders", "o"), "l", "o"),
+        table("SELECT * FROM main.ns.items", "i"),
+        "o",
+        "i",
+    );
+    let p = Plan::new(Node::Project { input: Some(join), exprs: vec![column("i")] });
+    let q = mixed(&server, p).await.unwrap();
+    assert!(q.imports.is_empty() && q.sql.starts_with("WITH __gc_local_test("), "{}", q.sql);
+    let prefix = q.sql.find(") SELECT").unwrap();
+    let [orders, items] = &q.remote_sites[..] else { panic!("{:?}", q.remote_sites) };
+    for (site, text, parts) in
+        [(orders, r#""orders""#, &["main", "orders"][..]), (items, r#""items""#, &["main", "ns", "items"])]
+    {
+        assert!(site.table_span.start > prefix, "{}", q.sql);
+        assert_eq!(&q.sql[site.table_span.clone()], text);
+        // The Coordinator's byte span names the same relation after the shift.
+        let location = Location::Span(site.table_span.clone());
+        crate::errors::tests::assert_same_error(missing(&q, location), relation(parts));
+    }
+    let op = Operation::new(default_conf()).unwrap();
+    server.backend.start(&op, server.session("t").unwrap(), q).await.unwrap().finish().await.unwrap();
+    let requests = log.lock().unwrap();
+    assert!(requests.iter().all(|r| !r.url().path().contains("uploads")));
+    // Two discovery probes, then one execution job.
+    assert_eq!(requests.iter().filter(|r| r.method() == Method::POST).count(), 3);
 }

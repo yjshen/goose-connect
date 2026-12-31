@@ -55,6 +55,12 @@ pub(super) fn inline(
     cancelled: &AtomicBool,
 ) -> Result<Option<String>, Status> {
     let (schema, input) = input(import)?;
+    // Fable #25: decide by schema type before any value. An all-NULL string,
+    // binary or nested column must not inline just because no value is read.
+    use ArrowType::{Boolean, Float32, Float64, Int32, Int64};
+    if !schema.fields().iter().all(|f| matches!(f.data_type(), Boolean | Int32 | Int64 | Float32 | Float64)) {
+        return Ok(None);
+    }
     let mut types = import.fields.iter().map(|f| types::goose_type(&f.ty)).collect::<Result<Vec<_>, _>>()?;
     types.push("BIGINT".into());
     let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(",");

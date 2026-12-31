@@ -36,7 +36,7 @@ fn normalization_is_idempotent_and_preserves_schema() {
 fn stage_exports_only_declared_columns_and_replays_row_bounds() {
     let mut r = bind("SELECT id AS a, id AS b FROM range(10) ORDER BY id + 1 LIMIT 3");
     place(&mut r).unwrap();
-    let verified = verify_stage(&r.plan, &[], 1, &mut HashSet::new()).unwrap();
+    let verified = verify_stage(&r.plan, &[], 1, &mut HashSet::new(), false).unwrap();
     assert_eq!(verified.rows.static_min_rows, 3);
     assert_eq!(verified.rows.static_max_rows, 3);
     let exported = verified.columns.iter().map(|(a, _)| a).collect::<Vec<_>>();
@@ -91,12 +91,15 @@ fn stage_depth_is_independent_of_unary_operator_count() {
             for _ in 0..=MAX_STAGE_DEPTH {
                 r.plan.ops.push(Op::Limit { count: Some(2), offset: 0, order: vec![] });
             }
-            place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH).unwrap();
+            place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH, false).unwrap();
             assert!(r.plan.ops.is_empty());
-            verify_stage(&r.plan, &[], MAX_STAGE_DEPTH, &mut HashSet::new()).unwrap();
-            let err = verify_stage(&r.plan, &[], MAX_STAGE_DEPTH + 1, &mut HashSet::new()).err().unwrap();
+            verify_stage(&r.plan, &[], MAX_STAGE_DEPTH, &mut HashSet::new(), false).unwrap();
+            let err =
+                verify_stage(&r.plan, &[], MAX_STAGE_DEPTH + 1, &mut HashSet::new(), false).err().unwrap();
             assert!(err.message().contains("[U-expansion]"));
-            assert!(place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH + 1).is_err());
+            assert!(
+                place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH + 1, false).is_err()
+            );
         })
         .unwrap()
         .join()
@@ -1274,4 +1277,242 @@ fn deep_raw_plan_drops_iteratively_on_a_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+// The right key is an expression, so the right child exports a private key.
+fn placed_join() -> Read {
+    let mut r = bind(
+        "SELECT a.id, b.x FROM range(3) a JOIN (SELECT CAST(id AS INT) x FROM range(4)) b ON a.id = b.x",
+    );
+    place(&mut r).unwrap();
+    r
+}
+
+fn join_parts(
+    r: &mut Read,
+) -> (&mut Stage, &mut Stage, &mut Vec<JoinCond>, &mut Vec<Attr>, &mut Option<Rows>) {
+    let Input::Join { left, right, on, columns, rows, .. } = &mut r.plan.input else { panic!() };
+    (left, right, on, columns, rows)
+}
+
+#[test]
+fn join_rows_are_a_checked_product() {
+    let unknown = Rows { static_min_rows: 0, static_max_rows: u64::MAX };
+    assert_eq!(Rows::exact(3).join(Rows::exact(4), false), Rows::exact(12));
+    assert_eq!(Rows::exact(3).join(Rows::exact(4), true), Rows { static_min_rows: 0, static_max_rows: 12 });
+    assert_eq!(Rows::exact(0).join(unknown, false), Rows::exact(0));
+    assert_eq!(unknown.join(Rows::exact(0), true), Rows::exact(0));
+    assert_eq!(unknown.join(Rows::exact(1), false), unknown);
+    // An overflowing product is fully unknown, never exact(u64::MAX).
+    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), false), unknown);
+    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), true), unknown);
+    // An unknown product can never satisfy a finite SUM bound.
+    let mut r = bind("SELECT sum(a.id) FROM range(3037000500) a CROSS JOIN range(3037000500) b");
+    assert!(place(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
+    // 4.3e9 * 4.3e9 > u64::MAX: no Int, Decimal or Double SUM proof, and COUNT
+    // keeps no exact row evidence.
+    let cross = "FROM range(4300000000) a CROSS JOIN range(4300000000) b";
+    for sum in ["sum(a.id)", "sum(CAST(a.id AS DECIMAL(20, 0)))", "sum(CAST(a.id AS DOUBLE))"] {
+        let mut r = bind(&format!("SELECT {sum} {cross}"));
+        assert!(place(&mut r).unwrap_err().message().contains("unproved aggregate bounds"), "{sum}");
+    }
+    let mut r = bind(&format!("SELECT count(*) {cross}"));
+    place(&mut r).unwrap();
+    let (.., rows) = join_parts(&mut r);
+    assert_eq!(*rows, Some(unknown));
+    let Op::Aggregate { calls, .. } = &r.plan.ops[0] else { panic!("{:?}", r.plan.ops) };
+    assert_eq!(calls[0].1.proof, None);
+    let mut r = bind("SELECT sum(a.id), count(*) FROM range(10) a JOIN range(10) b ON a.id = b.id");
+    place(&mut r).unwrap();
+    let Op::Aggregate { calls, .. } = &r.plan.ops[0] else { panic!("{:?}", r.plan.ops) };
+    assert_eq!(calls[0].1.proof, Some(AggProof::IntSum { rows: 100, interval: (0, 9) }));
+}
+
+#[test]
+fn join_verifier_rejects_private_and_cross_branch_references() {
+    let mut r = placed_join();
+    let (left, right, on, columns, _) = join_parts(&mut r);
+    let private = right.output.last().unwrap().id;
+    assert_eq!(on[0].right, private);
+    assert!(!columns.iter().any(|c| c.id == private));
+    assert_eq!(on[0].left, left.output[0].id);
+    // The parent cannot read a child-private key or any child definition.
+    let mut parent = r.plan.clone();
+    parent.ops.push(Op::slot(999, Expr { kind: Kind::Ref(private), ty: T::Int, nullable: false }));
+    let forged = Read {
+        plan: parent,
+        imports: vec![],
+        rules: Rules::new(&Default::default(), 0).unwrap(),
+        budget: Budget::default(),
+    };
+    assert_eq!(verify_placed(&forged).unwrap_err().message(), "dangling reference");
+
+    // A right key naming a left definition, and a left key naming a right one.
+    for side in [0, 1] {
+        let mut r = placed_join();
+        let (left, right, on, ..) = join_parts(&mut r);
+        if side == 0 {
+            on[0].right = left.output[0].id;
+        } else {
+            on[0].left = right.output[0].id;
+        }
+        let err = verify_placed(&r).unwrap_err();
+        assert!(matches!(err.message(), "invalid join key" | "private join column is not a key"), "{err}");
+    }
+    // A right child referencing a left definition.
+    let mut r = placed_join();
+    let (left, right, ..) = join_parts(&mut r);
+    right.ops.push(Op::slot(998, left.output[0].reference()));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling reference");
+    // A private suffix column that is no key.
+    let mut r = placed_join();
+    let (_, _, on, _, rows) = join_parts(&mut r);
+    on.clear();
+    *rows = Some(Rows::exact(12));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join kind does not match its keys");
+    let Input::Join { kind, .. } = &mut r.plan.input else { panic!() };
+    *kind = JoinKind::Cross;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "private join column is not a key");
+}
+
+#[test]
+fn join_verifier_replays_rows_columns_and_nullability() {
+    let mut r = placed_join();
+    let (.., rows) = join_parts(&mut r);
+    assert_eq!(*rows, Some(Rows { static_min_rows: 0, static_max_rows: 12 }));
+    *rows = Some(Rows::exact(12));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid join row bounds");
+    let mut r = placed_join();
+    let (_, _, _, columns, _) = join_parts(&mut r);
+    columns[1].nullable = true;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid join column");
+    let mut r = placed_join();
+    let (_, _, _, columns, _) = join_parts(&mut r);
+    columns[0].ty = T::Int;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid join column");
+    let mut r = placed_join();
+    let (_, _, on, ..) = join_parts(&mut r);
+    assert_eq!(on[0].ty, T::Long);
+    on[0].ty = T::Int;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid join key");
+    // Two left positions of distinct definitions cannot share one column id.
+    let mut r = bind("SELECT * FROM (SELECT id, id + 0 y FROM range(2)) a CROSS JOIN range(2) b");
+    place(&mut r).unwrap();
+    let (_, _, _, columns, _) = join_parts(&mut r);
+    columns[1] = Attr { name: columns[1].name.clone(), ..columns[0].clone() };
+    columns[1].id = columns[0].id;
+    let err = verify_placed(&r).unwrap_err();
+    assert!(
+        matches!(err.message(), "invalid join column" | "join column merges distinct definitions"),
+        "{err}"
+    );
+}
+
+#[test]
+fn join_reads_are_total_and_deterministic_everywhere() {
+    for sql in [
+        // Fallible above, below and inside the key, and seeded or volatile draws.
+        "SELECT 1 DIV a.id FROM range(2) a JOIN range(2) b ON a.id = b.id",
+        "SELECT * FROM (SELECT 1 DIV id x FROM range(2)) a JOIN range(2) b ON a.x = b.id",
+        "SELECT * FROM range(2) a JOIN (SELECT CAST('x' AS INT) y) b ON a.id = b.y",
+        "SELECT rand() FROM range(2) a JOIN range(2) b ON a.id = b.id",
+        "SELECT * FROM (SELECT rand(1) r FROM range(2)) a CROSS JOIN range(2) b",
+        "SELECT * FROM range(2) a JOIN range(2) b ON a.id = b.id + rand()",
+        // A peer-selected child slice, and a peer-selected parent slice.
+        "SELECT * FROM (SELECT x FROM VALUES (1), (1), (2) t(x) ORDER BY x LIMIT 1) a CROSS JOIN range(2) b",
+        "SELECT * FROM range(3) a CROSS JOIN range(3) b LIMIT 2",
+        // Joins inside a set are covered, as is a set above a join.
+        "SELECT 1 DIV id FROM range(2) UNION ALL SELECT a.id FROM range(2) a JOIN range(2) b ON a.id = b.id",
+    ] {
+        let analyzed = super::super::analyze(
+            crate::from_sql::parse_query(sql).unwrap(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let err = analyzed.and_then(|mut r| place(&mut r)).unwrap_err();
+        assert!(err.message().contains("[U-join]"), "{sql}: {err}");
+    }
+    // A proven-safe expression and a total ordered slice are fine.
+    for sql in [
+        "SELECT a.id + 1 FROM range(2) a JOIN range(2) b ON a.id = b.id",
+        "SELECT a.id, count(*) c FROM range(3) a CROSS JOIN range(3) b GROUP BY a.id ORDER BY a.id LIMIT 2",
+    ] {
+        place(&mut bind(sql)).unwrap();
+    }
+    // Verification independently refuses a planted fallible parent slot.
+    let mut r = placed_join();
+    let one = Expr::lit(L::Int(1)).unwrap();
+    let x = r.plan.output[1].reference();
+    let div = crate::scalar::Func::Quotient.bind(vec![one, x], &r.rules.ctx).unwrap();
+    r.plan.ops.push(Op::slot(997, div));
+    let err = verify_placed(&r).unwrap_err();
+    assert!(err.message().contains("join read") || err.message().contains("slot"), "{err}");
+}
+
+#[test]
+fn deep_join_trees_drop_and_fail_closed_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let stage =
+                |input| Stage { input, output: vec![], ops: vec![], aggregates: vec![], order: vec![] };
+            let leaf = || stage(Input::Leaf(Leaf::One));
+            let tree = (0..4096).fold(leaf(), |left, _| {
+                stage(Input::Join {
+                    kind: JoinKind::Cross,
+                    left: Box::new(left),
+                    right: Box::new(leaf()),
+                    on: vec![],
+                    columns: vec![],
+                    split: 0,
+                    rows: None,
+                })
+            });
+            assert!(contains_join(&tree));
+            let err = verify_stage(&tree, &[], 1, &mut HashSet::new(), true).err().unwrap();
+            assert!(err.message().contains("[U-expansion]"));
+            drop(tree);
+            use crate::ir::{JoinKind as K, Node, Plan};
+            let raw = (0..4096).fold(
+                Plan::new(Node::Range { start: 0, end: 1, step: 1, partitions: None }),
+                |l, _| {
+                    Plan::new(Node::Join {
+                        left: Box::new(l),
+                        right: Plan::boxed(Node::Range { start: 0, end: 1, step: 1, partitions: None }),
+                        kind: K::Cross,
+                        on: None,
+                        using: vec![],
+                        natural: false,
+                    })
+                },
+            );
+            let err = crate::analyze::analyze(raw, &Snapshot::default(), &Default::default()).err().unwrap();
+            assert!(err.message().contains("[U-expansion]"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn join_verifier_rejects_forged_scan_slices_and_reused_join_ids() {
+    let sql = "SELECT * FROM (SELECT id FROM range(10) LIMIT 2) a CROSS JOIN range(2) b";
+    let mut r = bind(sql);
+    place(&mut r).unwrap();
+    verify_placed(&r).unwrap();
+    // An unordered Scan slice has no ordinal to break ties: it selects peers.
+    let (left, ..) = join_parts(&mut r);
+    left.input = Input::Leaf(scan());
+    left.output[0].nullable = true;
+    let Some(Op::Limit { order, .. }) = left.ops.last_mut() else { panic!("{:?}", left.ops) };
+    order.clear();
+    let err = verify_placed(&r).unwrap_err();
+    assert_eq!(err.message(), "fallible or peer-selected stage in a join read");
+
+    // A join column cannot reuse an id defined by a child stage.
+    let mut r = bind(sql);
+    place(&mut r).unwrap();
+    let (_, right, _, columns, _) = join_parts(&mut r);
+    columns[1].id = right.output[0].id;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join column reuses a child definition");
 }

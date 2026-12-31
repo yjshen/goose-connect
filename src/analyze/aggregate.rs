@@ -257,7 +257,7 @@ impl Binder<'_> {
     fn same_key(&self, a: &E, b: &E, g: &Grouping) -> Result<bool> {
         Ok(match (a, b) {
             (E::Column { name, plan_id }, E::Column { name: n, plan_id: p }) => {
-                if g.order_alias(a).is_some() {
+                if g.order_alias(a).is_some() || self.having_output(a, g) {
                     return Ok(false);
                 }
                 let Some(input) = self.column(name, *plan_id)? else { return Ok(false) };
@@ -291,10 +291,18 @@ impl Binder<'_> {
         })
     }
 
+    // resolveColWithAgg leaves a HAVING name that is ambiguous in the
+    // aggregate input unresolved; it then binds to the aggregate output.
+    fn having_output(&self, e: &E, g: &Grouping) -> bool {
+        let E::Column { name, plan_id: None } = e else { return false };
+        let mut inputs = self.output.iter().filter(|a| matches_column(a, name));
+        g.clause == Clause::Having && inputs.next().is_some_and(|f| inputs.any(|a| a.id != f.id))
+    }
+
     fn commutable_atom(&self, e: &E, g: &Grouping) -> Result<bool> {
         Ok(match e {
             // A reference to this aggregate's output cannot match an input key.
-            E::Column { name, plan_id } if g.order_alias(e).is_none() => {
+            E::Column { name, plan_id } if g.order_alias(e).is_none() && !self.having_output(e, g) => {
                 self.column(name, *plan_id)?.is_some_and(|a| types::is_integral(&a.ty) || a.ty == T::Boolean)
             }
             E::Literal(l) => facts::integer(l).is_some() || matches!(l, L::Boolean(_)),
@@ -463,6 +471,12 @@ impl Binder<'_> {
             return self.aggregate_slot(e, g).map(Some);
         }
         if let Some(a) = g.order_alias(e) {
+            return Ok(Some((a.name.clone(), a.reference())));
+        }
+        if let E::Column { name, .. } = e
+            && self.having_output(e, g)
+        {
+            let a = lookup(&g.output, name)?.ok_or_else(|| unresolved_column(name, &g.output))?;
             return Ok(Some((a.name.clone(), a.reference())));
         }
         for (key, a) in &g.keys {

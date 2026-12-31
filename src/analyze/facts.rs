@@ -77,6 +77,23 @@ pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
     }
 }
 
+// INNER and CROSS joins only drop or repeat child rows, never NULL-pad them,
+// so value facts survive. Uniqueness, grouping, constants and evaluation
+// dependencies are domain-local and start fresh above the join.
+pub(super) fn join_column(f: Fact) -> Fact {
+    Fact {
+        range: f.range,
+        integer_origin: f.integer_origin,
+        decimal_magnitude: f.decimal_magnitude,
+        zero_safe: f.zero_safe,
+        integral_text: f.integral_text,
+        nonzero: f.nonzero,
+        nonnull: f.nonnull,
+        lossy_cast: f.lossy_cast,
+        ..Fact::default()
+    }
+}
+
 #[cfg(test)]
 pub(super) fn source(leaf: &Leaf, cols: &mut Columns) -> SourceProperties {
     input(leaf, cols, false)

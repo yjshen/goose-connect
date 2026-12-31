@@ -207,9 +207,10 @@ pub fn emit_with(mut r: Read, nonce: String, inline: Option<&Inline<'_>>) -> Res
     }
     // Choose transport only after liveness and before assembling the final
     // statement. A CTE that would exceed the SQL cap falls back to upload.
+    // Fable #25: one bounded inline import may sit beside remote scans;
+    // wrap() shifts every remote site past the CTE prefix.
     if let (Some(inline), Some(alias), [import]) =
         (inline, &resources.remote_alias, resources.imports.as_slice())
-        && fragment.remote_sites.is_empty()
         && resources.local_scans == 0
         && let Some(cte) = inline(import, alias)?
         && cte.len() <= r.budget.remaining()
@@ -251,11 +252,15 @@ fn add_import_bytes(total: usize, import: &Import) -> Result<usize> {
     Ok(total)
 }
 
+// A child renames its first outputs to the parent's columns, once per
+// column. Any further output is a private join key and keeps its own id;
+// a key that is also visible is exported a second time under its own id.
 #[derive(Clone, Copy)]
 struct Branch<'a> {
     columns: &'a [Attr],
     tag: u8,
     order: Option<SetOrder>,
+    keys: &'a [Id],
 }
 
 // Only this thin traversal recurses. The writer and its evaluation domain
@@ -277,7 +282,7 @@ fn emit_stage(
                 if tag != 0 {
                     q.sql.push_str(" UNION ALL ");
                 }
-                let branch = Branch { columns, tag, order: *order };
+                let branch = Branch { columns, tag, order: *order, keys: &[] };
                 let child =
                     emit_stage(child, depth + 1, Some(branch), nonce, writer.budget, writer.resources)?;
                 q.sql.push_str("SELECT * FROM (");
@@ -287,9 +292,50 @@ fn emit_stage(
             writer.anchor = order.map(|o| Anchor(o.branch)).or_else(|| columns.first().map(|c| Anchor(c.id)));
             q
         }
+        Input::Join { kind, left, right, on, columns, split, .. } => {
+            let mut q = Fragment { sql: "SELECT * FROM (".into(), remote_sites: vec![] };
+            let keys = [on.iter().map(|c| c.left).collect::<Vec<_>>(), on.iter().map(|c| c.right).collect()];
+            let sides = [(left, &columns[..*split]), (right, &columns[*split..])];
+            for (tag, (child, columns)) in sides.into_iter().enumerate() {
+                let branch = Branch { columns, tag: tag as u8, order: None, keys: &keys[tag] };
+                let child =
+                    emit_stage(child, depth + 1, Some(branch), nonce, writer.budget, writer.resources)?;
+                q.append(child);
+                q.sql.push_str(match (tag, kind) {
+                    (0, JoinKind::Inner) => ") _l INNER JOIN (",
+                    (0, JoinKind::Cross) => ") _l CROSS JOIN (",
+                    _ => ") _r",
+                });
+            }
+            let mut conds = vec![];
+            for c in on {
+                let op = if c.null_safe { "IS NOT DISTINCT FROM" } else { "=" };
+                let [l, r] =
+                    [("_l", c.left), ("_r", c.right)].map(|(q, id)| canonical(format!("{q}._{id}"), &c.ty));
+                conds.push(format!("{} {op} {}", l?, r?));
+            }
+            if !conds.is_empty() {
+                q.sql.push_str(" ON ");
+                q.sql.push_str(&conds.join(" AND "));
+            }
+            writer.anchor = columns.first().map(|c| Anchor(c.id));
+            q
+        }
         Input::Leaf(leaf) => writer.emit_leaf(leaf)?,
     };
     writer.pipeline(plan, q, branch)
+}
+
+// Spark normalizes both zero signs and every NaN in grouping and join keys.
+// Apply it to the compared value only, never to an output column.
+fn canonical(arg: String, ty: &T) -> Result<String> {
+    if !crate::types::is_fractional(ty) {
+        return Ok(arg);
+    }
+    let ty = goose_type(ty)?;
+    Ok(format!(
+        "CASE WHEN {arg} = CAST(0 AS {ty}) THEN CAST(0 AS {ty}) WHEN is_nan({arg}) THEN CAST('NaN' AS {ty}) ELSE {arg} END"
+    ))
 }
 
 fn order(keys: &[SortKey]) -> String {
@@ -468,11 +514,18 @@ impl Writer<'_> {
         let mut columns = Vec::with_capacity(plan.output.len() + 2);
         for (pos, c) in plan.output.iter().enumerate() {
             let id = c.id;
-            columns.push(match branch {
-                Some(b) => format!("_{id} AS _{}", b.columns[pos].id),
+            columns.push(match branch.map(|b| b.columns.get(pos)) {
+                Some(Some(to)) if seen.insert(to.id) => format!("_{id} AS _{}", to.id),
+                Some(None) if seen.insert(id) => format!("_{id}"),
+                Some(_) => continue,
                 None if seen.insert(id) => format!("_{id}"),
                 None => format!("_{id} AS _{id}_{pos}"),
             });
+        }
+        for &key in branch.map_or(&[][..], |b| b.keys) {
+            if seen.insert(key) {
+                columns.push(format!("_{key}"));
+            }
         }
         if let Some(Branch { tag, order: Some(keys), .. }) = branch {
             columns.push(format!("{tag} AS _{}", keys.branch));
@@ -502,13 +555,7 @@ impl Writer<'_> {
     // only the grouping expression, leaving measure inputs untouched.
     fn group_key(&mut self, x: &Expr) -> Result<String> {
         let arg = self.expr(x)?;
-        if !crate::types::is_fractional(&x.ty) {
-            return Ok(arg);
-        }
-        let ty = goose_type(&x.ty)?;
-        Ok(format!(
-            "CASE WHEN {arg} = CAST(0 AS {ty}) THEN CAST(0 AS {ty}) WHEN is_nan({arg}) THEN CAST('NaN' AS {ty}) ELSE {arg} END"
-        ))
+        canonical(arg, &x.ty)
     }
 
     fn expr(&mut self, e: &Expr) -> Result<String> {

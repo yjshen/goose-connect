@@ -18,34 +18,74 @@ pub(super) fn range_rows(start: i64, end: i64, step: i64) -> u64 {
 }
 
 pub fn place(r: &mut Read) -> Result<()> {
-    place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, 1)?;
+    let strict = contains_join(&r.plan);
+    place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict)?;
     verify_placed(r)
 }
 
-fn place_stage(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, depth: usize) -> Result<VerifiedOutput> {
+// Fable #18/#19: a read with any JOIN is strict. Every stage, on either side
+// of every boundary, must be total, deterministic and free of peer choice.
+fn contains_join(plan: &Stage) -> bool {
+    let mut pending = vec![plan];
+    while let Some(stage) = pending.pop() {
+        match &stage.input {
+            Input::Join { .. } => return true,
+            Input::Set { left, right, .. } => pending.extend([&**left, &**right]),
+            Input::Leaf(_) => {}
+        }
+    }
+    false
+}
+
+fn place_stage(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    ctx: &Ctx,
+    depth: usize,
+    strict: bool,
+) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
+    if strict && has_draw(plan) {
+        return Err(unsupported("join", "volatile expression in a join read"));
+    }
     if depth > 1 {
         check_draws(plan)?;
     }
     let mut input = Boundary::default();
-    if let Input::Set { left, right, columns, rows, order, .. } = &mut plan.input {
-        let l = place_stage(left, budget, ctx, depth + 1)?;
-        let r = place_stage(right, budget, ctx, depth + 1)?;
-        *rows = Some(l.rows.union(r.rows));
-        if l.ordered && r.ordered {
-            *order = Some(SetOrder { branch: budget.id()?, position: budget.id()? });
+    match &mut plan.input {
+        Input::Set { left, right, columns, rows, order, .. } => {
+            let l = place_stage(left, budget, ctx, depth + 1, strict)?;
+            let r = place_stage(right, budget, ctx, depth + 1, strict)?;
+            *rows = Some(l.rows.union(r.rows));
+            if l.ordered && r.ordered {
+                *order = Some(SetOrder { branch: budget.id()?, position: budget.id()? });
+            }
+            input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
         }
-        input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
+        Input::Join { kind, left, right, on, columns, split, rows } => {
+            let l = place_stage(left, budget, ctx, depth + 1, strict)?;
+            let r = place_stage(right, budget, ctx, depth + 1, strict)?;
+            *rows = Some(l.rows.join(r.rows, !on.is_empty()));
+            input = join_boundary(*kind, on, columns, *split, &l, &r)?;
+        }
+        Input::Leaf(_) => {}
     }
     normalize(plan, budget, &input.columns)?;
-    schedule(plan, budget, ctx, input)
+    let output = schedule(plan, budget, ctx, input)?;
+    if strict && (output.fallible || output.peer_rows) {
+        return Err(unsupported("join", "fallible or peer-selected stage in a join read"));
+    }
+    Ok(output)
+}
+
+fn has_draw(plan: &Stage) -> bool {
+    let draw = |e: &Expr| e.produces_draw() || seeded(e);
+    plan.ops.iter().flat_map(Op::exprs).any(draw)
+        || matches!(&plan.input, Input::Leaf(Leaf::Values { rows, .. }) if rows.iter().flatten().any(draw))
 }
 
 fn check_draws(plan: &Stage) -> Result<()> {
-    let draw = |e: &Expr| e.produces_draw() || seeded(e);
-    if plan.ops.iter().flat_map(Op::exprs).any(draw)
-        || matches!(&plan.input, Input::Leaf(Leaf::Values { rows, .. }) if rows.iter().flatten().any(draw))
-    {
+    if has_draw(plan) {
         return Err(unsupported("multi", "volatile expression in set input"));
     }
     Ok(())
@@ -127,6 +167,81 @@ fn boundary(
     Ok(Boundary { columns: facts, fallible, peer_rows: l.peer_rows || r.peer_rows })
 }
 
+// Columns of a comparable flat scalar type, compared by value in Spark and
+// stock Goose alike. Floating keys additionally need canonical comparison.
+pub(super) fn join_key_type(ty: &T) -> bool {
+    matches!(
+        ty,
+        T::Boolean | T::Byte | T::Short | T::Int | T::Long | T::Float | T::Double | T::String
+    ) || matches!(ty, T::Decimal(..)) && super::aggregate::key_type(ty)
+}
+
+// Exports a fresh column per visible child position. Equal ids are allowed
+// only for one child definition repeated on one side. Every private suffix
+// column is a key, and every key reads its own side's output.
+fn join_boundary(
+    kind: JoinKind,
+    on: &[JoinCond],
+    columns: &[Attr],
+    split: usize,
+    l: &VerifiedOutput,
+    r: &VerifiedOutput,
+) -> Result<Boundary> {
+    let invalid = |what| Err(Status::internal(what));
+    if l.fallible || r.fallible || l.peer_rows || r.peer_rows {
+        return invalid("fallible or peer-selected join input");
+    }
+    if on.is_empty() != (kind == JoinKind::Cross) {
+        return invalid("join kind does not match its keys");
+    }
+    let visible = [split, columns.len().wrapping_sub(split)];
+    let sides = [&l.columns, &r.columns];
+    if split > columns.len() || visible[0] > sides[0].len() || visible[1] > sides[1].len() {
+        return invalid("join arity mismatch");
+    }
+    let mut facts = Columns::new();
+    let mut origin = HashMap::new();
+    let mut outputs: [HashMap<Id, &T>; 2] = Default::default();
+    for (side, child) in sides.iter().enumerate() {
+        let start = if side == 0 { 0 } else { split };
+        for (pos, (a, fact)) in child.iter().enumerate() {
+            if outputs[1 - side].contains_key(&a.id) {
+                return invalid("join sides share a definition");
+            }
+            outputs[side].insert(a.id, &a.ty);
+            if pos >= visible[side] {
+                continue;
+            }
+            let out = &columns[start + pos];
+            if out.name != a.name || out.ty != a.ty || out.nullable != a.nullable {
+                return invalid("invalid join column");
+            }
+            if *origin.entry(out.id).or_insert((side, a.id)) != (side, a.id) {
+                return invalid("join column merges distinct definitions");
+            }
+            facts.insert(out.id, facts::join_column(*fact));
+        }
+    }
+    for (side, child) in sides.iter().enumerate() {
+        let shown: HashSet<_> = child[..visible[side]].iter().map(|(a, _)| a.id).collect();
+        for (a, _) in &child[visible[side]..] {
+            let key = |c: &JoinCond| if side == 0 { c.left } else { c.right };
+            if shown.contains(&a.id) || !on.iter().any(|c| key(c) == a.id) {
+                return invalid("private join column is not a key");
+            }
+        }
+    }
+    for c in on {
+        if !join_key_type(&c.ty)
+            || outputs[0].get(&c.left) != Some(&&c.ty)
+            || outputs[1].get(&c.right) != Some(&&c.ty)
+        {
+            return invalid("invalid join key");
+        }
+    }
+    Ok(Boundary { columns: facts, fallible: false, peer_rows: false })
+}
+
 fn source_facts(
     source: &Input,
     cols: &mut Columns,
@@ -135,7 +250,7 @@ fn source_facts(
 ) -> Result<facts::SourceProperties> {
     match source {
         Input::Leaf(leaf) => Ok(facts::input(leaf, cols, aggregating)),
-        Input::Set { rows, .. } => {
+        Input::Set { rows, .. } | Input::Join { rows, .. } => {
             cols.clone_from(set);
             Ok(facts::SourceProperties {
                 rows: rows.ok_or_else(|| Status::internal("missing set row bounds"))?,
@@ -146,6 +261,22 @@ fn source_facts(
 }
 
 impl Rows {
+    // Fable #15: a checked product. Either empty side is exact zero; an
+    // overflow is fully unknown, never exact(u64::MAX). A condition can drop
+    // every row. The minimum product cannot overflow: min <= max.
+    pub(super) fn join(self, other: Self, has_cond: bool) -> Self {
+        if self.static_max_rows == 0 || other.static_max_rows == 0 {
+            return Self::exact(0);
+        }
+        match self.static_max_rows.checked_mul(other.static_max_rows) {
+            None => Self { static_min_rows: 0, static_max_rows: u64::MAX },
+            Some(max) => Self {
+                static_min_rows: if has_cond { 0 } else { self.static_min_rows * other.static_min_rows },
+                static_max_rows: max,
+            },
+        }
+    }
+
     fn union(self, other: Self) -> Self {
         Self {
             static_min_rows: self.static_min_rows.saturating_add(other.static_min_rows),
@@ -1217,7 +1348,7 @@ fn covers_group(order: &[SortKey], keys: &HashSet<Id>, cols: &Columns) -> bool {
         && keys.iter().all(|id| order.iter().any(|k| cols.get(&k.id).and_then(|f| f.group_key) == Some(*id)))
 }
 
-fn seeded(x: &Expr) -> bool {
+pub(super) fn seeded(x: &Expr) -> bool {
     x.any(|b| b.params.seed.is_some() || b.body.any(|t| matches!(t, Tpl::Seeded(_))))
 }
 
@@ -1260,7 +1391,8 @@ fn export(
 }
 
 fn verify_placed(r: &Read) -> Result<()> {
-    let output = verify_stage(&r.plan, &r.imports, 1, &mut HashSet::new())?;
+    let strict = contains_join(&r.plan);
+    let output = verify_stage(&r.plan, &r.imports, 1, &mut HashSet::new(), strict)?;
     debug_assert_eq!(output.columns.len(), r.plan.output.len());
     debug_assert!(output.rows.static_min_rows <= output.rows.static_max_rows);
     Ok(())
@@ -1271,23 +1403,43 @@ fn verify_stage(
     imports: &[Import],
     depth: usize,
     allocated: &mut HashSet<Id>,
+    strict: bool,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
+    if strict && has_draw(plan) {
+        return Err(Status::internal("volatile expression in a join read"));
+    }
     if depth > 1 {
         check_draws(plan)?;
     }
     let input = match &plan.input {
         Input::Leaf(_) => Boundary::default(),
         Input::Set { op: SetOp::UnionAll, left, right, columns, rows, order } => {
-            let l = verify_stage(left, imports, depth + 1, allocated)?;
-            let r = verify_stage(right, imports, depth + 1, allocated)?;
+            let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
+            let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
             if *rows != Some(l.rows.union(r.rows)) || order.is_some() != (l.ordered && r.ordered) {
                 return Err(Status::internal("invalid set row bounds or order"));
             }
             boundary(columns, &l, &r, &plan.ops, &plan.output)?
         }
+        Input::Join { kind, left, right, on, columns, split, rows } => {
+            let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
+            let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
+            if *rows != Some(l.rows.join(r.rows, !on.is_empty())) {
+                return Err(Status::internal("invalid join row bounds"));
+            }
+            // Join columns start a new domain: no id any child stage defined.
+            if columns.iter().any(|a| allocated.contains(&a.id)) {
+                return Err(Status::internal("join column reuses a child definition"));
+            }
+            join_boundary(*kind, on, columns, *split, &l, &r)?
+        }
     };
-    verify_pipeline(plan, imports, input, allocated)
+    let output = verify_pipeline(plan, imports, input, allocated, strict)?;
+    if strict && (output.fallible || output.peer_rows) {
+        return Err(Status::internal("fallible or peer-selected stage in a join read"));
+    }
+    Ok(output)
 }
 
 fn verify_pipeline(
@@ -1295,6 +1447,7 @@ fn verify_pipeline(
     imports: &[Import],
     input: Boundary,
     allocated: &mut HashSet<Id>,
+    strict: bool,
 ) -> Result<VerifiedOutput> {
     let mut stages = plan.aggregates.iter();
     let mut group_keys = HashSet::new();
@@ -1442,6 +1595,17 @@ fn verify_pipeline(
     }
     let source = &plan.input;
     match source {
+        Input::Join { columns, .. } => {
+            // A repeated id is one definition; join_boundary proved it.
+            for a in columns {
+                if seen.get(&a.id).is_some_and(|t| *t != &a.ty) {
+                    return Err(Status::internal("invalid join definition"));
+                }
+                seen.insert(a.id, &a.ty);
+                ids.insert(a.id);
+                nullability.insert(a.id, a.nullable);
+            }
+        }
         Input::Set { columns, order, .. } => {
             if let Some(order) = order {
                 for key in order.keys() {
@@ -1708,8 +1872,12 @@ fn verify_pipeline(
                 if rows.binding(*count, *offset) || *offset > 0 {
                     // Placement's refined facts are stronger; replay only
                     // the slices that cannot be ordered by a source ordinal.
-                    peer_rows |=
-                        !unique && (!group_keys.is_empty() || matches!(plan.input, Input::Set { .. }));
+                    // In a join read, any unordered slice without a source
+                    // ordinal (e.g. a Scan) selects peers.
+                    peer_rows |= !unique
+                        && (!group_keys.is_empty()
+                            || matches!(plan.input, Input::Set { .. } | Input::Join { .. })
+                            || strict && !has_ordinal);
                     for k in effective_order.iter().filter(|k| !set_key(set_order, k.id)) {
                         random_rows |=
                             cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?.volatile;

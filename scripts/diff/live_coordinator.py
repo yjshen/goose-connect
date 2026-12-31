@@ -647,7 +647,7 @@ class DistributedCoordinator(unittest.TestCase):
         self.assertEqual(record["total_rows"], table.num_rows)
         return table, record
 
-    def distributed(self, record, rows, expected=(EXPECTED,), scanned=EXPECTED["n"], heavy=True):
+    def distributed(self, record, rows, expected=(EXPECTED,), scanned=EXPECTED["n"], heavy=True, stage_rows=None):
         self.assertEqual(rows, list(expected))
         self.assertIs(record.get("ephemeral", False), False)
         self.assertEqual(record["state"], "SUCCEEDED")
@@ -663,7 +663,9 @@ class DistributedCoordinator(unittest.TestCase):
         self.assertEqual(progress["rows_scanned"], scanned)
         self.assertGreaterEqual(progress["splits_done"], len(WORKERS))
         # Every non-root (distributed) stage must run on both shards, untruncated,
-        # so its slowest list covers both attempts. The stages here only scan.
+        # so its slowest list covers both attempts. Without `stage_rows` the
+        # stages only scan, reading `scanned` rows in total; otherwise each
+        # stage's input rows (both shards) must match one `stage_rows` entry.
         stages = [s for s in record["profile"]["shuffle"]["stages"] if not s["is_root"]]
         self.assertTrue(stages)
         by_addr = {address: worker for worker, address in self.workers.items()}
@@ -682,7 +684,11 @@ class DistributedCoordinator(unittest.TestCase):
             self.assertEqual(set(attempts), set(WORKERS))
             self.assertEqual({a["shard"] for a in attempts.values()}, {0, 1})
             scans[int(stage["stage"])] = attempts
-        self.assertEqual(sum(a["input_rows"] for s in scans.values() for a in s.values()), scanned)
+        per_stage = sorted(sum(a["input_rows"] for a in s.values()) for s in scans.values())
+        if stage_rows is None:
+            self.assertEqual(sum(per_stage), scanned)
+        else:
+            self.assertEqual(per_stage, sorted(stage_rows))
         # JobProgressDto serializes u64 IDs as decimal strings. Worker logs use JSON integers.
         execution = int(progress["distributed_execution_id"])
         deadline = time.monotonic() + 5
@@ -806,6 +812,43 @@ class DistributedCoordinator(unittest.TestCase):
             self.assertNotIn("inputs", proxy.submitted)
             self.assertIn("(VALUES (", proxy.submitted["sql"])
             self.assertFalse([e for e in proxy.events if e[1].startswith("/api/v1/uploads")])
+
+            # Fable #25: a bounded createDataFrame joins a remote table in the same
+            # distributed job. The relation is inlined as a CTE, never uploaded.
+            # Stock broadcasts the 3 inline rows from one shard, so distributed()
+            # (two-shard scan stages only) does not apply; check the route directly.
+            keys = s.createDataFrame([(1,), (71_999_976,), (1 << 40,)], "k BIGINT")
+            table = s.table("main.orders")
+            joined = keys.join(table, keys["k"] == table["o_orderkey"]).agg(
+                F.count("*").alias("n"), F.max("o_orderkey").alias("k"))
+            rows, record = self.collect_job(joined)
+            self.assertEqual(rows, [dict(n=2, k=71_999_976)])
+            self.assertEqual(record["state"], "SUCCEEDED")
+            self.assertEqual(record["routing_mode"], "DistributedCluster")
+            self.assertIs(record["result_cache_hit"], False)
+            self.assertEqual(record["progress"]["rows_scanned"], orders + 3)
+            self.assertNotIn("inputs", proxy.submitted)
+            self.assertTrue(proxy.submitted["sql"].startswith("WITH __gc_local"), proxy.submitted["sql"])
+            self.assertIn("INNER JOIN", proxy.submitted["sql"])
+            self.assertFalse([e for e in proxy.events if e[1].startswith("/api/v1/uploads")])
+
+    def test_join(self):
+        # SF12: each of the 72,000,000 lineitem rows has one order, so the inner
+        # join keeps them all. Stock scans both tables (18M + 72M rows) on both
+        # workers, then shuffles all 90M rows into the join stage.
+        # GooseDB sample://tpch generates exactly 4 lineitems per order (72M = 4 * 18M).
+        expected = dict(n=72_000_000, k=71_999_976, l=7)
+        sql = ("SELECT COUNT(*) AS n, MAX(o_orderkey) AS k, MAX(l_linenumber) AS l "
+               "FROM main.orders o JOIN main.lineitem l ON o.o_orderkey = l.l_orderkey")
+        with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:
+            orders, lineitem = s.table("main.orders"), s.table("main.lineitem")
+            frame = orders.join(lineitem, orders["o_orderkey"] == lineitem["l_orderkey"]).agg(
+                F.count("*").alias("n"), F.max("o_orderkey").alias("k"), F.max("l_linenumber").alias("l"))
+            for name, df in [("sql", s.sql(sql)), ("dataframe", frame)]:
+                with self.subTest(name):
+                    rows, record = self.collect_job(df)
+                    self.distributed(record, rows, (expected,), 90_000_000,
+                                     stage_rows=(18_000_000, 72_000_000, 90_000_000))
 
     def test_remote_errors(self):
         with self.isolated(), gateway(self.root, self.stock) as listen, spark(listen) as s:

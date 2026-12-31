@@ -255,6 +255,23 @@ impl SetOrder {
     }
 }
 
+// INNER and CROSS never NULL-pad either side. A CROSS join has no keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Cross,
+}
+
+// Both keys are child outputs of the same comparable type, already coerced.
+// Floating keys are canonicalized only in the comparison, never in outputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinCond {
+    pub left: Id,
+    pub right: Id,
+    pub null_safe: bool,
+    pub ty: T,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     Leaf(Leaf),
@@ -265,6 +282,18 @@ pub enum Input {
         columns: Vec<Attr>,
         rows: Option<Rows>,
         order: Option<SetOrder>,
+    },
+    // Fresh columns, positional over the visible prefixes left.output[..split]
+    // ++ right.output[..columns.len() - split]. Each child exports its private
+    // key columns after that prefix; no parent expression can reference them.
+    Join {
+        kind: JoinKind,
+        left: Box<Stage>,
+        right: Box<Stage>,
+        on: Vec<JoinCond>,
+        columns: Vec<Attr>,
+        split: usize,
+        rows: Option<Rows>,
     },
 }
 
@@ -337,7 +366,7 @@ impl Drop for Stage {
         }
         let mut pending = vec![std::mem::replace(&mut self.input, Input::Leaf(Leaf::One))];
         while let Some(input) = pending.pop() {
-            if let Input::Set { mut left, mut right, .. } = input {
+            if let Input::Set { mut left, mut right, .. } | Input::Join { mut left, mut right, .. } = input {
                 for child in [&mut left, &mut right] {
                     pending.push(std::mem::replace(&mut child.input, Input::Leaf(Leaf::One)));
                 }
