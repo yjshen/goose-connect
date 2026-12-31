@@ -255,11 +255,24 @@ impl SetOrder {
     }
 }
 
-// INNER and CROSS never NULL-pad either side. A CROSS join has no keys.
+// A CROSS join has no keys; INNER has at least one key; OUTER joins may
+// have zero keys (Cartesian outer join, emitted with ON TRUE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Cross,
+    LeftOuter,
+    RightOuter,
+    FullOuter,
+}
+
+impl JoinKind {
+    pub fn pads_left(self) -> bool {
+        matches!(self, Self::RightOuter | Self::FullOuter)
+    }
+    pub fn pads_right(self) -> bool {
+        matches!(self, Self::LeftOuter | Self::FullOuter)
+    }
 }
 
 // Both keys are child outputs of the same comparable type, already coerced.

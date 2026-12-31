@@ -19,9 +19,9 @@ HERE = Path(__file__).resolve().parent
 CLASSES = ("equal", "equivalent-error", "error-class", "plan", "runtime", "D5", "D7", "D8", "D9", "B-verified", "B-mechanism", "B-unverifiable", "C-regression", "mismatch")
 # These guards inspect values at execution or during Arrow import.
 RUNTIME = {"U-scan-runtime", "U-round-double-range", "U-element-at-null-index", "U-signed-zero", "U-nested-nonfinite", "U-hex-float"}
-# Explicit opt-in for unordered GROUP BY snapshots recorded with ordered=true
-# where Spark local[1] and local[4] emit valid permuted group rows.
-UNORDERED_GROUPED = {"c_r3_group", "c_r3_groupmod"}
+# Explicit opt-in for unordered GROUP BY / FULL OUTER JOIN snapshots recorded
+# with ordered=true where Spark local[1] and local[4] emit valid permuted rows.
+UNORDERED_GROUPED = {"c_r3_group", "c_r3_groupmod", "c_r2_identity", "c_pd_join_using"}
 # Only these cases test partition-dependent legal answers. In particular, an
 # intermediate SUM overflow is never excused by a different partitioning.
 PARTITIONED = {

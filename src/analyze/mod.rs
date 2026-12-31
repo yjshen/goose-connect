@@ -74,14 +74,15 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         rules: Rules::new(&conf.settings, conf.now)?,
         budget: Budget::default(),
         hidden: vec![],
+        using_hidden: vec![],
         order_input: vec![],
         sql_order: false,
         plans: HashMap::new(),
         lateral: vec![],
         generator_aliases: vec![],
     };
-    let (plan, _) = *b.analyze_stage(p, 1)?;
-    Ok(Read { plan, imports: b.imports, rules: b.rules, budget: b.budget })
+    let analyzed = *b.analyze_stage(p, 1)?;
+    Ok(Read { plan: analyzed.stage, imports: b.imports, rules: b.rules, budget: b.budget })
 }
 
 struct Binder<'a> {
@@ -96,11 +97,20 @@ struct Binder<'a> {
     rules: Rules,
     budget: Budget,
     hidden: Vec<Attr>,
+    // Spark's USING/NATURAL hidden output: live join columns excluded from
+    // `SELECT *`, still reachable via qualifier, `t.*`, or Connect plan_id.
+    using_hidden: Vec<Attr>,
     order_input: Vec<Attr>,
     sql_order: bool,
     plans: Plans,
     lateral: Vec<String>,
     generator_aliases: Vec<String>,
+}
+
+struct Analyzed {
+    stage: Stage,
+    plans: Plans,
+    using_hidden: Vec<Attr>,
 }
 
 fn integer_scientific(value: f64, power: i32, precision: i32) -> String {
@@ -380,9 +390,16 @@ type Plans = HashMap<i64, Vec<Occurrence>>;
 
 // `direct` marks a join branch root while that join binds its condition:
 // ColumnResolutionHelper prefers one depth-0 candidate over deeper ones.
+// `metadata` holds live USING/NATURAL hidden columns at this node (used for
+// qualified lookup like `j["b.k"]`, never for DataFrame star `j["*"]`).
+// `was_hidden` remembers ids that passed through a USING/NATURAL hide
+// boundary so normal candidates beat historically hidden ones even after
+// re-projection (Spark ColumnResolutionHelper.scala).
 #[derive(Clone, Debug)]
 struct Occurrence {
     attrs: Vec<Attr>,
+    metadata: Vec<Attr>,
+    was_hidden: std::collections::HashSet<Id>,
     direct: bool,
 }
 
@@ -545,7 +562,7 @@ impl Binder<'_> {
     // its parent; a set keeps them private (cross-Set plan_id refusal).
     // Deep trees must fail closed on a 256 KiB stack, so this recursive
     // frame stays small: every heavy step is a separate, non-inlined call.
-    fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Box<(Stage, Plans)>> {
+    fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Box<Analyzed>> {
         check_stage_depth(depth)?;
         let mut spine = self.spine(p)?;
         let plan_id = spine.root.plan_id;
@@ -575,7 +592,7 @@ impl Binder<'_> {
         right: Box<ir::Plan>,
         depth: usize,
         join: bool,
-    ) -> Result<Box<[(Stage, Plans); 2]>> {
+    ) -> Result<Box<[Analyzed; 2]>> {
         if !join {
             let left = self.analyze_stage(*left, depth + 1)?;
             let right = self.analyze_stage(*right, depth + 1)?;
@@ -593,14 +610,17 @@ impl Binder<'_> {
         let mut pair = pair?;
         // A set hides its plan_ids, so a shared id must be visible in both
         // branches. Occurrences, not this registry, keep the multiplicity.
-        let [(_, lp), (_, rp)] = &*pair;
-        if left_ids.iter().any(|id| right_ids.contains(id) && !(lp.contains_key(id) && rp.contains_key(id))) {
+        let [l, r] = &*pair;
+        if left_ids
+            .iter()
+            .any(|id| right_ids.contains(id) && !(l.plans.contains_key(id) && r.plans.contains_key(id)))
+        {
             return Err(unsupported("multi", "duplicate plan_id"));
         }
         self.plan_ids.extend(left_ids.into_iter().chain(right_ids));
-        for ((_, plans), root) in pair.iter_mut().zip(roots) {
+        for (child, root) in pair.iter_mut().zip(roots) {
             // A root id is unique in its branch: a repeat would be a duplicate.
-            for o in root.and_then(|id| plans.get_mut(&id)).into_iter().flatten() {
+            for o in root.and_then(|id| child.plans.get_mut(&id)).into_iter().flatten() {
                 o.direct = true;
             }
         }
@@ -610,15 +630,15 @@ impl Binder<'_> {
     #[inline(never)]
     fn set_node(
         &mut self,
-        children: Box<[(Stage, Plans); 2]>,
+        children: Box<[Analyzed; 2]>,
         all: bool,
         by_name: bool,
         allow_missing: bool,
         plan_id: Option<i64>,
         sort: Option<Sort>,
     ) -> Result<()> {
-        let [(left, _), (right, _)] = *children;
-        let (mut left, mut right) = (Box::new(left), Box::new(right));
+        let [left, right] = *children;
+        let (mut left, mut right) = (Box::new(left.stage), Box::new(right.stage));
         if by_name {
             self.align_by_name(&mut left, &mut right, allow_missing)?;
         }
@@ -631,12 +651,13 @@ impl Binder<'_> {
     }
 
     #[inline(never)]
-    fn finish_stage(&mut self, spine: Box<Spine>) -> Result<Box<(Stage, Plans)>> {
+    fn finish_stage(&mut self, spine: Box<Spine>) -> Result<Box<Analyzed>> {
         for (id, op, sort) in spine.ops.into_iter().rev() {
             self.unary(op, id, sort)?;
         }
         // Only query-wide resources and the duplicate-ID registry survive.
         let plans = std::mem::take(&mut self.plans);
+        let using_hidden = std::mem::take(&mut self.using_hidden);
         self.hidden.clear();
         self.order_input.clear();
         self.sql_order = false;
@@ -649,82 +670,262 @@ impl Binder<'_> {
             aggregates: std::mem::take(&mut self.aggregates),
             order: vec![],
         };
-        Ok(Box::new((stage, plans)))
+        Ok(Box::new(Analyzed { stage, plans, using_hidden }))
     }
 
-    // B1/B2: INNER and CROSS joins with conjunctive equi and null-safe keys.
-    // The output is every left column, then every right column, under fresh
-    // ids that keep each child's names and qualifiers. A plan_id resolves to
-    // the join column of the same child definition.
+    // B1-B3: INNER, CROSS, and LEFT/RIGHT/FULL OUTER joins with conjunctive
+    // equi/null-safe keys, USING, and NATURAL. Fable #16: never emit USING or
+    // NATURAL; expand them into explicit keys, output projection (COALESCE for
+    // FULL), and hidden original key columns still accessible by qualifier,
+    // qualified star, or Connect plan_id.
     #[inline(never)]
     fn join(
         &mut self,
-        children: Box<[(Stage, Plans); 2]>,
+        children: Box<[Analyzed; 2]>,
         kind: ir::JoinKind,
         on: Option<E>,
         using: &[String],
         natural: bool,
     ) -> Result<()> {
-        let [(mut left, left_plans), (mut right, right_plans)] = *children;
-        if !matches!(kind, ir::JoinKind::Inner | ir::JoinKind::Cross) {
-            return Err(unsupported("join", "outer, semi or anti join"));
+        let [left_analyzed, right_analyzed] = *children;
+        let (mut left, left_plans, left_hidden) =
+            (left_analyzed.stage, left_analyzed.plans, left_analyzed.using_hidden);
+        let (mut right, right_plans, right_hidden) =
+            (right_analyzed.stage, right_analyzed.plans, right_analyzed.using_hidden);
+        let base_kind = match kind {
+            ir::JoinKind::Inner => JoinKind::Inner,
+            ir::JoinKind::Cross => JoinKind::Cross,
+            ir::JoinKind::LeftOuter => JoinKind::LeftOuter,
+            ir::JoinKind::RightOuter => JoinKind::RightOuter,
+            ir::JoinKind::FullOuter => JoinKind::FullOuter,
+            ir::JoinKind::LeftSemi | ir::JoinKind::LeftAnti => {
+                return Err(unsupported("join", "semi or anti join"));
+            }
+        };
+        if natural && base_kind == JoinKind::Cross {
+            return Err(crate::errors::frontend(
+                crate::errors::SparkExceptionKind::Parse,
+                "INCOMPATIBLE_JOIN_TYPES",
+                ["NATURAL".into(), "CROSS".into()],
+            ));
         }
-        if natural || !using.is_empty() {
-            return Err(unsupported("join", "USING or NATURAL join"));
-        }
+        // Carry each child's live USING/NATURAL hidden columns across the
+        // join boundary by appending them to the child's exported prefix.
+        let vis_lens = [left.output.len(), right.output.len()];
+        left.output.extend(left_hidden);
+        right.output.extend(right_hidden);
+
         let mut columns = vec![];
+        let mut visible_cols = [vec![], vec![]];
+        let mut carried_hidden = [vec![], vec![]];
         // Per side: join id -> child id, and child id -> first join column.
         let mut origin = [HashMap::new(), HashMap::new()];
         for (side, (stage, plans)) in [(&left, left_plans), (&right, right_plans)].into_iter().enumerate() {
+            let padded = if side == 0 { base_kind.pads_left() } else { base_kind.pads_right() };
             let mut first: HashMap<Id, Attr> = HashMap::new();
             let mut same = HashMap::new();
-            for a in &stage.output {
+            for (pos, a) in stage.output.iter().enumerate() {
                 // One child definition repeated under one name stays one column.
+                let nullable = a.nullable || padded;
                 let key = (a.id, a.name.clone(), a.qualifier.clone());
                 let attr = match same.get(&key) {
                     Some(attr) => Attr::clone(attr),
                     None => {
-                        let attr = Attr { id: self.budget.id()?, ..a.clone() };
+                        let attr = Attr { id: self.budget.id()?, nullable, ..a.clone() };
                         same.insert(key, attr.clone());
                         origin[side].insert(attr.id, a.id);
                         first.entry(a.id).or_insert_with(|| attr.clone());
                         attr
                     }
                 };
-                columns.push(attr);
+                columns.push(attr.clone());
+                if pos < vis_lens[side] {
+                    visible_cols[side].push(attr);
+                } else {
+                    carried_hidden[side].push(attr);
+                }
             }
             for (plan, occurrences) in plans {
-                for Occurrence { attrs, direct } in occurrences {
-                    self.budget.charge(attrs.len())?;
-                    let attrs = attrs
+                for Occurrence { attrs, metadata, was_hidden, direct } in occurrences {
+                    self.budget.charge(attrs.len() + metadata.len())?;
+                    let remap = |a: Attr| match first.get(&a.id) {
+                        Some(to) => Attr { id: to.id, nullable: to.nullable, ..a },
+                        // A pruned child column stays unreachable from here.
+                        None => a,
+                    };
+                    let attrs = attrs.into_iter().map(remap).collect();
+                    let metadata = metadata.into_iter().map(remap).collect();
+                    let was_hidden = was_hidden
                         .into_iter()
-                        .map(|a| match first.get(&a.id) {
-                            Some(to) => Attr { id: to.id, ..a },
-                            // A pruned child column stays unreachable from here.
-                            None => a,
-                        })
+                        .map(|id| first.get(&id).map_or(id, |to| to.id))
                         .collect();
-                    self.plans.entry(plan).or_default().push(Occurrence { attrs, direct });
+                    self.plans.entry(plan).or_default().push(Occurrence {
+                        attrs,
+                        metadata,
+                        was_hidden,
+                        direct,
+                    });
                 }
             }
         }
         let split = left.output.len();
-        self.output = columns;
         let mut keys = vec![];
-        if let Some(on) = on {
-            if aggregate::contains(&on) {
-                return Err(unsupported("join", "aggregate in a join condition"));
+        let mut coalesce_items = vec![];
+        if !natural && using.is_empty() {
+            self.output = visible_cols[0].iter().chain(&visible_cols[1]).cloned().collect();
+            self.using_hidden = carried_hidden[0].iter().chain(&carried_hidden[1]).cloned().collect();
+            if let Some(on) = on {
+                if aggregate::contains(&on) {
+                    return Err(unsupported("join", "aggregate in a join condition"));
+                }
+                let (name, x) = self.expr(&on)?;
+                if x.ty != T::Boolean {
+                    let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
+                    return Err(analysis("JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", [format!(r#""{name}""#), ty]));
+                }
+                equi_keys(x, &origin, &mut keys)?;
             }
-            let (name, x) = self.expr(&on)?;
-            if x.ty != T::Boolean {
-                let ty = format!(r#""{}""#, types::spark_sql_type(&x.ty));
-                return Err(analysis("JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE", [format!(r#""{name}""#), ty]));
+            // Above the join, every branch occurrence is at depth one or more.
+            for o in self.plans.values_mut().flatten() {
+                o.direct = false;
             }
-            equi_keys(x, &origin, &mut keys)?;
-        }
-        // Above the join, every branch occurrence is at depth one or more.
-        for o in self.plans.values_mut().flatten() {
-            o.direct = false;
+        } else {
+            for o in self.plans.values_mut().flatten() {
+                o.direct = false;
+            }
+            check_names(using)?;
+            check_names(visible_cols[0].iter().map(|a| &a.name))?;
+            check_names(visible_cols[1].iter().map(|a| &a.name))?;
+            let join_names: Vec<String> = if natural {
+                // Spark ResolveNaturalAndUsingJoin: multiset intersection
+                // preserving left column order.
+                let mut right_counts: HashMap<String, usize> = HashMap::new();
+                for a in &visible_cols[1] {
+                    *right_counts.entry(a.name.to_ascii_lowercase()).or_default() += 1;
+                }
+                let mut names = vec![];
+                for a in &visible_cols[0] {
+                    if let Some(n) = right_counts.get_mut(&a.name.to_ascii_lowercase())
+                        && *n > 0
+                    {
+                        *n -= 1;
+                        names.push(a.name.clone());
+                    }
+                }
+                names
+            } else {
+                using.to_vec()
+            };
+            let missing = |name: &str, side: &str, attrs: &[Attr]| -> Status {
+                if name.contains('`') || attrs.iter().any(|a| a.name.contains('`')) {
+                    return unsupported("multi", "backticked USING column name");
+                }
+                let mut names: Vec<_> = attrs.iter().map(|a| a.name.as_str()).collect();
+                names.sort();
+                let cols = names.into_iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+                plain_analysis(
+                    "UNRESOLVED_USING_COLUMN_FOR_JOIN",
+                    [format!("`{name}`"), side.into(), cols],
+                )
+            };
+            // Spark NaturalAndUsingJoinResolution validates all left USING
+            // keys first, then all right keys, with sorted suggestions.
+            let mut left_indices = Vec::with_capacity(join_names.len());
+            for name in &join_names {
+                let li = match visible_cols[0].iter().position(|a| a.name.eq_ignore_ascii_case(name)) {
+                    Some(i) => i,
+                    None => return Err(missing(name, "left", &visible_cols[0])),
+                };
+                left_indices.push(li);
+            }
+            let mut matched_pairs = Vec::with_capacity(join_names.len());
+            let mut left_used_ids = std::collections::HashSet::new();
+            let mut right_used_ids = std::collections::HashSet::new();
+            for (name, li) in join_names.iter().zip(left_indices) {
+                let ri = match visible_cols[1].iter().position(|a| a.name.eq_ignore_ascii_case(name)) {
+                    Some(i) => i,
+                    None => return Err(missing(name, "right", &visible_cols[1])),
+                };
+                left_used_ids.insert(visible_cols[0][li].id);
+                right_used_ids.insert(visible_cols[1][ri].id);
+                matched_pairs.push((li, ri));
+            }
+            // Bind one equality condition per distinct matched (left, right) pair.
+            let mut seen_pairs = std::collections::HashSet::new();
+            for &(li, ri) in &matched_pairs {
+                if !seen_pairs.insert((li, ri)) {
+                    continue;
+                }
+                let eq = Func::Eq.bind(
+                    vec![visible_cols[0][li].reference(), visible_cols[1][ri].reference()],
+                    &self.rules.ctx,
+                )?;
+                let Kind::Call(_, mut args) = eq.kind else {
+                    return Err(Status::internal("unexpected USING equality expression"));
+                };
+                let r = args.pop().unwrap();
+                let l = args.pop().unwrap();
+                keys.push((l, r, false));
+            }
+            let mut merged_keys = Vec::with_capacity(matched_pairs.len());
+            let mut new_hidden = [vec![], vec![]];
+            let mut newly_hidden_ids = std::collections::HashSet::new();
+            for &(li, ri) in &matched_pairs {
+                let l = &visible_cols[0][li];
+                let r = &visible_cols[1][ri];
+                match base_kind {
+                    JoinKind::Inner | JoinKind::Cross | JoinKind::LeftOuter => {
+                        merged_keys.push(l.clone());
+                        newly_hidden_ids.insert(r.id);
+                        new_hidden[1].push(r.clone());
+                    }
+                    JoinKind::RightOuter => {
+                        merged_keys.push(r.clone());
+                        newly_hidden_ids.insert(l.id);
+                        new_hidden[0].push(l.clone());
+                    }
+                    JoinKind::FullOuter => {
+                        // Each USING entry in FULL OUTER gets a fresh COALESCE id
+                        // so duplicate `USING (id, id)` stays ambiguous on `SELECT id`.
+                        let coal = Func::Coalesce
+                            .bind(vec![l.reference(), r.reference()], &self.rules.ctx)?;
+                        let attr = self.attr(l.name.clone(), coal.ty.clone(), coal.nullable)?;
+                        coalesce_items.push((attr.id, coal));
+                        merged_keys.push(attr);
+                        newly_hidden_ids.insert(l.id);
+                        newly_hidden_ids.insert(r.id);
+                        new_hidden[0].push(l.clone());
+                        new_hidden[1].push(r.clone());
+                    }
+                }
+            }
+            // Mark every Connect occurrence attribute hidden by this join so
+            // historical hidden identity survives later re-projections.
+            for o in self.plans.values_mut().flatten() {
+                for a in o.attrs.iter().chain(&o.metadata) {
+                    if newly_hidden_ids.contains(&a.id) {
+                        o.was_hidden.insert(a.id);
+                    }
+                }
+            }
+            // Spark removes matched keys by AttributeSet (definition id), not position.
+            let mut output = merged_keys;
+            for a in &visible_cols[0] {
+                if !left_used_ids.contains(&a.id) {
+                    output.push(a.clone());
+                }
+            }
+            for a in &visible_cols[1] {
+                if !right_used_ids.contains(&a.id) {
+                    output.push(a.clone());
+                }
+            }
+            self.output = output;
+            // Spark Analyzer appends this join's hidden keys before carried
+            // child metadata so qualified `t.*` follows the exact Spark order.
+            let [nh0, nh1] = new_hidden;
+            let [ch0, ch1] = carried_hidden;
+            self.using_hidden = nh0.into_iter().chain(nh1).chain(ch0).chain(ch1).collect();
         }
         let mut on = vec![];
         for (l, r, null_safe) in keys {
@@ -750,10 +951,17 @@ impl Binder<'_> {
             }
             on.push(JoinCond { left: ids[0], right: ids[1], null_safe, ty });
         }
-        let kind = if on.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
+        let kind = match base_kind {
+            JoinKind::Inner | JoinKind::Cross => {
+                if on.is_empty() { JoinKind::Cross } else { JoinKind::Inner }
+            }
+            other => other,
+        };
         let (left, right) = (Box::new(left), Box::new(right));
-        let columns = self.output.clone();
         self.input = Some(Input::Join { kind, left, right, on, columns, split, rows: None });
+        if !coalesce_items.is_empty() {
+            self.ops.push(Op::Let(Binding::Project(coalesce_items)));
+        }
         Ok(())
     }
 
@@ -767,10 +975,15 @@ impl Binder<'_> {
         })
     }
 
+    fn is_live(&self, id: Id) -> bool {
+        self.output.iter().chain(&self.using_hidden).any(|a| a.id == id)
+    }
+
     // resolveDataFrameStarByPlanId: occurrences with a removed column drop
     // out; more than one survivor is ambiguous, with no depth preference.
+    // USING/NATURAL hidden columns remain live for Connect DataFrame stars.
     fn original(&self, id: i64, name: &[String]) -> Result<&[Attr]> {
-        let live = |o: &&Occurrence| o.attrs.iter().all(|a| self.output.iter().any(|x| x.id == a.id));
+        let live = |o: &&Occurrence| o.attrs.iter().all(|a| self.is_live(a.id));
         let mut it = self.occurrences(id, name)?.iter().filter(live);
         match (it.next(), it.next()) {
             (Some(one), None) => Ok(&one.attrs),
@@ -892,36 +1105,67 @@ impl Binder<'_> {
         let Some(id) = plan else {
             if self.sql_order {
                 // ResolveReferencesInSort tries the output first. A duplicate
-                // alias cannot bind there, so retry on this SELECT's input.
-                check_names(self.output.iter().map(|a| &a.name))?;
-                let mut candidates = self.output.iter().filter(|a| matches_column(a, name));
-                if let Some(first) = candidates.next()
-                    && candidates.all(|a| a.id == first.id)
-                {
-                    return Ok(Some(first));
+                // alias cannot bind there, so retry on this SELECT's input,
+                // then (for qualified names only) its live USING/NATURAL metadata.
+                let mut scopes: Vec<&[Attr]> = vec![&self.output, &self.order_input];
+                if name.len() > 1 {
+                    scopes.push(&self.using_hidden);
                 }
-                // resolveExprsAndAddMissingAttrs resolves with throws=false:
-                // an ambiguous input name stays unresolved, never ambiguous.
-                check_names(self.order_input.iter().map(|a| &a.name))?;
-                let mut inputs = self.order_input.iter().filter(|a| matches_column(a, name));
-                let first = inputs.next();
-                return Ok(first.filter(|f| inputs.all(|a| a.id == f.id)));
+                for scope in scopes {
+                    check_names(scope.iter().map(|a| &a.name))?;
+                    let mut matches = scope.iter().filter(|a| matches_column(a, name));
+                    if let Some(first) = matches.next() {
+                        if matches.all(|a| a.id == first.id) {
+                            return Ok(Some(first));
+                        }
+                        if !std::ptr::eq(scope, self.output.as_slice()) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                return Ok(None);
             }
-            return lookup(&self.output, name);
+            if let Some(found) = lookup(&self.output, name)? {
+                return Ok(Some(found));
+            }
+            // Spark marks USING/NATURAL hidden columns qualifiedAccessOnly:
+            // unqualified names never resolve against hidden metadata.
+            if name.len() > 1 {
+                return lookup(&self.using_hidden, name);
+            }
+            return Ok(None);
         };
         // ColumnResolutionHelper: resolve in every occurrence of the plan,
-        // keeping only attributes still in this node's output. One depth-0
-        // candidate beats deeper ones; any other tie is ambiguous.
-        let mut found: Vec<(&Attr, bool)> = vec![];
+        // preferring normal candidates over ones that are currently hidden or
+        // passed through a USING/NATURAL hide boundary. Metadata entries are
+        // qualifiedAccessOnly (e.g. `j["b.k"]`), while an original DataFrame's
+        // own `attrs` remain reachable by unqualified name (`b["k"]`).
+        let occurrences = self.occurrences(id, name)?;
+        let mut found_vis: Vec<(&Attr, bool)> = vec![];
+        let mut found_hid: Vec<(&Attr, bool)> = vec![];
         let mut pruned = false;
-        for occurrence in self.occurrences(id, name)? {
-            let Some(attr) = lookup(&occurrence.attrs, name)? else { continue };
-            if !self.output.iter().any(|a| a.id == attr.id) {
+        for occurrence in occurrences {
+            let (attr, from_meta) = match lookup(&occurrence.attrs, name)? {
+                Some(a) => (a, false),
+                None if name.len() > 1 => match lookup(&occurrence.metadata, name)? {
+                    Some(a) => (a, true),
+                    None => continue,
+                },
+                None => continue,
+            };
+            let in_output = self.output.iter().any(|a| a.id == attr.id);
+            let in_hidden = self.using_hidden.iter().any(|a| a.id == attr.id);
+            if !in_output && !in_hidden {
                 pruned = true;
-            } else if !found.iter().any(|(f, _)| f.id == attr.id) {
-                found.push((attr, occurrence.direct));
+            } else if in_output && !from_meta && !occurrence.was_hidden.contains(&attr.id) {
+                if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
+                    found_vis.push((attr, occurrence.direct));
+                }
+            } else if !found_hid.iter().any(|(f, _)| f.id == attr.id) {
+                found_hid.push((attr, occurrence.direct));
             }
         }
+        let found = if !found_vis.is_empty() { &found_vis } else { &found_hid };
         let mut direct = found.iter().filter(|(_, d)| *d);
         match (found.as_slice(), direct.next(), direct.next()) {
             ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Ok(Some(attr)),
@@ -1184,6 +1428,9 @@ impl Binder<'_> {
             Unary::Alias(name, columns) => {
                 check_names([&name])?;
                 self.order_input.clear();
+                // Aliasing a relation replaces its qualifier scope and drops
+                // any inner USING/NATURAL hidden columns.
+                self.using_hidden.clear();
                 if !columns.is_empty() {
                     self.rename(columns)?
                 }
@@ -1193,6 +1440,7 @@ impl Binder<'_> {
             }
             Unary::ToDf(names) => {
                 self.hidden.extend(self.output.iter().cloned());
+                // Spark ToDf lowers to Project, which inherits child metadataOutput.
                 self.rename(names)?;
                 let mut items = vec![];
                 for attr in &mut self.output {
@@ -1238,11 +1486,19 @@ impl Binder<'_> {
 
     fn finish_node(&mut self, id: Option<i64>, sort: Option<Sort>, direct: bool) -> Result<()> {
         if let Some(id) = id {
-            self.budget.charge(self.output.len())?;
+            self.budget.charge(self.output.len() + self.using_hidden.len())?;
             if !self.plan_ids.insert(id) {
                 return Err(unsupported("multi", "duplicate plan_id"));
             }
-            self.plans.insert(id, vec![Occurrence { attrs: self.output.clone(), direct: false }]);
+            self.plans.insert(
+                id,
+                vec![Occurrence {
+                    attrs: self.output.clone(),
+                    metadata: self.using_hidden.clone(),
+                    was_hidden: self.using_hidden.iter().map(|a| a.id).collect(),
+                    direct: false,
+                }],
+            );
         }
         if let Some((order, sql_ordinals)) = sort {
             self.sort(order, sql_ordinals, direct)?;
@@ -1277,7 +1533,11 @@ impl Binder<'_> {
                     if name.iter().any(|part| !part.is_ascii()) {
                         return Err(unsupported("case-collision", "non-ASCII column name"));
                     }
-                    if !self.output.iter().chain(&self.order_input).any(|a| matches_column(a, name))
+                    if !self.output
+                        .iter()
+                        .chain(&self.order_input)
+                        .chain(self.using_hidden.iter().filter(|_| name.len() > 1))
+                        .any(|a| matches_column(a, name))
                         && !self.hidden.iter().any(|a| matches_column(a, name))
                     {
                         return Err(unsupported("sort-key", "unresolved sort key"));
@@ -1310,7 +1570,7 @@ impl Binder<'_> {
         // Add missing attributes to the child once, before any
         // private keys. Stage.output remains the SELECT list.
         if let Some(Op::Let(Binding::Project(items))) = self.ops.last_mut() {
-            for c in &self.order_input {
+            for c in self.order_input.iter().chain(&self.using_hidden) {
                 if needed.contains(&c.id) && !items.iter().any(|(id, _)| *id == c.id) {
                     items.push((c.id, c.reference()));
                 }
@@ -1374,7 +1634,7 @@ impl Binder<'_> {
                     let star = ["unresolveddataframestar()".to_string()];
                     let original = self.original(plan, &star)?;
                     for attr in original {
-                        if !self.output.iter().any(|a| a.id == attr.id) {
+                        if !self.is_live(attr.id) {
                             return Err(unresolved_frame(&star));
                         }
                         out.push(attr.clone());
@@ -1382,9 +1642,18 @@ impl Binder<'_> {
                     continue;
                 }
                 let mut found = false;
-                for c in &self.output {
-                    if target.as_ref().is_none_or(|t| matches!(t.as_slice(), [q] if c.qualifier.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(q)))) {
-                        found=true;
+                if let Some(t) = &target {
+                    // Qualified `t.*` expands hidden USING/NATURAL keys of `t`
+                    // before its remaining visible columns (Spark 4.3.0).
+                    for c in self.using_hidden.iter().chain(&self.output) {
+                        if matches!(t.as_slice(), [q] if c.qualifier.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(q))) {
+                            found = true;
+                            out.push(c.clone());
+                        }
+                    }
+                } else {
+                    for c in &self.output {
+                        found = true;
                         out.push(c.clone());
                     }
                 }
@@ -1443,8 +1712,9 @@ impl Binder<'_> {
         self.lateral.clear();
         self.generator_aliases.clear();
         let previous = std::mem::replace(&mut self.output, out);
-        // A derived table exposes only its SELECT list, including when
-        // Spark supplies the implicit subquery alias.
+        // Spark Project inherits child metadataOutput minus any column now in
+        // this Project's output (SQL subqueries wrap in Alias, which clears it).
+        self.using_hidden.retain(|a| !self.output.iter().any(|o| o.id == a.id));
         self.hidden.extend(previous.iter().filter(|a| !self.output.iter().any(|o| o.id == a.id)).cloned());
         self.order_input = previous;
         self.ops.push(Op::Let(Binding::Project(items)));

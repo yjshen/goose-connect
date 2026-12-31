@@ -304,6 +304,9 @@ fn emit_stage(
                 q.sql.push_str(match (tag, kind) {
                     (0, JoinKind::Inner) => ") _l INNER JOIN (",
                     (0, JoinKind::Cross) => ") _l CROSS JOIN (",
+                    (0, JoinKind::LeftOuter) => ") _l LEFT OUTER JOIN (",
+                    (0, JoinKind::RightOuter) => ") _l RIGHT OUTER JOIN (",
+                    (0, JoinKind::FullOuter) => ") _l FULL OUTER JOIN (",
                     _ => ") _r",
                 });
             }
@@ -317,6 +320,8 @@ fn emit_stage(
             if !conds.is_empty() {
                 q.sql.push_str(" ON ");
                 q.sql.push_str(&conds.join(" AND "));
+            } else if matches!(kind, JoinKind::LeftOuter | JoinKind::RightOuter | JoinKind::FullOuter) {
+                q.sql.push_str(" ON TRUE");
             }
             writer.anchor = columns.first().map(|c| Anchor(c.id));
             q

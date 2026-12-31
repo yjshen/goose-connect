@@ -77,10 +77,11 @@ pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
     }
 }
 
-// INNER and CROSS joins only drop or repeat child rows, never NULL-pad them,
-// so value facts survive. Uniqueness, grouping, constants and evaluation
+// Non-null value facts survive across a join boundary because every non-null
+// output value still originates from the child. On a NULL-padded outer side,
+// nonnull is cleared. Uniqueness, grouping, constants and evaluation
 // dependencies are domain-local and start fresh above the join.
-pub(super) fn join_column(f: Fact) -> Fact {
+pub(super) fn join_column(f: Fact, padded: bool) -> Fact {
     Fact {
         range: f.range,
         integer_origin: f.integer_origin,
@@ -88,7 +89,7 @@ pub(super) fn join_column(f: Fact) -> Fact {
         zero_safe: f.zero_safe,
         integral_text: f.integral_text,
         nonzero: f.nonzero,
-        nonnull: f.nonnull,
+        nonnull: f.nonnull && !padded,
         lossy_cast: f.lossy_cast,
         ..Fact::default()
     }

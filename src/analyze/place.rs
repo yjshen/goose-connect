@@ -65,7 +65,7 @@ fn place_stage(
         Input::Join { kind, left, right, on, columns, split, rows } => {
             let l = place_stage(left, budget, ctx, depth + 1, strict)?;
             let r = place_stage(right, budget, ctx, depth + 1, strict)?;
-            *rows = Some(l.rows.join(r.rows, !on.is_empty()));
+            *rows = Some(l.rows.join(r.rows, *kind, !on.is_empty()));
             input = join_boundary(*kind, on, columns, *split, &l, &r)?;
         }
         Input::Leaf(_) => {}
@@ -191,7 +191,7 @@ fn join_boundary(
     if l.fallible || r.fallible || l.peer_rows || r.peer_rows {
         return invalid("fallible or peer-selected join input");
     }
-    if on.is_empty() != (kind == JoinKind::Cross) {
+    if (kind == JoinKind::Cross && !on.is_empty()) || (kind == JoinKind::Inner && on.is_empty()) {
         return invalid("join kind does not match its keys");
     }
     let visible = [split, columns.len().wrapping_sub(split)];
@@ -204,6 +204,7 @@ fn join_boundary(
     let mut outputs: [HashMap<Id, &T>; 2] = Default::default();
     for (side, child) in sides.iter().enumerate() {
         let start = if side == 0 { 0 } else { split };
+        let padded = if side == 0 { kind.pads_left() } else { kind.pads_right() };
         for (pos, (a, fact)) in child.iter().enumerate() {
             if outputs[1 - side].contains_key(&a.id) {
                 return invalid("join sides share a definition");
@@ -213,13 +214,13 @@ fn join_boundary(
                 continue;
             }
             let out = &columns[start + pos];
-            if out.name != a.name || out.ty != a.ty || out.nullable != a.nullable {
+            if out.name != a.name || out.ty != a.ty || out.nullable != (a.nullable || padded) {
                 return invalid("invalid join column");
             }
             if *origin.entry(out.id).or_insert((side, a.id)) != (side, a.id) {
                 return invalid("join column merges distinct definitions");
             }
-            facts.insert(out.id, facts::join_column(*fact));
+            facts.insert(out.id, facts::join_column(*fact, padded));
         }
     }
     for (side, child) in sides.iter().enumerate() {
@@ -261,19 +262,70 @@ fn source_facts(
 }
 
 impl Rows {
-    // Fable #15: a checked product. Either empty side is exact zero; an
-    // overflow is fully unknown, never exact(u64::MAX). A condition can drop
-    // every row. The minimum product cannot overflow: min <= max.
-    pub(super) fn join(self, other: Self, has_cond: bool) -> Self {
-        if self.static_max_rows == 0 || other.static_max_rows == 0 {
-            return Self::exact(0);
-        }
-        match self.static_max_rows.checked_mul(other.static_max_rows) {
-            None => Self { static_min_rows: 0, static_max_rows: u64::MAX },
-            Some(max) => Self {
-                static_min_rows: if has_cond { 0 } else { self.static_min_rows * other.static_min_rows },
-                static_max_rows: max,
-            },
+    // Fable #15: checked arithmetic. Overflow yields Unknown ({0, u64::MAX}),
+    // never exact(u64::MAX). For FULL OUTER with a condition, disjoint non-empty
+    // inputs produce l + r rows, so the upper bound is max(l * r, l + r).
+    pub(super) fn join(self, other: Self, kind: JoinKind, has_cond: bool) -> Self {
+        let unknown = Self { static_min_rows: 0, static_max_rows: u64::MAX };
+        match kind {
+            JoinKind::Inner | JoinKind::Cross => {
+                if self.static_max_rows == 0 || other.static_max_rows == 0 {
+                    return Self::exact(0);
+                }
+                match self.static_max_rows.checked_mul(other.static_max_rows) {
+                    None => unknown,
+                    Some(max) => Self {
+                        static_min_rows: if has_cond {
+                            0
+                        } else {
+                            self.static_min_rows * other.static_min_rows
+                        },
+                        static_max_rows: max,
+                    },
+                }
+            }
+            JoinKind::LeftOuter => {
+                if self.static_max_rows == 0 {
+                    return Self::exact(0);
+                }
+                if other.static_max_rows == 0 {
+                    return self;
+                }
+                match self.static_max_rows.checked_mul(other.static_max_rows) {
+                    None => unknown,
+                    Some(max) => Self {
+                        static_min_rows: if has_cond {
+                            self.static_min_rows
+                        } else {
+                            self.static_min_rows * other.static_min_rows.max(1)
+                        },
+                        static_max_rows: max,
+                    },
+                }
+            }
+            JoinKind::RightOuter => other.join(self, JoinKind::LeftOuter, has_cond),
+            JoinKind::FullOuter => {
+                if self.static_max_rows == 0 {
+                    return other;
+                }
+                if other.static_max_rows == 0 {
+                    return self;
+                }
+                let max = match (
+                    self.static_max_rows.checked_mul(other.static_max_rows),
+                    self.static_max_rows.checked_add(other.static_max_rows),
+                ) {
+                    (Some(prod), Some(sum)) if has_cond && prod.max(sum) < u64::MAX => prod.max(sum),
+                    (Some(prod), _) if !has_cond && prod < u64::MAX => prod,
+                    _ => return unknown,
+                };
+                let min = if !has_cond && self.static_min_rows > 0 && other.static_min_rows > 0 {
+                    self.static_min_rows * other.static_min_rows
+                } else {
+                    self.static_min_rows.max(other.static_min_rows)
+                };
+                Self { static_min_rows: min, static_max_rows: max }
+            }
         }
     }
 
@@ -1425,7 +1477,7 @@ fn verify_stage(
         Input::Join { kind, left, right, on, columns, split, rows } => {
             let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
             let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
-            if *rows != Some(l.rows.join(r.rows, !on.is_empty())) {
+            if *rows != Some(l.rows.join(r.rows, *kind, !on.is_empty())) {
                 return Err(Status::internal("invalid join row bounds"));
             }
             // Join columns start a new domain: no id any child stage defined.
@@ -1536,6 +1588,7 @@ fn verify_pipeline(
         x: &Expr,
         ids: &HashSet<Id>,
         seen: &HashMap<Id, &T>,
+        nullability: &HashMap<Id, bool>,
         occurrences: &mut HashSet<OccurrenceId>,
         calls: &mut HashSet<*const crate::scalar::Bound>,
         guards: &Guards,
@@ -1545,6 +1598,9 @@ fn verify_pipeline(
             Kind::Ref(id) if !ids.contains(id) => return Err(Status::internal("dangling reference")),
             Kind::Ref(id) if seen.get(id) != Some(&&x.ty) => {
                 return Err(Status::internal("reference type mismatch"));
+            }
+            Kind::Ref(id) if *nullability.get(id).unwrap_or(&true) && !x.nullable => {
+                return Err(Status::internal("reference nullability mismatch"));
             }
             Kind::Ref(id) => guards.check(*id, path)?,
             Kind::Lit(l) => {
@@ -1567,7 +1623,7 @@ fn verify_pipeline(
                     return Err(Status::internal("guard type mismatch"));
                 }
                 guards.enter(path, *c, *test)?;
-                verify(body, ids, seen, occurrences, calls, guards, path)?;
+                verify(body, ids, seen, nullability, occurrences, calls, guards, path)?;
             }
             Kind::Call(b, a) => {
                 b.verify(a, &x.ty, x.nullable)?;
@@ -1587,7 +1643,7 @@ fn verify_pipeline(
                     if arg.fallible() || arg.produces_draw() {
                         return Err(Status::internal("effectful operand needs a slot"));
                     }
-                    verify(arg, ids, seen, occurrences, calls, guards, &mut need)?;
+                    verify(arg, ids, seen, nullability, occurrences, calls, guards, &mut need)?;
                 }
             }
         }
@@ -1643,7 +1699,7 @@ fn verify_pipeline(
         Input::Leaf(Leaf::Values { columns, ord, rows }) => {
             // Cells have no access to the columns or ordinal they define.
             for x in rows.iter().flatten() {
-                verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut vec![])?;
+                verify(x, &ids, &seen, &nullability, &mut occurrences, &mut calls, &guards, &mut vec![])?;
             }
             if *ord == 0
                 || seen.insert(*ord, &T::Long).is_some()
@@ -1736,7 +1792,7 @@ fn verify_pipeline(
                 // A guarded terminal is NULL off-path. Only its truth as the
                 // entire predicate establishes the path for subsequent uses.
                 path = guards.required.get(&id).cloned().unwrap_or_default();
-                verify(terminal, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
+                verify(terminal, &ids, &seen, &nullability, &mut occurrences, &mut calls, &guards, &mut path)?;
                 path.push((id, Test::True));
                 for &(slot, test) in &path {
                     random_rows |= cols.get(&slot).is_some_and(|f| f.volatile);
@@ -1750,7 +1806,7 @@ fn verify_pipeline(
                 passed.insert(id);
                 continue;
             }
-            verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
+            verify(x, &ids, &seen, &nullability, &mut occurrences, &mut calls, &guards, &mut path)?;
             if cast_chain_within(x, &cols) {
                 return Err(Status::internal("lossy cast chain"));
             }
@@ -1873,9 +1929,11 @@ fn verify_pipeline(
                     // Placement's refined facts are stronger; replay only
                     // the slices that cannot be ordered by a source ordinal.
                     // In a join read, any unordered slice without a source
-                    // ordinal (e.g. a Scan) selects peers.
+                    // ordinal (e.g. a Scan) or any non-unique explicit ORDER BY
+                    // selects peers even when a source ordinal is present.
                     peer_rows |= !unique
-                        && (!group_keys.is_empty()
+                        && (!effective_order.is_empty()
+                            || !group_keys.is_empty()
                             || matches!(plan.input, Input::Set { .. } | Input::Join { .. })
                             || strict && !has_ordinal);
                     for k in effective_order.iter().filter(|k| !set_key(set_order, k.id)) {

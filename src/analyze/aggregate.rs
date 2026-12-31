@@ -164,6 +164,7 @@ impl Binder<'_> {
         self.output = output;
         self.order_input.clear();
         self.hidden.clear();
+        self.using_hidden.clear();
     }
 
     // The inner grouping keeps even the constant and null keys. In particular
@@ -247,7 +248,9 @@ impl Binder<'_> {
             a.id = self.budget.id()?;
             keys.push((a.id, x));
         }
+        let using_hidden = std::mem::take(&mut self.using_hidden);
         self.push_aggregate(keys, vec![], output, AggregateStage::default());
+        self.hidden.extend(using_hidden);
         Ok(())
     }
 
@@ -295,8 +298,17 @@ impl Binder<'_> {
     // aggregate input unresolved; it then binds to the aggregate output.
     fn having_output(&self, e: &E, g: &Grouping) -> bool {
         let E::Column { name, plan_id: None } = e else { return false };
-        let mut inputs = self.output.iter().filter(|a| matches_column(a, name));
-        g.clause == Clause::Having && inputs.next().is_some_and(|f| inputs.any(|a| a.id != f.id))
+        if g.clause != Clause::Having {
+            return false;
+        }
+        let ambiguous = |attrs: &[Attr]| {
+            let mut inputs = attrs.iter().filter(|a| matches_column(a, name));
+            inputs.next().is_some_and(|f| inputs.any(|a| a.id != f.id))
+        };
+        ambiguous(&self.output)
+            || (name.len() > 1
+                && !self.output.iter().any(|a| matches_column(a, name))
+                && ambiguous(&self.using_hidden))
     }
 
     fn commutable_atom(&self, e: &E, g: &Grouping) -> Result<bool> {

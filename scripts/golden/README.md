@@ -19,7 +19,7 @@ Once the server is listening, run the suite in a second terminal.
 
 ```sh
 scripts/golden/run sc://localhost:15440 tmp/golden.jsonl
-scripts/golden/compare tmp/golden.jsonl --strict --min-pass 553 --ratchet scripts/golden/ratchet.json
+scripts/golden/compare tmp/golden.jsonl --strict --min-pass 557 --ratchet scripts/golden/ratchet.json
 ```
 
 The wrapper uses `tmp/compat/venv-4.3.0` and creates a session per query. Append
@@ -45,7 +45,7 @@ the same SQL and an explicit ANSI-on configuration. An ANSI-off match alone
 never supplies evidence that a runtime failure was unnecessary.
 
 
-The default-build coverage baseline is 553 of 4,627 cases. The integer
+The default-build coverage baseline is 557 of 4,627 cases. The integer
 `--min-pass` counts only equal results and equivalent errors. Strict mode
 requires at least one pass when no floor is supplied. The optional
 `--ratchet` file maps each rejection ID to its maximum count. An omitted ID

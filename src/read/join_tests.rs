@@ -70,8 +70,8 @@ fn threaded(rel: pb::Relation, threads: usize) -> Vec<RecordBatch> {
     run_query_on(&server, q).unwrap()
 }
 
-fn rows(batches: &[RecordBatch]) -> Vec<String> {
-    let mut rows: Vec<String> = batches
+fn rows_ordered(batches: &[RecordBatch]) -> Vec<String> {
+    batches
         .iter()
         .flat_map(|b| {
             (0..b.num_rows()).map(move |i| {
@@ -82,7 +82,11 @@ fn rows(batches: &[RecordBatch]) -> Vec<String> {
                     .join("\t")
             })
         })
-        .collect();
+        .collect()
+}
+
+fn rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = rows_ordered(batches);
     rows.sort();
     rows
 }
@@ -167,9 +171,8 @@ fn null_safe_and_floating_keys_follow_spark() {
 
 #[test]
 fn unproved_joins_fail_closed() {
-    refused("SELECT * FROM range(2) a LEFT JOIN range(2) b ON a.id = b.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b USING (id)", "join");
-    refused("SELECT * FROM range(2) a NATURAL JOIN range(2) b", "join");
+    refused("SELECT * FROM range(2) a LEFT SEMI JOIN range(2) b ON a.id = b.id", "join");
+    refused("SELECT * FROM range(2) a LEFT ANTI JOIN range(2) b ON a.id = b.id", "join");
     refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < b.id", "join");
     refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id = a.id", "join");
     refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id = b.id OR a.id = 0", "join");
@@ -452,4 +455,434 @@ fn decimal_and_mixed_type_keys_compare_after_coercion() {
     ] {
         check(sql, &[expected]);
     }
+}
+
+fn schema_sig(batches: &[RecordBatch]) -> Vec<(String, String, bool)> {
+    batches[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| (f.name().clone(), format!("{:?}", f.data_type()), f.is_nullable()))
+        .collect()
+}
+
+fn using_join(
+    left: pb::Relation,
+    right: pb::Relation,
+    cols: &[&str],
+    kind: pb::join::JoinType,
+) -> pb::Relation {
+    relation(R::Join(Box::new(pb::Join {
+        left: Some(Box::new(left)),
+        right: Some(Box::new(right)),
+        using_columns: cols.iter().map(|s| (*s).into()).collect(),
+        join_type: kind as i32,
+        ..Default::default()
+    })))
+}
+
+#[test]
+fn outer_joins_on_and_unconditional_follow_spark() {
+    check(
+        "SELECT a.id, b.id FROM range(3) a LEFT JOIN range(1, 3) b ON a.id = b.id",
+        &["0\tNULL", "1\t1", "2\t2"],
+    );
+    check(
+        "SELECT a.id, b.id FROM range(1, 3) a RIGHT JOIN range(3) b ON a.id = b.id",
+        &["1\t1", "2\t2", "NULL\t0"],
+    );
+    check(
+        "SELECT a.id, b.id FROM range(2) a FULL OUTER JOIN range(1, 3) b ON a.id = b.id",
+        &["0\tNULL", "1\t1", "NULL\t2"],
+    );
+    check(
+        "SELECT a.x, b.x FROM VALUES (CAST(NULL AS INT)), (1) a(x) FULL JOIN VALUES (CAST(NULL AS INT)), (1) b(x) ON a.x = b.x",
+        &["1\t1", "NULL\tNULL", "NULL\tNULL"],
+    );
+    check(
+        "SELECT a.x, b.x FROM VALUES (CAST(NULL AS INT)), (1) a(x) FULL JOIN VALUES (CAST(NULL AS INT)), (1) b(x) ON a.x <=> b.x",
+        &["1\t1", "NULL\tNULL"],
+    );
+    // Unconditional outer joins (Cartesian outer, including empty sides).
+    check("SELECT * FROM (SELECT 1 a) l LEFT JOIN (SELECT 2 b) r", &["1\t2"]);
+    check("SELECT * FROM (SELECT 1 a) l LEFT JOIN (SELECT 2 b WHERE false) r", &["1\tNULL"]);
+    check("SELECT * FROM (SELECT 1 a WHERE false) l RIGHT JOIN (SELECT 2 b) r", &["NULL\t2"]);
+    check("SELECT * FROM (SELECT 1 a) l FULL JOIN (SELECT 2 b WHERE false) r", &["1\tNULL"]);
+    check("SELECT * FROM (SELECT 1 a WHERE false) l FULL JOIN (SELECT 2 b) r", &["NULL\t2"]);
+    check("SELECT * FROM (SELECT 1 a WHERE false) l FULL JOIN (SELECT 2 b WHERE false) r", &[]);
+
+    // Nullability contracts on outer join outputs.
+    let left_b = run("SELECT a.id, b.id FROM range(2) a LEFT JOIN range(2) b ON a.id = b.id", &[]).unwrap();
+    assert_eq!(schema_sig(&left_b), [("id".into(), "Int64".into(), false), ("id".into(), "Int64".into(), true)]);
+    let right_b = run("SELECT a.id, b.id FROM range(2) a RIGHT JOIN range(2) b ON a.id = b.id", &[]).unwrap();
+    assert_eq!(schema_sig(&right_b), [("id".into(), "Int64".into(), true), ("id".into(), "Int64".into(), false)]);
+    let full_b = run("SELECT a.id, b.id FROM range(2) a FULL JOIN range(2) b ON a.id = b.id", &[]).unwrap();
+    assert_eq!(schema_sig(&full_b), [("id".into(), "Int64".into(), true), ("id".into(), "Int64".into(), true)]);
+
+    // Floating canonicalization in FULL OUTER JOIN preserves raw -0.0 and 0.0
+    // (total LocalRelation floats, avoiding fallible string-to-double CAST).
+    {
+        use arrow_array::{ArrayRef, Float64Array};
+        let local_f64 = |values: Vec<Option<f64>>, id: i64| {
+            let data: ArrayRef = Arc::new(Float64Array::from(values));
+            let b = RecordBatch::try_from_iter([("k", data)]).unwrap();
+            with_id(
+                relation(R::LocalRelation(pb::LocalRelation {
+                    data: Some(ipc(&b.schema(), &[b]).unwrap()),
+                    schema: None,
+                })),
+                id,
+            )
+        };
+        let l = local_f64(vec![Some(-0.0), Some(f64::NAN), Some(1.0)], 21);
+        let r = local_f64(vec![Some(0.0), Some(f64::NAN), Some(2.0)], 22);
+        let full = relation(R::Join(Box::new(pb::Join {
+            left: Some(Box::new(l)),
+            right: Some(Box::new(r)),
+            join_condition: eq(column("k", 21), column("k", 22)),
+            join_type: pb::join::JoinType::FullOuter as i32,
+            ..Default::default()
+        })));
+        let b = connect(select(full, vec![column("k", 21), column("k", 22)])).unwrap();
+        assert_eq!(rows(&b), ["-0.0\t0.0", "1.0\tNULL", "NULL\t2.0", "NaN\tNaN"]);
+    }
+}
+
+#[test]
+fn using_joins_match_spark_types_nullability_hidden_and_chains() {
+    use crate::errors::plain_analysis;
+    // Merged column type, casing, nullability across INNER / LEFT / RIGHT / FULL / CROSS.
+    let b = run("SELECT * FROM (SELECT 1 AS K, 'a' l) a INNER JOIN (SELECT CAST(1 AS BIGINT) AS k, 'b' r) b USING (k)", &[]).unwrap();
+    assert_eq!(schema_sig(&b), [
+        ("K".into(), "Int32".into(), false),
+        ("l".into(), "Utf8".into(), false),
+        ("r".into(), "Utf8".into(), false),
+    ]);
+    assert_eq!(rows(&b), ["1\ta\tb"]);
+
+    let b = run("SELECT * FROM (SELECT 1 AS K, 'a' l) a LEFT JOIN (SELECT CAST(2 AS BIGINT) AS k, 'b' r) b USING (k)", &[]).unwrap();
+    assert_eq!(schema_sig(&b), [
+        ("K".into(), "Int32".into(), false),
+        ("l".into(), "Utf8".into(), false),
+        ("r".into(), "Utf8".into(), true),
+    ]);
+    assert_eq!(rows(&b), ["1\ta\tNULL"]);
+
+    let b = run("SELECT * FROM (SELECT 1 AS K, 'a' l) a RIGHT JOIN (SELECT CAST(2 AS BIGINT) AS k, 'b' r) b USING (k)", &[]).unwrap();
+    assert_eq!(schema_sig(&b), [
+        ("k".into(), "Int64".into(), false),
+        ("l".into(), "Utf8".into(), true),
+        ("r".into(), "Utf8".into(), false),
+    ]);
+    assert_eq!(rows(&b), ["2\tNULL\tb"]);
+
+    let b = run("SELECT * FROM (SELECT 1 AS K, 'a' l) a FULL JOIN (SELECT CAST(2 AS BIGINT) AS k, 'b' r) b USING (k)", &[]).unwrap();
+    assert_eq!(schema_sig(&b), [
+        ("K".into(), "Int64".into(), true),
+        ("l".into(), "Utf8".into(), true),
+        ("r".into(), "Utf8".into(), true),
+    ]);
+    assert_eq!(rows(&b), ["1\ta\tNULL", "2\tNULL\tb"]);
+
+    // FULL USING with non-null inputs is still nullable (both sides NULL-padded).
+    let b = run("SELECT * FROM (SELECT 1 k) a FULL JOIN (SELECT 1 k) b USING (k)", &[]).unwrap();
+    assert_eq!(schema_sig(&b), [("k".into(), "Int32".into(), true)]);
+    assert_eq!(rows(&b), ["1"]);
+
+    // CROSS JOIN USING behaves as INNER USING (Spark 4.3.0 live).
+    check("SELECT * FROM (SELECT 1 k, 10 x) a CROSS JOIN (SELECT CAST(1 AS BIGINT) k, 20 y) b USING (k)", &["1\t10\t20"]);
+
+    // Qualified access to hidden original keys + merged key.
+    check(
+        "SELECT a.k, b.k, k FROM (SELECT 1 k) a FULL JOIN (SELECT CAST(2 AS BIGINT) k) b USING (k)",
+        &["1\tNULL\t1", "NULL\t2\t2"],
+    );
+    check(
+        "SELECT a.k, b.k, k FROM (SELECT 1 k) a RIGHT JOIN (SELECT CAST(2 AS BIGINT) k) b USING (k)",
+        &["NULL\t2\t2"],
+    );
+    // Qualified star t.* expands hidden key before remaining columns of t.
+    let b = run(
+        "SELECT a.*, b.* FROM (SELECT 10 x, 1 k) a FULL JOIN (SELECT 20 y, CAST(1 AS BIGINT) k) b USING (k)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&b), [
+        ("k".into(), "Int32".into(), true),
+        ("x".into(), "Int32".into(), true),
+        ("k".into(), "Int64".into(), true),
+        ("y".into(), "Int32".into(), true),
+    ]);
+    assert_eq!(rows(&b), ["1\t10\t1\t20"]);
+
+    // Target witness g_using_join_42: WHERE b.col1 references hidden right key.
+    check(
+        "SELECT * FROM (SELECT col1 FROM VALUES(false)) LEFT JOIN (SELECT col1 FROM VALUES(false)) b USING(col1) WHERE b.col1",
+        &[],
+    );
+    // ORDER BY and GROUP BY over hidden USING key (verify exact DESC order!).
+    let ord = run(
+        "SELECT k FROM (SELECT 1 k) a FULL JOIN (SELECT 2 k) b USING (k) ORDER BY b.k DESC NULLS LAST",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows_ordered(&ord), ["2", "1"]);
+    let ord2 = run(
+        "SELECT k FROM (SELECT 1 k) a FULL JOIN (SELECT 2 k) b USING (k) ORDER BY b.k ASC NULLS FIRST",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows_ordered(&ord2), ["1", "2"]);
+    check(
+        "SELECT b.k, COUNT(*) FROM (SELECT 1 k) a LEFT JOIN (SELECT 2 k) b USING (k) GROUP BY b.k",
+        &["NULL\t1"],
+    );
+
+    // Chained 3-way USING preserves all hidden keys and qualified stars in Spark order
+    // (this join's newly hidden keys precede carried child hidden keys).
+    check(
+        "SELECT a.k, b.k, c.k, k FROM (SELECT 1 k) a FULL JOIN (SELECT 2 k) b USING (k) FULL JOIN (SELECT 3 k) c USING (k)",
+        &["1\tNULL\tNULL\t1", "NULL\t2\tNULL\t2", "NULL\tNULL\t3\t3"],
+    );
+    let b_chain = run(
+        "SELECT b.* FROM (SELECT 1 k) a JOIN (SELECT 1 k, 2 m, 3 x) b USING (k) RIGHT JOIN (SELECT 2 m) c USING (m)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(schema_sig(&b_chain), [
+        ("m".into(), "Int32".into(), true),
+        ("k".into(), "Int32".into(), true),
+        ("x".into(), "Int32".into(), true),
+    ]);
+    assert_eq!(rows(&b_chain), ["2\t1\t3"]);
+    check(
+        "SELECT a.*, b.*, c.* FROM (SELECT 10 x, 1 k) a LEFT JOIN (SELECT 20 y, 2 k) b USING (k) LEFT JOIN (SELECT 30 z, 1 k) c USING (k)",
+        &["1\t10\tNULL\tNULL\t1\t30"],
+    );
+    check(
+        "SELECT * FROM (SELECT 1 k) a LEFT JOIN (SELECT 2 k) b USING (k) JOIN (SELECT 1 m) c ON a.k = c.m WHERE b.k IS NULL",
+        &["1\t1"],
+    );
+
+    // Duplicate column in USING and duplicate column in input side (AttributeSet identity).
+    check("SELECT * FROM (SELECT id, id FROM range(1)) a JOIN range(1) b USING (id)", &["0"]);
+    check("SELECT id FROM range(1) a JOIN range(1) b USING (id, id)", &["0"]);
+    check("SELECT b.* FROM range(1) a JOIN range(1) b USING (id, id)", &["0\t0"]);
+    same(
+        run("SELECT id FROM range(1) a FULL JOIN range(1) b USING (id, id)", &[]),
+        plain_analysis("AMBIGUOUS_REFERENCE", ["`id`".into(), "[`id`, `id`]".into()]),
+    );
+    check("SELECT * FROM (SELECT 1 k) a JOIN (SELECT 1 k) b USING (k, k)", &["1\t1"]);
+    check("SELECT * FROM (SELECT 1 k, 2 k) a JOIN (SELECT 1 k) b USING (k)", &["1\t2"]);
+    check("SELECT * FROM (SELECT 1 k) a JOIN (SELECT 1 k, 2 k) b USING (k)", &["1\t2"]);
+    // Same alias on both sides: INNER resolves left in output; FULL is ambiguous in hidden.
+    check("SELECT a.k FROM (SELECT 1 k) a INNER JOIN (SELECT 1 k) a USING (k)", &["1"]);
+    same(
+        run("SELECT a.k FROM (SELECT 1 k) a FULL JOIN (SELECT 1 k) a USING (k)", &[]),
+        plain_analysis("AMBIGUOUS_REFERENCE", ["`a`.`k`".into(), "[`a`.`k`, `a`.`k`]".into()]),
+    );
+    // Aliasing drops hidden columns.
+    let err = run("SELECT a.k FROM ((SELECT 1 k) a JOIN (SELECT 1 k) b USING (k)) j", &[]).unwrap_err();
+    assert!(err.message().contains("UNRESOLVED_COLUMN.WITH_SUGGESTION"), "{err}");
+
+    // Missing USING column error class: all left keys checked before right,
+    // sorted by raw column name before backtick quoting (`a` before `a1`).
+    same(
+        run("SELECT * FROM (SELECT 1 a1, 2 a) l JOIN (SELECT 3 x) r USING (a, missing)", &[]),
+        plain_analysis("UNRESOLVED_USING_COLUMN_FOR_JOIN", ["`missing`".into(), "left".into(), "`a`, `a1`".into()]),
+    );
+    same(
+        run("SELECT * FROM (SELECT 1 k) l JOIN (SELECT 1 z, 2 b) r USING (k)", &[]),
+        plain_analysis("UNRESOLVED_USING_COLUMN_FOR_JOIN", ["`k`".into(), "right".into(), "`b`, `z`".into()]),
+    );
+
+    // Target witness c_r2_identity: Connect left.join(right, "k", how).select(left.k, right.k).
+    let sql_rel = |q: &str, id: i64| {
+        with_id(relation(R::Sql(pb::Sql { query: q.into(), ..Default::default() })), id)
+    };
+    let left_rel = || sql_rel("SELECT 1 AS k", 11);
+    let right_rel = || sql_rel("SELECT CAST(2 AS BIGINT) AS k", 12);
+    for (kind, exp_schema, exp_rows) in [
+        (
+            pb::join::JoinType::FullOuter,
+            [("k".into(), "Int32".into(), true), ("k".into(), "Int64".into(), true)],
+            vec!["1\tNULL", "NULL\t2"],
+        ),
+        (
+            pb::join::JoinType::LeftOuter,
+            [("k".into(), "Int32".into(), false), ("k".into(), "Int64".into(), true)],
+            vec!["1\tNULL"],
+        ),
+        (
+            pb::join::JoinType::RightOuter,
+            [("k".into(), "Int32".into(), true), ("k".into(), "Int64".into(), false)],
+            vec!["NULL\t2"],
+        ),
+    ] {
+        let q = select(using_join(left_rel(), right_rel(), &["k"], kind), vec![column("k", 11), column("k", 12)]);
+        let b = connect(q).unwrap();
+        assert_eq!(schema_sig(&b), exp_schema);
+        assert_eq!(rows(&b), exp_rows);
+    }
+    // Connect P1-4a: j["b.k"] resolves hidden qualified key via join's own plan_id.
+    let alias_rel = |input: pb::Relation, name: &str, id: i64| {
+        with_id(
+            relation(R::SubqueryAlias(Box::new(pb::SubqueryAlias {
+                input: Some(Box::new(input)),
+                alias: name.into(),
+                qualifier: vec![],
+            }))),
+            id,
+        )
+    };
+    let j_full = with_id(
+        using_join(
+            alias_rel(sql_rel("SELECT 1 k", 31), "a", 32),
+            alias_rel(sql_rel("SELECT 2 k", 33), "b", 34),
+            &["k"],
+            pb::join::JoinType::FullOuter,
+        ),
+        35,
+    );
+    assert_eq!(rows(&connect(select(j_full.clone(), vec![column("b.k", 35)])).unwrap()), ["2", "NULL"]);
+    // Connect P1-4b: Project and ToDf inherit child USING metadata.
+    assert_eq!(
+        rows(&connect(select(select(j_full.clone(), vec![column("k", 0)]), vec![column("k", 34)])).unwrap()),
+        ["2", "NULL"]
+    );
+    assert_eq!(
+        rows(&connect(select(select(j_full.clone(), vec![column("k", 0)]), vec![star(34)])).unwrap()),
+        ["2", "NULL"]
+    );
+    let to_df = relation(R::ToDf(Box::new(pb::ToDf {
+        input: Some(Box::new(j_full.clone())),
+        column_names: vec!["merged".into()],
+    })));
+    assert_eq!(rows(&connect(select(to_df.clone(), vec![column("k", 34)])).unwrap()), ["2", "NULL"]);
+    // Spark qualifiedAccessOnly: unqualified `"k"` never resolves hidden metadata after toDF.
+    let err = connect(select(to_df, vec![column("k", 0)])).unwrap_err();
+    assert!(err.message().contains("[U-missing-reference]"), "{err}");
+    let left_only = with_id(
+        using_join(
+            alias_rel(sql_rel("SELECT 1 k", 51), "a", 52),
+            alias_rel(sql_rel("SELECT 2 k", 53), "b", 54),
+            &["k"],
+            pb::join::JoinType::LeftOuter,
+        ),
+        55,
+    );
+    let left_renamed = relation(R::ToDf(Box::new(pb::ToDf {
+        input: Some(Box::new(left_only)),
+        column_names: vec!["merged".into()],
+    })));
+    let err = connect(select(left_renamed.clone(), vec![column("k", 0)])).unwrap_err();
+    assert!(err.message().contains("[U-missing-reference]"), "{err}");
+    assert_eq!(rows(&connect(select(left_renamed, vec![column("k", 54)])).unwrap()), ["NULL"]);
+    // Opus P1-1 / P2-1 regressions:
+    // 1. Project drops `k` from output -> unqualified `k` does not fall back to hidden `b.k`.
+    let inner_xy = with_id(
+        using_join(
+            sql_rel("SELECT 1 k, 10 x", 61),
+            sql_rel("SELECT 1 k, 20 y", 62),
+            &["k"],
+            pb::join::JoinType::Inner,
+        ),
+        63,
+    );
+    let err = connect(select(select(inner_xy, vec![column("x", 0)]), vec![column("k", 0)])).unwrap_err();
+    assert!(err.message().contains("[U-missing-reference]"), "{err}");
+    // 2. SQL ORDER BY unqualified `k` still hits merged `k` in `order_input`.
+    let ord_in = run(
+        "SELECT x FROM (SELECT 1 k, 10 x UNION ALL SELECT 2 k, 5 x) a LEFT JOIN (SELECT 2 k) b USING (k) ORDER BY k DESC",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows_ordered(&ord_in), ["5", "10"]);
+    // 3. Project above FULL USING fed into a second JOIN keeps hidden `b.k` defined and reachable.
+    let full_xy = using_join(
+        alias_rel(sql_rel("SELECT 1 k, 10 x", 71), "a", 72),
+        alias_rel(sql_rel("SELECT 2 k, 20 y", 73), "b", 74),
+        &["k"],
+        pb::join::JoinType::FullOuter,
+    );
+    let proj_x = select(full_xy, vec![column("x", 0)]);
+    let joined_c = using_join(proj_x, sql_rel("SELECT 10 x", 75), &["x"], pb::join::JoinType::Inner);
+    assert_eq!(rows(&connect(select(joined_c, vec![column("k", 74)])).unwrap()), ["NULL"]);
+    // Connect P1-4c (Spark test_parity_column.py): normal candidate beats historically hidden one.
+    let d1 = sql_rel("SELECT 20 AS key, 'T2' AS val", 41);
+    let d2 = || sql_rel("SELECT 20 AS id", 42);
+    let d3 = sql_rel("SELECT 99 AS id, 'T2' AS val", 43);
+    let enriched = select(
+        using_join(d3, d2(), &["id"], pb::join::JoinType::LeftOuter),
+        vec![column("val", 43), column("id", 42)],
+    );
+    let left_j = relation(R::Join(Box::new(pb::Join {
+        left: Some(Box::new(d1)),
+        right: Some(Box::new(d2())),
+        join_condition: eq(column("key", 41), column("id", 42)),
+        join_type: pb::join::JoinType::LeftOuter as i32,
+        ..Default::default()
+    })));
+    let parity = select(
+        using_join(left_j, enriched, &["val"], pb::join::JoinType::FullOuter),
+        vec![column("id", 42)],
+    );
+    assert_eq!(rows(&connect(parity).unwrap()), ["20"]);
+    // Connect DataFrame star over FULL USING.
+    let q = select(
+        using_join(sql_rel("SELECT 1 k, 10 x", 11), sql_rel("SELECT CAST(2 AS BIGINT) k, 20 y", 12), &["k"], pb::join::JoinType::FullOuter),
+        vec![star(11), star(12)],
+    );
+    assert_eq!(rows(&connect(q).unwrap()), ["1\t10\tNULL\tNULL", "NULL\tNULL\t2\t20"]);
+    // Connect USING self-join: INNER resolves left k in output; FULL is ambiguous.
+    let s = || sql_rel("SELECT 1 k, 2 x", 15);
+    assert_eq!(
+        rows(&connect(select(using_join(s(), s(), &["k"], pb::join::JoinType::Inner), vec![column("k", 15)])).unwrap()),
+        ["1"]
+    );
+    same(
+        connect(select(using_join(s(), s(), &["k"], pb::join::JoinType::FullOuter), vec![column("k", 15)])),
+        plain_analysis("AMBIGUOUS_COLUMN_REFERENCE", [r#""k""#.into()]),
+    );
+}
+
+#[test]
+fn natural_joins_follow_spark_multiset_semantics() {
+    // Target witnesses g_natural_join_32, 33, 34.
+    let b32 = run("SELECT * FROM (SELECT 1 AS ID) t1 NATURAL JOIN (SELECT 1 AS id) t2", &[]).unwrap();
+    assert_eq!(schema_sig(&b32), [("ID".into(), "Int32".into(), false)]);
+    assert_eq!(rows(&b32), ["1"]);
+
+    let b33 = run(
+        "SELECT * FROM (SELECT 1 AS c1, 2 AS c1, 3 AS c2) NATURAL JOIN (SELECT 1 AS c1, 2 AS c1, 3 AS c2)",
+        &[],
+    )
+    .unwrap();
+    let names33: Vec<_> = b33[0].schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names33, ["c1", "c1", "c2", "c1", "c1"]);
+    assert_eq!(rows(&b33), ["1\t1\t3\t2\t2"]);
+
+    let b34 = run(
+        "SELECT * FROM (SELECT 1 AS c1, 2 AS c1, 3 AS c2) NATURAL JOIN (SELECT 1 AS c1, 3 AS c2)",
+        &[],
+    )
+    .unwrap();
+    let names34: Vec<_> = b34[0].schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names34, ["c1", "c2", "c1"]);
+    assert_eq!(rows(&b34), ["1\t3\t2"]);
+
+    // NATURAL LEFT / RIGHT / FULL with duplicate keys & empty common columns.
+    check(
+        "SELECT * FROM (SELECT 1 AS c1, 2 AS c1, 3 AS c2) a NATURAL LEFT JOIN (SELECT 9 AS c1, 8 AS c1, 3 AS c2) b",
+        &["1\t1\t3\t2\tNULL"],
+    );
+    check(
+        "SELECT * FROM (SELECT 1 AS c1, 2 AS c1, 3 AS c2) a NATURAL RIGHT JOIN (SELECT 9 AS c1, 8 AS c1, 3 AS c2) b",
+        &["9\t9\t3\tNULL\t8"],
+    );
+    check("SELECT * FROM (SELECT 1 a) l NATURAL JOIN (SELECT 2 b) r", &["1\t2"]);
+    check("SELECT * FROM (SELECT 1 a) l NATURAL LEFT JOIN (SELECT 2 b WHERE false) r", &["1\tNULL"]);
+    check("SELECT * FROM (SELECT 1 a) l NATURAL FULL JOIN (SELECT 2 b WHERE false) r", &["1\tNULL"]);
+    let err = run("SELECT * FROM (SELECT 1 k) a NATURAL CROSS JOIN (SELECT 1 k) b", &[]).unwrap_err();
+    assert!(err.message().contains("INCOMPATIBLE_JOIN_TYPES"), "{err}");
 }

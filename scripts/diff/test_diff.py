@@ -472,14 +472,26 @@ class Gate(unittest.TestCase):
     def test_unordered_grouped_opt_in_and_self_check(self):
         one = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         four = diff["read"](Path(__file__).with_name("snapshots") / "local4.jsonl")
-        names = ("c_r3_group", "c_r3_groupmod")
+        names = ("c_r3_group", "c_r3_groupmod", "c_r2_identity", "c_pd_join_using")
         one, four = ({k: ref[k] for k in names} for ref in (one, four))
+        # Verify runner metadata (`cases.UNORDERED`) matches checked-in snapshots.
+        import cases as diff_cases
+        for name in names:
+            self.assertEqual(name not in diff_cases.UNORDERED, one[name]["ordered"])
+            self.assertEqual(name not in diff_cases.UNORDERED, four[name]["ordered"])
         with redirect_stdout(io.StringIO()):
             diff["compare"](one, one, four, {})
             diff["compare"](four, one, four, {})
         for name in names:
             self.assertEqual(diff["classify"](name, one[name], one[name], four[name]), ("equal", None))
             self.assertEqual(diff["classify"](name, four[name], one[name], four[name]), ("equal", None))
+        # Permuted FULL OUTER JOIN rows for c_r2_identity classify as equal.
+        perm = dict(one["c_r2_identity"])
+        perm["result"] = [
+            {**one["c_r2_identity"]["result"][0], "rows": list(reversed(one["c_r2_identity"]["result"][0]["rows"]))},
+            *one["c_r2_identity"]["result"][1:],
+        ]
+        self.assertEqual(diff["classify"]("c_r2_identity", perm, one["c_r2_identity"], four["c_r2_identity"]), ("equal", None))
         # Opt-in unordered grouped comparison still checks duplicates, schema, and signed zero.
         a = {"result": {"schema": [["k", "double", True]], "rows": [[-0.0], [1.0], [1.0]]}, "ordered": True}
         b = {"result": {"schema": [["k", "double", True]], "rows": [[1.0], [-0.0], [1.0]]}, "ordered": True}

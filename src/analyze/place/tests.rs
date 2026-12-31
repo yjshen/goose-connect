@@ -608,7 +608,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
     };
     assert!(matches!(proof(&r), AggProof::IntSum { rows: 3, .. }));
     let filtered = || {
-        let mut r = bind("SELECT sum(id) FROM range(20) WHERE id BETWEEN 0 AND 10");
+        let mut r = bind("SELECT sum(id) FROM VALUES (CAST(NULL AS BIGINT)) t(id) WHERE id BETWEEN 0 AND 10");
         r.plan.input = Input::Leaf(scan());
         r
     };
@@ -626,7 +626,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
 
 #[test]
 fn aggregate_verifier_rejects_forged_intermediate_types() {
-    let mut r = bind("SELECT sum(id) FROM range(2)");
+    let mut r = bind("SELECT sum(id) FROM VALUES (CAST(NULL AS BIGINT)) t(id)");
     let mut source = scan();
     let Leaf::Scan(input) = &mut source else { panic!() };
     input.bounds = Some(crate::sources::ScanBounds { rows: 2, ranges: HashMap::new() });
@@ -1298,14 +1298,47 @@ fn join_parts(
 #[test]
 fn join_rows_are_a_checked_product() {
     let unknown = Rows { static_min_rows: 0, static_max_rows: u64::MAX };
-    assert_eq!(Rows::exact(3).join(Rows::exact(4), false), Rows::exact(12));
-    assert_eq!(Rows::exact(3).join(Rows::exact(4), true), Rows { static_min_rows: 0, static_max_rows: 12 });
-    assert_eq!(Rows::exact(0).join(unknown, false), Rows::exact(0));
-    assert_eq!(unknown.join(Rows::exact(0), true), Rows::exact(0));
-    assert_eq!(unknown.join(Rows::exact(1), false), unknown);
+    assert_eq!(Rows::exact(3).join(Rows::exact(4), JoinKind::Cross, false), Rows::exact(12));
+    assert_eq!(
+        Rows::exact(3).join(Rows::exact(4), JoinKind::Inner, true),
+        Rows { static_min_rows: 0, static_max_rows: 12 }
+    );
+    assert_eq!(Rows::exact(0).join(unknown, JoinKind::Cross, false), Rows::exact(0));
+    assert_eq!(unknown.join(Rows::exact(0), JoinKind::Inner, true), Rows::exact(0));
+    assert_eq!(unknown.join(Rows::exact(1), JoinKind::Cross, false), unknown);
     // An overflowing product is fully unknown, never exact(u64::MAX).
-    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), false), unknown);
-    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), true), unknown);
+    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), JoinKind::Cross, false), unknown);
+    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), JoinKind::Inner, true), unknown);
+    // Outer join cardinality bounds.
+    assert_eq!(
+        Rows::exact(3).join(Rows::exact(4), JoinKind::LeftOuter, true),
+        Rows { static_min_rows: 3, static_max_rows: 12 }
+    );
+    assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::LeftOuter, true), Rows::exact(3));
+    assert_eq!(Rows::exact(0).join(unknown, JoinKind::LeftOuter, true), Rows::exact(0));
+    assert_eq!(
+        Rows::exact(3).join(Rows::exact(4), JoinKind::RightOuter, true),
+        Rows { static_min_rows: 4, static_max_rows: 12 }
+    );
+    assert_eq!(Rows::exact(0).join(Rows::exact(4), JoinKind::RightOuter, true), Rows::exact(4));
+    // FULL OUTER of 1x1 with a condition can emit 2 disjoint rows, not 1.
+    assert_eq!(
+        Rows::exact(1).join(Rows::exact(1), JoinKind::FullOuter, true),
+        Rows { static_min_rows: 1, static_max_rows: 2 }
+    );
+    assert_eq!(
+        Rows::exact(1).join(Rows::exact(5), JoinKind::FullOuter, true),
+        Rows { static_min_rows: 5, static_max_rows: 6 }
+    );
+    assert_eq!(
+        Rows::exact(3).join(Rows::exact(4), JoinKind::FullOuter, true),
+        Rows { static_min_rows: 4, static_max_rows: 12 }
+    );
+    assert_eq!(Rows::exact(1).join(Rows::exact(1), JoinKind::FullOuter, false), Rows::exact(1));
+    assert_eq!(Rows::exact(0).join(Rows::exact(4), JoinKind::FullOuter, true), Rows::exact(4));
+    assert_eq!(Rows::exact(3).join(Rows::exact(0), JoinKind::FullOuter, true), Rows::exact(3));
+    assert_eq!(Rows::exact(1 << 33).join(Rows::exact(1 << 33), JoinKind::FullOuter, true), unknown);
+    assert_eq!(Rows::exact(u64::MAX - 1).join(Rows::exact(1), JoinKind::FullOuter, true), unknown);
     // An unknown product can never satisfy a finite SUM bound.
     let mut r = bind("SELECT sum(a.id) FROM range(3037000500) a CROSS JOIN range(3037000500) b");
     assert!(place(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
@@ -1406,6 +1439,79 @@ fn join_verifier_replays_rows_columns_and_nullability() {
         matches!(err.message(), "invalid join column" | "join column merges distinct definitions"),
         "{err}"
     );
+}
+
+#[test]
+fn outer_join_verifier_checks_null_padding_nested_ids_and_peer_choice() {
+    // Fable #4: wrong nullable on NULL-padded side is rejected by verify_placed.
+    for (sql, idx) in [
+        ("SELECT * FROM range(2) a LEFT JOIN range(2) b ON a.id = b.id", 1),
+        ("SELECT * FROM range(2) a RIGHT JOIN range(2) b ON a.id = b.id", 0),
+        ("SELECT * FROM range(2) a FULL JOIN range(2) b ON a.id = b.id", 0),
+        ("SELECT * FROM range(2) a FULL JOIN range(2) b ON a.id = b.id", 1),
+    ] {
+        let mut r = bind(sql);
+        place(&mut r).unwrap();
+        let (_, _, _, columns, _) = join_parts(&mut r);
+        assert!(columns[idx].nullable, "{sql} col {idx}");
+        columns[idx].nullable = false;
+        assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid join column", "{sql}");
+    }
+    // Fable #20: nonnull and constant are cleared on NULL-padded sides.
+    let mut f = facts::Fact::default();
+    f.nonnull = true;
+    f.constant = true;
+    f.unique = true;
+    f.range = Some((1, 5));
+    let unpadded = facts::join_column(f, false);
+    assert!(unpadded.nonnull && !unpadded.constant && !unpadded.unique && unpadded.range == Some((1, 5)));
+    let padded = facts::join_column(f, true);
+    assert!(!padded.nonnull && !padded.constant && !padded.unique && padded.range == Some((1, 5)));
+
+    // Forged nested-join ID reuse (grandparent reusing a grandchild definition).
+    let mut r = bind("SELECT * FROM (SELECT a.id x FROM range(2) a JOIN range(2) b ON a.id = b.id) j JOIN range(2) c ON j.x = c.id");
+    place(&mut r).unwrap();
+    let grandchild_id = {
+        let Input::Join { left, .. } = &r.plan.input else { panic!() };
+        let Input::Join { left: ll, .. } = &left.input else { panic!() };
+        ll.output[0].id
+    };
+    let Input::Join { columns, .. } = &mut r.plan.input else { panic!() };
+    columns[0].id = grandchild_id;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "join column reuses a child definition");
+
+    // Peer-selected VALUES child in a join read: ORDER BY non-unique x LIMIT 1
+    // is rejected at placement, and a forged non-unique slice is also rejected by verify_placed.
+    let mut r = bind("SELECT * FROM (SELECT x FROM VALUES (1), (1) t(x) ORDER BY x LIMIT 1) a JOIN range(2) b ON a.x = b.id");
+    assert!(place(&mut r).unwrap_err().message().contains("[U-join]"));
+    // Place a valid unique VALUES slice, then forge a non-unique key.
+    // Even if `_0` is forged onto Limit.order, verify_placed still catches
+    // peer selection on non-unique explicit ORDER BY in a join read.
+    let mut r = bind("SELECT * FROM (SELECT x FROM VALUES (1), (2) t(x) ORDER BY x LIMIT 1) a JOIN range(2) b ON a.x = b.id");
+    place(&mut r).unwrap();
+    let Input::Join { left, .. } = &mut r.plan.input else { panic!() };
+    let Input::Leaf(Leaf::Values { rows, .. }) = &mut left.input else { panic!() };
+    rows[1][0] = rows[0][0].clone(); // make x non-unique while Limit still lacks _0
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid slice order");
+    let Input::Join { left, .. } = &mut r.plan.input else { panic!() };
+    for op in &mut left.ops {
+        if let Op::Limit { order, .. } = op {
+            order.push(SortKey { id: 0, desc: false, first: true });
+        }
+    }
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible or peer-selected stage in a join read");
+
+    // P1-5A: forging a non-nullable Ref to a NULL-padded join column is rejected.
+    let mut r = bind("SELECT b.id FROM range(1) a LEFT JOIN range(1, 2) b ON a.id = b.id");
+    place(&mut r).unwrap();
+    let padded_id = r.plan.output[0].id;
+    let forged_id = r.budget.id().unwrap();
+    r.plan.ops.push(Op::slot(
+        forged_id,
+        Expr { kind: Kind::Ref(padded_id), ty: T::Long, nullable: false },
+    ));
+    r.plan.output[0] = Attr { id: forged_id, nullable: false, ..r.plan.output[0].clone() };
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "reference nullability mismatch");
 }
 
 #[test]

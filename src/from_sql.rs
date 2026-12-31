@@ -90,6 +90,8 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
     // 1 after a set operator, 2 after its ALL or DISTINCT quantifier.
     let mut set_quantifier = 0u8;
     let mut set_by: Option<(String, usize)> = None;
+    // 1 after NATURAL, 2 after NATURAL CROSS.
+    let mut natural_cross = 0u8;
     for i in 0.. {
         let b = p.token_at(i);
         match &b.token {
@@ -117,6 +119,31 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
                 Some(Token::Word(pw)) => pw.quote_style.is_none() && pw.keyword == K::AS,
                 _ => false,
             };
+            // A relation name like `FROM natural CROSS JOIN ...` must not be
+            // mistaken for the `NATURAL CROSS JOIN` join modifier.
+            let after_table_intro = match prior.map(|t| &t.token) {
+                None | Some(Token::Comma | Token::LParen) => true,
+                Some(Token::Word(pw)) => {
+                    pw.quote_style.is_none()
+                        && matches!(
+                            pw.keyword,
+                            K::FROM | K::JOIN | K::SELECT | K::WHERE | K::ON | K::AND | K::OR | K::AS
+                        )
+                }
+                _ => false,
+            };
+            if natural_cross == 2 && w.keyword == K::JOIN {
+                return Err(frontend(
+                    Parse,
+                    "INCOMPATIBLE_JOIN_TYPES",
+                    ["NATURAL".into(), "CROSS".into()],
+                ));
+            }
+            natural_cross = match w.keyword {
+                K::NATURAL if !as_ident && !after_table_intro => 1,
+                K::CROSS if natural_cross == 1 => 2,
+                _ => 0,
+            };
             if set_quantifier > 0 && w.keyword == K::BY {
                 set_by = Some((w.value.clone(), depth));
                 set_quantifier = 0;
@@ -130,6 +157,7 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         } else {
             set_quantifier = 0;
             set_by = None;
+            natural_cross = 0;
         }
         if let Some(proven) = offset_clause
             && matches!(b.token, Token::Number(..) | Token::LParen | Token::Minus | Token::Plus)
@@ -582,7 +610,16 @@ fn table_with_joins(t: &sql::TableWithJoins, prefix: Option<Box<Plan>>) -> Resul
         let (on, using, natural) = match constraint {
             C::On(e) => (Some(expr(e)?), vec![], false),
             C::Using(names) => (None, names.iter().map(single_name).collect::<Result<_, _>>()?, false),
-            C::Natural => (None, vec![], true),
+            C::Natural => {
+                if kind == JoinKind::Cross {
+                    return Err(frontend(
+                        Parse,
+                        "INCOMPATIBLE_JOIN_TYPES",
+                        ["NATURAL".into(), "CROSS".into()],
+                    ));
+                }
+                (None, vec![], true)
+            }
             C::None => (None, vec![], false),
             C::UsingAlias(..) => return Err(unsup("USING alias")),
         };
@@ -1690,6 +1727,26 @@ mod tests {
             parse_query("SELECT * FROM a LEFT SEMI JOIN (b NATURAL JOIN c) ON a.k = b.k").unwrap(),
             project(Some(semi), vec![all()])
         );
+        let err = parse_query("SELECT * FROM a NATURAL CROSS JOIN b").unwrap_err();
+        assert!(err.message().contains("INCOMPATIBLE_JOIN_TYPES"), "{err}");
+        // Table named `natural` before CROSS JOIN is a valid relation, not NATURAL CROSS JOIN.
+        parse_query("SELECT * FROM natural CROSS JOIN range(1)").unwrap();
+    }
+
+    #[test]
+    fn spark_dialect_wrapper_matches_upstream_on_non_join_queries() {
+        use sqlparser::dialect::SparkSqlDialect;
+        use sqlparser::parser::Parser;
+        for sql in [
+            "SELECT 1 + 2 AS `a`, 'x' || 'y' FROM t WHERE a DIV 2 = 1",
+            "SELECT CASE WHEN x IS NULL THEN 0 ELSE x END FROM t GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY 1 DESC LIMIT 5 OFFSET 1",
+            "SELECT [1, 2][0], CAST(1.5 AS DECIMAL(10, 2)), TRY_CAST('1' AS INT)",
+            "SELECT a FROM t1 UNION ALL SELECT a FROM t2",
+        ] {
+            let ours = Parser::parse_sql(&Spark, sql).unwrap();
+            let upstream = Parser::parse_sql(&SparkSqlDialect {}, sql).unwrap();
+            assert_eq!(ours, upstream, "{sql}");
+        }
     }
 
     #[test]
