@@ -1,7 +1,7 @@
 //! Shared Spark read planning, preview and response streaming.
 mod preview;
 use super::*;
-use crate::backend::{Operation, RunningRead, discover_embedded, start_embedded};
+use crate::backend::{Operation, RunningRead};
 use crate::logical::Read;
 use pb::execute_plan_response::{ArrowBatch, ResponseType, SqlCommandResult};
 use tokio_stream::wrappers::ReceiverStream;
@@ -26,7 +26,7 @@ pub async fn execute_plan(
     // always send ResultComplete, and no responses are retained for replay.
     let op = req.operation_id.unwrap_or_else(|| server.new_id());
     Ok(Response::new(stream(
-        server.db.clone(),
+        server.backend.clone(),
         sess,
         req.session_id,
         op,
@@ -48,7 +48,7 @@ pub async fn analyze_plan(
                 return Err(unsupported("command", "non-read schema"));
             };
             let op = Operation::snapshot(&sess).map_err(numbered)?;
-            self::analyze(&op, rel, |read, preview| {
+            self::analyze(&server.backend, &op, rel, |read, preview| {
                 let schema = if preview.is_some() { preview::schema() } else { emit::schema(&read)? };
                 Ok(aresp::Result::Schema(aresp::Schema { schema: Some(spark_struct(schema.fields())?) }))
             })
@@ -122,6 +122,7 @@ pub fn metadata(sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, St
 /// Decode and analyze on the blocking pool. Only discovery crosses the
 /// asynchronous boundary, with one immutable configuration for both stages.
 async fn analyze<T: Send + 'static>(
+    backend: &GooseBackend,
     op: &Operation,
     rel: pb::Relation,
     finish: impl FnOnce(Read, Option<preview::Preview>) -> Result<T, Status> + Send + 'static,
@@ -142,10 +143,14 @@ async fn analyze<T: Send + 'static>(
         Ok((plan, show, requests))
     })
     .await?;
-    let evidence = discover_embedded(op, requests).await;
+    let evidence = backend.discover(op, requests).await;
+    let backend = backend.clone();
     let conf = op.conf.clone();
     blocking(move || {
         let mut read = analyze::analyze(plan, &conf, &evidence)?;
+        if let Some(import) = &read.import {
+            backend::validate_import(&backend, import)?;
+        }
         let preview = if let Some(s) = show {
             if !matches!(read.plan.ops.first(), Some(logical::Op::Scan(_) | logical::Op::Empty(_))) {
                 return Err(unsupported("show", "relation ShowString"));
@@ -186,7 +191,7 @@ fn sql_command(cmd: pb::Command) -> Result<ResponseType, Status> {
 
 async fn execute<F: Future<Output = Result<(), Status>>>(
     sess: Arc<Sess>,
-    db: Arc<Database>,
+    backend: GooseBackend,
     plan: pb::plan::OpType,
     nonce: String,
     mut send: impl FnMut(ResponseType) -> F,
@@ -199,8 +204,8 @@ async fn execute<F: Future<Output = Result<(), Status>>>(
     };
     let op = Operation::snapshot(&sess)?;
     let (q, preview) =
-        analyze(&op, rel, move |read, preview| Ok((emit::emit(read, nonce)?, preview))).await?;
-    let running = start_embedded(&op, sess, db, q).await?;
+        analyze(&backend, &op, rel, move |read, preview| Ok((emit::emit(read, nonce)?, preview))).await?;
+    let running = backend.start(&op, sess, q).await?;
     stream_batches(running, preview, send).await
 }
 
@@ -210,15 +215,6 @@ fn arrow_batch(b: RecordBatch) -> Result<ResponseType, Status> {
 }
 
 pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
-    running: RunningRead,
-    preview: Option<preview::Preview>,
-    send: impl FnMut(ResponseType) -> F,
-) -> Result<(), Status> {
-    // Producer, conversion and preview refusals cross the same runtime boundary.
-    drain(running, preview, send).await.map_err(reject::runtime)
-}
-
-async fn drain<F: Future<Output = Result<(), Status>>>(
     mut running: RunningRead,
     mut preview: Option<preview::Preview>,
     mut send: impl FnMut(ResponseType) -> F,
@@ -227,18 +223,21 @@ async fn drain<F: Future<Output = Result<(), Status>>>(
     while let Some(batch) = running.batches.recv().await {
         // A producer blocked on this bounded channel may own the last blocking
         // thread. Never queue work on that pool while draining its batches.
-        let batch = spark_batch(batch?, running.schema()).map_err(|e| running.conversion_error(e))?;
+        let batch = spark_batch(batch.map_err(reject::runtime)?, running.schema())
+            .map_err(|e| reject::runtime(running.conversion_error(e)))?;
         if let Some(table) = &mut preview {
-            table.push(batch)?;
+            table.push(batch).map_err(reject::runtime)?;
         } else {
             send(arrow_batch(batch)?).await?;
         }
         sent = true;
     }
     let schema = running.schema().clone();
+    // The remote terminal status can carry a native SQL parser refusal.
+    // Preserve the backend's phase even when it arrives after submission.
     running.finish().await?;
     if let Some(table) = preview {
-        send(arrow_batch(table.finish()?)?).await?;
+        send(arrow_batch(table.finish().map_err(reject::runtime)?)?).await?;
     } else if !sent {
         send(arrow_batch(RecordBatch::new_empty(schema))?).await?;
     }
@@ -246,7 +245,7 @@ async fn drain<F: Future<Output = Result<(), Status>>>(
 }
 
 pub fn stream(
-    db: Arc<Database>,
+    backend: GooseBackend,
     sess: Arc<Sess>,
     session_id: String,
     op: String,
@@ -274,7 +273,7 @@ pub fn stream(
         tokio::select! {
             // Dropping the execution future cancels discovery or the active read.
             _ = sink.closed() => return Ok(()),
-            result = execute(sess, db, plan, nonce, &mut send) => result?,
+            result = execute(sess, backend, plan, nonce, &mut send) => result?,
         }
         send(ResponseType::ResultComplete(Default::default())).await
     });
@@ -316,7 +315,7 @@ pub(crate) mod tests {
                     let request = pb::ShowString { num_rows: 2, ..Default::default() };
                     preview::Preview::new(&request, &q.schema).unwrap()
                 });
-                let running = start_embedded(&op, sess.clone(), server.db.clone(), q).await.unwrap();
+                let running = server.backend.start(&op, sess.clone(), q).await.unwrap();
                 assert_eq!(running.batches.max_capacity(), 2);
                 let mut batches = vec![];
                 let drain = stream_batches(running, preview, |response| {
@@ -398,7 +397,7 @@ pub(crate) mod tests {
         // A parallel scan can schedule the failing final morsel first.
         let server = crate::tests::test_server_with_options(DatabaseOptions::new().with_num_threads(1));
         let mut responses = stream(
-            server.db.clone(),
+            server.backend.clone(),
             server.session("late").unwrap(),
             "late".into(),
             server.new_id(),
@@ -480,7 +479,7 @@ pub(crate) mod tests {
         let mut batches = vec![];
         block_on(execute(
             sess,
-            server.db.clone(),
+            server.backend.clone(),
             pb::plan::OpType::Root(sql_relation(sql)),
             server.new_id(),
             |response| std::future::ready(collect_batch(response, &mut batches)),
@@ -501,7 +500,7 @@ pub(crate) mod tests {
         let sess = server.session("file")?;
         let op = Operation::snapshot(&sess)?;
         block_on(async {
-            let running = start_embedded(&op, sess, server.db, q).await?;
+            let running = server.backend.start(&op, sess, q).await?;
             let mut batches = vec![];
             stream_batches(running, None, |response| {
                 std::future::ready(collect_batch(response, &mut batches))
@@ -514,12 +513,12 @@ pub(crate) mod tests {
     pub(crate) fn bind(plan: ir::Plan, settings: &HashMap<String, String>) -> Result<Read, Status> {
         let op = Operation::new(settings.clone())?;
         let requests = sources::collect(&plan, settings);
-        let evidence = block_on(discover_embedded(&op, requests));
+        let evidence = block_on(backend::discover_embedded(&op, requests));
         analyze::analyze(plan, &op.conf, &evidence)
     }
 
     pub(crate) fn bind_relation(sess: &Sess, rel: pb::Relation) -> Result<Read, Status> {
-        block_on(analyze(&Operation::snapshot(sess)?, rel, |read, _| Ok(read)))
+        block_on(analyze(&test_server().backend, &Operation::snapshot(sess)?, rel, |read, _| Ok(read)))
     }
 
     #[test]

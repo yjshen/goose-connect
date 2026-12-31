@@ -70,6 +70,50 @@ sorting until E1 implements Spark's partition-specific stream. Even a chance
 match stays D8. The comparator checks the schema, value domain, row membership
 and same-seed sharing where applicable.
 
+## Stock Coordinator
+
+Set `GOOSE_CONNECT_COORDINATOR_URL` to the HTTP(S) base URL of a stock
+Coordinator to run reads remotely. Omit it for Embedded. The optional
+`GOOSE_CONNECT_TOKEN` supplies bearer authentication. With a token, HTTP
+is allowed only on `127.0.0.1`, `::1` and `localhost`. Other hosts require
+HTTPS. Requests bypass system proxies. Remote cannot use the Embedded-only
+`e1` feature. A positive
+`GOOSE_CONNECT_TIMEOUT_MS` sets the read deadline and server job timeout
+(default 30000 ms). Completion requires a matching physical schema, explicit
+Arrow EOS, HTTP EOF and a successful job with the exact decoded row count.
+Each Arrow frame is limited to 64 MiB, including at most 16 MiB of metadata.
+
+Remote rejects gateway Parquet paths and catalog reads with `U-source`
+and list inputs with `U-local`. Empty inputs use typed SQL. Remote can
+inline up to 32 rows of booleans, integers, finite floats and typed nulls
+when the typed CTE fits in 8192 bytes and the final SQL fits the query
+budget. Other supported inputs, including non-null strings, require Arrow
+upload and `query:write`. Remote limits a LocalRelation to 4,194,304 rows
+and 64 MiB each for source IPC, normalized buffers including the row ordinal,
+and encoded IPC. Exceeding a limit returns `U-local`.
+Uploads are removed after terminal job status or a definitive submission
+refusal. Cleanup can finish in the background near the deadline. On cancellation
+the gateway waits up to 250 ms in the background for a pending job ID.
+An unconfirmed submission relies on the server job timeout and upload expiry.
+
+Run the [live suite](live_coordinator.py) from the worktree root on a host
+with loopback access. It launches disposable Embedded and Remote gateways
+and stock token-protected servers, including a read-only server. Override
+`GOOSE_CONNECT_BIN` to use another gateway build.
+
+```bash
+cargo +1.101 build --bin goose-connect --locked
+ROOT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+GOOSE_TEST_BIN="$ROOT/tmp/lead/goosedb-stock-target/debug/goose" \
+  "$ROOT/tmp/compat/venv-4.3.0/bin/python" -B scripts/diff/live_coordinator.py
+```
+
+The suite compares both gateways with selected PySpark 4.3.0 snapshots,
+checks live failures and disconnects, and uses a local relay to inspect
+upload cleanup and inject response faults. It exercises `LocalScaleUp`.
+Scale-out needs a separate multi-worker run with `DistributedCluster`
+routing and evidence of worker execution.
+
 ## Cases and observations
 
 The 222 named rt1 integration cases include all 33 original rt1 cases and the

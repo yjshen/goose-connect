@@ -34,6 +34,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType as ArrowType, Field, Schema, SchemaRef};
+use backend::{CoordinatorClient, CoordinatorConfig, GooseBackend};
 use goose_dataframe::{Database, DatabaseOptions, SessionOptions};
 use pb::spark_connect_service_server::{SparkConnectService, SparkConnectServiceServer};
 use pb::{analyze_plan_request as areq, analyze_plan_response as aresp, data_type as dt};
@@ -46,13 +47,13 @@ type ResponseStream =
     Pin<Box<dyn tokio_stream::Stream<Item = Result<pb::ExecutePlanResponse, Status>> + Send>>;
 
 struct Sess {
-    goose: goose_dataframe::Session,
+    goose: Option<goose_dataframe::Session>,
     conf: Mutex<HashMap<String, String>>,
     server_id: String,
 }
 
 struct Server {
-    db: Arc<Database>,
+    backend: GooseBackend,
     sessions: Mutex<HashMap<String, Arc<Sess>>>,
     ids: AtomicU64,
 }
@@ -139,7 +140,10 @@ impl Server {
         if let Some(s) = sessions.get(id) {
             return Ok(s.clone());
         }
-        let goose = self.db.session(SessionOptions::default()).map_err(err)?;
+        let goose = match &self.backend {
+            GooseBackend::Embedded(db) => Some(db.session(SessionOptions::default()).map_err(err)?),
+            GooseBackend::Remote(_) => None,
+        };
         let s = Arc::new(Sess {
             goose,
             conf: Mutex::new(default_conf()),
@@ -433,11 +437,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("GOOSE_CONNECT_ADDR").unwrap_or_else(|_| "127.0.0.1:15002".into());
-    let db = Database::open(":memory:", DatabaseOptions::new())
-        .map_err(|e| format!("{e:?}"))?;
-    #[cfg(feature = "e1")]
-    e1::register(&db)?;
-    let server = Server { db, sessions: Mutex::default(), ids: AtomicU64::new(0) };
+    let backend = match CoordinatorConfig::from_env()? {
+        Some(config) => {
+            if cfg!(feature = "e1") {
+                return Err("GOOSE_CONNECT_COORDINATOR_URL is incompatible with e1, which requires Embedded".into());
+            }
+            GooseBackend::Remote(Arc::new(CoordinatorClient::new(config)?))
+        }
+        None => {
+            let db = Database::open(":memory:", DatabaseOptions::new())
+                .map_err(|e| format!("{e:?}"))?;
+            #[cfg(feature = "e1")]
+            e1::register(&db)?;
+            GooseBackend::Embedded(db)
+        }
+    };
+    let server = Server { backend, sessions: Mutex::default(), ids: AtomicU64::new(0) };
     eprintln!("goose-connect listening on {addr}");
     tonic::transport::Server::builder()
         .add_service(
@@ -497,7 +512,7 @@ mod tests {
         let db = Database::open(":memory:", options).unwrap();
         #[cfg(feature = "e1")]
         e1::register(&db).unwrap();
-        Server { db, sessions: Mutex::default(), ids: AtomicU64::new(0) }
+        Server { backend: GooseBackend::Embedded(db), sessions: Mutex::default(), ids: AtomicU64::new(0) }
     }
 
     pub(super) fn sql_relation(sql: &str) -> pb::Relation {

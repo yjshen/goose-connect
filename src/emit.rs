@@ -22,6 +22,14 @@ pub struct Executable {
     pub has_scan: bool,
 }
 
+// The server supplies a fresh nonce for each execution. Keep its separators
+// distinct and stay within the Coordinator's 64-byte input name limit.
+pub(crate) fn local_alias(nonce: &str) -> String {
+    let suffix: String =
+        nonce.chars().take(53).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("__gc_local_{suffix}")
+}
+
 pub fn schema(r: &Read) -> Result<SchemaRef> {
     let fields = r
         .output
@@ -187,7 +195,14 @@ impl Writer<'_> {
                 }
                 Op::Scan(scan) => crate::scan_emit::render(scan)?,
                 Op::One => "SELECT 0 AS _0".to_string(),
-                Op::Local { columns, ord, .. } => crate::scan_emit::local(columns, *ord)?,
+                Op::Local { columns, ord, .. } => {
+                    // Rewrite only the generated leaf, never user literals in the outer SQL.
+                    let scan = crate::scan_emit::local(columns, *ord)?;
+                    let prefix = scan
+                        .strip_suffix(" FROM __gc_local")
+                        .ok_or_else(|| Status::internal("unexpected local scan"))?;
+                    format!("{prefix} FROM {}", local_alias(self.nonce))
+                }
                 Op::Values { columns, ord, rows } => {
                     let mut values = vec![];
                     for (i, row) in rows.iter().enumerate() {
@@ -361,7 +376,7 @@ mod tests {
         let server = crate::tests::test_server();
         let sess = server.session("raise").unwrap();
         let sql = format!("SELECT {text} FROM (SELECT CAST(NULL AS BIGINT) AS _0) r");
-        let failure = match sess.goose.query(&sql, &[]) {
+        let failure = match sess.goose.as_ref().unwrap().query(&sql, &[]) {
             Err(e) => format!("{e:?}"),
             Ok(mut query) => match query.next() {
                 Some(Err(e)) => format!("{e:?}"),

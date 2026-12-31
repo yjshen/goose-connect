@@ -22,6 +22,15 @@ values. The gate reports all 46 separately from the Spark comparisons.
 The [golden comparator](../scripts/golden/compare) checks cases prefixed
 with `g_`. Listing a mismatch here does not waive it in strict mode.
 
+### Coordinator reads
+
+Remote uses `U-source` for bare and `file://` Parquet paths, local file
+guards and catalog reads. It never inspects gateway files. Remote also uses
+`U-local` for list-valued LocalRelation inputs, including empty ones, and
+for inputs over the 4,194,304-row or 64 MiB transport limits. Uploads require
+`query:write`. A denied upload returns a permission or authentication error
+without retrying the input as SQL. See the [live checks](../scripts/diff/README.md#stock-coordinator).
+
 ### Local Parquet reads
 
 - Spark 4.3.0 can eagerly evaluate a foldable failure during `ConstantFolding`.
