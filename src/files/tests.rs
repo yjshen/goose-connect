@@ -3,7 +3,7 @@ use super::paths;
 use crate::{
     emit, from_proto, from_sql,
     ir::{DataType as T, Node},
-    logical::{Read, Result},
+    logical::{Input, Leaf, Read, Result},
     pb, read,
     read::tests::run_query as run,
     tests::test_server,
@@ -203,9 +203,9 @@ fn supported_scalars_retain_physical_width_and_arrow_values() {
     w.close().unwrap();
 
     let r = bind(&path, None, "SELECT * FROM t").unwrap();
-    assert!(r.output.iter().all(|a| a.nullable));
+    assert!(r.plan.output.iter().all(|a| a.nullable));
     assert_eq!(
-        r.output.iter().map(|a| a.ty.clone()).collect::<Vec<_>>(),
+        r.plan.output.iter().map(|a| a.ty.clone()).collect::<Vec<_>>(),
         [
             T::Boolean,
             T::Byte,
@@ -479,8 +479,8 @@ fn empty_hidden_and_zero_bytes_use_the_declared_schema() {
         }
         error(bind(path, None, "SELECT * FROM t"), "UNABLE_TO_INFER_SCHEMA");
         let r = bind(path, Some("a int not null"), "SELECT * FROM t").unwrap();
-        assert!(matches!(r.plan.ops.first(), Some(crate::logical::Op::Empty(cols)) if cols.len()==1));
-        assert!(r.output[0].nullable);
+        assert!(matches!(&r.plan.input, Input::Leaf(Leaf::Empty(cols)) if cols.len() == 1));
+        assert!(r.plan.output[0].nullable);
         let q = compile(path, Some("a int"), "SELECT rand(1) FROM t ORDER BY a LIMIT 1").unwrap();
         assert_eq!(run(q).unwrap()[0].num_rows(), 0);
     }
@@ -606,7 +606,7 @@ fn footer_metadata_and_conf_are_authoritative() {
         let mut d = source(&path, None);
         d.format = format;
         sess.conf.lock().unwrap().insert("spark.sql.sources.default".into(), "PARQUET".into());
-        assert!(read::tests::bind_relation(&sess, relation(d.clone())).unwrap().output[0].nullable);
+        assert!(read::tests::bind_relation(&sess, relation(d.clone())).unwrap().plan.output[0].nullable);
         sess.conf.lock().unwrap().insert("spark.sql.sources.default".into(), "orc".into());
         error(read::tests::bind_relation(&sess, relation(d)), "U-format");
     }
@@ -1019,7 +1019,7 @@ fn binding_reuses_discovery_without_reopening_the_file() {
     let bind = || analyze::analyze(plan.clone(), &op.conf, &evidence).unwrap();
     let read = bind();
     assert_eq!(read.plan, bind().plan);
-    assert_eq!(read.output[0].name, "a");
+    assert_eq!(read.plan.output[0].name, "a");
     let q = emit::emit(read, "removed".into()).unwrap();
     error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
 }
@@ -1228,8 +1228,8 @@ fn parquet_aliases_references_and_with_column_require_ascii_names() {
     error(bind(&file, None, "SELECT `\u{212a}` FROM t"), "U-case-collision");
     error(bind(&file, None, "SELECT k AS `É` FROM t"), "U-case-collision");
     let replaced = with_column(df, "K").unwrap();
-    assert_eq!(replaced.output.len(), 1);
-    assert_eq!(replaced.output[0].name, "K");
+    assert_eq!(replaced.plan.output.len(), 1);
+    assert_eq!(replaced.plan.output[0].name, "K");
 }
 
 #[test]

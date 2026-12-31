@@ -75,7 +75,7 @@ async fn alias_uses_the_generic_decode_discover_bind_and_render_path() {
     let evidence = discover_embedded(&op, collect(&plan, &op.conf.settings)).await;
     let read = analyze::analyze(plan, &op.conf, &evidence).unwrap();
     assert!(read.plan.order.is_empty());
-    assert!(read.output[0].nullable);
+    assert!(read.plan.output[0].nullable);
     let q = emit::emit(read, "mock".into()).unwrap();
     assert_eq!(q.sql, r#"SELECT _1 FROM (SELECT "value" AS _1 FROM "odd""name") q"#);
     assert!(q.has_scan && q.guards.is_empty());

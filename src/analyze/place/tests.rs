@@ -22,14 +22,88 @@ fn normalization_is_idempotent_and_preserves_schema() {
     ] {
         let mut r = bind(sql);
         let schema = crate::emit::schema(&r).unwrap();
-        normalize(&mut r).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
         let once = r.plan.clone();
-        normalize(&mut r).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
         assert_eq!(r.plan, once, "{sql}");
         assert_eq!(crate::emit::schema(&r).unwrap(), schema);
-        schedule(&mut r).unwrap();
+        schedule(&mut r.plan, &mut r.budget, &r.rules.ctx).unwrap();
         verify_placed(&r).unwrap();
     }
+}
+
+#[test]
+fn stage_exports_only_declared_columns_and_replays_row_bounds() {
+    let mut r = bind("SELECT id AS a, id AS b FROM range(10) ORDER BY id + 1 LIMIT 3");
+    place(&mut r).unwrap();
+    let verified = verify_stage(&r.plan, None, 1).unwrap();
+    assert_eq!(verified.rows.static_min_rows, 3);
+    assert_eq!(verified.rows.static_max_rows, 3);
+    let exported = verified.columns.iter().map(|(a, _)| a).collect::<Vec<_>>();
+    assert_eq!(exported, r.plan.output.iter().collect::<Vec<_>>());
+    assert_eq!(exported.len(), 2);
+    assert!(exported.iter().all(|a| a.id != 0 && a.id != r.plan.order[0].id));
+    assert!(verified.columns.iter().all(|(_, fact)| fact.unique));
+    r.plan.ops.push(Op::slot(999, Expr { kind: Kind::Ref(0), ty: T::Long, nullable: false }));
+    assert!(verify_placed(&r).is_err());
+
+    // Private non-zero VALUES ordinal cannot be aliased or leaked, and output
+    // nullability cannot claim non-null for a nullable producer.
+    let mut leak = bind("SELECT x FROM VALUES (1), (NULL) t(x)");
+    place(&mut leak).unwrap();
+    let Input::Leaf(Leaf::Values { ord, .. }) = leak.plan.input else { panic!() };
+    assert_ne!(ord, 0);
+    leak.plan.ops.push(Op::slot(999, Expr { kind: Kind::Ref(ord), ty: T::Long, nullable: false }));
+    leak.plan.output.push(Attr {
+        id: 999,
+        name: "ord_leak".into(),
+        ty: T::Long,
+        nullable: false,
+        qualifier: None,
+    });
+    assert!(verify_placed(&leak).is_err());
+
+    let mut bad_null = bind("SELECT x FROM VALUES (1), (NULL) t(x)");
+    place(&mut bad_null).unwrap();
+    bad_null.plan.output[0].nullable = false;
+    assert_eq!(verify_placed(&bad_null).unwrap_err().message(), "output nullability mismatch");
+
+    use crate::sources::{Scan, ScanColumn, ScanInput};
+    let mut bad_scan = bind("SELECT id FROM range(1)");
+    place(&mut bad_scan).unwrap();
+    bad_scan.plan.input = Input::Leaf(Leaf::Scan(Scan {
+        inputs: vec![ScanInput::NamedRelation(vec!["t".into()])].into(),
+        guards: vec![].into(),
+        columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
+        row_anchor: None,
+        bounds: None,
+    }));
+    bad_scan.plan.output[0].nullable = false;
+    assert_eq!(verify_placed(&bad_scan).unwrap_err().message(), "output nullability mismatch");
+}
+
+#[test]
+fn stage_depth_is_independent_of_unary_operator_count() {
+    let mut r = bind("SELECT id FROM range(2)");
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || {
+            for _ in 0..=MAX_STAGE_DEPTH {
+                r.plan.ops.push(Op::Limit { count: Some(2), offset: 0, order: vec![] });
+            }
+            place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, MAX_STAGE_DEPTH).unwrap();
+            assert!(r.plan.ops.is_empty());
+            verify_stage(&r.plan, None, MAX_STAGE_DEPTH).unwrap();
+            let err = verify_stage(&r.plan, None, MAX_STAGE_DEPTH + 1).err().unwrap();
+            assert!(err.message().contains("[U-expansion]"));
+            assert!(
+                place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, MAX_STAGE_DEPTH + 1)
+                    .is_err()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -120,16 +194,16 @@ fn sort_and_prefix_are_one_statement() {
 fn verifier_checks_scope_sources_and_duplicated_effects() {
     let mut r = bind("SELECT 10 DIV id FROM range(2)");
     place(&mut r).unwrap();
-    let Some(Op::Let(_, x)) = r.plan.ops.last().cloned() else { panic!() };
-    r.plan.ops.push(Op::Let(999, x));
+    let Some(Op::Let(Binding::Slot { expr: x, .. })) = r.plan.ops.last().cloned() else { panic!() };
+    r.plan.ops.push(Op::slot(999, x));
     assert!(verify_placed(&r).is_err());
     r.plan.ops.pop();
-    r.plan.ops.push(Op::One);
+    let original = std::mem::replace(&mut r.plan.input, Input::Leaf(Leaf::One));
     assert!(verify_placed(&r).is_err());
-    r.plan.ops.pop();
-    r.output[0].id = 0;
+    r.plan.input = original;
+    r.plan.output[0].id = 0;
     assert!(verify_placed(&r).is_err());
-    r.output[0].id = 999;
+    r.plan.output[0].id = 999;
     assert!(verify_placed(&r).is_err());
 }
 
@@ -139,8 +213,8 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         "SELECT IF(1 DIV id>0,4,4), (id+9223372036854775807)*0, \
                        (id+1)=(id+1), NULL AND TRUE, 1 BETWEEN 0 AND 2 FROM range(2)",
     );
-    normalize(&mut r).unwrap();
-    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
+    let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     let values = items
         .iter()
         .map(|(_, x)| match &x.kind {
@@ -150,10 +224,11 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         .collect::<Vec<_>>();
     assert_eq!(values, vec![L::Int(4), L::Long(0), L::Boolean(true), L::Null(T::Boolean), L::Boolean(true)]);
     let mut empty = bind("SELECT 1 DIV id FROM range(2) WHERE NULL AND TRUE");
-    normalize(&mut empty).unwrap();
-    assert!(matches!(empty.plan.ops.as_slice(), [Op::Empty(_)]));
+    normalize(&mut empty.plan, &mut empty.budget, &mut empty.import).unwrap();
+    assert!(matches!(empty.plan.input, Input::Leaf(Leaf::Empty(_))));
+    assert!(empty.plan.ops.is_empty());
     let mut live = bind("SELECT (1 DIV id)*0 FROM range(2)");
-    normalize(&mut live).unwrap();
+    normalize(&mut live.plan, &mut live.budget, &mut live.import).unwrap();
     assert!(live.plan.ops.iter().flat_map(Op::exprs).any(Expr::fallible));
 }
 
@@ -186,14 +261,16 @@ fn verifier_checks_guard_dominance_and_canonical_nullability() {
         .ops
         .iter()
         .find_map(|op| match op {
-            Op::Let(id, x) if matches!(x.kind, Kind::Guard(..)) => Some(reference(*id, x)),
+            Op::Let(Binding::Slot { id, expr: x, .. }) if matches!(x.kind, Kind::Guard(..)) => {
+                Some(reference(*id, x))
+            }
             _ => None,
         })
         .unwrap();
-    r.plan.ops.push(Op::Let(999, leaked));
+    r.plan.ops.push(Op::slot(999, leaked));
     assert!(verify_placed(&r).unwrap_err().message().contains("dominate"));
     r.plan.ops.pop();
-    let Some(Op::Let(_, x)) = r.plan.ops.last_mut() else { panic!() };
+    let Some(Op::Let(Binding::Slot { expr: x, .. })) = r.plan.ops.last_mut() else { panic!() };
     x.nullable = !x.nullable;
     assert!(verify_placed(&r).is_err());
 }
@@ -201,17 +278,17 @@ fn verifier_checks_guard_dominance_and_canonical_nullability() {
 #[test]
 fn decimal_divisor_nonzero_is_insufficient_for_totality() {
     let r = bind("SELECT 1.5/2.25");
-    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     assert!(infer(&items[0].1, &Columns::new()).risk);
     let r = bind("SELECT 1e0/2e0");
-    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     assert!(!infer(&items[0].1, &Columns::new()).risk);
 }
 
 #[test]
 fn simple_case_rebinds_each_key_like_case_key_when() {
     let r = bind("SELECT CASE (rand()<0.5) WHEN true THEN 1 WHEN false THEN 2 ELSE 3 END FROM range(5)");
-    let Some(Op::Project(items)) = r.plan.ops.last() else { panic!() };
+    let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     let branches = items[0].1.call(F::CaseWhen).unwrap();
     let occurrence = |i: usize| {
         let key = &branches[i].call(F::Eq).unwrap()[0];
@@ -229,7 +306,7 @@ fn sort_commutation_respects_demand_and_partial_keys() {
         let mut r = bind(&format!(
             "SELECT id FROM (SELECT id FROM range(4) ORDER BY {key}) WHERE 10 DIV id>0 {tail}"
         ));
-        normalize(&mut r).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
         let filter = r.plan.ops.iter().position(|op| matches!(op, Op::Filter(_))).unwrap();
         let sort = r.plan.ops.iter().position(|op| matches!(op, Op::Sort(_))).unwrap();
         assert_eq!(filter < sort, commute);
@@ -241,20 +318,22 @@ fn unknown_sort_key_fails_closed() {
     let mut r = bind("SELECT id FROM range(2) ORDER BY id");
     let Some(Op::Sort(keys)) = r.plan.ops.last_mut() else { panic!() };
     keys[0].id = 999;
-    assert_eq!(normalize(&mut r).unwrap_err().message(), "unknown sort key");
+    assert_eq!(
+        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap_err().message(),
+        "unknown sort key"
+    );
 
     let mut r = bind("SELECT x FROM VALUES (1),(2) t(x) ORDER BY x LIMIT 1");
     place(&mut r).unwrap();
-    // The private source ordinal has a definition but no column facts.
-    let [Op::Values { ord, .. }, Op::Sort(keys), Op::Limit { order, .. }] = r.plan.ops.as_mut_slice() else {
-        panic!()
-    };
+    // The private source ordinal is reserved in `seen` but excluded from visible scope `ids`.
+    let Input::Leaf(Leaf::Values { ord, .. }) = &r.plan.input else { panic!() };
+    let [Op::Sort(keys), Op::Limit { order, .. }] = r.plan.ops.as_mut_slice() else { panic!() };
     keys[0].id = *ord;
     order[0].id = *ord;
     r.plan.order[0].id = *ord;
     let err = verify_placed(&r).unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
-    assert_eq!(err.message(), "unknown sort key");
+    assert_eq!(err.message(), "invalid single-source pipeline");
 }
 
 #[test]
@@ -310,9 +389,9 @@ fn reverse_order_random_guard_rejected() {
     assert!(err.message().contains("[U-random-guard]"), "{err}");
 }
 
-fn scan() -> Op {
+fn scan() -> Leaf {
     use crate::sources::{Scan, ScanColumn, ScanInput};
-    Op::Scan(Scan {
+    Leaf::Scan(Scan {
         inputs: vec![ScanInput::NamedRelation(vec!["fixture".into()])].into(),
         guards: Default::default(),
         columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
@@ -325,8 +404,8 @@ fn scan() -> Op {
 fn file_source_bounds_and_ordinal_are_independent() {
     for (op, min, max, ordinal) in [
         (scan(), 0, u64::MAX, false),
-        (Op::Empty(vec![(1, T::Long)]), 0, 0, false),
-        (Op::Local { columns: vec![1], ord: 2, rows: 0, ranges: vec![LocalBounds::Unknown] }, 0, 0, true),
+        (Leaf::Empty(vec![(1, T::Long)]), 0, 0, false),
+        (Leaf::Local { columns: vec![1], ord: 2, rows: 0, ranges: vec![LocalBounds::Unknown] }, 0, 0, true),
     ] {
         let mut cols = Columns::new();
         let props = facts::source(&op, &mut cols);
@@ -340,7 +419,8 @@ fn file_source_bounds_and_ordinal_are_independent() {
 #[test]
 fn verifier_reconstructs_file_order_and_checks_anchor_presence() {
     let mut r = bind("SELECT id FROM range(10) ORDER BY id LIMIT 2");
-    r.plan.ops[0] = scan();
+    r.plan.input = Input::Leaf(scan());
+    r.plan.output[0].nullable = true;
     place(&mut r).unwrap();
     let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
     assert_eq!(order.len(), 1);
@@ -355,31 +435,31 @@ fn verifier_reconstructs_file_order_and_checks_anchor_presence() {
     let Some(Op::Limit { order, .. }) = r.plan.ops.last_mut() else { panic!() };
     order.clear();
     assert!(verify_placed(&r).is_err());
-    r.plan.ops[0] = scan();
+    r.plan.input = Input::Leaf(scan());
+    r.plan.output[0].nullable = true;
     verify_placed(&r).unwrap();
-    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Scan(s)) = &mut r.plan.input else { panic!() };
     s.columns.push(s.columns[0].clone());
     assert!(verify_placed(&r).is_err());
-    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Scan(s)) = &mut r.plan.input else { panic!() };
     s.columns[1].id = 0;
     assert!(verify_placed(&r).is_err());
-    r.plan.ops[0] = scan();
-    r.plan.ops.push(scan());
+    r.plan.input = Input::Leaf(Leaf::Empty(vec![(1, T::Long), (1, T::Long)]));
     assert!(verify_placed(&r).is_err());
 
     let mut r = bind("SELECT 1 DIV 0 FROM range(10)");
-    r.plan.ops[0] = scan();
+    r.plan.input = Input::Leaf(scan());
     place(&mut r).unwrap();
-    let Op::Scan(s) = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Scan(s)) = &mut r.plan.input else { panic!() };
     assert_eq!(s.row_anchor, Some(1));
     s.columns[0].names = vec![None].into();
     assert!(verify_placed(&r).is_err());
-    r.plan.ops[0] = scan();
+    r.plan.input = Input::Leaf(scan());
     assert!(verify_placed(&r).is_err());
 
     let mut r = bind("SELECT rand(7) FROM range(10)");
     place(&mut r).unwrap();
-    r.plan.ops[0] = scan();
+    r.plan.input = Input::Leaf(scan());
     assert!(verify_placed(&r).is_err());
 }
 
@@ -394,7 +474,9 @@ fn verifier_checks_filter_barrier_before_discharging_the_terminal() {
     let Op::Filter(original) = r.plan.ops[i].clone() else { panic!() };
     let Kind::Guard(prev, Test::True, body) = &original.kind else { panic!() };
     let last = body.id().unwrap();
-    assert!(matches!(&r.plan.ops[i-1], Op::Let(id,x) if *id == last && matches!(x.kind, Kind::Guard(..))));
+    assert!(
+        matches!(&r.plan.ops[i-1], Op::Let(Binding::Slot { id, expr: x, .. }) if *id == last && matches!(x.kind, Kind::Guard(..)))
+    );
     for kind in [
         Kind::Guard(999, Test::True, body.clone()),
         Kind::Guard(last, Test::True, body.clone()),
@@ -405,7 +487,7 @@ fn verifier_checks_filter_barrier_before_discharging_the_terminal() {
         r.plan.ops[i] = Op::Filter(Expr { kind, ..original.clone() });
         assert!(verify_placed(&r).is_err());
     }
-    r.plan.ops[i] = Op::Let(999, *body.clone());
+    r.plan.ops[i] = Op::slot(999, *body.clone());
     assert!(verify_placed(&r).unwrap_err().message().contains("dominate"));
     r.plan.ops[i] = Op::Filter(original);
     verify_placed(&r).unwrap();
@@ -415,8 +497,8 @@ fn verifier_checks_filter_barrier_before_discharging_the_terminal() {
 fn verifier_rejects_materialization_without_ordinal_and_missing_tie_breaker() {
     let mut r = bind("SELECT rand() FROM range(10)");
     place(&mut r).unwrap();
-    assert!(r.plan.ops.contains(&Op::Boundary));
-    r.plan.ops[0] = scan();
+    assert!(r.plan.ops.iter().any(|op| matches!(op, Op::Let(Binding::Slot { materialize: true, .. }))));
+    r.plan.input = Input::Leaf(scan());
     assert!(verify_placed(&r).is_err());
     for sql in [
         "SELECT id FROM range(10) ORDER BY id % 2 LIMIT 2",
@@ -445,8 +527,8 @@ fn aggregate_verifier_replays_scope_proofs_and_cardinality() {
     let index = r.plan.ops.iter().position(|op| matches!(op, Op::Aggregate { .. })).unwrap();
     let original = r.plan.clone();
     let anchor = r.plan.aggregates[0].anchor.unwrap();
-    assert!(!r.output.iter().any(|a| a.id == anchor.0));
-    let Op::Let(_, nonatom) = r.plan.ops[index - 1].clone() else { panic!() };
+    assert!(!r.plan.output.iter().any(|a| a.id == anchor.0));
+    let Op::Let(Binding::Slot { expr: nonatom, .. }) = r.plan.ops[index - 1].clone() else { panic!() };
     assert!(!nonatom.atom());
     for change in 0..9 {
         r.plan = original.clone();
@@ -465,18 +547,18 @@ fn aggregate_verifier_replays_scope_proofs_and_cardinality() {
         assert!(verify_placed(&r).is_err(), "mutation {change}");
     }
     r.plan = original.clone();
-    let first = r.output[0].id;
-    r.output[0].id = anchor.0;
+    let first = r.plan.output[0].id;
+    r.plan.output[0].id = anchor.0;
     assert!(verify_placed(&r).is_err());
-    r.output[0].id = first;
+    r.plan.output[0].id = first;
     let mut seed = bind("SELECT rand(7) FROM range(2)");
     place(&mut seed).unwrap();
     let seeded = seed.plan.ops.iter().flat_map(Op::exprs).find(|x| seeded(x)).unwrap().clone();
     for op in [
-        Op::Let(999, Expr { kind: Kind::Ref(1), ty: T::Long, nullable: false }),
-        Op::Let(1, Expr::lit(L::Int(2)).unwrap()),
-        Op::Boundary,
-        Op::Let(999, seeded),
+        Op::slot(999, Expr { kind: Kind::Ref(1), ty: T::Long, nullable: false }),
+        Op::slot(1, Expr::lit(L::Int(2)).unwrap()),
+        Op::Let(Binding::Slot { id: 999, expr: Expr::lit(L::Int(1)).unwrap(), materialize: true }),
+        Op::slot(999, seeded),
         Op::Limit { count: Some(1), offset: 0, order: vec![SortKey { id: 0, desc: false, first: true }] },
     ] {
         r.plan = original.clone();
@@ -489,11 +571,12 @@ fn aggregate_verifier_replays_scope_proofs_and_cardinality() {
 fn aggregate_empty_prefix_and_unbounded_scan() {
     let mut r = bind("SELECT sum(x),count(*) FROM (SELECT 1 DIV id x, id FROM range(2) LIMIT 0)");
     place(&mut r).unwrap();
-    assert!(matches!(&r.plan.ops[..], [Op::Empty(cols),Op::Aggregate{..}] if cols.len()==1));
+    assert!(matches!(&r.plan.input, Input::Leaf(Leaf::Empty(cols)) if cols.len() == 1));
+    assert!(matches!(&r.plan.ops[..], [Op::Aggregate { .. }]));
     assert!(!r.plan.ops.iter().any(Op::fallible));
     for op in ["sum", "avg"] {
         let mut r = bind(&format!("SELECT {op}(id) FROM range(2)"));
-        r.plan.ops[0] = scan();
+        r.plan.input = Input::Leaf(scan());
         assert!(place(&mut r).unwrap_err().message().contains("[U-aggregate-call]"));
     }
 }
@@ -515,7 +598,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
     assert!(matches!(proof(&r), AggProof::IntSum { rows: 3, .. }));
     let filtered = || {
         let mut r = bind("SELECT sum(id) FROM range(20) WHERE id BETWEEN 0 AND 10");
-        r.plan.ops[0] = scan();
+        r.plan.input = Input::Leaf(scan());
         r
     };
     let mut unbounded = filtered();
@@ -523,7 +606,7 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
     let err = place(&mut unbounded).unwrap_err();
     assert!(err.message().contains("[U-aggregate-call]"), "{err}");
     let mut r = filtered();
-    let Op::Scan(input) = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Scan(input)) = &mut r.plan.input else { panic!() };
     input.bounds = Some(crate::sources::ScanBounds { rows: 20, ranges: HashMap::new() });
     place(&mut r).unwrap();
     assert_eq!(proof(&r), AggProof::IntSum { rows: 20, interval: (0, 10) });
@@ -534,24 +617,24 @@ fn aggregate_proofs_replay_slice_and_filter_domains() {
 fn aggregate_verifier_rejects_forged_intermediate_types() {
     let mut r = bind("SELECT sum(id) FROM range(2)");
     let mut source = scan();
-    let Op::Scan(input) = &mut source else { panic!() };
+    let Leaf::Scan(input) = &mut source else { panic!() };
     input.bounds = Some(crate::sources::ScanBounds { rows: 2, ranges: HashMap::new() });
     input.columns[0].ty = T::Byte;
-    r.plan.ops[0] = source;
-    let Op::Aggregate { calls, .. } = &mut r.plan.ops[1] else { panic!() };
+    r.plan.input = Input::Leaf(source);
+    let Op::Aggregate { calls, .. } = &mut r.plan.ops[0] else { panic!() };
     let arg = calls[0].1.arg.as_mut().unwrap();
     arg.ty = T::Byte;
     place(&mut r).unwrap();
-    let Op::Aggregate { calls, .. } = &mut r.plan.ops[1] else { panic!() };
+    let Op::Aggregate { calls, .. } = &mut r.plan.ops[0] else { panic!() };
     let arg = calls[0].1.arg.as_mut().unwrap();
-    let alias = Op::Let(999, arg.clone());
+    let alias = Op::slot(999, arg.clone());
     arg.kind = Kind::Ref(999);
-    r.plan.ops.insert(1, alias);
+    r.plan.ops.insert(0, alias);
     verify_placed(&r).unwrap();
-    let Op::Scan(input) = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Scan(input)) = &mut r.plan.input else { panic!() };
     input.columns[0].ty = T::Long;
     assert_eq!(verify_placed(&r).unwrap_err().message(), "reference type mismatch");
-    let Op::Let(_, x) = &mut r.plan.ops[1] else { panic!() };
+    let Op::Let(Binding::Slot { expr: x, .. }) = &mut r.plan.ops[0] else { panic!() };
     x.kind = Kind::Lit(L::Long(1000));
     assert_eq!(verify_placed(&r).unwrap_err().message(), "literal type mismatch");
 }
@@ -563,7 +646,8 @@ fn aggregate_partial_result_precedes_top_k() {
     place(&mut r).unwrap();
     let pos = |test: fn(&Op) -> bool| r.plan.ops.iter().position(test).unwrap();
     let aggregate = pos(|op| matches!(op, Op::Aggregate { .. }));
-    let divide = pos(|op| matches!(op, Op::Let(_, x) if x.call(F::Quotient).is_some()));
+    let divide =
+        pos(|op| matches!(op, Op::Let(Binding::Slot { expr: x, .. }) if x.call(F::Quotient).is_some()));
     let sort = pos(|op| matches!(op, Op::Sort(_)));
     let limit = pos(|op| matches!(op, Op::Limit { .. }));
     assert!(aggregate < divide && divide < sort && sort < limit);
@@ -575,7 +659,12 @@ fn aggregate_verifier_rejects_partial_work_after_peer_selection() {
         let sql = format!("SELECT 1 DIV x FROM VALUES (0,1),(1,1),(2,2) t(x,y) GROUP BY x,y {order}");
         let mut r = bind(&sql);
         place(&mut r).unwrap();
-        let pos = r.plan.ops.iter().position(|op| matches!(op, Op::Let(_, x) if x.fallible())).unwrap();
+        let pos = r
+            .plan
+            .ops
+            .iter()
+            .position(|op| matches!(op, Op::Let(Binding::Slot { expr: x, .. }) if x.fallible()))
+            .unwrap();
         r.plan.ops.insert(pos, Op::Limit { count: Some(1), offset: 0, order: r.plan.order.clone() });
         assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible expression after peer limit");
     }
@@ -584,11 +673,11 @@ fn aggregate_verifier_rejects_partial_work_after_peer_selection() {
 #[test]
 fn fallible_inline_table_cannot_be_cut_from_a_dead_prefix() {
     let mut r = bind("SELECT count(*) FROM VALUES (1) t(x) WHERE false");
-    let Op::Values { rows, .. } = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Values { rows, .. }) = &mut r.plan.input else { panic!() };
     rows[0][0] = F::Quotient
         .bind(vec![Expr::lit(L::Int(1)).unwrap(), Expr::lit(L::Int(0)).unwrap()], &r.rules.ctx)
         .unwrap();
-    let err = normalize(&mut r).unwrap_err();
+    let err = normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap_err();
     assert!(err.message().contains("[U-local]"));
 }
 
@@ -605,8 +694,9 @@ fn partial_division_has_no_scalar_range() {
     for op in ["DIV", "%"] {
         let r = bind(&format!("SELECT 10 {op} (id-3) FROM range(8)"));
         let mut cols = Columns::new();
-        facts::source(&r.plan.ops[0], &mut cols);
-        let Op::Project(items) = &r.plan.ops[1] else { panic!() };
+        let Input::Leaf(leaf) = &r.plan.input;
+        facts::source(leaf, &mut cols);
+        let Op::Let(Binding::Project(items)) = &r.plan.ops[0] else { panic!() };
         let f = infer(&items[0].1, &cols);
         assert!(f.risk && f.range.is_none(), "{op}: {f:?}");
     }
@@ -627,26 +717,28 @@ fn aggregate_guard_verifier_checks_extracted_operands_and_filters() {
     let index = r.plan.ops.iter().position(|op| matches!(op, Op::Aggregate { .. })).unwrap();
     let Op::Aggregate { calls, .. } = &r.plan.ops[index] else { panic!() };
     let pred = calls[0].1.filter.as_ref().unwrap().id().unwrap();
-    let guarded: Vec<_> = r
-        .plan
-        .ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            Op::Let(_, Expr { kind: Kind::Guard(id, Test::True, _), .. }) if *id == pred => Some(i),
-            _ => None,
-        })
-        .collect();
+    let guarded: Vec<_> =
+        r.plan
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match op {
+                Op::Let(Binding::Slot {
+                    expr: Expr { kind: Kind::Guard(id, Test::True, _), .. }, ..
+                }) if *id == pred => Some(i),
+                _ => None,
+            })
+            .collect();
     assert_eq!(guarded.len(), 2);
     // Keep both guards, but make the parent fallible as well. The
     // verifier must recover competing failures through the CAST slot.
-    let Op::Let(_, x) = &mut r.plan.ops[guarded[1]] else { panic!() };
+    let Op::Let(Binding::Slot { expr: x, .. }) = &mut r.plan.ops[guarded[1]] else { panic!() };
     let Kind::Guard(_, _, body) = &mut x.kind else { panic!() };
     **body = F::Div.bind(body.call(F::Add).unwrap().to_vec(), &r.rules.ctx).unwrap();
     assert_filter_refusal(verify_placed(&r));
     for i in guarded {
         r.plan = original.clone();
-        let Op::Let(_, x) = &mut r.plan.ops[i] else { panic!() };
+        let Op::Let(Binding::Slot { expr: x, .. }) = &mut r.plan.ops[i] else { panic!() };
         let Kind::Guard(_, _, value) = &x.kind else { panic!() };
         *x = *value.clone();
         let error = verify_placed(&r).unwrap_err();
@@ -696,7 +788,7 @@ fn aggregate_verifier_rejects_repeated_partial_updates_under_filter() {
         call.func = unfiltered[0].1.func;
         call.ty = unfiltered[0].1.ty.clone();
         call.proof = unfiltered[0].1.proof;
-        r.output[0].ty = call.ty.clone();
+        r.plan.output[0].ty = call.ty.clone();
         assert_filter_refusal(verify_placed(&r));
     }
 }
@@ -730,7 +822,7 @@ fn aggregate_verifier_tracks_nullable_constants_through_slots() {
             }
         }
         for op in &mut r.plan.ops {
-            if let Op::Let(_, x) = op {
+            if let Op::Let(Binding::Slot { expr: x, .. }) = op {
                 rewrite_try_cast(x, &mut replaced);
             }
         }
@@ -743,7 +835,7 @@ fn aggregate_verifier_tracks_nullable_constants_through_slots() {
 fn aggregate_verifier_checks_decimal_intermediate_overflow() {
     let mut r = bind("SELECT sum(CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(1)");
     place(&mut r).unwrap();
-    let Op::Range { end, .. } = &mut r.plan.ops[0] else { panic!() };
+    let Input::Leaf(Leaf::Range { end, .. }) = &mut r.plan.input else { panic!() };
     *end = 2;
     let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
     let Some(AggProof::DecimalSum { rows, .. }) = &mut calls[0].1.proof else { panic!() };
@@ -785,7 +877,8 @@ fn aggregate_proofs_are_typed_and_mandatory() {
 fn tuple_grouping_prunes_empty_groups_and_limits_null_keys_to_the_suffix() {
     let mut empty = bind("SELECT id, count(DISTINCT id, id + 1) FROM range(0) GROUP BY id");
     place(&mut empty).unwrap();
-    assert!(matches!(empty.plan.ops.as_slice(), [Op::Empty(_)]));
+    assert!(matches!(empty.plan.input, Input::Leaf(Leaf::Empty(_))));
+    assert!(empty.plan.ops.is_empty());
     assert!(empty.plan.aggregates.is_empty());
 
     let mut r = bind("SELECT count(DISTINCT NULL, id) FROM range(3) GROUP BY id");
@@ -832,10 +925,10 @@ fn aggregate_tuple_rewrite_and_call_identity_survive_placement() {
     let Op::Aggregate { calls, .. } = r.plan.ops.last().unwrap() else { panic!() };
     assert_eq!(calls.len(), 5);
     assert!(!calls[0].1.distinct);
-    assert_eq!(r.output[0].id, r.output[1].id);
-    assert_ne!(r.output[2].id, r.output[3].id);
-    assert_ne!(r.output[4].id, r.output[5].id);
-    assert_eq!(r.output[5].id, r.output[6].id);
+    assert_eq!(r.plan.output[0].id, r.plan.output[1].id);
+    assert_ne!(r.plan.output[2].id, r.plan.output[3].id);
+    assert_ne!(r.plan.output[4].id, r.plan.output[5].id);
+    assert_eq!(r.plan.output[5].id, r.plan.output[6].id);
 }
 
 #[test]

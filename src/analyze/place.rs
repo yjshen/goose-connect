@@ -18,9 +18,20 @@ pub(super) fn range_rows(start: i64, end: i64, step: i64) -> u64 {
 }
 
 pub fn place(r: &mut Read) -> Result<()> {
-    normalize(r)?;
-    schedule(r)?;
+    place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, 1)?;
     verify_placed(r)
+}
+
+fn place_stage(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    import: &mut Option<Import>,
+    ctx: &Ctx,
+    depth: usize,
+) -> Result<()> {
+    check_stage_depth(depth)?;
+    normalize(plan, budget, import)?;
+    schedule(plan, budget, ctx)
 }
 
 #[derive(Clone, Copy)]
@@ -43,14 +54,14 @@ impl Rows {
     }
 }
 
-fn prune(ops: &mut Vec<Op>, output: &[Attr]) -> bool {
+fn prune(source: &mut Leaf, ops: &mut Vec<Op>, output: &[Attr]) -> bool {
     let mut below_aggregate = false;
     let mut below_filter = false;
     let mut dropped_partial = false;
     let mut live: HashSet<_> = output.iter().map(|c| c.id).collect();
     for op in ops.iter_mut().rev() {
         match op {
-            Op::Project(items) => {
+            Op::Let(Binding::Project(items)) => {
                 for (id, x) in items.iter().rev() {
                     if live.contains(id) {
                         x.refs(&mut live);
@@ -75,24 +86,28 @@ fn prune(ops: &mut Vec<Op>, output: &[Attr]) -> bool {
                     }
                 }
             }
-            Op::Empty(cols) => cols.retain(|(id, _)| live.contains(id)),
             Op::Sort(keys) => live.extend(keys.iter().map(|k| k.id)),
-            Op::Let(id, _) if !live.contains(id) => *op = Op::Project(vec![]),
+            Op::Let(Binding::Slot { id, .. }) if !live.contains(id) => {
+                *op = Op::Let(Binding::Project(vec![]))
+            }
             Op::Filter(x) => {
                 below_filter = below_aggregate;
                 x.refs(&mut live);
             }
-            Op::Let(_, x) => x.refs(&mut live),
+            Op::Let(Binding::Slot { expr: x, .. }) => x.refs(&mut live),
             _ => {}
         }
     }
-    ops.retain(|op| !matches!(op, Op::Project(items) if items.is_empty()));
+    if let Leaf::Empty(cols) = source {
+        cols.retain(|(id, _)| live.contains(id));
+    }
+    ops.retain(|op| !matches!(op, Op::Let(Binding::Project(items)) if items.is_empty()));
     dropped_partial
 }
 
-fn empty(output: &[Attr]) -> Vec<Op> {
+fn empty(output: &[Attr]) -> Leaf {
     let mut seen = HashSet::new();
-    vec![Op::Empty(output.iter().filter(|a| seen.insert(a.id)).map(|a| (a.id, a.ty.clone())).collect())]
+    Leaf::Empty(output.iter().filter(|a| seen.insert(a.id)).map(|a| (a.id, a.ty.clone())).collect())
 }
 
 fn record(id: Id, x: &Expr, cols: &mut Columns, aliases: &mut HashMap<Id, Expr>) {
@@ -127,27 +142,29 @@ fn simplify_value(
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
-fn normalize(r: &mut Read) -> Result<()> {
+fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>) -> Result<()> {
+    let Input::Leaf(source) = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
     // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
-    if let Some(Op::Values { rows, .. }) = r.plan.ops.first()
+    if let Leaf::Values { rows, .. } = source
         && rows.iter().flatten().any(Expr::fallible)
     {
         return Err(unsupported("local", "fallible inline table"));
     }
-    let aggregating = !r.plan.aggregates.is_empty();
+    let aggregating = !plan.aggregates.is_empty();
     let mut dropped_partial = false;
     loop {
-        let before = r.plan.ops.clone();
-        r.budget.charge(before.len())?;
-        dropped_partial |= prune(&mut r.plan.ops, &r.output);
+        let before_input = source.clone();
+        let before = plan.ops.clone();
+        // The input still counts as one operator against the query budget.
+        budget.charge(1 + before.len())?;
+        dropped_partial |= prune(source, &mut plan.ops, &plan.output);
         // A counted consumer can stop after a prefix of passing rows.
-        let last_slice = r.plan.ops.iter().rposition(|op| matches!(op, Op::Limit { .. }));
-        let mut iter = std::mem::take(&mut r.plan.ops).into_iter();
-        let first = iter.next().ok_or_else(|| Status::internal("missing source"))?;
+        let last_slice = plan.ops.iter().rposition(|op| matches!(op, Op::Limit { .. }));
+        let iter = std::mem::take(&mut plan.ops).into_iter();
         let mut cols = Columns::new();
-        let mut rows = facts::source(&first, &mut cols).rows;
-        let mut ops = vec![first];
+        let mut rows = facts::source(source, &mut cols).rows;
+        let mut ops = vec![];
         let mut aliases = HashMap::new();
         let mut previous_sort = None;
         let mut random_rows = false;
@@ -163,7 +180,7 @@ fn normalize(r: &mut Read) -> Result<()> {
                     skipped_groups + ops.iter().filter(|x| matches!(x, Op::Aggregate { .. })).count();
                 // Only a global finalizer needs an empty tuple grouping.
                 // A grouped finalizer stays empty, so prune both stages.
-                let stages = &r.plan.aggregates;
+                let stages = &plan.aggregates;
                 let stage = stages.get(removed).ok_or_else(|| Status::internal("missing aggregate stage"))?;
                 empty_tuple = stage.tuple_keys > 0
                     && stages.get(removed + 1).is_some_and(|outer| outer.bound_keys == 0);
@@ -171,7 +188,7 @@ fn normalize(r: &mut Read) -> Result<()> {
                     skipped_groups += 1;
                     continue;
                 }
-                r.plan.aggregates.drain(..removed);
+                plan.aggregates.drain(..removed);
                 skipped_groups = 0;
                 let mut empty_cols = vec![];
                 for x in keys
@@ -180,7 +197,7 @@ fn normalize(r: &mut Read) -> Result<()> {
                     .chain(calls.iter_mut().flat_map(|(_, c)| c.filter.iter_mut().chain(&mut c.arg)))
                 {
                     if !x.atom() {
-                        *x = reference(r.budget.id()?, x);
+                        *x = reference(budget.id()?, x);
                     }
                     if let Some(id) = x.id()
                         && !empty_cols.iter().any(|(i, _)| *i == id)
@@ -188,10 +205,11 @@ fn normalize(r: &mut Read) -> Result<()> {
                         empty_cols.push((id, x.ty.clone()));
                     }
                 }
-                ops = vec![Op::Empty(empty_cols)];
-                r.import = None;
+                *source = Leaf::Empty(empty_cols);
+                ops.clear();
+                *import = None;
                 cols.clear();
-                facts::source(&ops[0], &mut cols);
+                facts::source(source, &mut cols);
                 aliases.clear();
             } else {
                 empty_tuple = false;
@@ -200,10 +218,10 @@ fn normalize(r: &mut Read) -> Result<()> {
                 Op::Aggregate { keys, mut calls } => {
                     for (_, call) in &mut calls {
                         if let Some(pred) = call.filter.take() {
-                            call.filter = Some(simplify(pred, true, &aliases, &mut r.budget)?);
+                            call.filter = Some(simplify(pred, true, &aliases, budget)?);
                         }
                         if let Some(x) = call.arg.take() {
-                            call.arg = Some(simplify_value(x, &aliases, &mut r.budget, true)?);
+                            call.arg = Some(simplify_value(x, &aliases, budget, true)?);
                         }
                     }
                     rows = facts::aggregate(&keys, &calls, rows, &mut cols, &mut random_rows).rows;
@@ -211,12 +229,12 @@ fn normalize(r: &mut Read) -> Result<()> {
                     aliases.clear();
                     ops.push(Op::Aggregate { keys, calls });
                 }
-                Op::Project(mut items) => {
+                Op::Let(Binding::Project(mut items)) => {
                     for (id, x) in &mut items {
                         *x = simplify_value(
                             std::mem::replace(x, Expr::null(T::Null)),
                             &aliases,
-                            &mut r.budget,
+                            budget,
                             aggregating,
                         )?;
                         record(*id, x, &mut cols, &mut aliases);
@@ -224,15 +242,15 @@ fn normalize(r: &mut Read) -> Result<()> {
                             previous_sort = None;
                         }
                     }
-                    ops.push(Op::Project(items));
+                    ops.push(Op::Let(Binding::Project(items)));
                 }
-                Op::Let(id, x) => {
-                    let x = simplify_value(x, &aliases, &mut r.budget, aggregating)?;
+                Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
+                    let x = simplify_value(x, &aliases, budget, aggregating)?;
                     record(id, &x, &mut cols, &mut aliases);
-                    ops.push(Op::Let(id, x));
+                    ops.push(Op::slot(id, x));
                 }
                 Op::Filter(x) => {
-                    let x = simplify(x, true, &aliases, &mut r.budget)?;
+                    let x = simplify(x, true, &aliases, budget)?;
                     if let Some(pass) = boolean(&x) {
                         if !pass {
                             rows = Rows::exact(0);
@@ -242,7 +260,7 @@ fn normalize(r: &mut Read) -> Result<()> {
                     rows.static_min_rows = 0;
                     let predicate = infer(&x, &cols);
                     random_rows |= predicate.volatile;
-                    let all = last_slice.is_none_or(|i| i <= index + 1);
+                    let all = last_slice.is_none_or(|i| i <= index);
                     let can_move = !predicate.volatile && (!predicate.risk || all);
                     facts::refine(&x, &mut cols);
                     if !can_move {
@@ -294,11 +312,10 @@ fn normalize(r: &mut Read) -> Result<()> {
                     let split = ops
                         .iter()
                         .rposition(|op| match op {
-                            Op::Project(items) => items.iter().any(|(_, x)| x.produces_draw()),
+                            Op::Let(Binding::Project(items)) => items.iter().any(|(_, x)| x.produces_draw()),
                             _ => true,
                         })
-                        .expect("source precedes slice")
-                        + 1;
+                        .map_or(0, |i| i + 1);
                     let projections = ops.split_off(split);
                     if let Some(Op::Limit { count: prev, offset: skip, .. }) = ops.last() {
                         if let Some(n) = prev {
@@ -315,16 +332,16 @@ fn normalize(r: &mut Read) -> Result<()> {
             }
         }
         if rows.static_max_rows == 0 {
-            r.plan.ops = empty(&r.output);
-            r.plan.aggregates.clear();
-            r.import = None;
+            *source = empty(&plan.output);
+            plan.aggregates.clear();
+            *import = None;
             return Ok(());
         }
-        r.plan.ops = ops;
-        if before == r.plan.ops {
+        plan.ops = ops;
+        if before_input == *source && before == plan.ops {
             // Spark can evaluate a local projection before pruning it under
             // a filter. A dead prefix has already been replaced with Empty.
-            if dropped_partial && matches!(before.first(), Some(Op::Values { .. } | Op::Local { .. })) {
+            if dropped_partial && matches!(source, Leaf::Values { .. } | Leaf::Local { .. }) {
                 return Err(unsupported("local", "unproved eager local projection under aggregate"));
             }
             return Ok(());
@@ -332,13 +349,13 @@ fn normalize(r: &mut Read) -> Result<()> {
     }
 }
 
-fn clamp(ops: &mut [Op]) {
-    let Some((Op::Range { start, end, step, .. }, tail)) = ops.split_first_mut() else {
+fn clamp(source: &mut Leaf, ops: &[Op]) {
+    let Leaf::Range { start, end, step, .. } = source else {
         return;
     };
-    for op in tail {
+    for op in ops {
         match op {
-            Op::Project(_) => continue,
+            Op::Let(Binding::Project(_)) => continue,
             Op::Limit { count: Some(n), offset, .. } => {
                 let take = n.saturating_add(*offset);
                 if take < range_rows(*start, *end, *step) {
@@ -429,7 +446,7 @@ impl Placement<'_> {
         let atom = reference(id, &x);
         let f = facts::placed(&x, &self.cols);
         self.cols.insert(id, f);
-        self.ops.push(Op::Let(id, x));
+        self.ops.push(Op::slot(id, x));
         atom
     }
 
@@ -798,18 +815,18 @@ fn check_updates(
     Ok(())
 }
 
-fn schedule(r: &mut Read) -> Result<()> {
-    clamp(&mut r.plan.ops);
-    let mut ops = std::mem::take(&mut r.plan.ops).into_iter();
-    let mut source = ops.next().ok_or_else(|| Status::internal("missing source"))?;
-    if let Op::Values { rows, .. } = &mut source {
+fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
+    let Input::Leaf(source) = &mut plan.input;
+    clamp(source, &plan.ops);
+    let mut ops = std::mem::take(&mut plan.ops).into_iter();
+    if let Leaf::Values { rows, .. } = source {
         // VALUES precedes every slot. Discharge foldable With keys here,
         // preserving the schema already derived from the original cells.
         let aliases = HashMap::new();
         let mut refs = HashSet::new();
         for cell in rows.iter_mut().flatten().filter(|x| !x.atom()) {
             let value = std::mem::replace(cell, Expr::null(T::Null));
-            *cell = simplify_value(value, &aliases, &mut r.budget, !r.plan.aggregates.is_empty())?;
+            *cell = simplify_value(value, &aliases, budget, !plan.aggregates.is_empty())?;
             cell.refs(&mut refs);
             if !refs.is_empty() {
                 return Err(unsupported("local", "unfolded shared input in VALUES"));
@@ -818,11 +835,11 @@ fn schedule(r: &mut Read) -> Result<()> {
     }
     let mut cols = Columns::new();
     let facts::SourceProperties { mut rows, has_ordinal } =
-        facts::input(&source, &mut cols, !r.plan.aggregates.is_empty());
+        facts::input(source, &mut cols, !plan.aggregates.is_empty());
     let mut group_keys = HashSet::new();
     let mut p = Placement {
-        budget: &mut r.budget,
-        ops: vec![source],
+        budget,
+        ops: vec![],
         cols,
         pending: HashMap::new(),
         producers: HashMap::new(),
@@ -840,7 +857,7 @@ fn schedule(r: &mut Read) -> Result<()> {
     let mut ordinal = has_ordinal.then_some(Ordinal);
     let mut unique = has_ordinal;
     let mut random_order = false;
-    let mut stages = r.plan.aggregates.iter();
+    let mut stages = plan.aggregates.iter();
     while let Some(op) = ops.next() {
         if ordinal.is_none() && op.exprs().iter().any(|x| seeded(x)) {
             return Err(unsupported("seed-source", "source has no row ordinal"));
@@ -870,7 +887,7 @@ fn schedule(r: &mut Read) -> Result<()> {
                 order.clear();
                 p.ops.push(Op::Aggregate { keys, calls });
             }
-            Op::Project(items) => {
+            Op::Let(Binding::Project(items)) => {
                 if ordinal.is_none() && items.iter().any(|(_, x)| x.produces_draw()) {
                     return Err(unsupported("draw-scan", "volatile projection on a file scan"));
                 }
@@ -893,15 +910,18 @@ fn schedule(r: &mut Read) -> Result<()> {
                 if pinned {
                     p.seed_scope.extend(p.seeds.drain());
                     p.filter_barrier = None;
-                    p.ops.push(Op::Boundary);
+                    let Some(Op::Let(Binding::Slot { materialize, .. })) = p.ops.last_mut() else {
+                        return Err(Status::internal("missing volatile projection slot"));
+                    };
+                    *materialize = true;
                 }
             }
-            Op::Let(id, x) => {
+            Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
                 p.cols.insert(id, infer(&x, &p.cols));
                 p.pending.insert(id, x);
             }
             Op::Filter(x) => {
-                p.filter(x, &r.rules.ctx)?;
+                p.filter(x, ctx)?;
                 rows.static_min_rows = 0;
             }
             Op::Sort(keys) => {
@@ -927,7 +947,7 @@ fn schedule(r: &mut Read) -> Result<()> {
                     // Sort/Limit boundary before Top-K. Intermediates referenced only by
                     // IF/CASE before Sort stay lazy so their guards survive; outer
                     // projections defined after Sort are not in pending and stay lazy.
-                    let live = live_after_sort(ops.as_slice(), &r.output);
+                    let live = live_after_sort(ops.as_slice(), &plan.output);
                     let mut ids: Vec<_> = p
                         .pending
                         .keys()
@@ -974,14 +994,14 @@ fn schedule(r: &mut Read) -> Result<()> {
     for x in p.pending.values() {
         x.refs(&mut used);
     }
-    for a in r.output.iter().filter(|a| used.contains(&a.id)).chain(&r.output) {
+    for a in plan.output.iter().filter(|a| used.contains(&a.id)).chain(&plan.output) {
         p.force(a.id, &[])?;
     }
-    if let [Op::Scan(scan), tail @ ..] = p.ops.as_mut_slice() {
+    if let Leaf::Scan(scan) = source {
         // Placement has eliminated unused definitions. Count only actual
         // consumers, including private sort keys and guarded predicates.
-        let mut live: HashSet<_> = r.output.iter().map(|a| a.id).collect();
-        for op in tail.iter() {
+        let mut live: HashSet<_> = plan.output.iter().map(|a| a.id).collect();
+        for op in &p.ops {
             if let Op::Sort(keys) = op {
                 live.extend(keys.iter().map(|k| k.id));
             }
@@ -989,7 +1009,7 @@ fn schedule(r: &mut Read) -> Result<()> {
                 x.refs(&mut live);
             }
         }
-        if needs_anchor(tail) {
+        if needs_anchor(&p.ops) {
             let anchor = scan
                 .columns
                 .iter()
@@ -1003,7 +1023,7 @@ fn schedule(r: &mut Read) -> Result<()> {
     }
     // Stage-local anchors are selected after liveness. A global aggregate
     // with no remaining calls still needs a row-producing finalizer.
-    let mut stages = r.plan.aggregates.iter_mut();
+    let mut stages = plan.aggregates.iter_mut();
     for i in 0..p.ops.len() {
         let (head, tail) = p.ops.split_at_mut(i + 1);
         let Op::Aggregate { keys, calls } = &mut head[i] else { continue };
@@ -1031,8 +1051,8 @@ fn schedule(r: &mut Read) -> Result<()> {
             stage.anchor = count;
         }
     }
-    r.plan.ops = p.ops;
-    r.plan.order = order;
+    plan.ops = p.ops;
+    plan.order = order;
     Ok(())
 }
 
@@ -1059,15 +1079,29 @@ fn needs_anchor(ops: &[Op]) -> bool {
         .any(|x| x.any(|b| b.body.any(|t| matches!(t, Tpl::Raise(..)))))
 }
 
+// Owned, positional exports. Private slots, guards and ordinals never cross
+// a stage boundary, even when an output aliases a private grouping key.
+#[derive(Clone)]
+struct VerifiedOutput {
+    columns: Vec<(Attr, facts::Fact)>,
+    rows: Rows,
+}
+
 fn verify_placed(r: &Read) -> Result<()> {
-    let mut stages = r.plan.aggregates.iter();
-    let mut rows = Rows::exact(0);
+    let output = verify_stage(&r.plan, r.import.as_ref(), 1)?;
+    debug_assert_eq!(output.columns.len(), r.plan.output.len());
+    debug_assert!(output.rows.static_min_rows <= output.rows.static_max_rows);
+    Ok(())
+}
+
+fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<VerifiedOutput> {
+    check_stage_depth(depth)?;
+    let mut stages = plan.aggregates.iter();
     let mut group_keys = HashSet::new();
     // Global definitions carry the physical types used by aggregate
     // proofs. Only ids in the current scope are legal references.
     let mut seen = HashMap::from([(0, &T::Long)]);
-    let mut has_ordinal =
-        matches!(r.plan.ops.first(), Some(Op::Range { .. } | Op::One | Op::Local { .. } | Op::Values { .. }));
+    let mut nullability = HashMap::<Id, bool>::new();
     let mut effective_order: &[SortKey] = &[];
     let mut unique = false;
     let mut peer_rows = false;
@@ -1200,7 +1234,79 @@ fn verify_placed(r: &Read) -> Result<()> {
         }
         Ok(())
     }
-    for (i, op) in r.plan.ops.iter().enumerate() {
+    let Input::Leaf(source) = &plan.input;
+    match source {
+        Leaf::Range { id, .. } => {
+            ids.insert(*id);
+            seen.insert(*id, &T::Long);
+            nullability.insert(*id, false);
+        }
+        Leaf::One => {}
+        Leaf::Local { columns, ord, ranges, .. } => {
+            let import = import.ok_or_else(|| Status::internal("missing local import"))?;
+            if *ord == 0
+                || seen.insert(*ord, &T::Long).is_some()
+                || columns.len() != import.fields.len()
+                || ranges.len() != columns.len()
+                || !columns.iter().all(|id| *id != *ord && ids.insert(*id))
+            {
+                return Err(Status::internal("invalid local columns"));
+            }
+            seen.extend(columns.iter().copied().zip(import.fields.iter().map(|f| &f.ty)));
+            nullability.extend(columns.iter().copied().zip(import.fields.iter().map(|f| f.nullable)));
+        }
+        Leaf::Values { columns, ord, rows } => {
+            // Cells have no access to the columns or ordinal they define.
+            for x in rows.iter().flatten() {
+                verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut vec![])?;
+            }
+            if *ord == 0
+                || seen.insert(*ord, &T::Long).is_some()
+                || rows.is_empty()
+                || rows.iter().any(|row| row.len() != columns.len())
+                || !columns.iter().all(|id| *id != *ord && ids.insert(*id))
+            {
+                return Err(Status::internal("invalid VALUES columns"));
+            }
+            seen.extend(columns.iter().copied().zip(rows[0].iter().map(|x| &x.ty)));
+            nullability.extend(
+                columns
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(idx, id)| (id, rows.iter().any(|r| r[idx].nullable))),
+            );
+        }
+        Leaf::Scan(scan) => {
+            if scan.inputs.is_empty()
+                || !scan
+                    .columns
+                    .iter()
+                    .all(|c| c.id != 0 && ids.insert(c.id) && c.names.len() == scan.inputs.len())
+                || scan.row_anchor.is_some() != needs_anchor(&plan.ops)
+                || scan
+                    .row_anchor
+                    .is_some_and(|id| !scan.columns.iter().any(|c| c.id == id && c.can_anchor()))
+            {
+                return Err(Status::internal("invalid scan columns or row anchor"));
+            }
+            seen.extend(scan.columns.iter().map(|c| (c.id, &c.ty)));
+            nullability.extend(scan.columns.iter().map(|c| (c.id, true)));
+        }
+        Leaf::Empty(cols) => {
+            if !cols.iter().all(|(id, _)| ids.insert(*id)) {
+                return Err(Status::internal("invalid empty columns"));
+            }
+            seen.extend(cols.iter().map(|(id, t)| (*id, t)));
+            nullability.extend(cols.iter().map(|(id, _)| (*id, false)));
+        }
+    }
+    if ids.contains(&0) {
+        return Err(Status::internal("invalid source definition"));
+    }
+    let facts::SourceProperties { mut rows, mut has_ordinal } =
+        facts::input(source, &mut cols, !plan.aggregates.is_empty());
+    for (i, op) in plan.ops.iter().enumerate() {
         let inputs: Vec<_> = if let Op::Aggregate { keys, calls } = op {
             keys.iter()
                 .map(|(_, x)| (x, None))
@@ -1235,8 +1341,11 @@ fn verify_placed(r: &Read) -> Result<()> {
                     _ => return Err(Status::internal("invalid filter barrier")),
                 };
                 let id = terminal.id().ok_or_else(|| Status::internal("invalid filter terminal"))?;
-                if !matches!(r.plan.ops[..i].last(), Some(Op::Let(last, x)) if id == *last && x.ty == T::Boolean)
-                {
+                if !matches!(
+                    plan.ops[..i].last(),
+                    Some(Op::Let(Binding::Slot { id: last, expr, materialize: false }))
+                        if id == *last && expr.ty == T::Boolean
+                ) {
                     return Err(Status::internal("filter must consume its terminal slot"));
                 }
                 // A guarded terminal is NULL off-path. Only its truth as the
@@ -1257,7 +1366,7 @@ fn verify_placed(r: &Read) -> Result<()> {
                 continue;
             }
             verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
-            if let Op::Let(id, _) = op {
+            if let Op::Let(Binding::Slot { id, .. }) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
                     body = value;
@@ -1278,50 +1387,7 @@ fn verify_placed(r: &Read) -> Result<()> {
             }
         }
         match op {
-            Op::Range { id, .. } if i == 0 && ids.insert(*id) => {
-                seen.insert(*id, &T::Long);
-            }
-            Op::One if i == 0 => {}
-            Op::Local { columns, ord, ranges, .. } if i == 0 && ids.insert(*ord) => {
-                let import = r.import.as_ref().ok_or_else(|| Status::internal("missing local import"))?;
-                if columns.len() != import.fields.len()
-                    || ranges.len() != columns.len()
-                    || !columns.iter().all(|id| ids.insert(*id))
-                {
-                    return Err(Status::internal("invalid local columns"));
-                }
-                seen.insert(*ord, &T::Long);
-                seen.extend(columns.iter().copied().zip(import.fields.iter().map(|f| &f.ty)));
-            }
-            Op::Values { columns, ord, rows } if i == 0 && ids.insert(*ord) => {
-                if rows.is_empty()
-                    || rows.iter().any(|row| row.len() != columns.len())
-                    || !columns.iter().all(|id| ids.insert(*id))
-                {
-                    return Err(Status::internal("invalid VALUES columns"));
-                }
-                seen.insert(*ord, &T::Long);
-                seen.extend(columns.iter().copied().zip(rows[0].iter().map(|x| &x.ty)));
-            }
-            Op::Scan(scan) if i == 0 => {
-                if scan.inputs.is_empty()
-                    || !scan
-                        .columns
-                        .iter()
-                        .all(|c| c.id != 0 && ids.insert(c.id) && c.names.len() == scan.inputs.len())
-                    || scan.row_anchor.is_some() != needs_anchor(&r.plan.ops)
-                    || scan
-                        .row_anchor
-                        .is_some_and(|id| !scan.columns.iter().any(|c| c.id == id && c.can_anchor()))
-                {
-                    return Err(Status::internal("invalid scan columns or row anchor"));
-                }
-                seen.extend(scan.columns.iter().map(|c| (c.id, &c.ty)));
-            }
-            Op::Empty(cols) if i == 0 && cols.iter().all(|(id, _)| ids.insert(*id)) => {
-                seen.extend(cols.iter().map(|(id, t)| (*id, t)));
-            }
-            Op::Aggregate { keys, calls } if i > 0 => {
+            Op::Aggregate { keys, calls } => {
                 let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate metadata"))?;
                 if stage.bound_keys != keys.len()
                     || keys.is_empty() && calls.is_empty()
@@ -1353,17 +1419,20 @@ fn verify_placed(r: &Read) -> Result<()> {
                         return Err(Status::internal("invalid aggregate proof"));
                     }
                 }
-                let needed = needs_anchor(&r.plan.ops[i + 1..]);
+                let needed = needs_anchor(&plan.ops[i + 1..]);
                 if needed != stage.anchor.is_some() || needed && stage.anchor != count_slot(calls) {
                     return Err(Status::internal("invalid aggregate anchor"));
                 }
                 ids.clear();
-                for (id, ty) in
-                    keys.iter().map(|(i, x)| (*i, &x.ty)).chain(calls.iter().map(|(i, c)| (*i, &c.ty)))
+                for (id, ty, nullable) in keys
+                    .iter()
+                    .map(|(i, x)| (*i, &x.ty, x.nullable))
+                    .chain(calls.iter().map(|(i, c)| (*i, &c.ty, c.nullable)))
                 {
                     if seen.insert(id, ty).is_some() || !ids.insert(id) {
                         return Err(Status::internal("reused aggregate definition"));
                     }
+                    nullability.insert(id, nullable);
                 }
                 // A synthetic COUNT is visible only to the renderer. No user
                 // expression, sort key, next stage or output may reference it.
@@ -1385,18 +1454,23 @@ fn verify_placed(r: &Read) -> Result<()> {
                 effective_order = &[];
                 unique = keys.is_empty();
             }
-            Op::Let(id, expr) if i > 0 && seen.insert(*id, &expr.ty).is_none() && ids.insert(*id) => {
+            Op::Let(Binding::Slot { id, expr, materialize })
+                if (!materialize || has_ordinal)
+                    && seen.insert(*id, &expr.ty).is_none()
+                    && ids.insert(*id) =>
+            {
                 if peer_rows && infer(expr, &cols).risk {
                     return Err(Status::internal("fallible expression after peer limit"));
                 }
+                nullability.insert(*id, expr.nullable);
                 cols.insert(*id, facts::placed(expr, &cols));
             }
-            Op::Sort(keys) if i > 0 && !keys.is_empty() && keys.iter().all(|k| ids.contains(&k.id)) => {
+            Op::Sort(keys) if !keys.is_empty() && keys.iter().all(|k| ids.contains(&k.id)) => {
                 effective_order = keys;
                 unique = keys.iter().any(|k| cols.get(&k.id).is_some_and(|f| f.unique))
                     || covers_group(keys, &group_keys, &cols);
             }
-            Op::Limit { count, offset, order } if i > 0 => {
+            Op::Limit { count, offset, order } => {
                 if rows.binding(*count, *offset) || *offset > 0 {
                     peer_rows |= !group_keys.is_empty() && !unique;
                     for k in effective_order {
@@ -1414,29 +1488,30 @@ fn verify_placed(r: &Read) -> Result<()> {
                     return Err(Status::internal("invalid slice order"));
                 }
             }
-            Op::Filter(_) if i > 0 => rows.static_min_rows = 0,
-            Op::Boundary if i > 0 && has_ordinal => {}
+            Op::Filter(_) => rows.static_min_rows = 0,
             _ => return Err(Status::internal("invalid single-source pipeline")),
         }
-        if i == 0 {
-            if ids.contains(&0) {
-                return Err(Status::internal("invalid source definition"));
-            }
-            rows = facts::input(op, &mut cols, !r.plan.aggregates.is_empty()).rows;
-        }
     }
-    if r.plan.ops.is_empty()
-        || stages.next().is_some()
-        || r.plan.order != effective_order
+    if stages.next().is_some()
+        || plan.order != effective_order
         || ids.contains(&0)
-        || r.output.iter().any(|a| {
-            !ids.contains(&a.id) || seen.get(&a.id) != Some(&&a.ty) || guards.required.contains_key(&a.id)
-        })
-        || r.plan.order.iter().any(|k| !ids.contains(&k.id))
+        || plan.order.iter().any(|k| !ids.contains(&k.id))
     {
         return Err(Status::internal("dangling output"));
     }
-    Ok(())
+    let mut columns = Vec::with_capacity(plan.output.len());
+    for a in &plan.output {
+        if !ids.contains(&a.id) || seen.get(&a.id) != Some(&&a.ty) || guards.required.contains_key(&a.id) {
+            return Err(Status::internal("dangling output"));
+        }
+        if *nullability.get(&a.id).unwrap_or(&true) && !a.nullable {
+            return Err(Status::internal("output nullability mismatch"));
+        }
+        let mut fact = *cols.get(&a.id).ok_or_else(|| Status::internal("missing output facts"))?;
+        fact.group_key = None;
+        columns.push((a.clone(), fact));
+    }
+    Ok(VerifiedOutput { columns, rows })
 }
 
 #[cfg(test)]

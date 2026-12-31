@@ -1,4 +1,4 @@
-//! Resolved unary read plans. Operators are in leaf-to-root order. An id denotes
+//! Resolved read stages. Each input feeds a sequence of unary operators. An id denotes
 //! one definition; several output positions can refer to the same definition.
 use crate::ir::{DataType as T, Literal};
 use crate::scalar::{Bound, Test};
@@ -9,7 +9,7 @@ pub type Id = u32;
 pub type Result<A> = std::result::Result<A, Status>;
 pub type Items = Vec<(Id, Expr)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Attr {
     pub id: Id,
     pub name: String,
@@ -218,34 +218,52 @@ pub enum LocalBounds {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Op {
+pub enum Leaf {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
     Scan(crate::sources::Scan),
     Local { columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<LocalBounds> },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
+    Empty(Vec<(Id, T)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Leaf(Leaf),
+}
+
+// A projection binds a group of expressions together. Placement lowers it
+// to individual slots and materializes the last slot of a volatile group.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Binding {
     Project(Items),
+    Slot { id: Id, expr: Expr, materialize: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Let(Binding),
     Aggregate { keys: Items, calls: Vec<(Id, AggCall)> },
     Filter(Expr),
     Sort(Vec<SortKey>),
     Limit { count: Option<u64>, offset: u64, order: Vec<SortKey> },
-    Empty(Vec<(Id, T)>),
-    Let(Id, Expr),
-    Boundary,
 }
 
 impl Op {
+    pub fn slot(id: Id, expr: Expr) -> Self {
+        Self::Let(Binding::Slot { id, expr, materialize: false })
+    }
+
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
-            Self::Project(items) => items.iter().map(|(_, x)| x).collect(),
+            Self::Let(Binding::Project(items)) => items.iter().map(|(_, x)| x).collect(),
             Self::Aggregate { keys, calls } => keys
                 .iter()
                 .map(|(_, x)| x)
                 .chain(calls.iter().flat_map(|(_, call)| call.filter.iter().chain(&call.arg)))
                 .collect(),
-            Self::Filter(e) | Self::Let(_, e) => vec![e],
-            Self::Values { rows, .. } => rows.iter().flatten().collect(),
-            _ => vec![],
+            Self::Filter(e) | Self::Let(Binding::Slot { expr: e, .. }) => vec![e],
+            Self::Sort(_) | Self::Limit { .. } => vec![],
         }
     }
     #[cfg(test)]
@@ -254,9 +272,22 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Plan {
+// Count the root as one stage. Unary operators do not consume depth.
+// Check on entry to each stage pass, before descending into its input.
+pub const MAX_STAGE_DEPTH: usize = 32;
+
+pub fn check_stage_depth(depth: usize) -> Result<()> {
+    if depth > MAX_STAGE_DEPTH {
+        return Err(crate::unsupported("expansion", "stage depth budget"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stage {
+    pub input: Input,
     pub ops: Vec<Op>,
+    pub output: Vec<Attr>,
     pub aggregates: Vec<AggregateStage>,
     pub order: Vec<SortKey>,
 }
@@ -268,8 +299,7 @@ pub struct Import {
 }
 
 pub struct Read {
-    pub plan: Plan,
-    pub output: Vec<Attr>,
+    pub plan: Stage,
     pub import: Option<Import>,
     pub rules: Rules,
     pub budget: Budget,

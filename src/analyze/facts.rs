@@ -57,18 +57,18 @@ pub(super) struct SourceProperties {
     pub has_ordinal: bool,
 }
 
-pub(super) fn source(op: &Op, cols: &mut Columns) -> SourceProperties {
-    input(op, cols, false)
+pub(super) fn source(leaf: &Leaf, cols: &mut Columns) -> SourceProperties {
+    input(leaf, cols, false)
 }
 
-pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourceProperties {
-    let n = match op {
-        Op::One => 1,
-        Op::Empty(columns) => {
+pub(super) fn input(leaf: &Leaf, cols: &mut Columns, aggregating: bool) -> SourceProperties {
+    let n = match leaf {
+        Leaf::One => 1,
+        Leaf::Empty(columns) => {
             cols.extend(columns.iter().map(|(id, _)| (*id, Fact::default())));
             return SourceProperties { rows: Rows::exact(0), has_ordinal: false };
         }
-        Op::Scan(scan) => {
+        Leaf::Scan(scan) => {
             cols.extend(scan.columns.iter().map(|c| (c.id, Fact::default())));
             // Keep scan scheduling independent of statistics outside aggregation.
             let mut max = u64::MAX;
@@ -88,7 +88,7 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
                 has_ordinal: false,
             };
         }
-        Op::Range { id, start, end, step, .. } => {
+        Leaf::Range { id, start, end, step, .. } => {
             let n = range_rows(*start, *end, *step);
             let first = *start as i128;
             let last = first + *step as i128 * n.saturating_sub(1) as i128;
@@ -103,7 +103,7 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
             );
             n
         }
-        Op::Values { rows, columns, .. } => {
+        Leaf::Values { rows, columns, .. } => {
             for (i, id) in columns.iter().enumerate() {
                 let mut f = Fact { nonnull: rows.iter().all(|r| !r[i].nullable), ..Fact::default() };
                 if aggregating && types::is_fractional(&rows[0][i].ty) {
@@ -157,7 +157,7 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
             }
             rows.len() as u64
         }
-        Op::Local { rows, columns, ranges, .. } => {
+        Leaf::Local { rows, columns, ranges, .. } => {
             for (id, range) in columns.iter().zip(ranges) {
                 let mut fact = Fact::default();
                 if aggregating {
@@ -172,7 +172,6 @@ pub(super) fn input(op: &Op, cols: &mut Columns, aggregating: bool) -> SourcePro
             }
             *rows
         }
-        _ => unreachable!("not a source"),
     };
     SourceProperties { rows: Rows::exact(n), has_ordinal: true }
 }

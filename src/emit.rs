@@ -32,6 +32,7 @@ pub(crate) fn local_alias(nonce: &str) -> String {
 
 pub fn schema(r: &Read) -> Result<SchemaRef> {
     let fields = r
+        .plan
         .output
         .iter()
         .map(|a| Ok(Field::new(&a.name, crate::types::to_arrow(&a.ty, &r.rules.ctx.tz)?, a.nullable)))
@@ -131,27 +132,14 @@ impl Executable {
 pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
     crate::analyze::place::place(&mut r)?;
     let schema = schema(&r)?;
-    let physical = r.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
-    let (guards, has_scan, anchor, ordinal) = match r.plan.ops.first() {
-        Some(Op::Scan(scan)) => (scan.guards.to_vec(), true, scan.row_anchor.map(Anchor), None),
-        Some(Op::Empty(_)) => (vec![], false, None, None),
-        _ => (vec![], false, Some(Anchor(Ordinal.id())), Some(Ordinal)),
+    let physical = r.plan.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
+    let (guards, has_scan) = match &r.plan.input {
+        Input::Leaf(Leaf::Scan(scan)) => (scan.guards.to_vec(), true),
+        Input::Leaf(_) => (vec![], false),
     };
-    let mut writer = Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor, ordinal };
-    let inner = writer.pipeline(&r.plan)?;
-    let mut seen = std::collections::HashSet::new();
-    let columns = r
-        .output
-        .iter()
-        .enumerate()
-        .map(|(pos, c)| {
-            let id = c.id;
-            if seen.insert(id) { format!("_{id}") } else { format!("_{id} AS _{id}_{pos}") }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("SELECT {columns} FROM ({inner}) q{}", order(&r.plan.order));
-    writer.budget.charge(sql.len())?;
+    let mut writer =
+        Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor: None, ordinal: None };
+    let sql = writer.emit_stage(&r.plan, 1)?;
     Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce, guards, has_scan })
 }
 
@@ -183,53 +171,71 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn pipeline(&mut self, plan: &Plan) -> Result<String> {
-        let ops = &plan.ops;
+    fn emit_leaf(&mut self, leaf: &Leaf) -> Result<String> {
+        Ok(match leaf {
+            Leaf::Range { id, start, end, step, .. } => {
+                let p = if *start == 0 && *step == 1 {
+                    "id".into()
+                } else {
+                    format!("CAST((CAST(id AS DECIMAL(38,0)) - ({start})) DIV ({step}) AS BIGINT)")
+                };
+                format!("SELECT id AS _{id}, {p} AS _0 FROM range({start},{end},{step}) r(id)")
+            }
+            Leaf::Scan(scan) => crate::scan_emit::render(scan)?,
+            Leaf::One => "SELECT 0 AS _0".to_string(),
+            Leaf::Local { columns, ord, .. } => {
+                // Rewrite only the generated leaf, never user literals in the outer SQL.
+                let scan = crate::scan_emit::local(columns, *ord)?;
+                let prefix = scan
+                    .strip_suffix(" FROM __gc_local")
+                    .ok_or_else(|| Status::internal("unexpected local scan"))?;
+                format!("{prefix} FROM {}", local_alias(self.nonce))
+            }
+            Leaf::Values { columns, ord, rows } => {
+                let mut values = vec![];
+                for (i, row) in rows.iter().enumerate() {
+                    let mut cells = row.iter().map(|e| self.expr(e)).collect::<Result<Vec<_>>>()?;
+                    cells.push(format!("CAST({i} AS BIGINT)"));
+                    values.push(format!("({})", cells.join(",")));
+                }
+                // Row ordinals only exist outside the VALUES constructor.
+                if !self.sites.is_empty() {
+                    return Err(unsupported("local", "error marker in a VALUES cell"));
+                }
+                let cols =
+                    columns.iter().chain([ord]).map(|id| format!("_{id}")).collect::<Vec<_>>().join(",");
+                format!("SELECT *, _{ord} AS _0 FROM (VALUES {}) v({cols})", values.join(","))
+            }
+            Leaf::Empty(cols) => {
+                let cols = cols
+                    .iter()
+                    .map(|(id, t)| Ok(format!("CAST(NULL AS {}) AS _{id}", goose_type(t)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let columns = if cols.is_empty() { "1 AS _row".into() } else { cols.join(",") };
+                format!("SELECT {columns} WHERE FALSE")
+            }
+        })
+    }
+
+    fn emit_stage(&mut self, plan: &Stage, depth: usize) -> Result<String> {
+        check_stage_depth(depth)?;
+        let Input::Leaf(leaf) = &plan.input;
+        (self.anchor, self.ordinal) = match leaf {
+            Leaf::Scan(scan) => (scan.row_anchor.map(Anchor), None),
+            Leaf::Empty(_) => (None, None),
+            _ => (Some(Anchor(Ordinal.id())), Some(Ordinal)),
+        };
+        let mut q = self.emit_leaf(leaf)?;
+        if q.len() > Budget::LIMIT {
+            return Err(unsupported("expansion", "SQL byte budget"));
+        }
         let mut stages = plan.aggregates.iter();
-        let mut q = String::new();
-        for (index, op) in ops.iter().enumerate() {
+        // Preserve SQL layer numbering: the input and each materialization
+        // count as separate layers when naming a volatile projection.
+        let mut index = 1;
+        for op in &plan.ops {
+            index += 1;
             q = match op {
-                Op::Range { id, start, end, step, .. } => {
-                    let p = if *start == 0 && *step == 1 {
-                        "id".into()
-                    } else {
-                        format!("CAST((CAST(id AS DECIMAL(38,0)) - ({start})) DIV ({step}) AS BIGINT)")
-                    };
-                    format!("SELECT id AS _{id}, {p} AS _0 FROM range({start},{end},{step}) r(id)")
-                }
-                Op::Scan(scan) => crate::scan_emit::render(scan)?,
-                Op::One => "SELECT 0 AS _0".to_string(),
-                Op::Local { columns, ord, .. } => {
-                    // Rewrite only the generated leaf, never user literals in the outer SQL.
-                    let scan = crate::scan_emit::local(columns, *ord)?;
-                    let prefix = scan
-                        .strip_suffix(" FROM __gc_local")
-                        .ok_or_else(|| Status::internal("unexpected local scan"))?;
-                    format!("{prefix} FROM {}", local_alias(self.nonce))
-                }
-                Op::Values { columns, ord, rows } => {
-                    let mut values = vec![];
-                    for (i, row) in rows.iter().enumerate() {
-                        let mut cells = row.iter().map(|e| self.expr(e)).collect::<Result<Vec<_>>>()?;
-                        cells.push(format!("CAST({i} AS BIGINT)"));
-                        values.push(format!("({})", cells.join(",")));
-                    }
-                    // Row ordinals only exist outside the VALUES constructor.
-                    if !self.sites.is_empty() {
-                        return Err(unsupported("local", "error marker in a VALUES cell"));
-                    }
-                    let cols =
-                        columns.iter().chain([ord]).map(|id| format!("_{id}")).collect::<Vec<_>>().join(",");
-                    format!("SELECT *, _{ord} AS _0 FROM (VALUES {}) v({cols})", values.join(","))
-                }
-                Op::Empty(cols) => {
-                    let cols = cols
-                        .iter()
-                        .map(|(id, t)| Ok(format!("CAST(NULL AS {}) AS _{id}", goose_type(t)?)))
-                        .collect::<Result<Vec<_>>>()?;
-                    let columns = if cols.is_empty() { "1 AS _row".into() } else { cols.join(",") };
-                    format!("SELECT {columns} WHERE FALSE")
-                }
                 Op::Aggregate { keys, calls } => {
                     let mut columns = vec![];
                     let mut group = vec![];
@@ -279,21 +285,42 @@ impl Writer<'_> {
                     format!("SELECT {} FROM ({q}) q{by}", columns.join(", "))
                 }
                 Op::Filter(cond) => format!("SELECT * FROM ({q}) q WHERE {}", self.expr(cond)?),
-                Op::Project(_) => return Err(Status::internal("unplaced projection")),
-                Op::Let(id, x) => format!("SELECT *, {} AS _{id} FROM ({q}) q", self.expr(x)?),
+                Op::Let(Binding::Project(_)) => return Err(Status::internal("unplaced projection")),
+                Op::Let(Binding::Slot { id, expr, materialize }) => {
+                    let slot = format!("SELECT *, {} AS _{id} FROM ({q}) q", self.expr(expr)?);
+                    if *materialize {
+                        let name = format!("e{index}");
+                        index += 1;
+                        format!("WITH {name} AS MATERIALIZED ({slot}) SELECT * FROM {name}")
+                    } else {
+                        slot
+                    }
+                }
                 Op::Sort(keys) => format!("SELECT * FROM ({q}) q{}", order(keys)),
                 Op::Limit { count, offset, order: keys } => {
                     let take = count.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
                     let skip = if *offset > 0 { format!(" OFFSET {offset}") } else { String::new() };
                     format!("SELECT * FROM ({q}) q{}{take}{skip}", order(keys))
                 }
-                Op::Boundary => format!("WITH e{index} AS MATERIALIZED ({q}) SELECT * FROM e{index}"),
             };
             if q.len() > Budget::LIMIT {
                 return Err(unsupported("expansion", "SQL byte budget"));
             }
         }
-        Ok(q)
+        let mut seen = std::collections::HashSet::new();
+        let columns = plan
+            .output
+            .iter()
+            .enumerate()
+            .map(|(pos, c)| {
+                let id = c.id;
+                if seen.insert(id) { format!("_{id}") } else { format!("_{id} AS _{id}_{pos}") }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {columns} FROM ({q}) q{}", order(&plan.order));
+        self.budget.charge(sql.len())?;
+        Ok(sql)
     }
 
     // Ordered aggregation can return the first raw key. Canonicalize
@@ -424,6 +451,16 @@ mod tests {
             analyze::analyze(from_sql::parse_query(sql)?, &Default::default(), &Default::default())?,
             "test_nonce".into(),
         )
+    }
+
+    #[test]
+    fn stage_preserves_leaf_sql_and_volatile_layer_numbers() {
+        let leaf = compile("SELECT id FROM range(2)").unwrap();
+        assert_eq!(leaf.sql, "SELECT _1 FROM (SELECT id AS _1, id AS _0 FROM range(0,2,1) r(id)) q");
+        let q = compile("SELECT x, rand(2) FROM (SELECT rand(1) x FROM range(2))").unwrap();
+        assert_eq!(q.sql.matches("AS MATERIALIZED").count(), 2);
+        assert!(q.sql.contains("WITH e4 AS MATERIALIZED"));
+        assert!(q.sql.contains("WITH e2 AS MATERIALIZED"));
     }
 
     #[test]

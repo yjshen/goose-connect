@@ -9,7 +9,7 @@ mod tests;
 use crate::{
     backend::{Discovery, Evidence, ExecutionGuard},
     ir::{DataType as T, Node, Plan, RawScan},
-    logical::{Attr, Budget, Id, Op, Result},
+    logical::{Attr, Budget, Id, Leaf, Result},
     unsupported,
 };
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
@@ -240,12 +240,12 @@ pub struct BoundScan {
 }
 
 impl BoundScan {
-    pub fn into_leaf(self) -> (Op, Vec<Attr>) {
-        let op = if self.scan.inputs.is_empty() {
-            Op::Empty(self.scan.columns.into_iter().map(|c| (c.id, c.ty)).collect())
+    pub fn into_leaf(self) -> (Leaf, Vec<Attr>) {
+        let leaf = if self.scan.inputs.is_empty() {
+            Leaf::Empty(self.scan.columns.into_iter().map(|c| (c.id, c.ty)).collect())
         } else {
-            Op::Scan(self.scan)
+            Leaf::Scan(self.scan)
         };
-        (op, self.attrs)
+        (leaf, self.attrs)
     }
 }

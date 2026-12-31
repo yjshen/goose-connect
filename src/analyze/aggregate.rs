@@ -159,9 +159,9 @@ impl Binder<'_> {
         output: Vec<Attr>,
         stage: AggregateStage,
     ) {
-        self.read.plan.aggregates.push(AggregateStage { bound_keys: keys.len(), ..stage });
-        self.read.plan.ops.push(Op::Aggregate { keys, calls });
-        self.read.output = output;
+        self.aggregates.push(AggregateStage { bound_keys: keys.len(), ..stage });
+        self.ops.push(Op::Aggregate { keys, calls });
+        self.output = output;
         self.order_input.clear();
         self.hidden.clear();
     }
@@ -178,18 +178,18 @@ impl Binder<'_> {
         let mut inner = vec![];
         let mut partials = vec![];
         for (_, x) in keys {
-            let id = self.read.budget.id()?;
+            let id = self.budget.id()?;
             let slot = Expr { kind: Kind::Ref(id), ty: x.ty.clone(), nullable: x.nullable };
             inner.push((id, std::mem::replace(x, slot)));
         }
         let mut refs = vec![];
         for x in tuple.args {
-            let id = self.read.budget.id()?;
+            let id = self.budget.id()?;
             refs.push(Expr { kind: Kind::Ref(id), ty: x.ty.clone(), nullable: x.nullable });
             inner.push((id, x));
         }
         let mut partial = |call: AggCall| -> Result<Expr> {
-            let id = self.read.budget.id()?;
+            let id = self.budget.id()?;
             let result = call.result(id);
             partials.push((id, call));
             Ok(result)
@@ -217,10 +217,10 @@ impl Binder<'_> {
             }
         }
         for (id, pred) in tuple.counts {
-            let mut test = present(&refs, &self.read.rules.ctx)?;
+            let mut test = present(&refs, &self.rules.ctx)?;
             if let Some(pred) = pred {
                 let hit = partial(AggCall::new(AggFunc::Max, Some(pred), false, None)?)?;
-                test = Func::And.bind(vec![test, hit], &self.read.rules.ctx)?;
+                test = Func::And.bind(vec![test, hit], &self.rules.ctx)?;
             }
             calls.push((id, AggCall::new(AggFunc::CountStar, None, false, Some(test))?));
         }
@@ -234,17 +234,17 @@ impl Binder<'_> {
     }
 
     pub(super) fn distinct(&mut self) -> Result<()> {
-        if self.read.output.is_empty() {
+        if self.output.is_empty() {
             return Err(unsupported("empty-project", "zero-column DISTINCT"));
         }
         let mut keys = vec![];
-        let mut output = self.read.output.clone();
+        let mut output = self.output.clone();
         for a in &mut output {
             if !key_type(&a.ty) {
                 return Err(unsupported("aggregate-call", "DISTINCT key type"));
             }
             let x = a.reference();
-            a.id = self.read.budget.id()?;
+            a.id = self.budget.id()?;
             keys.push((a.id, x));
         }
         self.push_aggregate(keys, vec![], output, AggregateStage::default());
@@ -328,7 +328,7 @@ impl Binder<'_> {
                 // Use the scalar Spark parser, including its ANSI and hex-float
                 // handling. Implicit casts never enter the display name.
                 if matches!(func, AggFunc::Sum | AggFunc::Avg) && x.ty == T::String {
-                    x = types::implicit_cast(x, &T::Double, &self.read.rules.ctx)?;
+                    x = types::implicit_cast(x, &T::Double, &self.rules.ctx)?;
                 }
                 if *distinct && !key_type(&x.ty) && x.ty != T::Null {
                     return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
@@ -369,7 +369,7 @@ impl Binder<'_> {
             let id = if let Some((id, _)) = tuple.counts.iter().find(|(_, p)| *p == filter) {
                 *id
             } else {
-                let id = self.read.budget.id()?;
+                let id = self.budget.id()?;
                 tuple.counts.push((id, filter));
                 id
             };
@@ -379,7 +379,7 @@ impl Binder<'_> {
         let (id, result) = if let Some((id, _)) = g.calls.iter().find(|(_, c)| *c == call) {
             (*id, call.result(*id))
         } else {
-            let id = self.read.budget.id()?;
+            let id = self.budget.id()?;
             let result = call.result(id);
             g.calls.push((id, call));
             (id, result)
@@ -644,7 +644,7 @@ impl Binder<'_> {
                     if let Some(id) = x.id() {
                         id
                     } else {
-                        let id = self.read.budget.id()?;
+                        let id = self.budget.id()?;
                         items.push((id, x));
                         id
                     }
@@ -664,14 +664,14 @@ impl Binder<'_> {
         // Project definitions are lazy. Only aliases needed by HAVING are
         // demanded before the filter; other scalar work stays above it.
         if !items.is_empty() {
-            self.read.plan.ops.push(Op::Project(items));
+            self.ops.push(Op::Let(Binding::Project(items)));
         }
         if let Some((label, x)) = predicate {
-            let x = types::implicit_cast(x, &T::Boolean, &self.read.rules.ctx)?;
+            let x = types::implicit_cast(x, &T::Boolean, &self.rules.ctx)?;
             self.filter(label, x)?;
         }
         if !order.is_empty() {
-            self.read.plan.ops.push(Op::Sort(order));
+            self.ops.push(Op::Sort(order));
         }
         Ok(())
     }

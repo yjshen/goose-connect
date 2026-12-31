@@ -2,7 +2,7 @@
 mod preview;
 use super::*;
 use crate::backend::{Operation, RunningRead};
-use crate::logical::Read;
+use crate::logical::{Input, Leaf, Read};
 use pb::execute_plan_response::{ArrowBatch, ResponseType, SqlCommandResult};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -142,7 +142,7 @@ async fn analyze<T: Send + 'static>(
             backend::validate_import(&backend, import)?;
         }
         let preview = if let Some(s) = show {
-            if !matches!(read.plan.ops.first(), Some(logical::Op::Scan(_) | logical::Op::Empty(_))) {
+            if !matches!(read.plan.input, Input::Leaf(Leaf::Scan(_) | Leaf::Empty(_))) {
                 return Err(unsupported("show", "relation ShowString"));
             }
             // Spark takes one extra row to decide whether to print a footer.
