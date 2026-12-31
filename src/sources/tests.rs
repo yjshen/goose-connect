@@ -78,7 +78,7 @@ async fn alias_uses_the_generic_decode_discover_bind_and_render_path() {
     assert!(read.plan.output[0].nullable);
     let q = emit::emit(read, "mock".into()).unwrap();
     assert_eq!(q.sql, r#"SELECT _1 FROM (SELECT "value" AS _1 FROM "odd""name") q"#);
-    assert!(q.has_scan && q.guards.is_empty());
+    assert!(q.local_scans > 0 && q.guards.is_empty());
     assert_eq!(q.schema.field(0).name(), "x");
 }
 

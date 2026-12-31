@@ -69,7 +69,8 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         ops: vec![],
         output: vec![],
         aggregates: vec![],
-        import: None,
+        imports: vec![],
+        plan_ids: Default::default(),
         rules: Rules::new(&conf.settings, conf.now)?,
         budget: Budget::default(),
         hidden: vec![],
@@ -80,7 +81,7 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         generator_aliases: vec![],
     };
     let plan = b.analyze_stage(p, 1)?;
-    Ok(Read { plan, import: b.import, rules: b.rules, budget: b.budget })
+    Ok(Read { plan, imports: b.imports, rules: b.rules, budget: b.budget })
 }
 
 struct Binder<'a> {
@@ -90,7 +91,8 @@ struct Binder<'a> {
     ops: Vec<Op>,
     output: Vec<Attr>,
     aggregates: Vec<AggregateStage>,
-    import: Option<Import>,
+    imports: Vec<Import>,
+    plan_ids: std::collections::HashSet<i64>,
     rules: Rules,
     budget: Budget,
     hidden: Vec<Attr>,
@@ -352,10 +354,146 @@ fn local_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, ra
     .unwrap_or(Unknown);
 }
 
+type Sort = (Vec<ir::SortOrder>, bool);
+
+// A stage is a spine of unary nodes above one input. Strip the spine
+// iteratively so unary chains do not consume the stage recursion budget.
+enum Unary {
+    Project(Vec<E>),
+    WithColumns(Vec<E>),
+    Alias(String, Vec<String>),
+    ToDf(Vec<String>),
+    Filter(E),
+    Limit(Option<i64>, Option<i64>),
+    Aggregate(Vec<E>, Vec<E>, bool, Option<E>),
+    Distinct,
+    Pass,
+}
+
+struct Spine {
+    root: ir::Plan,
+    sort: Option<Sort>,
+    ops: Vec<(Option<i64>, Unary, Option<Sort>)>,
+}
+
+// Spark's ANSI widening of BIGINT and STRING is covered by c_pd_union_keys
+// only for strings produced by an integral cast. Arbitrary text can fail.
+fn integral_text(stage: &Stage, id: Id) -> bool {
+    stage.ops.iter().any(|op| {
+        matches!(op, Op::Let(Binding::Project(items))
+        if items.iter().any(|(i, x)| *i == id && x.ty == T::String &&
+            matches!(x.call(Func::Cast), Some([n]) if types::is_integral(&n.ty))))
+    })
+}
+
+fn set_scalar(ty: &T) -> bool {
+    aggregate::key_type(ty) || matches!(ty, T::Null | T::Binary)
+}
+
+fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
+    let (l, r) = (&left.output[i], &right.output[i]);
+    let unproved = || unsupported("multi", "unproved UNION column types");
+    if !set_scalar(&l.ty) || !set_scalar(&r.ty) {
+        return Err(unproved());
+    }
+    if matches!((&l.ty, &r.ty), (T::Long, T::String)) && integral_text(right, r.id)
+        || matches!((&l.ty, &r.ty), (T::String, T::Long)) && integral_text(left, l.id)
+    {
+        return Ok(if mode == Mode::Ansi { T::Long } else { T::String });
+    }
+    let ty = types::common_type(&l.ty, &r.ty, mode == Mode::Ansi).ok_or_else(unproved)?;
+    if l.ty != r.ty && l.ty != T::Null && r.ty != T::Null {
+        match &ty {
+            // Only exact decimal widening; never reduce scale at precision 38.
+            T::Decimal(..) if types::can_upcast(&l.ty, &ty) && types::can_upcast(&r.ty, &ty) => {}
+            _ if types::is_numeric(&ty)
+                && !matches!(l.ty, T::Decimal(..))
+                && !matches!(r.ty, T::Decimal(..)) => {}
+            _ => return Err(unproved()),
+        }
+    }
+    Ok(ty)
+}
+
 impl Binder<'_> {
+    fn spine(&mut self, mut p: ir::Plan) -> Result<Spine> {
+        let mut ops = vec![];
+        let mut sort = None;
+        loop {
+            self.budget.charge(1)?;
+            let id = p.plan_id;
+            let (child, op) = match std::mem::replace(&mut p.node, Node::Empty { one_row: false }) {
+                Node::Project { input: Some(input), exprs } => (input, Unary::Project(exprs)),
+                Node::WithColumns { input, exprs } => (input, Unary::WithColumns(exprs)),
+                Node::Alias { input, name, columns } => (input, Unary::Alias(name, columns)),
+                Node::ToDf { input, names } => (input, Unary::ToDf(names)),
+                Node::Filter { mut input, cond } => {
+                    if aggregate::contains(&cond)
+                        && let Node::Aggregate { keep_group: true, having, .. } = &mut input.node
+                        && having.is_none()
+                    {
+                        // A Connect filter directly above groupBy can request private measures.
+                        *having = Some(cond);
+                        (input, Unary::Pass)
+                    } else {
+                        (input, Unary::Filter(cond))
+                    }
+                }
+                Node::Sort { input, order, global, sql_ordinals } => {
+                    if !global {
+                        return Err(unsupported("partition-sort", "partition-local sort"));
+                    }
+                    // Only the directly adjacent SELECT can introduce private grouping slots.
+                    ops.push((id, Unary::Pass, sort));
+                    sort = Some((order, sql_ordinals));
+                    p = *input;
+                    continue;
+                }
+                Node::Limit { input, limit, offset } => (input, Unary::Limit(limit, offset)),
+                Node::Aggregate { input, group, aggs, keep_group, having } => {
+                    (input, Unary::Aggregate(group, aggs, keep_group, having))
+                }
+                Node::Distinct { input, columns } if columns.is_empty() => (input, Unary::Distinct),
+                node => {
+                    p.node = node;
+                    return Ok(Spine { root: p, sort, ops });
+                }
+            };
+            ops.push((id, op, sort.take()));
+            p = *child;
+        }
+    }
+
     fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Stage> {
         check_stage_depth(depth)?;
-        self.node(p)?;
+        let Spine { root, sort, ops } = self.spine(p)?;
+        let plan_id = root.plan_id;
+        match root.into_node() {
+            Node::SetOp {
+                op: ir::SetOpKind::Union,
+                all: true,
+                by_name: false,
+                allow_missing: false,
+                left,
+                right,
+            } => {
+                let left = Box::new(self.analyze_stage(*left, depth + 1)?);
+                let right = Box::new(self.analyze_stage(*right, depth + 1)?);
+                self.union(left, right)?;
+                self.finish_node(plan_id, sort, false)?;
+            }
+            node => self.source(node, plan_id, sort)?,
+        }
+        for (id, op, sort) in ops.into_iter().rev() {
+            self.unary(op, id, sort)?;
+        }
+        // Only query-wide resources and the duplicate-ID registry survive.
+        self.plans.clear();
+        self.hidden.clear();
+        self.order_input.clear();
+        self.sql_order = false;
+        self.lateral.clear();
+        self.generator_aliases.clear();
         Ok(Stage {
             input: self.input.take().ok_or_else(|| Status::internal("missing stage input"))?,
             ops: std::mem::take(&mut self.ops),
@@ -363,6 +501,65 @@ impl Binder<'_> {
             aggregates: std::mem::take(&mut self.aggregates),
             order: vec![],
         })
+    }
+
+    fn original(&self, id: i64) -> Result<&[Attr]> {
+        self.plans.get(&id).map(Vec::as_slice).ok_or_else(|| {
+            if self.plan_ids.contains(&id) {
+                unsupported("multi", "cross-Set plan_id")
+            } else {
+                unresolved_frame()
+            }
+        })
+    }
+
+    fn union(&mut self, mut left: Box<Stage>, mut right: Box<Stage>) -> Result<()> {
+        if left.output.len() != right.output.len() {
+            return Err(analysis(
+                "NUM_COLUMNS_MISMATCH",
+                [
+                    "UNION".into(),
+                    left.output.len().to_string(),
+                    "second".into(),
+                    right.output.len().to_string(),
+                ],
+            ));
+        }
+        if left.output.is_empty() {
+            return Err(unsupported("empty-project", "zero-width UNION"));
+        }
+        let types = (0..left.output.len())
+            .map(|i| union_type(&left, &right, i, self.rules.ctx.mode))
+            .collect::<Result<Vec<_>>>()?;
+        for child in [&mut left, &mut right] {
+            let mut casts = vec![];
+            for (attr, ty) in child.output.iter_mut().zip(&types) {
+                if attr.ty != *ty {
+                    let cast = types::implicit_cast(attr.reference(), ty, &self.rules.ctx)?;
+                    attr.id = self.budget.id()?;
+                    attr.ty = ty.clone();
+                    attr.nullable = cast.nullable;
+                    attr.qualifier = None;
+                    casts.push((attr.id, cast));
+                }
+            }
+            if !casts.is_empty() {
+                child.ops.push(Op::Let(Binding::Project(casts)));
+            }
+        }
+        let columns = left
+            .output
+            .iter()
+            .zip(&right.output)
+            .map(|(l, r)| {
+                // Union.output keeps the left child's name and qualifier.
+                let attr = self.attr(l.name.clone(), l.ty.clone(), l.nullable || r.nullable)?;
+                Ok(Attr { qualifier: l.qualifier.clone(), ..attr })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.output = columns.clone();
+        self.input = Some(Input::Set { op: SetOp::UnionAll, left, right, columns, rows: None, order: None });
+        Ok(())
     }
 
     // Resolve names against the node named by Connect. Unary ancestors can
@@ -384,7 +581,7 @@ impl Binder<'_> {
             }
             return lookup(&self.output, name);
         };
-        let original = self.plans.get(&id).ok_or_else(unresolved_frame)?;
+        let original = self.original(id)?;
         let attr = lookup(original, name)?.ok_or_else(unresolved_frame)?;
         if !self.output.iter().any(|a| a.id == attr.id) {
             return Err(unsupported("missing-reference", "pruned DataFrame column"));
@@ -503,8 +700,12 @@ impl Binder<'_> {
                 _ => range,
             })
             .collect();
-        self.leaf(Leaf::Local { rows, ranges, columns: attrs.iter().map(|a| a.id).collect(), ord }, attrs)?;
-        self.import = Some(Import { data, fields });
+        let import = ImportId(self.imports.len());
+        self.leaf(
+            Leaf::Local { import, rows, ranges, columns: attrs.iter().map(|a| a.id).collect(), ord },
+            attrs,
+        )?;
+        self.imports.push(Import { data, fields });
         Ok(())
     }
     fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
@@ -560,15 +761,8 @@ impl Binder<'_> {
         let ord = self.budget.id()?;
         self.leaf(Leaf::Values { columns: attrs.iter().map(|a| a.id).collect(), ord, rows }, attrs)
     }
-    fn node(&mut self, p: ir::Plan) -> Result<()> {
-        self.ordered_node(p, None)
-    }
-
-    // Only a directly adjacent sort can introduce private grouping slots.
-    fn ordered_node(&mut self, p: ir::Plan, mut sort: Option<(Vec<ir::SortOrder>, bool)>) -> Result<()> {
-        self.budget.charge(1)?;
-        let direct = matches!(p.node, Node::Project { .. });
-        match p.node {
+    fn source(&mut self, node: Node, id: Option<i64>, sort: Option<Sort>) -> Result<()> {
+        match node {
             // Check at the leaf, before any expression binds. Providers report
             // their own reader-specific configuration errors.
             Node::Range { .. }
@@ -607,24 +801,44 @@ impl Binder<'_> {
             }
             Node::LocalRelation { data, schema } => self.local(data, schema)?,
             Node::Values(rows) => self.values(rows)?,
-            Node::Project { input, exprs } => {
-                if let Some(child) = input {
-                    self.node(*child)?
-                } else {
-                    self.leaf(Leaf::One, vec![])?
-                }
+            Node::Project { input: None, exprs } => {
+                self.leaf(Leaf::One, vec![])?;
+                return self.unary(Unary::Project(exprs), id, sort);
+            }
+            Node::Distinct { .. } => return Err(unsupported("multi", "subset deduplication requires FIRST")),
+            Node::Join { .. } | Node::SetOp { .. } | Node::WithCtes { .. } => {
+                return Err(unsupported("multi", "join, set or CTE"));
+            }
+            Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
+            Node::Table { name } => self.scan(ScanKey::Table(name))?,
+            Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
+            Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
+            Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
+            Node::RepartitionByColumn { .. } => {
+                return Err(unsupported("partition-columns", "repartition by columns"));
+            }
+            Node::TableFunction { name, .. } => return Err(unsupported("table-function", name)),
+            Node::Empty { one_row: true } => self.leaf(Leaf::One, vec![])?,
+            Node::Empty { one_row: false } => self.leaf(Leaf::Empty(vec![]), vec![])?,
+            _ => return Err(Status::internal("unstripped unary operator")),
+        }
+        self.finish_node(id, sort, false)
+    }
+
+    fn unary(&mut self, op: Unary, id: Option<i64>, mut sort: Option<Sort>) -> Result<()> {
+        let direct = matches!(op, Unary::Project(_));
+        match op {
+            Unary::Project(exprs) => {
                 if exprs.iter().any(aggregate::contains) {
-                    self.aggregate(vec![], exprs, false, None, sort.take(), p.plan_id)?;
+                    self.aggregate(vec![], exprs, false, None, sort.take(), id)?;
                 } else {
                     self.project(exprs, false)?;
                 }
             }
-            Node::WithColumns { input, exprs } => {
-                self.node(*input)?;
+            Unary::WithColumns(exprs) => {
                 self.project(exprs, true)?;
             }
-            Node::Alias { input, name, columns } => {
-                self.node(*input)?;
+            Unary::Alias(name, columns) => {
                 check_names([&name])?;
                 self.order_input.clear();
                 if !columns.is_empty() {
@@ -634,8 +848,7 @@ impl Binder<'_> {
                     c.qualifier = Some(name.clone())
                 }
             }
-            Node::ToDf { input, names } => {
-                self.node(*input)?;
+            Unary::ToDf(names) => {
                 self.hidden.extend(self.output.iter().cloned());
                 self.rename(names)?;
                 let mut items = vec![];
@@ -647,32 +860,14 @@ impl Binder<'_> {
                 }
                 self.ops.push(Op::Let(Binding::Project(items)));
             }
-            Node::Filter { mut input, cond } => {
-                let has_aggregate = aggregate::contains(&cond);
-                if has_aggregate
-                    && let Node::Aggregate { keep_group: true, having, .. } = &mut input.node
-                    && having.is_none()
-                {
-                    // A Connect filter directly above groupBy can request private measures.
-                    *having = Some(cond);
-                    self.node(*input)?;
-                } else {
-                    self.node(*input)?;
-                    if has_aggregate {
-                        return Err(self.invalid_aggregate("Filter", &cond)?);
-                    }
-                    let (name, x) = self.expr(&cond)?;
-                    self.filter(name, x)?;
+            Unary::Filter(cond) => {
+                if aggregate::contains(&cond) {
+                    return Err(self.invalid_aggregate("Filter", &cond)?);
                 }
+                let (name, x) = self.expr(&cond)?;
+                self.filter(name, x)?;
             }
-            Node::Sort { input, order, global, sql_ordinals } => {
-                if !global {
-                    return Err(unsupported("partition-sort", "partition-local sort"));
-                }
-                self.ordered_node(*input, Some((order, sql_ordinals)))?;
-            }
-            Node::Limit { input, limit, offset } => {
-                self.node(*input)?;
+            Unary::Limit(limit, offset) => {
                 let count =
                     limit.map(u64::try_from).transpose().map_err(|_| negative("LIMIT", limit.unwrap()))?;
                 let offset =
@@ -689,38 +884,22 @@ impl Binder<'_> {
                 }
                 self.ops.push(Op::Limit { count, offset, order: vec![] });
             }
-            Node::Aggregate { input, group, aggs, keep_group, having } => {
-                self.node(*input)?;
-                self.aggregate(group, aggs, keep_group, having, sort.take(), p.plan_id)?;
+            Unary::Aggregate(group, aggs, keep_group, having) => {
+                self.aggregate(group, aggs, keep_group, having, sort.take(), id)?;
             }
-            Node::Distinct { input, columns } => {
-                if !columns.is_empty() {
-                    return Err(unsupported("multi", "subset deduplication requires FIRST"));
-                }
-                self.node(*input)?;
-                self.distinct()?;
-            }
-            Node::Join { .. } | Node::SetOp { .. } | Node::WithCtes { .. } => {
-                return Err(unsupported("multi", "join, set or CTE"));
-            }
-            Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
-            Node::Table { name } => self.scan(ScanKey::Table(name))?,
-            Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
-            Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
-            Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
-            Node::RepartitionByColumn { .. } => {
-                return Err(unsupported("partition-columns", "repartition by columns"));
-            }
-            Node::TableFunction { name, .. } => return Err(unsupported("table-function", name)),
-            Node::Empty { one_row: true } => self.leaf(Leaf::One, vec![])?,
-            Node::Empty { one_row: false } => self.leaf(Leaf::Empty(vec![]), vec![])?,
+            Unary::Distinct => self.distinct()?,
+            Unary::Pass => {}
         }
-        if let Some(id) = p.plan_id {
+        self.finish_node(id, sort, direct)
+    }
+
+    fn finish_node(&mut self, id: Option<i64>, sort: Option<Sort>, direct: bool) -> Result<()> {
+        if let Some(id) = id {
             self.budget.charge(self.output.len())?;
-            let std::collections::hash_map::Entry::Vacant(entry) = self.plans.entry(id) else {
+            if !self.plan_ids.insert(id) {
                 return Err(unsupported("multi", "duplicate plan_id"));
-            };
-            entry.insert(self.output.clone());
+            }
+            self.plans.insert(id, self.output.clone());
         }
         if let Some((order, sql_ordinals)) = sort {
             self.sort(order, sql_ordinals, direct)?;
@@ -848,7 +1027,7 @@ impl Binder<'_> {
                 if let Some(plan) = plan_id {
                     // A DataFrame star denotes the complete original output,
                     // in its original order, even through a later projection.
-                    let original = self.plans.get(&plan).ok_or_else(unresolved_frame)?;
+                    let original = self.original(plan)?;
                     for attr in original {
                         if !self.output.iter().any(|a| a.id == attr.id) {
                             return Err(unresolved_frame());
@@ -1306,6 +1485,60 @@ mod tests {
             ir::Plan { plan_id: Some(7), node: Node::Alias { input, name: "a".into(), columns: vec![] } };
         let err = analyze(plan, &HashMap::new()).err().expect("duplicate plan id");
         assert!(err.message().contains("[U-multi]"));
+    }
+
+    #[test]
+    fn union_scopes_plan_ids_and_allocates_fresh_outputs() {
+        let union = |right_id| {
+            let mut plan =
+                crate::from_sql::parse_query("SELECT id FROM range(1) UNION ALL SELECT id FROM range(1)")
+                    .unwrap();
+            let Node::SetOp { left, right, .. } = &mut plan.node else { panic!() };
+            left.plan_id = Some(1);
+            right.plan_id = Some(right_id);
+            plan.plan_id = Some(3);
+            plan
+        };
+        let project = |id| {
+            ir::Plan::new(Node::Project {
+                input: Some(Box::new(union(2))),
+                exprs: vec![E::Column { name: vec!["id".into()], plan_id: Some(id) }],
+            })
+        };
+        for plan in [union(1), union(3), project(1), project(2)] {
+            let err = analyze(plan, &HashMap::new()).err().unwrap();
+            assert!(err.message().contains("[U-multi]"), "{err}");
+        }
+        let r = analyze(project(3), &HashMap::new()).unwrap();
+        let Input::Set { left, right, columns, .. } = &r.plan.input else { panic!() };
+        assert_eq!(columns[0].id, r.plan.output[0].id);
+        let ids = [left.output[0].id, right.output[0].id, columns[0].id];
+        assert_eq!(ids.into_iter().collect::<std::collections::HashSet<_>>().len(), 3);
+    }
+
+    #[test]
+    fn positional_union_aligns_types_and_rejects_unproved_pairs() {
+        let bind = |sql| analyze(crate::from_sql::parse_query(sql).unwrap(), &HashMap::new());
+        let r = bind("SELECT 1 AS a, 2L AS b UNION ALL SELECT 3L AS x, NULL AS y").unwrap();
+        let Input::Set { left, right, columns, .. } = &r.plan.input else { panic!() };
+        assert_eq!(columns[0].name, "a");
+        assert_eq!(columns[1].name, "b");
+        assert!(!columns[0].nullable && columns[1].nullable);
+        assert!(left.output.iter().chain(&right.output).chain(columns).all(|a| a.ty == T::Long));
+        assert!(left.ops.last().unwrap().exprs()[0].call(Func::Cast).is_some());
+        for sql in [
+            "SELECT '1' UNION ALL SELECT id FROM range(2)",
+            "SELECT '1' UNION ALL SELECT 2",
+            "SELECT CAST(NULL AS DECIMAL(38, 20)) UNION ALL SELECT CAST(NULL AS DECIMAL(38, 0))",
+            "SELECT 1.0 UNION ALL SELECT 1e0",
+            "SELECT array(1) UNION ALL SELECT array(2)",
+            "SELECT 1 UNION SELECT 2",
+            "SELECT 1 INTERSECT SELECT 1",
+            "SELECT 1 EXCEPT ALL SELECT 1",
+        ] {
+            let err = bind(sql).err().expect(sql);
+            assert_eq!(err.code(), tonic::Code::Unimplemented, "{sql}: {err}");
+        }
     }
 
     #[test]

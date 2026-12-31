@@ -18,43 +18,162 @@ pub(super) fn range_rows(start: i64, end: i64, step: i64) -> u64 {
 }
 
 pub fn place(r: &mut Read) -> Result<()> {
-    place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, 1)?;
+    place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, 1)?;
     verify_placed(r)
 }
 
-fn place_stage(
-    plan: &mut Stage,
-    budget: &mut Budget,
-    import: &mut Option<Import>,
-    ctx: &Ctx,
-    depth: usize,
-) -> Result<()> {
+fn place_stage(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, depth: usize) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
-    normalize(plan, budget, import)?;
-    schedule(plan, budget, ctx)
+    if depth > 1 {
+        check_draws(plan)?;
+    }
+    let mut input = Boundary::default();
+    if let Input::Set { left, right, columns, rows, order, .. } = &mut plan.input {
+        let l = place_stage(left, budget, ctx, depth + 1)?;
+        let r = place_stage(right, budget, ctx, depth + 1)?;
+        *rows = Some(l.rows.union(r.rows));
+        if l.ordered && r.ordered {
+            *order = Some(SetOrder { branch: budget.id()?, position: budget.id()? });
+        }
+        input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
+    }
+    normalize(plan, budget, &input.columns)?;
+    schedule(plan, budget, ctx, input)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Rows {
-    pub static_min_rows: u64,
-    pub static_max_rows: u64,
+fn check_draws(plan: &Stage) -> Result<()> {
+    let draw = |e: &Expr| e.produces_draw() || seeded(e);
+    if plan.ops.iter().flat_map(Op::exprs).any(draw)
+        || matches!(&plan.input, Input::Leaf(Leaf::Values { rows, .. }) if rows.iter().flatten().any(draw))
+    {
+        return Err(unsupported("multi", "volatile expression in set input"));
+    }
+    Ok(())
+}
+
+// Spark attaches the raising site's query context (and often row values) to
+// every runtime failure, so two failure sites never raise the same error.
+// Only "no slot can fail" is order independent across a set boundary.
+fn fails(x: &Expr, cols: &Columns) -> bool {
+    x.fallible() && infer(x, cols).risk
+}
+
+#[derive(Default)]
+struct Boundary {
+    columns: Columns,
+    fallible: bool,
+    // A child slice chose among peers; any later failure depends on that choice.
+    peer_rows: bool,
+}
+
+// Prove unconditional demand backwards through renames and total widening
+// casts. A guarded use, a computed expression, or a sort key alone does not
+// prove that an output column will be evaluated for every row.
+fn full_demand(columns: &[Attr], ops: &[Op], output: &[Attr]) -> bool {
+    let mut demanded: HashSet<_> = output.iter().map(|a| a.id).collect();
+    let mut visit = |id: Id, x: &Expr| {
+        if demanded.contains(&id) {
+            let source = match x.call(F::Cast) {
+                Some([a]) if !x.fallible() => a.id(),
+                _ => x.id(),
+            };
+            demanded.extend(source);
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Let(Binding::Project(items)) => {
+                for (id, x) in items.iter().rev() {
+                    visit(*id, x);
+                }
+            }
+            Op::Let(Binding::Slot { id, expr, .. }) => visit(*id, expr),
+            Op::Sort(_) => {}
+            _ => return false,
+        }
+    }
+    columns.iter().all(|a| demanded.contains(&a.id))
+}
+
+fn boundary(
+    columns: &[Attr],
+    l: &VerifiedOutput,
+    r: &VerifiedOutput,
+    ops: &[Op],
+    output: &[Attr],
+) -> Result<Boundary> {
+    if columns.is_empty() || columns.len() != l.columns.len() || columns.len() != r.columns.len() {
+        return Err(Status::internal("set arity mismatch"));
+    }
+    if l.fallible && r.fallible {
+        return Err(unsupported("multi", "competing failures in UNION ALL"));
+    }
+    let fallible = l.fallible || r.fallible;
+    if fallible && !full_demand(columns, ops, output) {
+        return Err(unsupported("multi", "partial demand above fallible UNION ALL"));
+    }
+    let mut facts = Columns::new();
+    for ((out, (a, x)), (b, y)) in columns.iter().zip(&l.columns).zip(&r.columns) {
+        if !super::set_scalar(&out.ty)
+            || out.ty != a.ty
+            || out.ty != b.ty
+            || out.name != a.name
+            || out.nullable != (a.nullable || b.nullable)
+        {
+            return Err(Status::internal("invalid set column"));
+        }
+        facts.insert(out.id, facts::union_column(*x, *y, out.nullable));
+    }
+    Ok(Boundary { columns: facts, fallible, peer_rows: l.peer_rows || r.peer_rows })
+}
+
+fn source_facts(
+    source: &Input,
+    cols: &mut Columns,
+    set: &Columns,
+    aggregating: bool,
+) -> Result<facts::SourceProperties> {
+    match source {
+        Input::Leaf(leaf) => Ok(facts::input(leaf, cols, aggregating)),
+        Input::Set { rows, .. } => {
+            cols.clone_from(set);
+            Ok(facts::SourceProperties {
+                rows: rows.ok_or_else(|| Status::internal("missing set row bounds"))?,
+                has_ordinal: false,
+            })
+        }
+    }
 }
 
 impl Rows {
+    fn union(self, other: Self) -> Self {
+        Self {
+            static_min_rows: self.static_min_rows.saturating_add(other.static_min_rows),
+            static_max_rows: self.static_max_rows.checked_add(other.static_max_rows).unwrap_or(u64::MAX),
+        }
+    }
+
     pub(super) fn exact(n: u64) -> Self {
         Self { static_min_rows: n, static_max_rows: n }
     }
     fn binding(&self, count: Option<u64>, offset: u64) -> bool {
-        count.is_some_and(|n| n.saturating_add(offset) < self.static_max_rows)
+        count.is_some_and(|n| {
+            self.static_max_rows == u64::MAX || n.saturating_add(offset) < self.static_max_rows
+        })
     }
     fn slice(&mut self, count: Option<u64>, offset: u64) {
         let take = |n: u64| n.saturating_sub(offset).min(count.unwrap_or(u64::MAX));
         self.static_min_rows = take(self.static_min_rows);
-        self.static_max_rows = take(self.static_max_rows);
+        // An offset alone cannot turn an unknown upper bound into a proof.
+        self.static_max_rows = if self.static_max_rows == u64::MAX {
+            count.unwrap_or(u64::MAX)
+        } else {
+            take(self.static_max_rows)
+        };
     }
 }
 
-fn prune(source: &mut Leaf, ops: &mut Vec<Op>, output: &[Attr]) -> bool {
+fn prune(source: &mut Input, ops: &mut Vec<Op>, output: &[Attr]) -> bool {
     let mut below_aggregate = false;
     let mut below_filter = false;
     let mut dropped_partial = false;
@@ -98,7 +217,7 @@ fn prune(source: &mut Leaf, ops: &mut Vec<Op>, output: &[Attr]) -> bool {
             _ => {}
         }
     }
-    if let Leaf::Empty(cols) = source {
+    if let Input::Leaf(Leaf::Empty(cols)) = source {
         cols.retain(|(id, _)| live.contains(id));
     }
     ops.retain(|op| !matches!(op, Op::Let(Binding::Project(items)) if items.is_empty()));
@@ -142,11 +261,11 @@ fn simplify_value(
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
-fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>) -> Result<()> {
-    let Input::Leaf(source) = &mut plan.input;
+fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()> {
+    let source = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
     // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
-    if let Leaf::Values { rows, .. } = source
+    if let Input::Leaf(Leaf::Values { rows, .. }) = source
         && rows.iter().flatten().any(Expr::fallible)
     {
         return Err(unsupported("local", "fallible inline table"));
@@ -154,7 +273,12 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
     let aggregating = !plan.aggregates.is_empty();
     let mut dropped_partial = false;
     loop {
-        let before_input = source.clone();
+        // Only Empty can be pruned or introduced here. Never clone a subtree.
+        let empty_columns = |source: &Input| match source {
+            Input::Leaf(Leaf::Empty(cols)) => Some(cols.clone()),
+            _ => None,
+        };
+        let before_input = empty_columns(source);
         let before = plan.ops.clone();
         // The input still counts as one operator against the query budget.
         budget.charge(1 + before.len())?;
@@ -163,7 +287,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
         let last_slice = plan.ops.iter().rposition(|op| matches!(op, Op::Limit { .. }));
         let iter = std::mem::take(&mut plan.ops).into_iter();
         let mut cols = Columns::new();
-        let mut rows = facts::source(source, &mut cols).rows;
+        let mut rows = source_facts(source, &mut cols, set, false)?.rows;
         let mut ops = vec![];
         let mut aliases = HashMap::new();
         let mut previous_sort = None;
@@ -205,11 +329,10 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
                         empty_cols.push((id, x.ty.clone()));
                     }
                 }
-                *source = Leaf::Empty(empty_cols);
+                *source = Input::Leaf(Leaf::Empty(empty_cols));
                 ops.clear();
-                *import = None;
                 cols.clear();
-                facts::source(source, &mut cols);
+                source_facts(source, &mut cols, set, false)?;
                 aliases.clear();
             } else {
                 empty_tuple = false;
@@ -296,7 +419,9 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
                     ops.push(Op::Sort(kept));
                 }
                 Op::Limit { mut count, mut offset, .. } => {
-                    if count.is_some_and(|n| n >= rows.static_max_rows.saturating_sub(offset)) {
+                    if rows.static_max_rows != u64::MAX
+                        && count.is_some_and(|n| n >= rows.static_max_rows.saturating_sub(offset))
+                    {
                         count = None;
                     }
                     if count.is_none() && offset == 0 {
@@ -332,16 +457,15 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
             }
         }
         if rows.static_max_rows == 0 {
-            *source = empty(&plan.output);
+            *source = Input::Leaf(empty(&plan.output));
             plan.aggregates.clear();
-            *import = None;
             return Ok(());
         }
         plan.ops = ops;
-        if before_input == *source && before == plan.ops {
+        if before_input == empty_columns(source) && before == plan.ops {
             // Spark can evaluate a local projection before pruning it under
             // a filter. A dead prefix has already been replaced with Empty.
-            if dropped_partial && matches!(source, Leaf::Values { .. } | Leaf::Local { .. }) {
+            if dropped_partial && matches!(source, Input::Leaf(Leaf::Values { .. } | Leaf::Local { .. })) {
                 return Err(unsupported("local", "unproved eager local projection under aggregate"));
             }
             return Ok(());
@@ -349,8 +473,8 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, import: &mut Option<Import>)
     }
 }
 
-fn clamp(source: &mut Leaf, ops: &[Op]) {
-    let Leaf::Range { start, end, step, .. } = source else {
+fn clamp(source: &mut Input, ops: &[Op]) {
+    let Input::Leaf(Leaf::Range { start, end, step, .. }) = source else {
         return;
     };
     for op in ops {
@@ -389,13 +513,7 @@ fn check_value(e: &Expr, cols: &Columns, producers: &HashMap<Id, Expr>) -> Resul
     if matches!(op, F::And | F::Or) && infer(e, cols).risk && common_factor(op, a) {
         return Err(unsupported("boolean-factor", "common guard can suppress a partial term"));
     }
-    if op == F::Cast
-        && let Some(inner) = producer(0).call(F::Cast)
-        && types::can_upcast(&inner[0].ty, &a[0].ty)
-        && types::is_fractional(&a[0].ty)
-        && inner[0].ty != a[0].ty
-        && matches!((&inner[0].ty, &a[0].ty), (T::Long, _) | (T::Int, T::Float) | (T::Decimal(..), _))
-    {
+    if cast_chain(e, cols) {
         return Err(unsupported("cast-chain", "lossy intermediate widening cast"));
     }
     if matches!(op, F::Add | F::Mul)
@@ -414,6 +532,13 @@ fn check_value(e: &Expr, cols: &Columns, producers: &HashMap<Id, Expr>) -> Resul
         }
     }
     Ok(())
+}
+
+// SimplifyCasts can drop a lossy widening cast below another cast, even
+// after Spark pushes the outer cast through a set into each branch. The
+// lossy provenance travels with column facts, including across sets.
+fn cast_chain(e: &Expr, cols: &Columns) -> bool {
+    matches!(e.call(F::Cast), Some([a]) if infer(a, cols).lossy_cast)
 }
 
 fn reference(id: Id, x: &Expr) -> Expr {
@@ -435,6 +560,9 @@ struct Placement<'a> {
     random_rows: bool,
     peer_rows: bool,
     prefix_risk: bool,
+    // The set input can fail on rows this stage also evaluates.
+    fallible_input: bool,
+    fallible: bool,
     filter_barrier: Option<Id>,
     project: bool,
     seed_scope: HashSet<i64>,
@@ -442,12 +570,20 @@ struct Placement<'a> {
 }
 
 impl Placement<'_> {
-    fn put(&mut self, id: Id, x: Expr) -> Expr {
+    fn put(&mut self, id: Id, x: Expr) -> Result<Expr> {
         let atom = reference(id, &x);
+        if fails(&x, &self.cols) {
+            // Spark pipelines each set row through this stage, while the
+            // engine can finish a branch first. Either failure can win.
+            if self.fallible_input {
+                return Err(unsupported("multi", "fallible expression above fallible UNION ALL"));
+            }
+            self.fallible = true;
+        }
         let f = facts::placed(&x, &self.cols);
         self.cols.insert(id, f);
         self.ops.push(Op::slot(id, x));
-        atom
+        Ok(atom)
     }
 
     fn atom(&mut self, x: Expr) -> Result<Expr> {
@@ -491,7 +627,7 @@ impl Placement<'_> {
 
     fn slot(&mut self, x: Expr) -> Result<Expr> {
         let id = self.budget.id()?;
-        Ok(self.put(id, x))
+        self.put(id, x)
     }
 
     // Intern common guard prefixes. A CASE with n WHENs needs O(n) SQL,
@@ -527,7 +663,7 @@ impl Placement<'_> {
             let demand = if fact.risk || x.produces_draw() { path } else { &[] };
             let x = self.lower(x, demand)?;
             let x = self.guarded(x, demand)?;
-            self.put(id, x);
+            self.put(id, x)?;
             if !demand.is_empty() {
                 self.guards.insert(id, demand.to_vec());
             }
@@ -815,11 +951,15 @@ fn check_updates(
     Ok(())
 }
 
-fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
-    let Input::Leaf(source) = &mut plan.input;
+fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx, input: Boundary) -> Result<VerifiedOutput> {
+    let source = &mut plan.input;
+    let mut set_order = match source {
+        Input::Set { order, .. } => *order,
+        _ => None,
+    };
     clamp(source, &plan.ops);
     let mut ops = std::mem::take(&mut plan.ops).into_iter();
-    if let Leaf::Values { rows, .. } = source {
+    if let Input::Leaf(Leaf::Values { rows, .. }) = source {
         // VALUES precedes every slot. Discharge foldable With keys here,
         // preserving the schema already derived from the original cells.
         let aliases = HashMap::new();
@@ -835,7 +975,7 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
     }
     let mut cols = Columns::new();
     let facts::SourceProperties { mut rows, has_ordinal } =
-        facts::input(source, &mut cols, !plan.aggregates.is_empty());
+        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty())?;
     let mut group_keys = HashSet::new();
     let mut p = Placement {
         budget,
@@ -846,16 +986,18 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
         guards: HashMap::new(),
         prefixes: HashMap::new(),
         random_rows: false,
-        peer_rows: false,
-        prefix_risk: false,
+        peer_rows: input.peer_rows,
+        prefix_risk: input.fallible,
+        fallible_input: input.fallible,
+        fallible: input.fallible,
         filter_barrier: None,
         project: false,
         seed_scope: HashSet::new(),
         seeds: HashSet::new(),
     };
-    let mut order = vec![];
+    let mut order = set_order.map(|o| o.keys().to_vec()).unwrap_or_default();
     let mut ordinal = has_ordinal.then_some(Ordinal);
-    let mut unique = has_ordinal;
+    let mut unique = has_ordinal || set_order.is_some();
     let mut random_order = false;
     let mut stages = plan.aggregates.iter();
     while let Some(op) = ops.next() {
@@ -875,6 +1017,7 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
                 let next = facts::aggregate(&keys, &calls, rows, &mut p.cols, &mut p.random_rows);
                 rows = next.rows;
                 ordinal = next.has_ordinal.then_some(Ordinal);
+                set_order = None;
                 unique = keys.is_empty();
                 group_keys = keys.iter().map(|(id, _)| *id).collect();
                 p.pending.clear();
@@ -961,8 +1104,13 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
                 }
                 p.prefix_risk = false;
                 p.filter_barrier = None;
+                p.ops.push(Op::Sort(keys.clone()));
                 order = keys;
-                p.ops.push(Op::Sort(order.clone()));
+                // Like a source ordinal, set order only breaks ties. It never
+                // proves the sort unique, so a later slice still selects peers.
+                if !unique && let Some(set) = set_order {
+                    order.extend(set.keys());
+                }
             }
             Op::Limit { count, offset, .. } => {
                 // D2-A. Only a counted stop strictly before the maximum
@@ -997,7 +1145,7 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
     for a in plan.output.iter().filter(|a| used.contains(&a.id)).chain(&plan.output) {
         p.force(a.id, &[])?;
     }
-    if let Leaf::Scan(scan) = source {
+    if let Input::Leaf(Leaf::Scan(scan)) = source {
         // Placement has eliminated unused definitions. Count only actual
         // consumers, including private sort keys and guarded predicates.
         let mut live: HashSet<_> = plan.output.iter().map(|a| a.id).collect();
@@ -1053,7 +1201,8 @@ fn schedule(plan: &mut Stage, budget: &mut Budget, ctx: &Ctx) -> Result<()> {
     }
     plan.ops = p.ops;
     plan.order = order;
-    Ok(())
+    let ordered = ordinal.is_some() || set_order.is_some() || unique;
+    export(plan, &p.cols, rows, ordered, p.fallible, p.peer_rows)
 }
 
 fn count_slot(calls: &[(Id, AggCall)]) -> Option<Anchor> {
@@ -1085,26 +1234,83 @@ fn needs_anchor(ops: &[Op]) -> bool {
 struct VerifiedOutput {
     columns: Vec<(Attr, facts::Fact)>,
     rows: Rows,
+    ordered: bool,
+    fallible: bool,
+    peer_rows: bool,
+}
+
+fn export(
+    plan: &Stage,
+    cols: &Columns,
+    rows: Rows,
+    ordered: bool,
+    fallible: bool,
+    peer_rows: bool,
+) -> Result<VerifiedOutput> {
+    let columns = plan
+        .output
+        .iter()
+        .map(|a| {
+            let mut fact = *cols.get(&a.id).ok_or_else(|| Status::internal("missing output facts"))?;
+            fact.group_key = None;
+            Ok((a.clone(), fact))
+        })
+        .collect::<Result<_>>()?;
+    Ok(VerifiedOutput { columns, rows, ordered: ordered || rows.static_max_rows <= 1, fallible, peer_rows })
 }
 
 fn verify_placed(r: &Read) -> Result<()> {
-    let output = verify_stage(&r.plan, r.import.as_ref(), 1)?;
+    let output = verify_stage(&r.plan, &r.imports, 1, &mut HashSet::new())?;
     debug_assert_eq!(output.columns.len(), r.plan.output.len());
     debug_assert!(output.rows.static_min_rows <= output.rows.static_max_rows);
     Ok(())
 }
 
-fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<VerifiedOutput> {
+fn verify_stage(
+    plan: &Stage,
+    imports: &[Import],
+    depth: usize,
+    allocated: &mut HashSet<Id>,
+) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
+    if depth > 1 {
+        check_draws(plan)?;
+    }
+    let input = match &plan.input {
+        Input::Leaf(_) => Boundary::default(),
+        Input::Set { op: SetOp::UnionAll, left, right, columns, rows, order } => {
+            let l = verify_stage(left, imports, depth + 1, allocated)?;
+            let r = verify_stage(right, imports, depth + 1, allocated)?;
+            if *rows != Some(l.rows.union(r.rows)) || order.is_some() != (l.ordered && r.ordered) {
+                return Err(Status::internal("invalid set row bounds or order"));
+            }
+            boundary(columns, &l, &r, &plan.ops, &plan.output)?
+        }
+    };
+    verify_pipeline(plan, imports, input, allocated)
+}
+
+fn verify_pipeline(
+    plan: &Stage,
+    imports: &[Import],
+    input: Boundary,
+    allocated: &mut HashSet<Id>,
+) -> Result<VerifiedOutput> {
     let mut stages = plan.aggregates.iter();
     let mut group_keys = HashSet::new();
     // Global definitions carry the physical types used by aggregate
     // proofs. Only ids in the current scope are legal references.
     let mut seen = HashMap::from([(0, &T::Long)]);
     let mut nullability = HashMap::<Id, bool>::new();
-    let mut effective_order: &[SortKey] = &[];
-    let mut unique = false;
-    let mut peer_rows = false;
+    let mut set_order = match &plan.input {
+        Input::Set { order, .. } => *order,
+        _ => None,
+    };
+    let mut effective_order = set_order.map(|o| o.keys().to_vec()).unwrap_or_default();
+    let set_key = |set: Option<SetOrder>, id: Id| set.is_some_and(|s| id == s.branch || id == s.position);
+    let mut unique = set_order.is_some();
+    let mut fallible = input.fallible;
+    let mut peer_rows = input.peer_rows;
     let mut random_rows = false;
     let mut cols = Columns::new();
     let mut definitions = HashMap::new();
@@ -1234,16 +1440,31 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
         }
         Ok(())
     }
-    let Input::Leaf(source) = &plan.input;
+    let source = &plan.input;
     match source {
-        Leaf::Range { id, .. } => {
+        Input::Set { columns, order, .. } => {
+            if let Some(order) = order {
+                for key in order.keys() {
+                    if seen.insert(key.id, &T::Long).is_some() {
+                        return Err(Status::internal("invalid set order definition"));
+                    }
+                }
+            }
+            for a in columns {
+                if seen.insert(a.id, &a.ty).is_some() || !ids.insert(a.id) {
+                    return Err(Status::internal("invalid set definition"));
+                }
+                nullability.insert(a.id, a.nullable);
+            }
+        }
+        Input::Leaf(Leaf::Range { id, .. }) => {
             ids.insert(*id);
             seen.insert(*id, &T::Long);
             nullability.insert(*id, false);
         }
-        Leaf::One => {}
-        Leaf::Local { columns, ord, ranges, .. } => {
-            let import = import.ok_or_else(|| Status::internal("missing local import"))?;
+        Input::Leaf(Leaf::One) => {}
+        Input::Leaf(Leaf::Local { import, columns, ord, ranges, .. }) => {
+            let import = imports.get(import.0).ok_or_else(|| Status::internal("missing local import"))?;
             if *ord == 0
                 || seen.insert(*ord, &T::Long).is_some()
                 || columns.len() != import.fields.len()
@@ -1255,7 +1476,7 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
             seen.extend(columns.iter().copied().zip(import.fields.iter().map(|f| &f.ty)));
             nullability.extend(columns.iter().copied().zip(import.fields.iter().map(|f| f.nullable)));
         }
-        Leaf::Values { columns, ord, rows } => {
+        Input::Leaf(Leaf::Values { columns, ord, rows }) => {
             // Cells have no access to the columns or ordinal they define.
             for x in rows.iter().flatten() {
                 verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut vec![])?;
@@ -1277,7 +1498,7 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
                     .map(|(idx, id)| (id, rows.iter().any(|r| r[idx].nullable))),
             );
         }
-        Leaf::Scan(scan) => {
+        Input::Leaf(Leaf::Scan(scan)) => {
             if scan.inputs.is_empty()
                 || !scan
                     .columns
@@ -1293,7 +1514,7 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
             seen.extend(scan.columns.iter().map(|c| (c.id, &c.ty)));
             nullability.extend(scan.columns.iter().map(|c| (c.id, true)));
         }
-        Leaf::Empty(cols) => {
+        Input::Leaf(Leaf::Empty(cols)) => {
             if !cols.iter().all(|(id, _)| ids.insert(*id)) {
                 return Err(Status::internal("invalid empty columns"));
             }
@@ -1305,7 +1526,7 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
         return Err(Status::internal("invalid source definition"));
     }
     let facts::SourceProperties { mut rows, mut has_ordinal } =
-        facts::input(source, &mut cols, !plan.aggregates.is_empty());
+        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty())?;
     for (i, op) in plan.ops.iter().enumerate() {
         let inputs: Vec<_> = if let Op::Aggregate { keys, calls } = op {
             keys.iter()
@@ -1366,6 +1587,9 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
                 continue;
             }
             verify(x, &ids, &seen, &mut occurrences, &mut calls, &guards, &mut path)?;
+            if cast_chain_within(x, &cols) {
+                return Err(Status::internal("lossy cast chain"));
+            }
             if let Op::Let(Binding::Slot { id, .. }) = op {
                 let mut body = x;
                 while let Kind::Guard(_, _, value) = &body.kind {
@@ -1451,7 +1675,8 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
                 guards = Guards::default();
                 passed.clear();
                 definitions.clear();
-                effective_order = &[];
+                effective_order.clear();
+                set_order = None;
                 unique = keys.is_empty();
             }
             Op::Let(Binding::Slot { id, expr, materialize })
@@ -1459,6 +1684,12 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
                     && seen.insert(*id, &expr.ty).is_none()
                     && ids.insert(*id) =>
             {
+                if fails(expr, &cols) {
+                    if input.fallible {
+                        return Err(Status::internal("fallible expression above fallible set"));
+                    }
+                    fallible = true;
+                }
                 if peer_rows && infer(expr, &cols).risk {
                     return Err(Status::internal("fallible expression after peer limit"));
                 }
@@ -1466,20 +1697,26 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
                 cols.insert(*id, facts::placed(expr, &cols));
             }
             Op::Sort(keys) if !keys.is_empty() && keys.iter().all(|k| ids.contains(&k.id)) => {
-                effective_order = keys;
+                effective_order.clone_from(keys);
                 unique = keys.iter().any(|k| cols.get(&k.id).is_some_and(|f| f.unique))
                     || covers_group(keys, &group_keys, &cols);
+                if !unique && let Some(set) = set_order {
+                    effective_order.extend(set.keys());
+                }
             }
             Op::Limit { count, offset, order } => {
                 if rows.binding(*count, *offset) || *offset > 0 {
-                    peer_rows |= !group_keys.is_empty() && !unique;
-                    for k in effective_order {
+                    // Placement's refined facts are stronger; replay only
+                    // the slices that cannot be ordered by a source ordinal.
+                    peer_rows |=
+                        !unique && (!group_keys.is_empty() || matches!(plan.input, Input::Set { .. }));
+                    for k in effective_order.iter().filter(|k| !set_key(set_order, k.id)) {
                         random_rows |=
                             cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?.volatile;
                     }
                 }
                 rows.slice(*count, *offset);
-                let valid = match order.strip_prefix(effective_order) {
+                let valid = match order.strip_prefix(effective_order.as_slice()) {
                     Some([]) => !has_ordinal || unique,
                     Some([SortKey { id: 0, desc: false, first: true }]) => has_ordinal,
                     _ => false,
@@ -1495,11 +1732,13 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
     if stages.next().is_some()
         || plan.order != effective_order
         || ids.contains(&0)
-        || plan.order.iter().any(|k| !ids.contains(&k.id))
+        || plan.order.iter().any(|k| !ids.contains(&k.id) && !set_key(set_order, k.id))
     {
         return Err(Status::internal("dangling output"));
     }
-    let mut columns = Vec::with_capacity(plan.output.len());
+    if seen.keys().any(|&id| id != 0 && !allocated.insert(id)) {
+        return Err(Status::internal("reused definition across stages"));
+    }
     for a in &plan.output {
         if !ids.contains(&a.id) || seen.get(&a.id) != Some(&&a.ty) || guards.required.contains_key(&a.id) {
             return Err(Status::internal("dangling output"));
@@ -1507,11 +1746,17 @@ fn verify_stage(plan: &Stage, import: Option<&Import>, depth: usize) -> Result<V
         if *nullability.get(&a.id).unwrap_or(&true) && !a.nullable {
             return Err(Status::internal("output nullability mismatch"));
         }
-        let mut fact = *cols.get(&a.id).ok_or_else(|| Status::internal("missing output facts"))?;
-        fact.group_key = None;
-        columns.push((a.clone(), fact));
     }
-    Ok(VerifiedOutput { columns, rows })
+    export(plan, &cols, rows, has_ordinal || set_order.is_some() || unique, fallible, peer_rows)
+}
+
+fn cast_chain_within(x: &Expr, cols: &Columns) -> bool {
+    cast_chain(x, cols)
+        || match &x.kind {
+            Kind::Call(_, args) => args.iter().any(|a| cast_chain_within(a, cols)),
+            Kind::Guard(_, _, body) => cast_chain_within(body, cols),
+            _ => false,
+        }
 }
 
 #[cfg(test)]

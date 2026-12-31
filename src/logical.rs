@@ -222,14 +222,50 @@ pub enum Leaf {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
     Scan(crate::sources::Scan),
-    Local { columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<LocalBounds> },
+    Local { import: ImportId, columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<LocalBounds> },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Empty(Vec<(Id, T)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportId(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    UnionAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rows {
+    pub static_min_rows: u64,
+    // u64::MAX denotes an unknown upper bound, including overflow.
+    pub static_max_rows: u64,
+}
+
+// Set order belongs to the new domain. Neither key is a child ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetOrder {
+    pub branch: Id,
+    pub position: Id,
+}
+
+impl SetOrder {
+    pub fn keys(self) -> [SortKey; 2] {
+        [self.branch, self.position].map(|id| SortKey { id, desc: false, first: true })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     Leaf(Leaf),
+    Set {
+        op: SetOp,
+        left: Box<Stage>,
+        right: Box<Stage>,
+        columns: Vec<Attr>,
+        rows: Option<Rows>,
+        order: Option<SetOrder>,
+    },
 }
 
 // A projection binds a group of expressions together. Placement lowers it
@@ -292,6 +328,24 @@ pub struct Stage {
     pub order: Vec<SortKey>,
 }
 
+// Drain a tree without recursively dropping its boxes, including malformed
+// trees that failed the depth check before reaching a leaf.
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if matches!(self.input, Input::Leaf(_)) {
+            return;
+        }
+        let mut pending = vec![std::mem::replace(&mut self.input, Input::Leaf(Leaf::One))];
+        while let Some(input) = pending.pop() {
+            if let Input::Set { mut left, mut right, .. } = input {
+                for child in [&mut left, &mut right] {
+                    pending.push(std::mem::replace(&mut child.input, Input::Leaf(Leaf::One)));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Import {
     pub data: Option<Vec<u8>>,
@@ -300,7 +354,7 @@ pub struct Import {
 
 pub struct Read {
     pub plan: Stage,
-    pub import: Option<Import>,
+    pub imports: Vec<Import>,
     pub rules: Rules,
     pub budget: Budget,
 }
@@ -333,6 +387,10 @@ impl Budget {
         self.charge(1)?;
         self.occurrence += 1;
         Ok(OccurrenceId(self.occurrence))
+    }
+
+    pub fn remaining(&self) -> usize {
+        Self::LIMIT.saturating_sub(self.cost)
     }
 
     pub fn charge(&mut self, n: usize) -> Result<()> {

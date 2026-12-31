@@ -156,6 +156,7 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "AMBIGUOUS_REFERENCE" => (Some("42704"), "Reference <name> is ambiguous, could be: <referenceNames>.", &["name", "referenceNames"]),
         "UNRESOLVED_COLUMN.WITH_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved. Did you mean one of the following? [<proposal>].", &["objectName", "proposal"]),
         "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION" => (Some("42703"), "A column, variable, or function parameter with name <objectName> cannot be resolved.", &["objectName"]),
+        "NUM_COLUMNS_MISMATCH" => (Some("42826"), "<operator> can only be performed on inputs with the same number of columns, but the first input has <firstNumColumns> columns and the <invalidOrdinalNum> input has <invalidNumColumns> columns.", &["operator", "firstNumColumns", "invalidOrdinalNum", "invalidNumColumns"]),
         "COLUMN_ALREADY_EXISTS" => (Some("42711"), "The column <columnName> already exists. Choose another name or rename the existing column.", &["columnName"]),
         "CANNOT_RESOLVE_STAR_EXPAND" => (Some("42704"), "Cannot resolve <targetString>.* given input columns <columns>. Please check that the specified table or struct exists and is accessible in the input columns.", &["targetString", "columns"]),
         "MISSING_GROUP_BY" => (Some("42803"), "The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses.", &[]),
@@ -380,6 +381,18 @@ pub(crate) mod tests {
                 "relationName": "`lake`.`db`.`o``rders`",
                 "searchPath": "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]"
             })
+        );
+    }
+
+    #[test]
+    fn union_arity_error_has_spark_wire_identity() {
+        let info = decode(crate::read::tests::run("SELECT 1, 2 UNION ALL SELECT 1", &[]).unwrap_err());
+        assert_eq!(info.reason, Analysis.classes()[0]);
+        assert_eq!(info.metadata["errorClass"], "NUM_COLUMNS_MISMATCH");
+        assert_eq!(info.metadata["sqlState"], "42826");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&info.metadata["messageParameters"]).unwrap(),
+            serde_json::json!({"operator":"UNION", "firstNumColumns":"2", "invalidOrdinalNum":"second", "invalidNumColumns":"1"})
         );
     }
 

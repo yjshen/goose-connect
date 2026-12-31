@@ -218,8 +218,14 @@ impl CoordinatorClient {
     }
 
     pub(super) fn guard<'a>(&self, q: &'a Executable) -> Result<Option<&'a RemoteSchemaGuard>, Status> {
+        if q.imports.len() > 1 || !q.imports.is_empty() && !q.remote_sites.is_empty() {
+            return Err(unsupported("source", "multiple or mixed Coordinator imports"));
+        }
+        if q.remote_sites.len() > 1 {
+            return Err(unsupported("source", "multiple remote scans"));
+        }
         let mut remote = None;
-        for guard in &q.guards {
+        for (index, guard) in q.guards.iter().enumerate() {
             match guard {
                 ExecutionGuard::LocalFileFingerprint(_) => {
                     return Err(unsupported("source", "remote execution cannot enforce local file guards"));
@@ -229,8 +235,8 @@ impl CoordinatorClient {
                     if remote.is_some() {
                         return Err(unsupported("source", "multiple remote scans"));
                     }
-                    if !q.has_scan
-                        || q.import.is_some()
+                    if q.remote_sites.first().is_none_or(|site| site.guard_index != index)
+                        || !q.imports.is_empty()
                         || schema.fields.is_empty()
                         || schema.base_url != self.config.base_url.as_str()
                         || self.config.catalog.resolve(&schema.request)? != schema.target
@@ -241,7 +247,7 @@ impl CoordinatorClient {
                 }
             }
         }
-        if q.has_scan && remote.is_none() {
+        if q.local_scans != 0 || !q.remote_sites.is_empty() && remote.is_none() {
             return Err(Status::failed_precondition("missing remote schema guard"));
         }
         Ok(remote)

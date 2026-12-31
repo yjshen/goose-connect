@@ -113,7 +113,7 @@ fn bind_conf(path: &Path, ddl: Option<&str>, sql: &str, conf: &HashMap<String, S
             | Node::Limit { input: child, .. }
             | Node::Sort { input: child, .. } => leaf = child,
             node @ Node::Table { .. } => {
-                *node = from_proto::plan_with_default(&relation(source(path, ddl)), "parquet")?.node;
+                *node = from_proto::plan_with_default(&relation(source(path, ddl)), "parquet")?.into_node();
                 break;
             }
             _ => panic!("expected a unary plan"),
@@ -1032,7 +1032,7 @@ fn execution_guards_retain_the_listing_and_recheck_on_native_errors() {
     ints(&path, "required int32 a;", &[&[1]]);
     let mut q = compile(&path, None, "SELECT a FROM t").unwrap();
     let listed = list_files(&[path.display().to_string()], None).unwrap();
-    assert!(q.has_scan);
+    assert!(q.local_scans > 0);
     assert_eq!(q.guards, [ExecutionGuard::LocalFileFingerprint(listed[0].clone())]);
     let failure =
         || crate::backend::arrow_failure(&q, arrow_schema::ArrowError::ExternalError("producer".into()));
@@ -1045,7 +1045,7 @@ fn execution_guards_retain_the_listing_and_recheck_on_native_errors() {
     let start = error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
     crate::errors::tests::assert_same_error(start, missing);
     let empty = compile(&dir.0, Some("a int"), "SELECT * FROM t").unwrap();
-    assert!(!empty.has_scan && empty.guards.is_empty());
+    assert!(empty.local_scans == 0 && empty.guards.is_empty());
 }
 
 #[test]

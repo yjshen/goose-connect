@@ -138,7 +138,7 @@ async fn analyze<T: Send + 'static>(
     let conf = op.conf.clone();
     blocking(move || {
         let mut read = analyze::analyze(plan, &conf, &evidence)?;
-        if let Some(import) = &read.import {
+        for import in &read.imports {
             backend::validate_import(&backend, import)?;
         }
         let preview = if let Some(s) = show {
@@ -193,8 +193,12 @@ async fn execute<F: Future<Output = Result<(), Status>>>(
         _ => return Err(unsupported("command", "compressed operation")),
     };
     let op = Operation::snapshot(&sess)?;
-    let (q, preview) =
-        analyze(&backend, &op, rel, move |read, preview| Ok((emit::emit(read, nonce)?, preview))).await?;
+    let target = backend.clone();
+    let cancelled = op.cancelled.clone();
+    let (q, preview) = analyze(&backend, &op, rel, move |read, preview| {
+        Ok((target.emit(read, nonce, &cancelled)?, preview))
+    })
+    .await?;
     let running = backend.start(&op, sess, q).await?;
     stream_batches(running, preview, send).await
 }

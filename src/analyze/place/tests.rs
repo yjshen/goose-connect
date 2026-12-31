@@ -22,12 +22,12 @@ fn normalization_is_idempotent_and_preserves_schema() {
     ] {
         let mut r = bind(sql);
         let schema = crate::emit::schema(&r).unwrap();
-        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
         let once = r.plan.clone();
-        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
         assert_eq!(r.plan, once, "{sql}");
         assert_eq!(crate::emit::schema(&r).unwrap(), schema);
-        schedule(&mut r.plan, &mut r.budget, &r.rules.ctx).unwrap();
+        schedule(&mut r.plan, &mut r.budget, &r.rules.ctx, Boundary::default()).unwrap();
         verify_placed(&r).unwrap();
     }
 }
@@ -36,7 +36,7 @@ fn normalization_is_idempotent_and_preserves_schema() {
 fn stage_exports_only_declared_columns_and_replays_row_bounds() {
     let mut r = bind("SELECT id AS a, id AS b FROM range(10) ORDER BY id + 1 LIMIT 3");
     place(&mut r).unwrap();
-    let verified = verify_stage(&r.plan, None, 1).unwrap();
+    let verified = verify_stage(&r.plan, &[], 1, &mut HashSet::new()).unwrap();
     assert_eq!(verified.rows.static_min_rows, 3);
     assert_eq!(verified.rows.static_max_rows, 3);
     let exported = verified.columns.iter().map(|(a, _)| a).collect::<Vec<_>>();
@@ -91,15 +91,12 @@ fn stage_depth_is_independent_of_unary_operator_count() {
             for _ in 0..=MAX_STAGE_DEPTH {
                 r.plan.ops.push(Op::Limit { count: Some(2), offset: 0, order: vec![] });
             }
-            place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, MAX_STAGE_DEPTH).unwrap();
+            place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH).unwrap();
             assert!(r.plan.ops.is_empty());
-            verify_stage(&r.plan, None, MAX_STAGE_DEPTH).unwrap();
-            let err = verify_stage(&r.plan, None, MAX_STAGE_DEPTH + 1).err().unwrap();
+            verify_stage(&r.plan, &[], MAX_STAGE_DEPTH, &mut HashSet::new()).unwrap();
+            let err = verify_stage(&r.plan, &[], MAX_STAGE_DEPTH + 1, &mut HashSet::new()).err().unwrap();
             assert!(err.message().contains("[U-expansion]"));
-            assert!(
-                place_stage(&mut r.plan, &mut r.budget, &mut r.import, &r.rules.ctx, MAX_STAGE_DEPTH + 1)
-                    .is_err()
-            );
+            assert!(place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, MAX_STAGE_DEPTH + 1).is_err());
         })
         .unwrap()
         .join()
@@ -213,7 +210,7 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         "SELECT IF(1 DIV id>0,4,4), (id+9223372036854775807)*0, \
                        (id+1)=(id+1), NULL AND TRUE, 1 BETWEEN 0 AND 2 FROM range(2)",
     );
-    normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
+    normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
     let Some(Op::Let(Binding::Project(items))) = r.plan.ops.last() else { panic!() };
     let values = items
         .iter()
@@ -224,11 +221,11 @@ fn annihilators_prune_live_failures_without_changing_null_semantics() {
         .collect::<Vec<_>>();
     assert_eq!(values, vec![L::Int(4), L::Long(0), L::Boolean(true), L::Null(T::Boolean), L::Boolean(true)]);
     let mut empty = bind("SELECT 1 DIV id FROM range(2) WHERE NULL AND TRUE");
-    normalize(&mut empty.plan, &mut empty.budget, &mut empty.import).unwrap();
+    normalize(&mut empty.plan, &mut empty.budget, &Columns::new()).unwrap();
     assert!(matches!(empty.plan.input, Input::Leaf(Leaf::Empty(_))));
     assert!(empty.plan.ops.is_empty());
     let mut live = bind("SELECT (1 DIV id)*0 FROM range(2)");
-    normalize(&mut live.plan, &mut live.budget, &mut live.import).unwrap();
+    normalize(&mut live.plan, &mut live.budget, &Columns::new()).unwrap();
     assert!(live.plan.ops.iter().flat_map(Op::exprs).any(Expr::fallible));
 }
 
@@ -306,7 +303,7 @@ fn sort_commutation_respects_demand_and_partial_keys() {
         let mut r = bind(&format!(
             "SELECT id FROM (SELECT id FROM range(4) ORDER BY {key}) WHERE 10 DIV id>0 {tail}"
         ));
-        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap();
+        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap();
         let filter = r.plan.ops.iter().position(|op| matches!(op, Op::Filter(_))).unwrap();
         let sort = r.plan.ops.iter().position(|op| matches!(op, Op::Sort(_))).unwrap();
         assert_eq!(filter < sort, commute);
@@ -319,7 +316,7 @@ fn unknown_sort_key_fails_closed() {
     let Some(Op::Sort(keys)) = r.plan.ops.last_mut() else { panic!() };
     keys[0].id = 999;
     assert_eq!(
-        normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap_err().message(),
+        normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap_err().message(),
         "unknown sort key"
     );
 
@@ -405,7 +402,18 @@ fn file_source_bounds_and_ordinal_are_independent() {
     for (op, min, max, ordinal) in [
         (scan(), 0, u64::MAX, false),
         (Leaf::Empty(vec![(1, T::Long)]), 0, 0, false),
-        (Leaf::Local { columns: vec![1], ord: 2, rows: 0, ranges: vec![LocalBounds::Unknown] }, 0, 0, true),
+        (
+            Leaf::Local {
+                import: ImportId(0),
+                columns: vec![1],
+                ord: 2,
+                rows: 0,
+                ranges: vec![LocalBounds::Unknown],
+            },
+            0,
+            0,
+            true,
+        ),
     ] {
         let mut cols = Columns::new();
         let props = facts::source(&op, &mut cols);
@@ -677,7 +685,7 @@ fn fallible_inline_table_cannot_be_cut_from_a_dead_prefix() {
     rows[0][0] = F::Quotient
         .bind(vec![Expr::lit(L::Int(1)).unwrap(), Expr::lit(L::Int(0)).unwrap()], &r.rules.ctx)
         .unwrap();
-    let err = normalize(&mut r.plan, &mut r.budget, &mut r.import).unwrap_err();
+    let err = normalize(&mut r.plan, &mut r.budget, &Columns::new()).unwrap_err();
     assert!(err.message().contains("[U-local]"));
 }
 
@@ -694,7 +702,7 @@ fn partial_division_has_no_scalar_range() {
     for op in ["DIV", "%"] {
         let r = bind(&format!("SELECT 10 {op} (id-3) FROM range(8)"));
         let mut cols = Columns::new();
-        let Input::Leaf(leaf) = &r.plan.input;
+        let Input::Leaf(leaf) = &r.plan.input else { panic!() };
         facts::source(leaf, &mut cols);
         let Op::Let(Binding::Project(items)) = &r.plan.ops[0] else { panic!() };
         let f = infer(&items[0].1, &cols);
@@ -948,4 +956,322 @@ fn filtered_foldable_null_propagation_and_forged_literal_nullability_are_rejecte
     let Op::Aggregate { calls, .. } = forged.plan.ops.last_mut().unwrap() else { panic!() };
     calls[0].1.arg = Some(Expr { kind: Kind::Lit(L::Null(T::Int)), ty: T::Int, nullable: false });
     assert_eq!(verify_placed(&forged).unwrap_err().message(), "literal type mismatch");
+}
+
+fn placed_union() -> Read {
+    let mut r = bind("SELECT id + 1 AS a FROM range(3) UNION ALL SELECT NULL");
+    place(&mut r).unwrap();
+    r
+}
+
+#[test]
+fn set_verifier_rejects_private_child_reference() {
+    let mut r = placed_union();
+    let Input::Set { left, .. } = &r.plan.input else { panic!() };
+    let Input::Leaf(Leaf::Range { id, .. }) = left.input else { panic!() };
+    assert_ne!(id, left.output[0].id);
+    r.plan.ops.push(Op::slot(999, Expr { kind: Kind::Ref(id), ty: T::Long, nullable: false }));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling reference");
+}
+
+#[test]
+fn set_verifier_rejects_sibling_reference() {
+    let mut r = placed_union();
+    let Input::Set { left, right, .. } = &mut r.plan.input else { panic!() };
+    right.ops.push(Op::slot(999, left.output[0].reference()));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling reference");
+}
+
+#[test]
+fn set_verifier_rejects_nonnullable_null_side() {
+    let mut r = placed_union();
+    let Input::Set { columns, right, .. } = &mut r.plan.input else { panic!() };
+    assert!(right.output[0].nullable);
+    columns[0].nullable = false;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid set column");
+}
+
+#[test]
+fn set_verifier_replays_rows_and_types() {
+    let mut r = placed_union();
+    let Input::Set { rows, .. } = &mut r.plan.input else { panic!() };
+    assert_eq!(*rows, Some(Rows::exact(4)));
+    *rows = Some(Rows::exact(5));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid set row bounds or order");
+    let Input::Set { rows, columns, .. } = &mut r.plan.input else { panic!() };
+    *rows = Some(Rows::exact(4));
+    columns[0].ty = T::Int;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid set column");
+    let Input::Set { columns, .. } = &mut r.plan.input else { panic!() };
+    columns.clear();
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "set arity mismatch");
+}
+
+#[test]
+fn set_verifier_rejects_borrowed_child_ordinal() {
+    let mut r = placed_union();
+    r.plan.ops.push(Op::Limit {
+        count: Some(1),
+        offset: 0,
+        order: vec![SortKey { id: 0, desc: false, first: true }],
+    });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid slice order");
+}
+
+#[test]
+fn set_bounds_do_not_turn_overflow_into_a_finite_proof() {
+    let mut rows = Rows::exact(u64::MAX - 1).union(Rows::exact(5));
+    assert_eq!(rows, Rows::exact(u64::MAX));
+    assert!(rows.binding(Some(u64::MAX - 1), 10));
+    rows.slice(None, 20);
+    assert_eq!(rows.static_max_rows, u64::MAX);
+    rows.slice(Some(3), 2);
+    assert_eq!(rows, Rows::exact(3));
+    let mut r = bind(
+        "SELECT sum(id) FROM (SELECT id FROM range(9223372036854775807)
+        UNION ALL SELECT id FROM range(9223372036854775807) UNION ALL SELECT id FROM range(2))",
+    );
+    assert!(place(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
+}
+
+#[test]
+fn union_demand_propagates_across_nested_sets() {
+    let pair = "SELECT id a, 1 DIV id b FROM range(3) UNION ALL SELECT 4, 5";
+    for sql in [
+        format!("{pair} LIMIT 1"),
+        format!("SELECT * FROM ({pair}) WHERE a > 0"),
+        format!("SELECT a FROM ({pair})"),
+        format!("SELECT a, IF(a=0,0,b) FROM ({pair})"),
+        format!("SELECT * FROM ({pair} UNION ALL SELECT 2, 3) LIMIT 1"),
+        format!("{pair} UNION ALL SELECT 3, CAST('bad' AS BIGINT)"),
+        "SELECT rand(1) FROM range(2) UNION ALL SELECT 1e0".into(),
+        "SELECT 1e0 UNION ALL SELECT rand()".into(),
+    ] {
+        let err = place(&mut bind(&sql)).unwrap_err();
+        assert!(err.message().contains("[U-multi]"), "{sql}: {err}");
+    }
+    for sql in [pair.to_owned(), format!("SELECT b x, a y FROM ({pair}) ORDER BY y")] {
+        place(&mut bind(&sql)).unwrap();
+    }
+}
+
+#[test]
+fn union_order_requires_both_children() {
+    let mut r = bind("SELECT id FROM range(2) UNION ALL SELECT id FROM range(3) LIMIT 2");
+    let Input::Set { right, .. } = &mut r.plan.input else { panic!() };
+    let mut source = scan();
+    let Leaf::Scan(s) = &mut source else { panic!() };
+    s.columns[0].id = right.output[0].id;
+    right.output[0].nullable = true;
+    right.input = Input::Leaf(source);
+    let Input::Set { columns, .. } = &mut r.plan.input else { panic!() };
+    columns[0].nullable = true;
+    r.plan.output[0].nullable = true;
+    place(&mut r).unwrap();
+    assert!(r.plan.order.is_empty());
+    assert!(matches!(&r.plan.ops[0], Op::Limit { order, .. } if order.is_empty()));
+}
+
+#[test]
+fn binary_stage_passes_fit_a_small_stack() {
+    use crate::ir::{Node, Plan, SetOpKind};
+    fn tree(depth: usize) -> Plan {
+        let leaf = || Plan::new(Node::Range { start: 0, end: 1, step: 1, partitions: None });
+        (1..depth).fold(leaf(), |left, _| {
+            Plan::new(Node::SetOp {
+                op: SetOpKind::Union,
+                all: true,
+                by_name: false,
+                allow_missing: false,
+                left: Box::new(left),
+                right: Box::new(leaf()),
+            })
+        })
+    }
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let analyze = |d| crate::analyze::analyze(tree(d), &Snapshot::default(), &Default::default());
+            let err = analyze(MAX_STAGE_DEPTH + 1).err().unwrap();
+            assert!(err.message().contains("[U-expansion]"));
+            let r = analyze(MAX_STAGE_DEPTH).unwrap();
+            let q = crate::emit::emit(r, "depth".into()).unwrap();
+            assert_eq!(q.sql.matches(" UNION ALL ").count(), MAX_STAGE_DEPTH - 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn rejects(sql: &str, condition: &str) {
+    let err = place(&mut bind(sql)).unwrap_err();
+    assert!(err.message().contains(&format!("[{condition}]")), "{sql}: {err}");
+}
+
+#[test]
+fn parent_failures_cannot_race_a_fallible_union() {
+    // Spark pipelines row 0 through the parent (ARITHMETIC_OVERFLOW) before
+    // the branch reaches row 1 (DIVIDE_BY_ZERO).
+    let set = "SELECT 100 DIV (id - 1) AS a FROM range(3) UNION ALL SELECT 1L";
+    for sql in [
+        format!("SELECT a * 9223372036854775807L FROM ({set})"),
+        format!("SELECT a, a * 9223372036854775807L FROM ({set})"),
+        format!("SELECT a FROM ({set}) ORDER BY a * 9223372036854775807L"),
+    ] {
+        rejects(&sql, "U-multi");
+    }
+    // The verifier replays the same rule on a forged parent slot.
+    let mut r = bind(&format!("SELECT a FROM ({set})"));
+    place(&mut r).unwrap();
+    let a = r.plan.output[0].reference();
+    let one = Expr::lit(L::Long(1)).unwrap();
+    let div = F::Quotient.bind(vec![one, a], &r.rules.ctx).unwrap();
+    r.plan.ops.push(Op::slot(999, div));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible expression above fallible set");
+}
+
+#[test]
+fn two_failure_sites_never_share_an_error_across_branches() {
+    // Even one condition differs by query context (and often parameters).
+    for sql in [
+        "SELECT 1 DIV id FROM range(2) UNION ALL SELECT 1 DIV (id - 1) FROM range(2)",
+        "SELECT CAST(IF(id > 0, 'x', '1') AS BIGINT) FROM range(2)
+         UNION ALL SELECT CAST(IF(id > 0, 'y', '1') AS BIGINT) FROM range(2)",
+    ] {
+        rejects(sql, "U-multi");
+    }
+    place(&mut bind("SELECT 1 DIV id FROM range(2) UNION ALL SELECT 1 DIV id FROM range(1, 3)")).unwrap();
+}
+
+#[test]
+fn lossy_cast_chains_are_tracked_across_sets() {
+    let float = "SELECT CAST(id AS FLOAT) AS v FROM range(16777217, 16777218) UNION ALL SELECT CAST(1 AS FLOAT)";
+    let nullable_float =
+        "SELECT CAST(id AS FLOAT) AS v FROM range(16777217, 16777218) UNION ALL SELECT CAST(NULL AS FLOAT)";
+    // Spark returns 16777217.0: the outer cast is pushed into each branch.
+    for sql in [
+        format!("{float} UNION ALL SELECT 2e0"),
+        format!("SELECT CAST(v AS DOUBLE) FROM ({float})"),
+        format!("SELECT CAST(w AS DOUBLE) FROM (SELECT v AS w FROM ({float}))"),
+        format!("SELECT CAST(COALESCE(v, CAST(0 AS FLOAT)) AS DOUBLE) FROM ({nullable_float})"),
+        format!(
+            "SELECT CAST(w AS DOUBLE) FROM (SELECT COALESCE(v, CAST(0 AS FLOAT)) AS w FROM ({nullable_float}))"
+        ),
+        format!(
+            "SELECT COALESCE(v, CAST(0 AS FLOAT)) FROM ({nullable_float}) UNION ALL SELECT 2e0"
+        ),
+        format!("SELECT CAST(IF(v IS NOT NULL, v, CAST(0 AS FLOAT)) AS DOUBLE) FROM ({nullable_float})"),
+    ] {
+        rejects(&sql, "U-cast-chain");
+    }
+    place(&mut bind(float)).unwrap();
+    // A grouping attribute is opaque to SimplifyCasts.
+    place(&mut bind(&format!("SELECT CAST(v AS DOUBLE) FROM ({float}) GROUP BY v"))).unwrap();
+}
+
+#[test]
+fn widened_union_drops_left_qualifier() {
+    // Implicit widening on the left branch wraps the column in Alias(Cast(...)),
+    // dropping the source qualifier just like Spark's WidenSetOperationTypes.
+    let Err(err) = crate::analyze::analyze(
+        crate::from_sql::parse_query(
+            "SELECT t.id FROM (SELECT t.id FROM range(3) t UNION ALL SELECT 2e0)",
+        )
+        .unwrap(),
+        &Default::default(),
+        &Default::default(),
+    ) else {
+        panic!("expected unresolved column")
+    };
+    assert!(err.message().contains("[UNRESOLVED_COLUMN.WITH_SUGGESTION]"), "{}", err.message());
+    let Err(err) = crate::analyze::analyze(
+        crate::from_sql::parse_query("SELECT t.id FROM range(3) t UNION ALL SELECT 2e0 ORDER BY t.id")
+            .unwrap(),
+        &Default::default(),
+        &Default::default(),
+    ) else {
+        panic!("expected unresolved sort key")
+    };
+    assert!(err.message().contains("[U-sort-key]"), "{}", err.message());
+    // Without widening, the left qualifier is preserved.
+    place(&mut bind("SELECT t.id FROM range(3) t UNION ALL SELECT id FROM range(2) ORDER BY t.id"))
+        .unwrap();
+}
+
+#[test]
+fn peer_selection_crosses_set_boundaries() {
+    for sql in [
+        "SELECT 1 DIV k FROM ((SELECT id k FROM range(3) GROUP BY id LIMIT 2) UNION ALL SELECT 1L)",
+        "SELECT 1 DIV id FROM ((SELECT id FROM range(3) UNION ALL SELECT id FROM range(3, 6)) ORDER BY id < 10 LIMIT 2)",
+    ] {
+        rejects(sql, "U-peer-limit");
+    }
+    // Without a sort, the set order is total and selects no peers.
+    place(&mut bind("SELECT 1 DIV id FROM ((SELECT id FROM range(3) UNION ALL SELECT id FROM range(3, 6)) LIMIT 2)"))
+        .unwrap();
+    // The verifier reconstructs peer selection from the child stage.
+    let mut r = bind("(SELECT id k FROM range(3) GROUP BY id LIMIT 2) UNION ALL SELECT 1L");
+    place(&mut r).unwrap();
+    let k = r.plan.output[0].reference();
+    let one = Expr::lit(L::Long(1)).unwrap();
+    r.plan.ops.push(Op::slot(999, F::Quotient.bind(vec![one.clone(), k], &r.rules.ctx).unwrap()));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible expression after peer limit");
+    // The verifier also reconstructs peer selection for a Limit on an unordered Input::Set.
+    let mut r = bind("((SELECT id FROM range(3) GROUP BY id) UNION ALL SELECT 1L) LIMIT 2");
+    place(&mut r).unwrap();
+    let id = r.plan.output[0].reference();
+    r.plan.ops.push(Op::slot(999, F::Quotient.bind(vec![one, id], &r.rules.ctx).unwrap()));
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "fallible expression after peer limit");
+}
+
+#[test]
+fn set_verifier_requires_exact_nullability() {
+    let mut r = bind("SELECT id FROM range(2) UNION ALL SELECT id FROM range(3)");
+    place(&mut r).unwrap();
+    let Input::Set { columns, .. } = &mut r.plan.input else { panic!() };
+    columns[0].nullable = true;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid set column");
+    let mut r = placed_union();
+    let Input::Set { columns, left, right, .. } = &mut r.plan.input else { panic!() };
+    assert!(!left.output[0].nullable && right.output[0].nullable && columns[0].nullable);
+    columns[0].nullable = false;
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "invalid set column");
+}
+
+#[test]
+fn set_verifier_rejects_unknown_order_keys() {
+    let mut r = bind("SELECT id FROM range(2) UNION ALL SELECT id FROM range(3)");
+    place(&mut r).unwrap();
+    assert!(!r.plan.order.is_empty());
+    r.plan.order.push(SortKey { id: 999, desc: false, first: true });
+    assert_eq!(verify_placed(&r).unwrap_err().message(), "dangling output");
+}
+
+#[test]
+fn deep_raw_plan_drops_iteratively_on_a_small_stack() {
+    use crate::ir::{Node, Plan, SetOpKind};
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let leaf = || Plan::new(Node::Range { start: 0, end: 1, step: 1, partitions: None });
+            let deep = || {
+                (0..4096).fold(leaf(), |left, _| {
+                    Plan::new(Node::SetOp {
+                        op: SetOpKind::Union,
+                        all: true,
+                        by_name: false,
+                        allow_missing: false,
+                        left: Box::new(left),
+                        right: Box::new(leaf()),
+                    })
+                })
+            };
+            drop(deep());
+            let analyze = |p| crate::analyze::analyze(p, &Snapshot::default(), &Default::default());
+            let err = analyze(deep()).err().unwrap();
+            assert!(err.message().contains("[U-expansion]"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -64,12 +64,18 @@ pub async fn start_embedded(
     mut q: Executable,
 ) -> Result<RunningRead, Status> {
     let cancelled = op.cancelled.clone();
+    if q.transport != emit::Transport::Embedded {
+        return Err(Status::internal("executable emitted for another transport"));
+    }
     let (stream, sess, private, q) = spawn_blocking(move || {
         check_cancelled(&cancelled)?;
         check_guards(&q.guards).map_err(runtime)?;
-        let private = if let Some(local) = q.import.take() {
+        let private = if !q.imports.is_empty() {
             let private = db.session(SessionOptions::default()).map_err(err)?;
-            import(&private, &emit::local_alias(&q.nonce), local, &cancelled).map_err(runtime)?;
+            for (i, local) in q.imports.drain(..).enumerate() {
+                let name = emit::embedded_alias(&q.nonce, logical::ImportId(i));
+                import(&private, &name, local, &cancelled).map_err(runtime)?;
+            }
             Some(private)
         } else {
             None
@@ -142,7 +148,7 @@ fn produce(
 }
 
 pub(super) fn runtime_error(q: &Executable, detail: impl AsRef<str>) -> Status {
-    if !q.has_scan {
+    if q.local_scans == 0 && q.remote_sites.is_empty() {
         return SparkError::internal_error(detail.as_ref()).into_status();
     }
     // Even scans without file guards use U-scan-runtime for unknown failures.

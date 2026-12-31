@@ -31,6 +31,18 @@ pub enum GooseBackend {
 }
 
 impl GooseBackend {
+    pub fn emit(
+        &self,
+        read: logical::Read,
+        nonce: String,
+        cancelled: &AtomicBool,
+    ) -> Result<Executable, Status> {
+        match self {
+            GooseBackend::Embedded(_) => emit::emit(read, nonce),
+            GooseBackend::Remote(client) => client.emit(read, nonce, cancelled),
+        }
+    }
+
     pub async fn discover(&self, op: &Operation, requests: Requests) -> EvidenceMap {
         match self {
             Self::Embedded(_) => embedded::discover_embedded(op, requests).await,
@@ -60,7 +72,7 @@ pub struct Operation {
     pub conf: Arc<Snapshot>,
     // File discovery and normalization poll the flag. The token also wakes
     // async requests when no bytes or status updates are arriving.
-    cancelled: Arc<AtomicBool>,
+    pub(crate) cancelled: Arc<AtomicBool>,
     remote_cancel: CancellationToken,
 }
 

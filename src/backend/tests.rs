@@ -100,7 +100,7 @@ async fn consumer_preserves_refusals_and_classifies_internal_conversion_errors()
     for (has_scan, condition) in [(false, "INTERNAL_ERROR"), (true, "U-scan-runtime")] {
         let op = Operation::snapshot(&sess).unwrap();
         let mut q = executable(&op, "SELECT 1");
-        q.has_scan = has_scan;
+        q.local_scans = usize::from(has_scan);
         // Keep the native schema valid but make Spark batch construction fail.
         q.schema = Arc::new(Schema::empty());
         let running = server.backend.start(&op, sess.clone(), q).await.unwrap();
@@ -152,4 +152,38 @@ fn analysis_uses_the_original_settings_and_query_instant() {
     let changed = Operation::snapshot(&sess).unwrap();
     let error = analyze::analyze(plan, &changed.conf, &EvidenceMap::new()).err().unwrap();
     assert!(error.message().contains("[U-configuration]"));
+}
+
+#[test]
+fn embedded_uses_each_live_local_import_once() {
+    use crate::ir::{Node, Plan, SetOpKind};
+    let local = |values: Vec<i64>| {
+        let b = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(values)) as ArrayRef)]).unwrap();
+        Plan::boxed(Node::LocalRelation { data: Some(ipc(&b.schema(), &[b]).unwrap()), schema: None })
+    };
+    for left in [vec![8, 1], vec![]] {
+        let p = Plan::new(Node::SetOp {
+            left: local(left.clone()),
+            right: local(vec![3, 2, 3]),
+            op: SetOpKind::Union,
+            all: true,
+            by_name: false,
+            allow_missing: false,
+        });
+        let r = read::tests::bind(p, &default_conf()).unwrap();
+        assert_eq!(r.imports.len(), 2);
+        let q = emit::emit(r, "embedded".into()).unwrap();
+        assert_eq!(q.imports.len(), 1 + usize::from(!left.is_empty()));
+        for i in 0..q.imports.len() {
+            assert_eq!(q.sql.matches(&format!(" FROM _import_embedded_{i})")).count(), 1);
+        }
+        let batches = read::tests::run_query(q).unwrap();
+        let actual: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0).as_primitive::<arrow_array::types::Int64Type>().values().iter().copied()
+            })
+            .collect();
+        assert_eq!(actual, [left, vec![3, 2, 3]].concat());
+    }
 }

@@ -177,8 +177,6 @@ pub enum ScanInput {
     Remote(RemoteTarget),
     #[cfg(test)]
     NamedRelation(Vec<String>),
-    // The operation's bounded import, owned by its private session.
-    LocalBatches,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -11,23 +11,74 @@ use goose_dataframe::internal::DataType as Phys;
 use std::sync::Arc;
 use tonic::Status;
 
+// Import aliases and inline CTEs are transport specific. A backend refuses
+// an executable emitted for the other one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Embedded,
+    Remote,
+}
+
+// Query-wide cap on LocalRelation wire bytes, matching the per-upload cap.
+pub(crate) const MAX_IMPORT_BYTES: usize = 64 << 20;
+
 pub struct Executable {
     pub sql: String,
+    pub transport: Transport,
     pub schema: SchemaRef,
     pub physical: Vec<Phys>,
-    pub import: Option<Import>,
+    pub imports: Vec<Import>,
     pub nonce: String,
     sites: Vec<Site>,
     pub guards: Vec<ExecutionGuard>,
-    pub has_scan: bool,
+    pub local_scans: usize,
+    pub remote_sites: Vec<RemoteSite>,
+}
+
+#[derive(Debug)]
+pub struct RemoteSite {
+    pub guard_index: usize,
+    pub table_span: std::ops::Range<usize>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Fragment {
+    pub sql: String,
+    pub remote_sites: Vec<RemoteSite>,
+}
+
+impl Fragment {
+    fn append(&mut self, mut child: Self) {
+        let base = self.sql.len();
+        self.sql.push_str(&child.sql);
+        for site in &mut child.remote_sites {
+            site.table_span.start += base;
+            site.table_span.end += base;
+        }
+        self.remote_sites.append(&mut child.remote_sites);
+    }
+
+    fn wrap(self, prefix: &str, suffix: &str) -> Result<Self> {
+        let len = prefix.len() + self.sql.len() + suffix.len();
+        if len > Budget::LIMIT {
+            return Err(unsupported("expansion", "SQL byte budget"));
+        }
+        let mut result = Self { sql: String::with_capacity(len), remote_sites: vec![] };
+        result.sql.push_str(prefix);
+        result.append(self);
+        result.sql.push_str(suffix);
+        Ok(result)
+    }
 }
 
 // The server supplies a fresh nonce for each execution. Keep its separators
 // distinct and stay within the Coordinator's 64-byte input name limit.
 pub(crate) fn local_alias(nonce: &str) -> String {
-    let suffix: String =
-        nonce.chars().take(53).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!("__gc_local_{suffix}")
+    format!("__gc_local_{}", identifier(nonce))
+}
+
+fn identifier(nonce: &str) -> String {
+    nonce.chars().take(53).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
 pub fn schema(r: &Read) -> Result<SchemaRef> {
@@ -129,18 +180,116 @@ impl Executable {
     }
 }
 
-pub fn emit(mut r: Read, nonce: String) -> Result<Executable> {
+// The nonce keeps private tables from colliding with default-schema objects.
+pub fn embedded_alias(nonce: &str, import: ImportId) -> String {
+    format!("_import_{}_{}", identifier(nonce), import.0)
+}
+
+pub fn emit(r: Read, nonce: String) -> Result<Executable> {
+    emit_with(r, nonce, None)
+}
+
+type Inline<'a> = dyn Fn(&Import, &str) -> Result<Option<String>> + 'a;
+
+pub fn emit_with(mut r: Read, nonce: String, inline: Option<&Inline<'_>>) -> Result<Executable> {
     crate::analyze::place::place(&mut r)?;
     let schema = schema(&r)?;
     let physical = r.plan.output.iter().map(|a| physical(&a.ty)).collect::<Result<Vec<_>>>()?;
-    let (guards, has_scan) = match &r.plan.input {
-        Input::Leaf(Leaf::Scan(scan)) => (scan.guards.to_vec(), true),
-        Input::Leaf(_) => (vec![], false),
+    let mut resources = Resources {
+        registry: r.imports.into_iter().map(Some).collect(),
+        remote_alias: inline.map(|_| local_alias(&nonce)),
+        ..Resources::default()
     };
-    let mut writer =
-        Writer { nonce: &nonce, budget: &mut r.budget, sites: vec![], anchor: None, ordinal: None };
-    let sql = writer.emit_stage(&r.plan, 1)?;
-    Ok(Executable { sql, schema, physical, import: r.import, sites: writer.sites, nonce, guards, has_scan })
+    let mut fragment = emit_stage(&r.plan, 1, None, &nonce, &mut r.budget, &mut resources)?;
+    // The Coordinator binds one alias to at most one upload.
+    if resources.remote_alias.is_some() && resources.imports.len() > 1 {
+        return Err(unsupported("source", "multiple or mixed Coordinator imports"));
+    }
+    // Choose transport only after liveness and before assembling the final
+    // statement. A CTE that would exceed the SQL cap falls back to upload.
+    if let (Some(inline), Some(alias), [import]) =
+        (inline, &resources.remote_alias, resources.imports.as_slice())
+        && fragment.remote_sites.is_empty()
+        && resources.local_scans == 0
+        && let Some(cte) = inline(import, alias)?
+        && cte.len() <= r.budget.remaining()
+    {
+        r.budget.charge(cte.len())?;
+        fragment = fragment.wrap(&cte, "")?;
+        resources.imports.clear();
+    }
+    Ok(Executable {
+        sql: fragment.sql,
+        transport: if inline.is_some() { Transport::Remote } else { Transport::Embedded },
+        schema,
+        physical,
+        imports: resources.imports,
+        nonce,
+        guards: resources.guards,
+        sites: resources.sites,
+        remote_sites: fragment.remote_sites,
+        local_scans: resources.local_scans,
+    })
+}
+
+#[derive(Default)]
+struct Resources {
+    registry: Vec<Option<Import>>,
+    imports: Vec<Import>,
+    remote_alias: Option<String>,
+    guards: Vec<ExecutionGuard>,
+    local_scans: usize,
+    sites: Vec<Site>,
+    import_bytes: usize,
+}
+
+fn add_import_bytes(total: usize, import: &Import) -> Result<usize> {
+    let total = total.saturating_add(import.data.as_ref().map_or(0, Vec::len));
+    if total > MAX_IMPORT_BYTES {
+        return Err(unsupported("local", "LocalRelation inputs exceed 64 MiB"));
+    }
+    Ok(total)
+}
+
+#[derive(Clone, Copy)]
+struct Branch<'a> {
+    columns: &'a [Attr],
+    tag: u8,
+    order: Option<SetOrder>,
+}
+
+// Only this thin traversal recurses. The writer and its evaluation domain
+// belong to one pipeline; marker indices and scan guards are query-wide.
+fn emit_stage(
+    plan: &Stage,
+    depth: usize,
+    branch: Option<Branch<'_>>,
+    nonce: &str,
+    budget: &mut Budget,
+    resources: &mut Resources,
+) -> Result<Fragment> {
+    check_stage_depth(depth)?;
+    let mut writer = Writer { nonce, budget, resources, anchor: None, ordinal: None };
+    let q = match &plan.input {
+        Input::Set { op: SetOp::UnionAll, left, right, columns, order, .. } => {
+            let mut q = Fragment::default();
+            for (tag, child) in [(0, left), (1, right)] {
+                if tag != 0 {
+                    q.sql.push_str(" UNION ALL ");
+                }
+                let branch = Branch { columns, tag, order: *order };
+                let child =
+                    emit_stage(child, depth + 1, Some(branch), nonce, writer.budget, writer.resources)?;
+                q.sql.push_str("SELECT * FROM (");
+                q.append(child);
+                q.sql.push_str(") b");
+            }
+            writer.anchor = order.map(|o| Anchor(o.branch)).or_else(|| columns.first().map(|c| Anchor(c.id)));
+            q
+        }
+        Input::Leaf(leaf) => writer.emit_leaf(leaf)?,
+    };
+    writer.pipeline(plan, q, branch)
 }
 
 fn order(keys: &[SortKey]) -> String {
@@ -167,12 +316,12 @@ struct Writer<'a> {
     anchor: Option<Anchor>,
     ordinal: Option<Ordinal>,
     budget: &'a mut Budget,
-    sites: Vec<Site>,
+    resources: &'a mut Resources,
 }
 
 impl Writer<'_> {
-    fn emit_leaf(&mut self, leaf: &Leaf) -> Result<String> {
-        Ok(match leaf {
+    fn emit_leaf(&mut self, leaf: &Leaf) -> Result<Fragment> {
+        let sql = match leaf {
             Leaf::Range { id, start, end, step, .. } => {
                 let p = if *start == 0 && *step == 1 {
                     "id".into()
@@ -181,17 +330,31 @@ impl Writer<'_> {
                 };
                 format!("SELECT id AS _{id}, {p} AS _0 FROM range({start},{end},{step}) r(id)")
             }
-            Leaf::Scan(scan) => crate::scan_emit::render(scan)?,
-            Leaf::One => "SELECT 0 AS _0".to_string(),
-            Leaf::Local { columns, ord, .. } => {
-                // Rewrite only the generated leaf, never user literals in the outer SQL.
-                let scan = crate::scan_emit::local(columns, *ord)?;
-                let prefix = scan
-                    .strip_suffix(" FROM __gc_local")
-                    .ok_or_else(|| Status::internal("unexpected local scan"))?;
-                format!("{prefix} FROM {}", local_alias(self.nonce))
+            Leaf::Scan(scan) => {
+                let q = crate::scan_emit::render(scan, self.resources.guards.len())?;
+                self.resources.guards.extend(scan.guards.iter().cloned());
+                self.resources.local_scans += scan.inputs.len() - q.remote_sites.len();
+                self.anchor = scan.row_anchor.map(Anchor);
+                return Ok(q);
             }
+            Leaf::Local { import, columns, ord, .. } => {
+                let local = self
+                    .resources
+                    .registry
+                    .get_mut(import.0)
+                    .and_then(Option::take)
+                    .ok_or_else(|| Status::internal("missing or reused import"))?;
+                let bytes = self.resources.import_bytes;
+                self.resources.import_bytes = add_import_bytes(bytes, &local)?;
+                let id = ImportId(self.resources.imports.len());
+                self.resources.imports.push(local);
+                let name =
+                    self.resources.remote_alias.clone().unwrap_or_else(|| embedded_alias(self.nonce, id));
+                crate::scan_emit::local(columns, *ord, &name)
+            }
+            Leaf::One => "SELECT 0 AS _0".to_string(),
             Leaf::Values { columns, ord, rows } => {
+                let start = self.resources.sites.len();
                 let mut values = vec![];
                 for (i, row) in rows.iter().enumerate() {
                     let mut cells = row.iter().map(|e| self.expr(e)).collect::<Result<Vec<_>>>()?;
@@ -199,7 +362,7 @@ impl Writer<'_> {
                     values.push(format!("({})", cells.join(",")));
                 }
                 // Row ordinals only exist outside the VALUES constructor.
-                if !self.sites.is_empty() {
+                if self.resources.sites.len() != start {
                     return Err(unsupported("local", "error marker in a VALUES cell"));
                 }
                 let cols =
@@ -214,21 +377,15 @@ impl Writer<'_> {
                 let columns = if cols.is_empty() { "1 AS _row".into() } else { cols.join(",") };
                 format!("SELECT {columns} WHERE FALSE")
             }
-        })
+        };
+        if !matches!(leaf, Leaf::Empty(_)) {
+            self.ordinal = Some(Ordinal);
+            self.anchor = Some(Anchor(Ordinal.id()));
+        }
+        Ok(Fragment { sql, remote_sites: vec![] })
     }
 
-    fn emit_stage(&mut self, plan: &Stage, depth: usize) -> Result<String> {
-        check_stage_depth(depth)?;
-        let Input::Leaf(leaf) = &plan.input;
-        (self.anchor, self.ordinal) = match leaf {
-            Leaf::Scan(scan) => (scan.row_anchor.map(Anchor), None),
-            Leaf::Empty(_) => (None, None),
-            _ => (Some(Anchor(Ordinal.id())), Some(Ordinal)),
-        };
-        let mut q = self.emit_leaf(leaf)?;
-        if q.len() > Budget::LIMIT {
-            return Err(unsupported("expansion", "SQL byte budget"));
-        }
+    fn pipeline(&mut self, plan: &Stage, mut q: Fragment, branch: Option<Branch<'_>>) -> Result<Fragment> {
         let mut stages = plan.aggregates.iter();
         // Preserve SQL layer numbering: the input and each materialization
         // count as separate layers when naming a volatile projection.
@@ -282,45 +439,63 @@ impl Writer<'_> {
                     } else {
                         format!(" GROUP BY {}", group.join(", "))
                     };
-                    format!("SELECT {} FROM ({q}) q{by}", columns.join(", "))
+                    q.wrap(&format!("SELECT {} FROM (", columns.join(", ")), &format!(") q{by}"))?
                 }
-                Op::Filter(cond) => format!("SELECT * FROM ({q}) q WHERE {}", self.expr(cond)?),
+                Op::Filter(cond) => q.wrap("SELECT * FROM (", &format!(") q WHERE {}", self.expr(cond)?))?,
                 Op::Let(Binding::Project(_)) => return Err(Status::internal("unplaced projection")),
                 Op::Let(Binding::Slot { id, expr, materialize }) => {
-                    let slot = format!("SELECT *, {} AS _{id} FROM ({q}) q", self.expr(expr)?);
+                    let slot = q.wrap(&format!("SELECT *, {} AS _{id} FROM (", self.expr(expr)?), ") q")?;
                     if *materialize {
                         let name = format!("e{index}");
                         index += 1;
-                        format!("WITH {name} AS MATERIALIZED ({slot}) SELECT * FROM {name}")
+                        slot.wrap(
+                            &format!("WITH {name} AS MATERIALIZED ("),
+                            &format!(") SELECT * FROM {name}"),
+                        )?
                     } else {
                         slot
                     }
                 }
-                Op::Sort(keys) => format!("SELECT * FROM ({q}) q{}", order(keys)),
+                Op::Sort(keys) => q.wrap("SELECT * FROM (", &format!(") q{}", order(keys)))?,
                 Op::Limit { count, offset, order: keys } => {
                     let take = count.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
                     let skip = if *offset > 0 { format!(" OFFSET {offset}") } else { String::new() };
-                    format!("SELECT * FROM ({q}) q{}{take}{skip}", order(keys))
+                    q.wrap("SELECT * FROM (", &format!(") q{}{take}{skip}", order(keys)))?
                 }
             };
-            if q.len() > Budget::LIMIT {
-                return Err(unsupported("expansion", "SQL byte budget"));
-            }
         }
         let mut seen = std::collections::HashSet::new();
-        let columns = plan
-            .output
-            .iter()
-            .enumerate()
-            .map(|(pos, c)| {
-                let id = c.id;
-                if seen.insert(id) { format!("_{id}") } else { format!("_{id} AS _{id}_{pos}") }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!("SELECT {columns} FROM ({q}) q{}", order(&plan.order));
-        self.budget.charge(sql.len())?;
-        Ok(sql)
+        let mut columns = Vec::with_capacity(plan.output.len() + 2);
+        for (pos, c) in plan.output.iter().enumerate() {
+            let id = c.id;
+            columns.push(match branch {
+                Some(b) => format!("_{id} AS _{}", b.columns[pos].id),
+                None if seen.insert(id) => format!("_{id}"),
+                None => format!("_{id} AS _{id}_{pos}"),
+            });
+        }
+        if let Some(Branch { tag, order: Some(keys), .. }) = branch {
+            columns.push(format!("{tag} AS _{}", keys.branch));
+            let mut child_order = plan.order.clone();
+            let position = match self.ordinal {
+                Some(_) if child_order.is_empty() => "CAST(_0 AS BIGINT)".into(),
+                None if child_order.is_empty() => "CAST(0 AS BIGINT)".into(), // at most one row
+                ordinal => {
+                    if let Some(ord) = ordinal {
+                        child_order.push(SortKey { id: ord.id(), desc: false, first: true });
+                    }
+                    format!("ROW_NUMBER() OVER ({})", order(&child_order).trim_start())
+                }
+            };
+            columns.push(format!("{position} AS _{}", keys.position));
+        }
+        let final_order = if branch.is_none() { order(&plan.order) } else { String::new() };
+        let q = q.wrap(&format!("SELECT {} FROM (", columns.join(", ")), &format!(") q{final_order}"))?;
+        // Only the root owns the complete SQL, including all set wrappers.
+        if branch.is_none() {
+            self.budget.charge(q.sql.len())?;
+        }
+        Ok(q)
     }
 
     // Ordered aggregation can return the first raw key. Canonicalize
@@ -395,8 +570,8 @@ impl Writer<'_> {
             }
             Tpl::Raise(desc, params) => {
                 // Reserve the site before visiting any nested templates.
-                let index = self.sites.len();
-                self.sites.push(Site { desc: *desc, values: vec![] });
+                let index = self.resources.sites.len();
+                self.resources.sites.push(Site { desc: *desc, values: vec![] });
                 let mut msg = quote_str(&format!("{}#{index}", self.nonce));
                 let mut max_payload = index.to_string().len();
                 for (name, param) in desc.param_names.iter().zip(params) {
@@ -429,7 +604,7 @@ impl Writer<'_> {
                             width + 1
                         ));
                     }
-                    self.sites[index].values.push(constant);
+                    self.resources.sites[index].values.push(constant);
                 }
                 // Keep even parameter-free failures row-dependent without
                 // letting a NULL anchor turn the whole marker into NULL.
@@ -464,12 +639,144 @@ mod tests {
     }
 
     #[test]
+    fn union_keeps_private_order_keys_and_global_marker_indices() {
+        // Each Spark failure carries its own site context, so only one branch may fail.
+        let both = compile("SELECT 1 / id a FROM range(3) UNION ALL SELECT 2 / id b FROM range(2)");
+        assert!(both.err().unwrap().message().contains("[U-multi]"));
+        let q = compile("SELECT 1 / id a FROM range(3) UNION ALL SELECT 2 / id b FROM range(1, 3)").unwrap();
+        assert_eq!(q.sites.len(), 2);
+        assert!(q.sql.contains("test_nonce#0") && q.sql.contains("test_nonce#1"));
+        assert!(q.sql.contains(" UNION ALL ") && q.sql.contains(" ORDER BY "));
+        assert_eq!(q.schema.fields().len(), 1);
+        assert_eq!(q.schema.field(0).name(), "a");
+        assert_eq!(q.physical, [Phys::Float64]);
+        let failure = crate::read::tests::run_query(q).unwrap_err();
+        assert!(failure.message().starts_with("[DIVIDE_BY_ZERO]"), "{failure}");
+        let q = compile("SELECT 1 / id a FROM range(1,3) UNION ALL VALUES (1e0)").unwrap();
+        assert!(!q.sites.is_empty());
+        assert!(crate::read::tests::run_query(q).is_ok());
+    }
+
+    #[test]
+    fn import_bytes_are_capped_across_the_query() {
+        let import = |n| Import { data: Some(vec![0; n]), fields: vec![] };
+        let half = add_import_bytes(0, &import(MAX_IMPORT_BYTES / 2)).unwrap();
+        let full = add_import_bytes(half, &import(MAX_IMPORT_BYTES / 2)).unwrap();
+        assert_eq!(full, MAX_IMPORT_BYTES);
+        assert_eq!(add_import_bytes(full, &Import { data: None, fields: vec![] }).unwrap(), full);
+        let err = add_import_bytes(full, &import(1)).unwrap_err();
+        assert!(err.message().contains("[U-local]"), "{err}");
+    }
+
+    #[test]
+    fn union_observes_order_through_nested_limits_sorts_and_projection() {
+        use arrow_array::{cast::AsArray, types::Int64Type};
+        for (sql, expected) in [
+            (
+                "SELECT id FROM range(3) UNION ALL SELECT id FROM range(5,0,-1) LIMIT 4 OFFSET 1",
+                vec![1, 2, 5, 4],
+            ),
+            (
+                "SELECT id FROM range(1) UNION ALL SELECT v FROM
+              (SELECT CAST(id AS STRING) v FROM range(8,12) ORDER BY v) LIMIT 4",
+                vec![0, 10, 11, 8],
+            ),
+            (
+                "SELECT id FROM (SELECT id FROM range(4) ORDER BY id DESC LIMIT 2)
+              UNION ALL SELECT id FROM range(1,3) UNION ALL SELECT id FROM range(2) LIMIT 5",
+                vec![3, 2, 1, 2, 0],
+            ),
+            (
+                "SELECT id FROM (SELECT id FROM range(2) UNION ALL SELECT id FROM range(4,6)) ORDER BY id % 2 LIMIT 3",
+                vec![0, 4, 1],
+            ),
+            (
+                "SELECT a FROM (SELECT id a, id b FROM range(2) UNION ALL SELECT id, id FROM range(2))",
+                vec![0, 1, 0, 1],
+            ),
+            // Union.output keeps the left qualifier.
+            ("SELECT t.id FROM range(3) t UNION ALL SELECT id FROM range(2) ORDER BY t.id", vec![0, 0, 1, 1, 2]),
+            ("SELECT max(id) FROM range(3) UNION ALL SELECT 1", vec![2, 1]),
+            // A tie-broken sort over a set stays ordered across an outer set.
+            (
+                "SELECT id FROM ((SELECT id FROM range(2) UNION ALL SELECT id FROM range(2)) ORDER BY id < 5)
+              UNION ALL SELECT 9L",
+                vec![0, 1, 0, 1, 9],
+            ),
+        ] {
+            let q = compile(sql).unwrap();
+            assert!(!q.sql.contains("OVER ()"));
+            let batches = crate::read::tests::run_query(q).unwrap();
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().copied())
+                .collect();
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn grouped_and_ordered_branch_keeps_its_order_in_a_union() {
+        use arrow_array::{cast::AsArray, types::Int64Type};
+        let sql = "(SELECT id, count(*) AS c FROM range(3) GROUP BY id ORDER BY id DESC) UNION ALL (SELECT 10L, 1L)";
+        let batches = crate::read::tests::run_query(compile(sql).unwrap()).unwrap();
+        let column = |i| -> Vec<i64> {
+            batches.iter().flat_map(|b| b.column(i).as_primitive::<Int64Type>().values().to_vec()).collect()
+        };
+        assert_eq!(column(0), [2, 1, 0, 10]);
+        assert_eq!(column(1), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn ordered_union_preserves_rows_across_batches() {
+        use arrow_array::{cast::AsArray, types::Int64Type};
+        let batches = crate::read::tests::run(
+            "SELECT id FROM range(131073) UNION ALL SELECT id FROM range(131073,0,-1)",
+            &[],
+        )
+        .unwrap();
+        assert!(batches.len() > 1);
+        let rows =
+            batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().copied());
+        assert!(rows.eq((0..131073).chain((1..=131073).rev())));
+    }
+
+    #[test]
+    fn emit_rejects_and_drops_an_overdeep_tree_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let stage =
+                    |input| Stage { input, output: vec![], ops: vec![], aggregates: vec![], order: vec![] };
+                let leaf = || stage(Input::Leaf(Leaf::One));
+                let tree = (0..4096).fold(leaf(), |left, _| {
+                    stage(Input::Set {
+                        op: SetOp::UnionAll,
+                        left: Box::new(left),
+                        right: Box::new(leaf()),
+                        columns: vec![],
+                        rows: None,
+                        order: None,
+                    })
+                });
+                let err =
+                    emit_stage(&tree, 1, None, "depth", &mut Budget::default(), &mut Resources::default())
+                        .unwrap_err();
+                assert!(err.message().contains("[U-expansion]"));
+                drop(tree);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn raise_fails_even_for_string_output_and_null_parameters() {
         let mut budget = Budget::default();
         let mut w = Writer {
             nonce: "nonce",
             budget: &mut budget,
-            sites: vec![],
+            resources: &mut Resources::default(),
             anchor: Some(Anchor(0)),
             ordinal: Some(Ordinal),
         };
@@ -504,7 +811,7 @@ mod tests {
         let mut w = Writer {
             nonce: "nonce",
             budget: &mut budget,
-            sites: vec![],
+            resources: &mut Resources::default(),
             anchor: Some(Anchor(0)),
             ordinal: Some(Ordinal),
         };

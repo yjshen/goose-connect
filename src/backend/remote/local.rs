@@ -46,18 +46,45 @@ pub(super) fn input(import: &Import) -> Result<(SchemaRef, Option<StreamReader<&
     Ok((schema, Some(reader)))
 }
 
-pub(super) fn prepare(
+// The emitter owns final composition and byte offsets. Only inspect
+// bounded candidates here; the upload path never mutates executable SQL.
+pub(super) fn inline(
     config: &CoordinatorConfig,
-    import: Import,
+    import: &Import,
+    alias: &str,
     cancelled: &AtomicBool,
-    q: &mut Executable,
-) -> Result<Option<Upload>, Status> {
-    let (schema, input) = input(&import)?;
-    let alias = emit::local_alias(&q.nonce);
+) -> Result<Option<String>, Status> {
+    let (schema, input) = input(import)?;
     let mut types = import.fields.iter().map(|f| types::goose_type(&f.ty)).collect::<Result<Vec<_>, _>>()?;
     types.push("BIGINT".into());
     let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(",");
-    let mut cte = Some(format!("WITH {alias}({names}) AS ("));
+    let mut cte = format!("WITH {alias}({names}) AS (");
+    let mut total = 0;
+    let mut remaining = MAX_BYTES;
+    for batch in input.into_iter().flatten() {
+        check_cancelled(cancelled)?;
+        let batch = batch.map_err(err)?;
+        let rows = batch.num_rows();
+        if total + rows > config.inline_local_max_rows {
+            return Ok(None);
+        }
+        remaining = remaining.checked_sub(physical_bytes(&batch)?).ok_or_else(too_large)?;
+        let batch = normalize_batch(&batch, &schema, total as i64, cancelled).map_err(runtime)?;
+        if append_values(&mut cte, &types, &batch, total, config.inline_local_max_bytes).is_none() {
+            return Ok(None);
+        }
+        total += rows;
+    }
+    if total == 0 {
+        let columns = types.iter().map(|t| format!("CAST(NULL AS {t})")).collect::<Vec<_>>();
+        cte.push_str(&format!("SELECT {} WHERE FALSE", columns.join(",")));
+    }
+    cte.push_str(") ");
+    Ok((total == 0 || cte.len() <= config.inline_local_max_bytes).then_some(cte))
+}
+
+pub(super) fn prepare(import: Import, cancelled: &AtomicBool, alias: String) -> Result<Upload, Status> {
+    let (schema, input) = input(&import)?;
     let mut writer = StreamWriter::try_new(Encoded::default(), &schema).map_err(encode_error)?;
     let mut total = 0;
     let mut remaining = MAX_BYTES;
@@ -73,35 +100,13 @@ pub(super) fn prepare(
             // or repeated string view can expand far beyond its wire size.
             remaining = remaining.checked_sub(physical_bytes(&batch)?).ok_or_else(too_large)?;
             let batch = normalize_batch(&batch, &schema, total as i64, cancelled).map_err(runtime)?;
-            if let Some(sql) = &mut cte
-                && (total + rows > config.inline_local_max_rows
-                    || append_values(sql, &types, &batch, total, config.inline_local_max_bytes).is_none())
-            {
-                cte = None;
-            }
             encode(&mut writer, &batch, cancelled)?;
             total += rows;
         }
     }
     check_cancelled(cancelled)?;
-    if let Some(mut cte) = cte {
-        if total == 0 {
-            let columns = types.iter().map(|t| format!("CAST(NULL AS {t})")).collect::<Vec<_>>();
-            cte.push_str(&format!("SELECT {} WHERE FALSE", columns.join(",")));
-        }
-        cte.push_str(") ");
-        if (total == 0 || cte.len() <= config.inline_local_max_bytes)
-            && cte.len() + q.sql.len() <= logical::Budget::LIMIT
-        {
-            if q.sql.trim_start().starts_with("WITH") {
-                return Err(Status::internal("unexpected CTE prefix"));
-            }
-            q.sql.insert_str(0, &cte);
-            return Ok(None);
-        }
-    }
     let Encoded { bytes, hash } = writer.into_inner().map_err(encode_error)?;
-    Ok(Some(Upload { alias, bytes, digest: format!("{:x}", hash.finalize()) }))
+    Ok(Upload { alias, bytes, digest: format!("{:x}", hash.finalize()) })
 }
 
 fn too_large() -> Status {

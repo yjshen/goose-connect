@@ -171,26 +171,37 @@ impl CoordinatorClient {
         })
     }
 
+    pub(crate) fn emit(
+        &self,
+        read: logical::Read,
+        nonce: String,
+        cancelled: &AtomicBool,
+    ) -> Result<Executable, Status> {
+        emit::emit_with(
+            read,
+            nonce,
+            Some(&|import, alias| local::inline(&self.config, import, alias, cancelled)),
+        )
+    }
+
     pub(super) async fn start(
         self: &Arc<Self>,
         op: &Operation,
         mut q: Executable,
     ) -> Result<RunningRead, Status> {
+        if q.transport != emit::Transport::Remote {
+            return Err(Status::internal("executable emitted for another transport"));
+        }
         let guard = self.guard(&q)?;
         let owner = guard.and_then(|g| g.owner.clone());
         let source = guard.map(|g| g.request.clone());
         check_cancelled(&op.cancelled)?;
         let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
-        let upload = if let Some(import) = q.import.take() {
-            let client = self.clone();
+        let upload = if let Some(import) = q.imports.pop() {
             let flag = op.cancelled.clone();
-            let prepared = spawn_blocking(move || {
-                local::prepare(&client.config, import, &flag, &mut q).map(|upload| (q, upload))
-            });
-            let (query, upload) =
-                timeout_at(deadline, prepared).await.map_err(|_| deadline_error())?.map_err(err)??;
-            q = query;
-            upload
+            let alias = emit::local_alias(&q.nonce);
+            let prepared = spawn_blocking(move || local::prepare(import, &flag, alias));
+            Some(timeout_at(deadline, prepared).await.map_err(|_| deadline_error())?.map_err(err)??)
         } else {
             None
         };

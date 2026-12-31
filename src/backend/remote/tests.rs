@@ -1,5 +1,4 @@
 use super::*;
-use crate::backend::tests::executable;
 use crate::{
     ir::{DataType as T, Node, Plan},
     tests::{sql_relation, test_server},
@@ -84,15 +83,34 @@ fn data() -> Vec<u8> {
     ipc(&b.schema(), &[b]).unwrap()
 }
 
+fn executable(op: &Operation, sql: &str) -> Executable {
+    let read = analyze::analyze(from_sql::parse_query(sql).unwrap(), &op.conf, &Default::default()).unwrap();
+    CoordinatorClient::new(config()).unwrap().emit(read, "test".into(), &AtomicBool::new(false)).unwrap()
+}
+
+// Coordinator SQL must also run unchanged in stock Goose.
+fn in_stock_goose(mut q: Executable) -> Result<Vec<RecordBatch>, Status> {
+    q.transport = emit::Transport::Embedded;
+    read::tests::run_query(q)
+}
+
 fn local_query(batches: &[RecordBatch]) -> Executable {
     local_with_nonce(batches, "test".into())
 }
 
-fn local_with_nonce(batches: &[RecordBatch], nonce: String) -> Executable {
+fn local_import(batches: &[RecordBatch]) -> Import {
+    local_read(batches).imports.pop().unwrap()
+}
+
+fn local_read(batches: &[RecordBatch]) -> logical::Read {
     let schema = batches.first().map(RecordBatch::schema).unwrap_or_else(|| batch(0).schema());
     let plan = Plan::new(Node::LocalRelation { data: Some(ipc(&schema, batches).unwrap()), schema: None });
-    let read = analyze::analyze(plan, &Default::default(), &Default::default()).unwrap();
-    emit::emit(read, nonce).unwrap()
+    analyze::analyze(plan, &Default::default(), &Default::default()).unwrap()
+}
+
+fn local_with_nonce(batches: &[RecordBatch], nonce: String) -> Executable {
+    let read = local_read(batches);
+    CoordinatorClient::new(config()).unwrap().emit(read, nonce, &AtomicBool::new(false)).unwrap()
 }
 
 fn stream(server: &Server, sql: &str) -> ResponseStream {
@@ -523,6 +541,20 @@ fn stalled(mime: &str) -> Response {
 }
 
 #[tokio::test]
+async fn backends_refuse_an_executable_for_the_other_transport() {
+    let (server, log) = mock(config(), vec![]);
+    let op = Operation::new(default_conf()).unwrap();
+    let embedded = crate::backend::tests::executable(&op, RANGE);
+    let err = server.backend.start(&op, server.session("t").unwrap(), embedded).await.err().unwrap();
+    assert_eq!(err.message(), "executable emitted for another transport");
+    let local = test_server();
+    let remote = executable(&op, RANGE);
+    let err = local.backend.start(&op, local.session("t").unwrap(), remote).await.err().unwrap();
+    assert_eq!(err.message(), "executable emitted for another transport");
+    check_requests(&log, &[]);
+}
+
+#[tokio::test]
 async fn cancellation_drop_operation_and_deadline_close_the_body_and_delete_once() {
     for action in ["cancel", "drop", "operation", "deadline", "disconnect"] {
         let mut config = config();
@@ -613,45 +645,41 @@ async fn remote_never_rechecks_embedded_guards() {
     })));
     let map = test_server().backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
     std::fs::remove_file(&path).unwrap();
-    let q = emit::emit(analyze::analyze(plan, &op.conf, &map).unwrap(), "test".into()).unwrap();
+    let read = analyze::analyze(plan, &op.conf, &map).unwrap();
+    let q = server.backend.emit(read, "test".into(), &op.cancelled).unwrap();
     assert!(!q.guards.is_empty());
     let error = server.backend.start(&op, server.session("guard").unwrap(), q).await.err().unwrap();
     assert!(error.message().contains("[U-source]") && error.message().contains("guards"));
     check_requests(&log, &[]);
 }
 
-fn prepare_local(mut q: Executable) -> Executable {
-    let upload =
-        local::prepare(&config(), q.import.take().unwrap(), &AtomicBool::new(false), &mut q).unwrap();
-    assert!(upload.is_none());
-    q
+fn upload(q: &mut Executable) -> local::Upload {
+    local::prepare(q.imports.pop().unwrap(), &AtomicBool::new(false), emit::local_alias(&q.nonce)).unwrap()
 }
 
 #[test]
 fn typed_empty_and_tiny_values_execute_in_stock_goose_with_global_ordinals() {
     let empty = local_query(&[]);
     assert!(
-        empty.import.is_none()
+        empty.imports.is_empty()
             && empty.sql.contains("CAST(NULL AS BIGINT)")
             && empty.sql.contains("WHERE FALSE")
     );
-    assert_eq!(read::tests::run_query(empty).unwrap()[0].num_rows(), 0);
+    assert_eq!(in_stock_goose(empty).unwrap()[0].num_rows(), 0);
     for batches in [vec![], vec![batch(2), batch(1)], vec![batch(32)]] {
-        let mut q = local_query(&batches);
+        let q = local_query(&batches);
+        assert!(q.imports.is_empty());
         if batches.is_empty() {
-            // Exercise the backend's typed empty transport independently of placement.
-            q = local_query(&[batch(1)]);
-            q.import.as_mut().unwrap().data = None;
-        }
-        let q = prepare_local(q);
-        assert!(q.sql.starts_with("WITH __gc_local_test(v0,__ord) AS ("));
-        if batches.is_empty() {
-            assert!(q.sql.contains("SELECT CAST(NULL AS BIGINT),CAST(NULL AS BIGINT) WHERE FALSE"));
+            let mut import = local_query(&[batch(33)]).imports.pop().unwrap();
+            import.data = None;
+            let cte = local::inline(&config(), &import, "empty", &AtomicBool::new(false)).unwrap().unwrap();
+            assert!(cte.contains("SELECT CAST(NULL AS BIGINT),CAST(NULL AS BIGINT) WHERE FALSE"));
         } else {
+            assert!(q.sql.starts_with("WITH __gc_local_test(v0,__ord) AS ("));
             assert!(q.sql.contains("VALUES (CAST(0 AS BIGINT),CAST(0 AS BIGINT))"));
             assert!(q.sql.contains("CAST(2 AS BIGINT)"));
         }
-        let actual = read::tests::run_query(q).unwrap();
+        let actual = in_stock_goose(q).unwrap();
         let values = |batches: &[RecordBatch]| {
             batches
                 .iter()
@@ -668,9 +696,9 @@ fn typed_empty_and_tiny_values_execute_in_stock_goose_with_global_ordinals() {
         ("d", Arc::new(Float64Array::from(vec![f64::MAX, -0.0]))),
     ])
     .unwrap();
-    let q = prepare_local(local_query(std::slice::from_ref(&batch)));
+    let q = local_query(std::slice::from_ref(&batch));
     assert!(q.sql.contains("CAST('-9223372036854775808' AS BIGINT)"));
-    let actual = read::tests::run_query(q).unwrap();
+    let actual = in_stock_goose(q).unwrap();
     let mut offset = 0;
     for part in &actual {
         assert_eq!(part.columns(), batch.slice(offset, part.num_rows()).columns());
@@ -696,15 +724,14 @@ fn only_small_safe_inputs_can_enter_sql() {
         let batch = RecordBatch::try_from_iter([("x", col)]).unwrap();
         let mut q = local_query(&[batch]);
         let before = q.sql.clone();
-        let upload =
-            local::prepare(&config(), q.import.take().unwrap(), &AtomicBool::new(false), &mut q).unwrap();
-        assert!(upload.is_some());
+        assert_eq!(q.imports.len(), 1);
+        let _upload = upload(&mut q);
         assert_eq!(q.sql, before);
     }
     let mut c = config();
     c.inline_local_max_bytes = 16;
-    let mut q = local_query(&[batch(1)]);
-    assert!(local::prepare(&c, q.import.take().unwrap(), &AtomicBool::new(false), &mut q).unwrap().is_some());
+    let import = local_import(&[batch(1)]);
+    assert!(local::inline(&c, &import, "tiny", &AtomicBool::new(false)).unwrap().is_none());
 }
 
 #[test]
@@ -713,7 +740,7 @@ fn existing_local_table_does_not_shadow_inline_or_uploaded_inputs() {
     let session = server.session("catalog").unwrap();
     let engine = session.goose.as_ref().unwrap();
     let bind = |name: &str, rows| {
-        let import = local_query(&[batch(rows)]).import.unwrap();
+        let import = local_import(&[batch(rows)]);
         embedded::import(engine, name, import, &AtomicBool::new(false)).unwrap();
     };
     bind("__gc_local", 1);
@@ -724,14 +751,12 @@ fn existing_local_table_does_not_shadow_inline_or_uploaded_inputs() {
         assert!(alias.len() <= 64 && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
         assert!(aliases.insert(alias.clone()));
         assert!(q.sql.contains(&format!(" FROM {alias})")));
-        let upload =
-            local::prepare(&config(), q.import.take().unwrap(), &AtomicBool::new(false), &mut q).unwrap();
         if rows > 32 {
-            let upload = upload.unwrap();
+            let upload = upload(&mut q);
             assert_eq!(upload.alias, alias);
             bind(&upload.alias, rows);
         } else {
-            assert!(upload.is_none());
+            assert!(q.imports.is_empty());
             assert!(q.sql.starts_with(&format!("WITH {alias}(")));
         }
         let count: usize = engine.query(&q.sql, &[]).unwrap().map(|b| b.unwrap().num_rows).sum();
@@ -750,7 +775,7 @@ async fn oversized_packed_boolean_inputs_are_rejected_before_upload() {
     };
     for batches in [vec![packed(4_194_305)], vec![packed(1), packed(4_194_304)]] {
         let query = local_query(&batches);
-        assert!(query.import.as_ref().unwrap().data.as_ref().unwrap().len() < 1 << 20);
+        assert!(query.imports.first().unwrap().data.as_ref().unwrap().len() < 1 << 20);
         let status = server.backend.start(&op, sess.clone(), query).await.err().unwrap();
         assert!(status.message().contains("[U-local]") && status.message().contains("4194304"));
     }
@@ -766,26 +791,24 @@ fn repeated_string_views_are_charged_before_cast_to_utf8() {
         builder.try_append_view(block, 0, 1 << 20).unwrap();
     }
     let batch = RecordBatch::try_from_iter([("s", Arc::new(builder.finish()) as ArrayRef)]).unwrap();
-    let mut q = local_query(&[batch]);
-    let import = q.import.take().unwrap();
+    let import = local_import(&[batch]);
     assert!(import.data.as_ref().unwrap().len() < 2 << 20);
-    let status = local::prepare(&config(), import, &AtomicBool::new(false), &mut q).err().unwrap();
+    let status = local::prepare(import, &AtomicBool::new(false), "input".into()).err().unwrap();
     assert!(status.message().contains("[U-local]") && status.message().contains("64 MiB"));
 }
 
 #[test]
 fn unsupported_import_types_fail_before_placement_and_during_preparation() {
     for ty in [T::Map(Box::new(T::Int), Box::new(T::Int), true), T::Struct(vec![]), T::TimestampNtz] {
-        let mut q = local_query(&[batch(1)]);
-        let mut import = q.import.take().unwrap();
+        let mut import = local_import(&[batch(1)]);
         import.data = None;
         import.fields[0].ty = ty;
         let analysis = validate_import(&import).unwrap_err();
         assert!(analysis.message().contains("[U-local]"));
-        let execution = local::prepare(&config(), import, &AtomicBool::new(false), &mut q).err().unwrap();
+        let execution = local::prepare(import, &AtomicBool::new(false), "input".into()).err().unwrap();
         crate::errors::tests::assert_same_error(analysis, execution);
     }
-    let mut import = local_query(&[batch(1)]).import.unwrap();
+    let mut import = local_import(&[batch(1)]);
     let dict = ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8));
     let schema = Arc::new(Schema::new(vec![Field::new("x", dict, true)]));
     import.data = Some(ipc(&schema, &[]).unwrap());
@@ -803,7 +826,7 @@ fn receipt(upload: &local::Upload) -> Response {
 
 fn upload_fixture() -> local::Upload {
     let mut q = local_query(&[batch(20), batch(13)]);
-    local::prepare(&config(), q.import.take().unwrap(), &AtomicBool::new(false), &mut q).unwrap().unwrap()
+    upload(&mut q)
 }
 
 async fn run_local(server: &Server) -> Result<(), Status> {
@@ -988,9 +1011,7 @@ fn variable_width_upload_is_rebatched_before_encoding() {
     let texts = vec!["x".repeat(1 << 20); 10];
     let b = RecordBatch::try_from_iter([("x", Arc::new(StringArray::from(texts)) as ArrayRef)]).unwrap();
     let mut q = local_query(&[b]);
-    let upload = local::prepare(&config(), q.import.take().unwrap(), &AtomicBool::new(false), &mut q)
-        .unwrap()
-        .unwrap();
+    let upload = upload(&mut q);
     let mut reader =
         goose_io::arrow_ipc::ArrowIpcStreamReader::with_batch_limit(&upload.bytes[..], 16 << 20).unwrap();
     assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 5);

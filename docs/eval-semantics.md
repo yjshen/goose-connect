@@ -20,7 +20,7 @@ Prior art: `tmp/lead/prior-art-eval-semantics.md`, `tmp/lead/prior-art-eval-loca
 
 ### Hard Anti-Regression Rules
 - **No counterexample-driven rules**: A new differential probe NEVER creates a bespoke placement patch. Every finding maps to one of: (a) Value/binder bug, (b) Rule E violation in placement/emitter, (c) independently justified Rule S rewrite (with proof & tests), (d) narrow `U-...` admission rejection + K item, or (e) witnessed Spark over-evaluation (`B-verified`).
-- **Coverage gate**. Run the [golden comparison](../scripts/golden/README.md) with `--strict --min-pass 485 --ratchet scripts/golden/ratchet.json`. Only `equal` and `equivalent-error` contribute to the floor. Each rejection ID has its own cap. Unlisted IDs have a cap of zero. A passing floor cannot excuse mismatches or C regressions.
+- **Coverage gate**. Run the [golden comparison](../scripts/golden/README.md) with `--strict --min-pass 553 --ratchet scripts/golden/ratchet.json`. Only `equal` and `equivalent-error` contribute to the floor. Each rejection ID has its own cap. Unlisted IDs have a cap of zero. A passing floor cannot excuse mismatches or C regressions.
 
 ---
 

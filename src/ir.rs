@@ -358,6 +358,11 @@ impl Plan {
     pub fn boxed(node: Node) -> Box<Self> {
         Box::new(Plan::new(node))
     }
+
+    /// Plan implements Drop, so take the node instead of moving the field.
+    pub fn into_node(mut self) -> Node {
+        std::mem::replace(&mut self.node, Node::Empty { one_row: false })
+    }
 }
 
 /// A modeled Spark SQL statement.
@@ -791,6 +796,53 @@ mod tests {
         assert_eq!(split_name("a.`b``c`").unwrap(), ["a", "b`c"]);
         for name in ["`a", "ma`in`.orders", "main.`ord`ers"] {
             assert_eq!(split_name(name).unwrap_err().code(), tonic::Code::InvalidArgument, "{name}");
+        }
+    }
+}
+
+// Drain a tree without recursively dropping its boxes, including deep trees
+// rejected by a depth check before analysis consumed them.
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let mut pending = vec![];
+        let detach = |node: &mut Node, pending: &mut Vec<Plan>| {
+            let leaf = || Plan::new(Node::Empty { one_row: false });
+            let mut take = |p: &mut Box<Plan>| pending.push(std::mem::replace(&mut **p, leaf()));
+            match node {
+                Node::Range { .. }
+                | Node::LocalRelation { .. }
+                | Node::Table { .. }
+                | Node::Files(_)
+                | Node::TableFunction { .. }
+                | Node::Empty { .. }
+                | Node::Values(_)
+                | Node::Project { input: None, .. } => {}
+                Node::Project { input: Some(input), .. }
+                | Node::LateralView { input, .. }
+                | Node::RepartitionByColumn { input, .. }
+                | Node::Filter { input, .. }
+                | Node::Limit { input, .. }
+                | Node::Sort { input, .. }
+                | Node::Aggregate { input, .. }
+                | Node::Distinct { input, .. }
+                | Node::Alias { input, .. }
+                | Node::ToDf { input, .. }
+                | Node::Rename { input, .. }
+                | Node::Drop { input, .. }
+                | Node::WithColumns { input, .. } => take(input),
+                Node::Join { left, right, .. } | Node::SetOp { left, right, .. } => {
+                    take(left);
+                    take(right);
+                }
+                Node::WithCtes { input, ctes } => {
+                    take(input);
+                    pending.extend(ctes.drain(..).map(|(_, p)| p));
+                }
+            }
+        };
+        detach(&mut self.node, &mut pending);
+        while let Some(mut plan) = pending.pop() {
+            detach(&mut plan.node, &mut pending);
         }
     }
 }

@@ -57,7 +57,7 @@ async fn bind(server: &Server, rel: pb::Relation) -> Result<Executable, Status> 
     let op = Operation::new(default_conf())?;
     let plan = from_proto::plan_with_default(&rel, "parquet")?;
     let map = server.backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
-    emit::emit(analyze::analyze(plan, &op.conf, &map)?, "test".into())
+    server.backend.emit(analyze::analyze(plan, &op.conf, &map)?, "test".into(), &op.cancelled)
 }
 
 #[tokio::test]
@@ -154,8 +154,17 @@ async fn iceberg_paths_are_pinned_quoted_and_bound_to_the_same_target() {
         assert_eq!(request_body(&log.lock().unwrap()[0])["sql"], format!("SELECT * FROM {rendered} LIMIT 0"));
         assert!(q.sql.contains(&format!(r#"SELECT "x" AS _1 FROM {rendered}"#)));
         assert_eq!(q.guards.len(), 1);
+        let [site] = &q.remote_sites[..] else { panic!() };
+        assert_eq!(site.guard_index, 0);
+        assert_eq!(
+            &q.sql[site.table_span.clone()],
+            if path.starts_with("s3:") { "read_iceberg" } else { r#""tbl""# }
+        );
         let embedded = test_server();
         let op = Operation::new(default_conf()).unwrap();
+        // Forge the transport to reach the embedded guard check itself.
+        let mut q = q;
+        q.transport = emit::Transport::Embedded;
         let error =
             embedded.backend.start(&op, embedded.session("embedded").unwrap(), q).await.err().unwrap();
         assert!(error.message().contains("remote schema guard"));
@@ -313,10 +322,7 @@ async fn rejected_sources_do_not_submit_or_fall_back_to_files() {
     assert!(log.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn deduplication_uses_resolved_target_and_snapshot_but_never_reuses_column_ids() {
-    let mut c = config();
-    c.catalog = catalog::Catalog::parse(Some("first=lake,second=lake"), None).unwrap();
+fn concurrent_probes(c: CoordinatorConfig) -> (Server, RequestsLog) {
     let (mut server, log) = mock(c, vec![]);
     let GooseBackend::Remote(client) = &mut server.backend else { unreachable!() };
     let requests = log.clone();
@@ -332,6 +338,14 @@ async fn deduplication_uses_resolved_target_and_snapshot_but_never_reuses_column
         requests.lock().unwrap().push(req);
         Box::pin(std::future::ready(probe().remove(index)))
     }));
+    (server, log)
+}
+
+#[tokio::test]
+async fn deduplication_uses_resolved_target_and_snapshot_but_never_reuses_column_ids() {
+    let mut c = config();
+    c.catalog = catalog::Catalog::parse(Some("first=lake,second=lake"), None).unwrap();
+    let (server, log) = concurrent_probes(c);
     let op = Operation::new(default_conf()).unwrap();
     let mut requests = Requests::new();
     for (name, id) in [("first.t", "01"), ("second.t", "1"), ("second.t", "2")] {
@@ -538,7 +552,7 @@ async fn invalid_sql_distinguishes_probes_from_shallow_and_deep_remote_execution
         replies.push(failure(message));
         let (server, _) = mock(mapped_config(), replies);
         let mut q = bind(&server, sql_relation(TABLE)).await.unwrap();
-        assert!(q.has_scan);
+        assert_eq!(q.remote_sites.len(), 1);
         if depth > 0 {
             q.sql = format!("{}{}{}", "SELECT * FROM (".repeat(depth), q.sql, ") q".repeat(depth));
         }
@@ -675,4 +689,58 @@ async fn distributed_orders_query_prunes_to_four_quoted_inputs() {
     assert_eq!(q.physical, [Phys::Int64, Phys::Int64, Phys::Int64, Phys::Utf8, Phys::Utf8]);
     assert!(q.sql.contains(r#"SELECT "o_orderkey" AS _1, "o_custkey" AS _2, "o_orderstatus" AS _3, "o_comment" AS _9 FROM "main"."orders""#), "{}",q.sql);
     assert!(!q.sql.contains(r#"SELECT * FROM "main""#));
+}
+
+#[tokio::test]
+async fn remote_sites_track_exact_identifiers_through_nested_sets() {
+    let (server, log) = concurrent_probes(mapped_config());
+    let sql = "SELECT x FROM (SELECT x, 'é' AS s FROM main.orders
+        UNION ALL SELECT x, 'é' FROM main.ns.items UNION ALL SELECT x, 'é' FROM main.orders)
+        WHERE x > 0 ORDER BY x LIMIT 5";
+    let q = bind(&server, sql_relation(sql)).await.unwrap();
+    assert_eq!(q.guards.len(), 3);
+    assert_eq!(q.remote_sites.len(), 3);
+    let mut prev = 0;
+    for (i, name) in ["orders", "items", "orders"].iter().enumerate() {
+        let site = &q.remote_sites[i];
+        assert_eq!(site.guard_index, i);
+        assert!(site.table_span.start > prev);
+        assert_eq!(&q.sql[site.table_span.clone()], format!(r#""{name}""#));
+        prev = site.table_span.end;
+        let ExecutionGuard::RemoteSchema(g) = &q.guards[i] else { panic!() };
+        assert!(matches!(&g.target, RemoteTarget::Managed { table, .. } if table == name));
+    }
+    let op = Operation::new(default_conf()).unwrap();
+    let err = server.backend.start(&op, server.session("union").unwrap(), q).await.err().unwrap();
+    assert!(err.message().contains("multiple remote scans"));
+    assert_eq!(log.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn coordinator_rejects_multiple_or_mixed_imports_before_submission() {
+    let (server, log) = mock(mapped_config(), probe());
+    let op = Operation::new(default_conf()).unwrap();
+    let local = || Plan::boxed(Node::LocalRelation { data: Some(data()), schema: None });
+    for right in [local(), Box::new(from_sql::parse_query(TABLE).unwrap())] {
+        let p = Plan::new(Node::SetOp {
+            left: local(),
+            right,
+            op: ir::SetOpKind::Union,
+            all: true,
+            by_name: false,
+            allow_missing: false,
+        });
+        let map = server.backend.discover(&op, sources::collect(&p, &op.conf.settings)).await;
+        let read = analyze::analyze(p, &op.conf, &map).unwrap();
+        // Two imports are refused at emission; a mixed read at start.
+        let err = match server.backend.emit(read, "test".into(), &op.cancelled) {
+            Ok(q) => {
+                assert!(!q.sql.contains("VALUES"));
+                server.backend.start(&op, server.session("union").unwrap(), q).await.err().unwrap()
+            }
+            Err(e) => e,
+        };
+        assert!(err.message().contains("[U-source]") && err.message().contains("imports"), "{err}");
+    }
+    check_requests(&log, &[SUBMIT, RESULTS, STATUS]);
 }

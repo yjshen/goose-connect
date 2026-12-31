@@ -1,5 +1,5 @@
-//! Conservative numeric domains and column provenance for the unary slice.
-use super::place::{Rows, range_rows};
+//! Conservative numeric domains and column provenance for stage pipelines.
+use super::place::range_rows;
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
 use crate::scalar::{Func as F, Stability};
@@ -20,6 +20,10 @@ pub(super) struct Fact {
     integer_origin: Option<Interval>,
     decimal_magnitude: Option<u128>,
     zero_safe: bool,
+    integral_text: bool,
+    // Produced (through renames) by a widening cast that rounds. Spark can
+    // drop it below a later cast (SimplifyCasts), even through a set.
+    pub lossy_cast: bool,
     pub unique: bool,
     pub group_key: Option<Id>,
     nonzero: bool,
@@ -57,6 +61,23 @@ pub(super) struct SourceProperties {
     pub has_ordinal: bool,
 }
 
+// A set defines new columns. Only facts true for both inputs survive;
+// uniqueness, grouping, and evaluation dependencies are domain-local.
+pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
+    let hull = |a: Interval, b: Interval| (a.0.min(b.0), a.1.max(b.1));
+    Fact {
+        range: a.range.zip(b.range).map(|(a, b)| hull(a, b)),
+        integer_origin: a.integer_origin.zip(b.integer_origin).map(|(a, b)| hull(a, b)),
+        decimal_magnitude: a.decimal_magnitude.zip(b.decimal_magnitude).map(|(a, b)| a.max(b)),
+        zero_safe: a.zero_safe && b.zero_safe,
+        nonzero: a.nonzero && b.nonzero,
+        nonnull: !nullable,
+        lossy_cast: a.lossy_cast || b.lossy_cast,
+        ..Fact::default()
+    }
+}
+
+#[cfg(test)]
 pub(super) fn source(leaf: &Leaf, cols: &mut Columns) -> SourceProperties {
     input(leaf, cols, false)
 }
@@ -299,6 +320,8 @@ pub(super) fn aggregate(
         f.risk = false;
         f.partial = false;
         f.competing = false;
+        // PullOutGroupingExpressions gives an outer cast an attribute operand.
+        f.lossy_cast = false;
         out.insert(*id, f);
     }
     for (id, c) in calls {
@@ -529,7 +552,25 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                         10u128.checked_pow((scale - s) as u32).and_then(|v| m.checked_mul(v));
                 }
             }
+            f.integral_text = op == F::Cast && e.ty == T::String && types::is_integral(&args[0].ty);
+            f.lossy_cast = match op {
+                F::Cast => {
+                    (types::is_fractional(&e.ty)
+                        && types::can_upcast(&args[0].ty, &e.ty)
+                        && args[0].ty != e.ty
+                        && matches!(
+                            (&args[0].ty, &e.ty),
+                            (T::Long, _) | (T::Int, T::Float) | (T::Decimal(..), _)
+                        ))
+                        || (args[0].ty == e.ty && a[0].lossy_cast)
+                }
+                F::Positive | F::Coalesce | F::If | F::CaseWhen => {
+                    a.iter().any(|c| c.lossy_cast)
+                }
+                _ => false,
+            };
             let safe = match op {
+                F::Cast if e.ty == T::Long && a[0].integral_text => true,
                 F::Div if a[1].nonzero && !matches!(e.ty, T::Decimal(..)) => true,
                 F::Add | F::Sub | F::Mul | F::Negative | F::Abs | F::Cast => f.range.is_some(),
                 F::Div | F::Quotient | F::Rem | F::Pmod => {

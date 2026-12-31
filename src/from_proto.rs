@@ -278,7 +278,7 @@ pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Pla
             {
                 return Err(crate::unsupported("sql-parameters", "relation Sql with parameters"));
             }
-            from_sql::parse_query(&s.query)?.node
+            from_sql::parse_query(&s.query)?.into_node()
         }
         R::Repartition(_) => return Err(crate::unsupported("repartition", "repartition by count")),
         R::RepartitionByExpression(r) => {
@@ -862,7 +862,7 @@ mod tests {
     fn local_schemas() {
         let local = |s: &str| {
             let l = pb::LocalRelation { data: None, schema: Some(s.into()) };
-            plan(&rel(1, R::LocalRelation(l))).unwrap().node
+            plan(&rel(1, R::LocalRelation(l))).unwrap().into_node()
         };
         let field = |name: &str, ty, nullable| Field { name: name.into(), ty, nullable };
         let expected = |fields| Node::LocalRelation { data: None, schema: Some(fields) };
