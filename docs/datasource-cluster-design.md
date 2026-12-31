@@ -52,8 +52,10 @@ decode (sync) -> collect unresolved scans (sync pre-pass)
 | **Phase 0** | `SourceRegistry`, `PreparedScan`, `ExecutionGuard` data enum, sync/async discovery split, `RunningRead`, isolated scan emitter (Embedded only, zero behavior change) | None |
 | **Phase 1** | `GooseBackend::Remote(CoordinatorClient)` over stock Coordinator HTTP API (error-marker spike first, computed queries, scalar `LocalRelation`, remote local-path refusal, real Coordinator tests) | None (unless N3 spike reveals marker truncation) |
 | **Phase 2** | Embedded S3/GCS via `goose-io` `ObjectStore` (shared session credentials only) + Remote managed tables / Iceberg via ephemeral `LIMIT 0` | None / minimal |
-| **Phase 3** | Strict remote Parquet file URIs/globs on Coordinator clusters | Focused GooseDB remote file/Parquet metadata discovery route |
-| **Phase 4** | Cluster-native CSV & JSON via stock GooseDB `read_csv` / `read_jsonl` (since stock `goose worker` cannot load external `FormatDriver`s) | Focused GooseDB opt-in `read_csv` exact `nullstr` & `read_jsonl` declared-schema / inference options |
+| **Phase 3A** | Structured logging (`logforth`, `goose_connect` target only) + Multi-table remote managed/Iceberg scans (supporting Stage-Tree `UNION ALL` and distributed `orders JOIN lineitem` across multi-worker `DistributedCluster`, exact `sql_location.primary` table-not-found attribution, bounded inline `VALUES` mixed queries) — see [multi-input-design.md](multi-input-design.md) | None |
+| **Phase 3B** | SQL CTEs (`CteDef`/`CteRef` DAG) and Session Temp Views (`Captured` + `Sql`) | None (volatile CTEs gated on verified forms / upstream volatile pushdown fix) |
+| **Phase 4** | Strict remote Parquet file URIs/globs on Coordinator clusters | Focused GooseDB remote file/Parquet metadata discovery route |
+| **Phase 5** | Cluster-native CSV & JSON via stock GooseDB `read_csv` / `read_jsonl` (since stock `goose worker` cannot load external `FormatDriver`s) | Focused GooseDB opt-in `read_csv` exact `nullstr` & `read_jsonl` declared-schema / inference options |
 
 ---
 
