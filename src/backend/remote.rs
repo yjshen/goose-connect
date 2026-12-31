@@ -240,6 +240,7 @@ impl CoordinatorClient {
         deadline: Instant,
     ) -> Result<(SchemaRef, Value), RunError> {
         // The task owns cleanup even if the RPC drops its JoinHandle during submission.
+        let started = Instant::now();
         let mut resources = Resources::default();
         let outcome = tokio::select! {
             biased;
@@ -250,6 +251,13 @@ impl CoordinatorClient {
         // Wake a decoder blocked on a full batch queue after a deadline.
         let cancelled = token.is_cancelled();
         token.cancel();
+        let code = match &outcome {
+            Ok(_) => tonic::Code::Ok,
+            Err(RunError::Status(status)) => status.code(),
+            Err(RunError::TableNotFound) => tonic::Code::NotFound,
+        };
+        log::debug!(target: "goose_connect", routing_mode = resources.routing_mode.unwrap_or("unknown"),
+            elapsed_ms = started.elapsed().as_millis(), status_code = code as i32; "remote_job_finished");
         if resources.job.is_some() || resources.submission.is_some() {
             tokio::spawn(self.cleanup(resources));
         } else if resources.upload.is_some() {
@@ -341,6 +349,7 @@ impl CoordinatorClient {
                     .unwrap_or_else(|| http_error(code).into()));
             }
         };
+        resources.routing_mode = routing_mode(&record);
         if resources.upload.as_ref().is_some_and(|input| input.owner != job.owner) {
             return Err(Status::failed_precondition("Coordinator upload owner changed").into());
         }
@@ -369,6 +378,7 @@ impl CoordinatorClient {
             Ok(record) => record,
             Err(status) => return Err(delivery.err().unwrap_or(status).into()),
         };
+        resources.routing_mode = routing_mode(&record).or(resources.routing_mode);
         resources.job = None;
         match record["state"].as_str() {
             Some("SUCCEEDED") => {
@@ -453,16 +463,18 @@ impl CoordinatorClient {
     }
 
     async fn cleanup(self: Arc<Self>, resources: Resources) {
-        if let Err(status) = timeout(Duration::from_secs(5), self.release(resources))
+        let mut resource_kind = "submission";
+        if let Err(status) = timeout(Duration::from_secs(5), self.release(resources, &mut resource_kind))
             .await
             .unwrap_or_else(|_| Err(deadline_error()))
         {
             // Expiry is the fallback. Cleanup failure cannot change the query outcome.
-            eprintln!("Coordinator cleanup failed: {}", status.code());
+            log::warn!(target: "goose_connect", resource_kind, status_code = status.code() as i32;
+                "remote_cleanup_failed");
         }
     }
 
-    async fn release(&self, mut resources: Resources) -> Result<(), Status> {
+    async fn release(&self, mut resources: Resources, resource_kind: &mut &'static str) -> Result<(), Status> {
         if resources.submission.is_some() {
             let reply = timeout(Duration::from_millis(250), resources.submitted())
                 .await
@@ -472,6 +484,7 @@ impl CoordinatorClient {
             }
         }
         if let Some(mut job) = resources.job {
+            *resource_kind = "job";
             let req = self.request(Method::DELETE, &format!("jobs/{}", job.id), job.owner.as_deref())?;
             let response = self.send(req).await?;
             if !response.status().is_success() {
@@ -490,6 +503,7 @@ impl CoordinatorClient {
             }
         }
         if let Some(upload) = resources.upload {
+            *resource_kind = "upload";
             let req =
                 self.request(Method::DELETE, &format!("uploads/{}", upload.id), upload.owner.as_deref())?;
             let response = self.send(req).await?;
@@ -514,9 +528,19 @@ enum Submission {
 
 #[derive(Default)]
 struct Resources {
+    routing_mode: Option<&'static str>,
     upload: Option<Resource>,
     submission: Option<Pin<Box<dyn Future<Output = Result<Submission, Status>> + Send>>>,
     job: Option<Resource>,
+}
+
+// Coordinator records are untrusted. Never pass their strings through to the logger.
+fn routing_mode(record: &Value) -> Option<&'static str> {
+    match record["routing_mode"].as_str()? {
+        "LocalScaleUp" => Some("LocalScaleUp"),
+        "DistributedCluster" => Some("DistributedCluster"),
+        _ => None,
+    }
 }
 
 impl Resources {

@@ -242,6 +242,15 @@ pub fn stream(
     plan: pb::plan::OpType,
     nonce: String,
 ) -> ResponseStream {
+    let started = std::time::Instant::now();
+    // A SQL command returns a lazy relation. Only its subsequent Root is a read.
+    let is_read = matches!(plan, pb::plan::OpType::Root(_));
+    let backend_kind = match &backend {
+        GooseBackend::Embedded(_) => "embedded",
+        GooseBackend::Remote(_) => "remote",
+    };
+    let rows = Arc::new(AtomicU64::new(0));
+    let sent = rows.clone();
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let sink = tx.clone();
     let job = tokio::spawn(async move {
@@ -249,6 +258,10 @@ pub fn stream(
         let server_id = sess.server_id.clone();
         let mut send = |r| {
             seq += 1;
+            let count = match &r {
+                ResponseType::ArrowBatch(batch) => batch.row_count as u64,
+                _ => 0,
+            };
             let response = pb::ExecutePlanResponse {
                 session_id: session_id.clone(),
                 server_side_session_id: server_id.clone(),
@@ -258,20 +271,34 @@ pub fn stream(
                 ..Default::default()
             };
             let tx = &sink;
-            async move { tx.send(Ok(response)).await.map_err(|_| Status::cancelled("client disconnected")) }
+            let sent = &sent;
+            async move {
+                tx.send(Ok(response)).await.map_err(|_| Status::cancelled("client disconnected"))?;
+                sent.fetch_add(count, Ordering::Relaxed);
+                Ok(())
+            }
         };
         tokio::select! {
             // Dropping the execution future cancels discovery or the active read.
-            _ = sink.closed() => return Ok(()),
+            _ = sink.closed() => {
+                log::debug!(target: "goose_connect", phase = "execute"; "response_channel_closed");
+                return Ok(tonic::Code::Cancelled);
+            }
             result = execute(sess, backend, plan, nonce, &mut send) => result?,
         }
-        send(ResponseType::ResultComplete(Default::default())).await
+        send(ResponseType::ResultComplete(Default::default())).await.map(|()| tonic::Code::Ok)
     });
     tokio::spawn(async move {
-        if let Err(e) = job.await.map_err(err).and_then(|r| r) {
+        let result = job.await.map_err(err).and_then(|r| r).map_err(numbered);
+        if is_read {
+            let code = result.as_ref().copied().unwrap_or_else(Status::code);
+            log::info!(target: "goose_connect", backend = backend_kind, elapsed_ms = started.elapsed().as_millis(),
+                rows = rows.load(Ordering::Relaxed), status_code = code as i32; "read_finished");
+        }
+        if let Err(status) = result {
             // A disconnected client cannot receive the terminal status.
-            if let Err(closed) = tx.send(Err(numbered(e))).await {
-                eprintln!("read response channel closed: {closed:?}")
+            if tx.send(Err(status)).await.is_err() {
+                log::debug!(target: "goose_connect", phase = "terminal_status"; "response_channel_closed");
             }
         }
     });

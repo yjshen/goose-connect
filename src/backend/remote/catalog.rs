@@ -157,10 +157,13 @@ fn fields(schema: &Schema, record: &Value) -> Result<Arc<[ir::Field]>, Status> {
 
 impl CoordinatorClient {
     pub(crate) async fn discover(self: &Arc<Self>, op: &Operation, requests: Requests) -> EvidenceMap {
+        let started = Instant::now();
+        let mut leaf_count = 0;
         let mut evidence = EvidenceMap::with_capacity(requests.len());
         let mut groups = HashMap::<RemoteTarget, Vec<_>>::new();
         for (key, request) in requests {
-            let result = match request {
+            leaf_count += request.leaf_count;
+            let result = match request.discovery {
                 Err(status) => Err(status),
                 Ok(Discovery::None) => Ok(Evidence::None),
                 Ok(Discovery::LocalParquetFooters(_)) => {
@@ -193,6 +196,7 @@ impl CoordinatorClient {
             });
             pending.push((target, keys, handle));
         }
+        let unique_targets = pending.len();
         for (target, keys, handle) in pending {
             let result = handle.await.map_err(|e| RunError::from(err(e))).and_then(|r| r);
             for (key, request) in keys {
@@ -209,6 +213,7 @@ impl CoordinatorClient {
                 evidence.insert(key, entry);
             }
         }
+        logging::discovery_finished(unique_targets, leaf_count, started.elapsed());
         evidence
     }
 

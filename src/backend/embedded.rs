@@ -4,12 +4,15 @@ use crate::errors::SparkError;
 use arrow_array::RecordBatchIterator;
 
 pub async fn discover_embedded(op: &Operation, requests: Requests) -> EvidenceMap {
+    let started = std::time::Instant::now();
+    let mut leaf_count = 0;
     let mut evidence = EvidenceMap::with_capacity(requests.len());
     // One job per distinct footer request. The blocking pool bounds active jobs,
     // but there is no additional per-operation limit on queued requests.
     let mut jobs = vec![];
     for (key, request) in requests {
-        let result = match request {
+        leaf_count += request.leaf_count;
+        let result = match request.discovery {
             Err(e) => Err(e),
             Ok(Discovery::None) => Ok(Evidence::None),
             Ok(Discovery::Schema(RemoteRequest::Named { snapshot_id: None, .. })) => {
@@ -33,9 +36,11 @@ pub async fn discover_embedded(op: &Operation, requests: Requests) -> EvidenceMa
         };
         evidence.insert(key, result);
     }
+    let unique_targets = jobs.len();
     for (key, job) in jobs {
         evidence.insert(key, job.await.map_err(err).and_then(|result| result));
     }
+    logging::discovery_finished(unique_targets, leaf_count, started.elapsed());
     evidence
 }
 

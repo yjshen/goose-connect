@@ -579,12 +579,13 @@ async fn remote_discovery_refuses_gateway_files_and_catalog_without_io() {
     }
     let key = ScanKey::Table(vec!["shadow".into()]);
     let other = ScanKey::Table(vec!["mock".into()]);
+    let request = |d| sources::ScanRequest { discovery: Ok(d), leaf_count: 1 };
     let requests = HashMap::from([
         (
             key.clone(),
-            Ok(Discovery::Schema(RemoteRequest::Named { parts: vec!["shadow".into()], snapshot_id: None })),
+            request(Discovery::Schema(RemoteRequest::Named { parts: vec!["shadow".into()], snapshot_id: None })),
         ),
-        (other.clone(), Ok(Discovery::None)),
+        (other.clone(), request(Discovery::None)),
     ]);
     let map = server.backend.discover(&op, requests).await;
     assert!(map[&key].as_ref().unwrap_err().message().contains("catalog"));
@@ -1071,3 +1072,4 @@ async fn list_inputs_are_refused_before_any_request() {
 }
 
 mod catalog_reads;
+mod log_output;

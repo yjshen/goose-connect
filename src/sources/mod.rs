@@ -79,7 +79,13 @@ pub enum ScanKey {
     Table(Vec<String>),
 }
 
-pub type Requests = HashMap<ScanKey, Result<Discovery>>;
+pub struct ScanRequest {
+    pub discovery: Result<Discovery>,
+    // Identical leaves share preparation, but still count separately in discovery metrics.
+    pub leaf_count: usize,
+}
+
+pub type Requests = HashMap<ScanKey, ScanRequest>;
 pub type EvidenceMap = HashMap<ScanKey, Result<Evidence>>;
 
 impl ScanKey {
@@ -152,7 +158,11 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
             | Node::TableFunction { .. }
             | Node::Empty { .. } => continue,
         };
-        requests.entry(key).or_insert_with_key(|key| key.prepare(conf).map(|scan| scan.discovery()));
+        let request = requests.entry(key).or_insert_with_key(|key| ScanRequest {
+            discovery: key.prepare(conf).map(|scan| scan.discovery()),
+            leaf_count: 0,
+        });
+        request.leaf_count += 1;
     }
     requests
 }

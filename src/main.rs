@@ -10,6 +10,7 @@ mod files;
 mod from_proto;
 mod from_sql;
 mod ir;
+mod logging;
 mod logical;
 mod read;
 mod reject;
@@ -426,6 +427,7 @@ impl SparkConnectService for Server {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    logging::init()?;
     // Proto decoding, IR conversion and analysis all recurse per plan node;
     // deep DataFrame chains overflow the default 2 MiB thread stacks.
     tokio::runtime::Builder::new_multi_thread()
@@ -454,7 +456,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let server = Server { backend, sessions: Mutex::default(), ids: AtomicU64::new(0) };
     let incoming = tonic::transport::server::TcpIncoming::bind(addr.parse()?)?.with_nodelay(Some(true));
-    eprintln!("goose-connect listening on {}", incoming.local_addr()?);
+    announce_ready(incoming.local_addr()?);
     tonic::transport::Server::builder()
         .add_service(
             SparkConnectServiceServer::new(server)
@@ -464,6 +466,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .serve_with_incoming(incoming)
         .await?;
     Ok(())
+}
+
+fn announce_ready(addr: std::net::SocketAddr) {
+    eprintln!("goose-connect listening on {}", addr);
 }
 
 #[cfg(test)]
