@@ -12,11 +12,11 @@ enum Clause {
 
 #[derive(Default)]
 pub(super) struct Grouping {
-    keys: Vec<(E, Attr)>,
+    pub(super) keys: Vec<(E, Attr)>,
     calls: Vec<(Id, AggCall)>,
     tuple: Option<TupleCount>,
     distinct_extrema: Vec<Id>,
-    output: Vec<Attr>,
+    pub(super) output: Vec<Attr>,
     clause: Clause,
     plan_id: Option<i64>,
     key_inputs: std::collections::HashSet<Id>,
@@ -61,7 +61,19 @@ fn first(e: &E) -> Option<&E> {
         E::Function { name, .. } if function(name).is_some() => Some(e),
         E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).find_map(first),
         E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => first(expr),
-        // Window bodies have a different input domain.
+        E::Window { function, spec, .. } => {
+            let inner = match function.as_ref() {
+                E::Function { args, filter, .. } => {
+                    args.iter().chain(filter.as_deref()).find_map(first)
+                }
+                _ => None,
+            };
+            inner
+                .or_else(|| spec.partition.iter().find_map(first))
+                .or_else(|| spec.order.iter().find_map(|o| first(&o.expr)))
+        }
+        // Do not descend across subquery boundaries.
+        E::InSubquery { expr, .. } => first(expr),
         _ => None,
     }
 }
@@ -640,8 +652,19 @@ impl Binder<'_> {
             g.keys.push((key.clone(), a));
         }
         self.lateral.clear();
+        let prev_allow_window = self.allow_window;
+        let prev_pending_windows = std::mem::take(&mut self.pending_windows);
+        self.allow_window = select.iter().any(window::contains);
         for e in &select {
-            let (label, x) = self.scoped_expr(e, Some(&mut g))?;
+            let res = self.scoped_expr(e, Some(&mut g));
+            let (label, x) = match res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.allow_window = prev_allow_window;
+                    self.pending_windows = prev_pending_windows;
+                    return Err(err);
+                }
+            };
             let name = project_name(e, label);
             if matches!(e, E::Alias { .. }) {
                 check_names([&name])?;
@@ -660,34 +683,86 @@ impl Binder<'_> {
             };
             g.output.push(a);
         }
+        self.allow_window = prev_allow_window;
+        let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending_windows);
         if g.output.is_empty() {
             return Err(unsupported("empty-project", "empty aggregate output"));
         }
         self.lateral.clear();
+        // Spark `Analyzer.scala:3758-3763`: HAVING executes BEFORE Window, so HAVING
+        // cannot contain window functions or reference window-dependent SELECT aliases.
+        if let Some(h) = &having
+            && window::contains(h)
+        {
+            return Err(analysis("WINDOW_FUNCTION_NOT_ALLOWED_IN_CLAUSE", ["HAVING".into()]));
+        }
+        let win_ids: std::collections::HashSet<Id> =
+            extracted_windows.iter().map(|w| w.id).collect();
+        let mut window_item_ids: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        if !win_ids.is_empty() {
+            for (id, x) in &items {
+                let mut refs = std::collections::HashSet::new();
+                x.refs(&mut refs);
+                if refs.iter().any(|r| win_ids.contains(r)) {
+                    window_item_ids.insert(*id);
+                }
+            }
+        }
+        let full_output = std::mem::take(&mut g.output);
+        g.output = full_output
+            .iter()
+            .filter(|a| !win_ids.contains(&a.id) && !window_item_ids.contains(&a.id))
+            .cloned()
+            .collect();
         g.clause = Clause::Having;
         let predicate = having.as_ref().map(|e| self.scoped_expr(e, Some(&mut g))).transpose()?;
+        g.output = full_output;
         g.clause = Clause::Order;
         let mut order = vec![];
-        if let Some((sort, _)) = sort {
-            for k in sort {
-                let id = if let E::Literal(L::Int(n)) = k.expr {
-                    g.output
-                        .get((i64::from(n) - 1) as usize)
-                        .ok_or_else(|| {
-                            analysis("ORDER_BY_POS_OUT_OF_RANGE", [n.to_string(), g.output.len().to_string()])
-                        })?
-                        .id
-                } else {
-                    let (_, x) = self.scoped_expr(&k.expr, Some(&mut g))?;
-                    if let Some(id) = x.id() {
-                        id
+        let mut post_window_sort: Option<(Vec<ir::SortOrder>, bool)> = None;
+        if let Some((sort_order, sql_ordinals)) = sort {
+            if !extracted_windows.is_empty() {
+                if sort_order.iter().any(|k| contains(&k.expr)) {
+                    return Err(unsupported(
+                        "window-call",
+                        "aggregate in ORDER BY with window function",
+                    ));
+                }
+                post_window_sort = Some((sort_order, sql_ordinals));
+            } else {
+                let prev_forbid = self.forbid_subquery;
+                self.forbid_subquery = true;
+                for k in sort_order {
+                    let id = if let E::Literal(L::Int(n)) = k.expr {
+                        g.output
+                            .get((i64::from(n) - 1) as usize)
+                            .ok_or_else(|| {
+                                analysis(
+                                    "ORDER_BY_POS_OUT_OF_RANGE",
+                                    [n.to_string(), g.output.len().to_string()],
+                                )
+                            })?
+                            .id
                     } else {
-                        let id = self.budget.id()?;
-                        items.push((id, x));
-                        id
-                    }
-                };
-                order.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
+                        let res = self.scoped_expr(&k.expr, Some(&mut g));
+                        let (_, x) = match res {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.forbid_subquery = prev_forbid;
+                                return Err(err);
+                            }
+                        };
+                        if let Some(id) = x.id() {
+                            id
+                        } else {
+                            let id = self.budget.id()?;
+                            items.push((id, x));
+                            id
+                        }
+                    };
+                    order.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
+                }
+                self.forbid_subquery = prev_forbid;
             }
         }
         if let Some(tuple) = g.tuple {
@@ -699,16 +774,31 @@ impl Binder<'_> {
             g.output,
             AggregateStage { distinct_extrema: g.distinct_extrema, ..Default::default() },
         );
-        // Project definitions are lazy. Only aliases needed by HAVING are
-        // demanded before the filter; other scalar work stays above it.
-        if !items.is_empty() {
-            self.ops.push(Op::Let(Binding::Project(items)));
+        // Spark `Analyzer.scala:3758-3763`: Aggregate -> HAVING Filter -> Window -> Project.
+        // Only non-window aliases referenced by HAVING are defined before the filter;
+        // remaining SELECT items (including all window expressions) stay after Window.
+        let mut having_refs = std::collections::HashSet::new();
+        if let Some((_, x)) = &predicate {
+            x.refs(&mut having_refs);
+        }
+        let (pre_having_items, post_window_items): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(|(id, _)| having_refs.contains(id));
+        if !pre_having_items.is_empty() {
+            self.ops.push(Op::Let(Binding::Project(pre_having_items)));
         }
         if let Some((label, x)) = predicate {
             let x = types::implicit_cast(x, &T::Boolean, &self.rules.ctx)?;
             self.filter(label, x)?;
         }
-        if !order.is_empty() {
+        if !extracted_windows.is_empty() {
+            self.emit_window_stages(extracted_windows);
+        }
+        if !post_window_items.is_empty() {
+            self.ops.push(Op::Let(Binding::Project(post_window_items)));
+        }
+        if let Some((sort_order, sql_ordinals)) = post_window_sort {
+            self.sort(sort_order, sql_ordinals, true)?;
+        } else if !order.is_empty() {
             self.ops.push(Op::Sort(order));
         }
         Ok(())

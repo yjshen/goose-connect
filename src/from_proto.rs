@@ -102,334 +102,622 @@ fn data_source(d: &pb::read::DataSource, default_format: &str) -> Result<Node, S
     ))
 }
 
-pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Plan, Status> {
-    let plan = |child: &pb::Relation| plan_with_default(child, default_format);
-    let input =
-        |child: &Option<Box<pb::Relation>>| plan(required(child.as_deref(), "input relation")?).map(Box::new);
-    use pb::{aggregate::GroupType, join::JoinType, read::ReadType, set_operation::SetOpType};
+const MAX_DECODE_NODES: usize = 8_192;
+const MAX_DECODE_EXPRS: usize = 65_536;
+const MAX_DECODE_LOCAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODE_PLAN_DEPTH: usize = 256;
+const MAX_DECODE_EXPR_DEPTH: usize = 256;
+const MAX_DECODE_REF_DEPTH: usize = 16;
 
-    let plan_id = rel.common.as_ref().and_then(|c| c.plan_id);
-    let node = match required(rel.rel_type.as_ref(), "relation type")? {
-        R::Read(r) => match required(r.read_type.as_ref(), "read type")? {
-            ReadType::NamedTable(t) => {
-                if r.is_streaming || !t.options.is_empty() {
+#[derive(Default)]
+struct DecodeBudget {
+    nodes: usize,
+    exprs: usize,
+    local_bytes: usize,
+    plan_depth: usize,
+    expr_depth: usize,
+    ref_depth: usize,
+}
+
+impl DecodeBudget {
+    fn charge_node(&mut self) -> Result<(), Status> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_DECODE_NODES {
+            return Err(crate::unsupported("expansion", "proto relation expansion budget"));
+        }
+        Ok(())
+    }
+
+    fn charge_expr(&mut self) -> Result<(), Status> {
+        self.exprs = self.exprs.saturating_add(1);
+        if self.exprs > MAX_DECODE_EXPRS {
+            return Err(crate::unsupported("expansion", "proto expression expansion budget"));
+        }
+        Ok(())
+    }
+
+    fn charge_local_bytes(&mut self, bytes: usize) -> Result<(), Status> {
+        self.local_bytes = self.local_bytes.saturating_add(bytes);
+        if self.local_bytes > MAX_DECODE_LOCAL_BYTES {
+            return Err(crate::unsupported("expansion", "proto local relation byte budget"));
+        }
+        Ok(())
+    }
+
+    fn enter_plan(&mut self) -> Result<(), Status> {
+        self.charge_node()?;
+        self.plan_depth += 1;
+        if self.plan_depth > MAX_DECODE_PLAN_DEPTH {
+            self.plan_depth -= 1;
+            return Err(crate::unsupported("expansion", "proto relation depth budget"));
+        }
+        Ok(())
+    }
+
+    fn leave_plan(&mut self) {
+        self.plan_depth -= 1;
+    }
+
+    fn enter_expr(&mut self) -> Result<(), Status> {
+        self.charge_expr()?;
+        self.expr_depth += 1;
+        if self.expr_depth > MAX_DECODE_EXPR_DEPTH {
+            self.expr_depth -= 1;
+            return Err(crate::unsupported("expansion", "proto expression depth budget"));
+        }
+        Ok(())
+    }
+
+    fn leave_expr(&mut self) {
+        self.expr_depth -= 1;
+    }
+
+    fn enter_ref(&mut self) -> Result<(), Status> {
+        self.ref_depth += 1;
+        if self.ref_depth > MAX_DECODE_REF_DEPTH {
+            self.ref_depth -= 1;
+            return Err(crate::unsupported("subquery", "subquery nesting depth exceeded"));
+        }
+        Ok(())
+    }
+
+    fn leave_ref(&mut self) {
+        self.ref_depth -= 1;
+    }
+}
+
+struct DecodeCtx<'a, 'b> {
+    default_format: &'a str,
+    refs: std::collections::HashMap<i64, &'a pb::Relation>,
+    visiting: std::collections::HashSet<i64>,
+    budget: &'b mut DecodeBudget,
+}
+
+impl<'a, 'b> DecodeCtx<'a, 'b> {
+    fn new(default_format: &'a str, budget: &'b mut DecodeBudget) -> Self {
+        Self {
+            default_format,
+            refs: std::collections::HashMap::new(),
+            visiting: std::collections::HashSet::new(),
+            budget,
+        }
+    }
+
+    fn plan(&mut self, rel: &'a pb::Relation) -> Result<Plan, Status> {
+        self.budget.enter_plan()?;
+        let res = self.plan_inner(rel);
+        self.budget.leave_plan();
+        res
+    }
+
+    fn plan_inner(&mut self, rel: &'a pb::Relation) -> Result<Plan, Status> {
+        use pb::{aggregate::GroupType, join::JoinType, read::ReadType, set_operation::SetOpType};
+
+        let plan_id = rel.common.as_ref().and_then(|c| c.plan_id);
+        let node = match required(rel.rel_type.as_ref(), "relation type")? {
+            R::Read(r) => match required(r.read_type.as_ref(), "read type")? {
+                ReadType::NamedTable(t) => {
+                    if r.is_streaming || !t.options.is_empty() {
+                        return Err(crate::unsupported(
+                            "proto-option",
+                            "relation Read.NamedTable with options or streaming",
+                        ));
+                    }
+                    if t.unparsed_identifier.is_empty() {
+                        return Err(Status::invalid_argument("missing table identifier"));
+                    }
+                    Node::Table { name: split_name(&t.unparsed_identifier)? }
+                }
+                ReadType::DataSource(_) if r.is_streaming => {
+                    return Err(crate::unsupported("proto-option", "streaming DataFrameReader"));
+                }
+                ReadType::DataSource(d) => data_source(d, self.default_format)?,
+            },
+            R::Project(p) => Node::Project {
+                input: p.input.as_deref().map(|c| self.plan(c)).transpose()?.map(Box::new),
+                exprs: self.exprs(&p.expressions)?,
+            },
+            R::Filter(f) => Node::Filter {
+                input: self.input(&f.input)?,
+                cond: self.expr(required(f.condition.as_ref(), "filter condition")?)?,
+            },
+            R::Limit(l) => Node::Limit { input: self.input(&l.input)?, limit: Some(l.limit.into()), offset: None },
+            R::Offset(o) => Node::Limit { input: self.input(&o.input)?, limit: None, offset: Some(o.offset.into()) },
+            R::Sort(s) => {
+                if s.order.is_empty() {
+                    return Err(Status::invalid_argument("missing sort order"));
+                }
+                Node::Sort {
+                    global: s.is_global.unwrap_or(true),
+                    sql_ordinals: false,
+                    input: self.input(&s.input)?,
+                    order: s.order.iter().map(|o| self.sort_order(o)).collect::<Result<_, _>>()?,
+                }
+            }
+            R::Range(r) => {
+                if r.step == 0 {
+                    return Err(crate::errors::zero_range_step());
+                }
+                Node::Range {
+                    start: r.start.unwrap_or(0),
+                    end: r.end,
+                    step: r.step,
+                    partitions: r.num_partitions,
+                }
+            }
+            R::Aggregate(a) => {
+                let kind = if a.pivot.is_some() {
+                    GroupType::Pivot
+                } else if !a.grouping_sets.is_empty() {
+                    GroupType::GroupingSets
+                } else {
+                    GroupType::try_from(a.group_type)
+                        .map_err(|_| Status::invalid_argument("invalid group type"))?
+                };
+                if kind != GroupType::Groupby {
+                    return Err(crate::unsupported("proto-option", format!("relation Aggregate.{kind:?}")));
+                }
+                Node::Aggregate {
+                    input: self.input(&a.input)?,
+                    group: self.exprs(&a.grouping_expressions)?,
+                    aggs: self.exprs(&a.aggregate_expressions)?,
+                    keep_group: true,
+                    having: None,
+                }
+            }
+            R::Join(j) => {
+                if j.join_data_type.is_some() {
+                    return Err(crate::unsupported("proto-option", "relation Join with join_data_type"));
+                }
+                if j.join_condition.is_some() && !j.using_columns.is_empty() {
+                    return Err(Status::invalid_argument("join cannot have both a condition and using columns"));
+                }
+                let kind = match j.join_type() {
+                    JoinType::Inner => JoinKind::Inner,
+                    JoinType::LeftOuter => JoinKind::LeftOuter,
+                    JoinType::RightOuter => JoinKind::RightOuter,
+                    JoinType::FullOuter => JoinKind::FullOuter,
+                    JoinType::LeftSemi => JoinKind::LeftSemi,
+                    JoinType::LeftAnti => JoinKind::LeftAnti,
+                    JoinType::Cross => JoinKind::Cross,
+                    JoinType::Unspecified => return Err(Status::invalid_argument("invalid join type")),
+                };
+                Node::Join {
+                    left: self.input(&j.left)?,
+                    right: self.input(&j.right)?,
+                    kind,
+                    on: j.join_condition.as_ref().map(|e| self.expr(e)).transpose()?,
+                    using: j.using_columns.clone(),
+                    natural: false,
+                }
+            }
+            R::SetOp(s) => {
+                let op = match s.set_op_type() {
+                    SetOpType::Union => SetOpKind::Union,
+                    SetOpType::Intersect => SetOpKind::Intersect,
+                    SetOpType::Except => SetOpKind::Except,
+                    SetOpType::Unspecified => return Err(Status::invalid_argument("invalid set operation type")),
+                };
+                if (s.by_name() && op != SetOpKind::Union) || (s.allow_missing_columns() && !s.by_name()) {
+                    return Err(Status::invalid_argument("invalid set operation by-name options"));
+                }
+                Node::SetOp {
+                    left: self.input(&s.left_input)?,
+                    right: self.input(&s.right_input)?,
+                    op,
+                    all: s.is_all(),
+                    by_name: s.by_name(),
+                    allow_missing: s.allow_missing_columns(),
+                }
+            }
+            R::Deduplicate(d) => {
+                if d.within_watermark() {
+                    return Err(crate::unsupported("proto-option", "relation Deduplicate within watermark"));
+                }
+                if d.all_columns_as_keys() != d.column_names.is_empty() {
+                    return Err(crate::unsupported("proto-option", "inconsistent Deduplicate keys"));
+                }
+                Node::Distinct { input: self.input(&d.input)?, columns: d.column_names.clone() }
+            }
+            R::SubqueryAlias(a) => {
+                if !a.qualifier.is_empty() {
+                    return Err(crate::unsupported("proto-option", "relation SubqueryAlias with qualifier"));
+                }
+                Node::Alias { input: self.input(&a.input)?, name: a.alias.clone(), columns: vec![] }
+            }
+            R::ToDf(t) => Node::ToDf { input: self.input(&t.input)?, names: t.column_names.clone() },
+            R::WithColumnsRenamed(r) => {
+                #[allow(deprecated)]
+                let pairs = if r.renames.is_empty() {
+                    let mut pairs: Vec<_> =
+                        r.rename_columns_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    pairs.sort_unstable();
+                    pairs
+                } else {
+                    r.renames.iter().map(|p| (p.col_name.clone(), p.new_col_name.clone())).collect()
+                };
+                Node::Rename { input: self.input(&r.input)?, pairs }
+            }
+            R::Drop(d) => {
+                Node::Drop {
+                    input: self.input(&d.input)?,
+                    exprs: self.exprs(&d.columns)?,
+                    names: d.column_names.clone(),
+                }
+            }
+            R::WithColumns(w) => Node::WithColumns {
+                input: self.input(&w.input)?,
+                exprs: w.aliases.iter().map(|a| self.alias(a)).collect::<Result<_, _>>()?,
+            },
+            R::WithRelations(w) => {
+                let root_rel = required(w.root.as_deref(), "WithRelations root")?;
+                let is_sql_with_refs = matches!(root_rel.rel_type.as_ref(), Some(R::Sql(_)))
+                    && !w.references.is_empty()
+                    && w.references
+                        .iter()
+                        .all(|r| matches!(r.rel_type.as_ref(), Some(R::SubqueryAlias(_))));
+                if is_sql_with_refs {
+                    let mut ctes = Vec::with_capacity(w.references.len());
+                    let mut seen_names = std::collections::HashSet::new();
+                    for ref_rel in &w.references {
+                        let Some(R::SubqueryAlias(a)) = ref_rel.rel_type.as_ref() else {
+                            unreachable!()
+                        };
+                        if !a.qualifier.is_empty() {
+                            return Err(crate::unsupported(
+                                "proto-option",
+                                "relation SubqueryAlias with qualifier",
+                            ));
+                        }
+                        if !seen_names.insert(a.alias.to_ascii_lowercase()) {
+                            return Err(crate::errors::frontend(
+                                crate::errors::SparkExceptionKind::Parse,
+                                "DUPLICATED_CTE_NAMES",
+                                [a.alias.clone()],
+                            ));
+                        }
+                        let body = *self.input(&a.input)?;
+                        ctes.push((a.alias.clone(), body));
+                    }
+                    let root_plan = self.plan(root_rel)?;
+                    Node::WithCtes { input: Box::new(root_plan), ctes }
+                } else {
+                    let mut child_ctx = DecodeCtx {
+                        default_format: self.default_format,
+                        refs: self.refs.clone(),
+                        visiting: self.visiting.clone(),
+                        budget: self.budget,
+                    };
+                    for ref_rel in &w.references {
+                        let pid = ref_rel.common.as_ref().and_then(|c| c.plan_id).ok_or_else(|| {
+                            Status::invalid_argument("WithRelations reference missing plan_id")
+                        })?;
+                        if let Some(&existing) = child_ctx.refs.get(&pid) {
+                            if existing != ref_rel {
+                                return Err(Status::invalid_argument(format!(
+                                    "conflicting WithRelations definition for plan_id {pid}"
+                                )));
+                            }
+                        } else {
+                            child_ctx.refs.insert(pid, ref_rel);
+                        }
+                    }
+                    let root_plan = child_ctx.plan(root_rel)?;
+                    if plan_id.is_some() && plan_id != root_plan.plan_id {
+                        Node::Project {
+                            input: Some(Box::new(root_plan)),
+                            exprs: vec![Expr::Star { target: None, plan_id: None }],
+                        }
+                    } else {
+                        return Ok(root_plan);
+                    }
+                }
+            }
+            R::LocalRelation(l) => {
+                if l.data.is_none() && l.schema.is_none() {
+                    return Err(Status::invalid_argument("local relation without data or schema"));
+                }
+                if let Some(data) = &l.data {
+                    self.budget.charge_local_bytes(data.len())?;
+                }
+                Node::LocalRelation { schema: l.schema.as_deref().map(schema).transpose()?, data: l.data.clone() }
+            }
+            R::UnresolvedTableValuedFunction(f) => {
+                Node::TableFunction { name: f.function_name.clone(), args: self.exprs(&f.arguments)? }
+            }
+            R::Sql(s) => {
+                #[allow(deprecated)]
+                if !s.args.is_empty()
+                    || !s.pos_args.is_empty()
+                    || !s.named_arguments.is_empty()
+                    || !s.pos_arguments.is_empty()
+                {
+                    return Err(crate::unsupported("sql-parameters", "relation Sql with parameters"));
+                }
+                from_sql::parse_query(&s.query)?.into_node()
+            }
+            R::Repartition(_) => return Err(crate::unsupported("repartition", "repartition by count")),
+            R::RepartitionByExpression(r) => {
+                if !r.partition_exprs.iter().all(|e| {
+                    matches!(&e.expr_type,
+                    Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column())
+                }) {
+                    return Err(crate::unsupported("repartition-expr", "repartition requires plain columns"));
+                }
+                Node::RepartitionByColumn {
+                    input: self.input(&r.input)?,
+                    columns: self.exprs(&r.partition_exprs)?,
+                }
+            }
+            R::Hint(h) => return Err(crate::unsupported("hint", &h.name)),
+            R::Sample(_) => return Err(crate::unsupported("sample", "relation Sample")),
+            R::Tail(_) => return Err(crate::unsupported("tail", "relation Tail")),
+            R::ShowString(_) => return Err(crate::unsupported("show", "relation ShowString")),
+            other => return Err(unknown_variant("relation", other)),
+        };
+        Ok(Plan { plan_id, node })
+    }
+
+    fn input(&mut self, child: &'a Option<Box<pb::Relation>>) -> Result<Box<Plan>, Status> {
+        self.plan(required(child.as_deref(), "input relation")?).map(Box::new)
+    }
+
+    fn exprs(&mut self, es: &'a [pb::Expression]) -> Result<Vec<Expr>, Status> {
+        es.iter().map(|e| self.expr(e)).collect()
+    }
+
+    fn expr(&mut self, e: &'a pb::Expression) -> Result<Expr, Status> {
+        self.budget.enter_expr()?;
+        let res = self.expr_inner(e);
+        self.budget.leave_expr();
+        res
+    }
+
+    fn expr_inner(&mut self, e: &'a pb::Expression) -> Result<Expr, Status> {
+        use expression::ExprType as E;
+        use expression::cast::{CastToType, EvalMode};
+        use pb::subquery_expression::SubqueryType;
+        Ok(match required(e.expr_type.as_ref(), "expression type")? {
+            E::Literal(l) => literal_expr(l, self.budget)?,
+            E::UnresolvedExtractValue(x) => Expr::Function {
+                name: "[]".into(),
+                args: vec![
+                    self.expr(required(x.child.as_deref(), "extraction child")?)?,
+                    self.expr(required(x.extraction.as_deref(), "extraction key")?)?,
+                ],
+                distinct: false,
+                filter: None,
+            },
+            E::UnresolvedAttribute(a) => {
+                if a.is_metadata_column() {
                     return Err(crate::unsupported(
                         "proto-option",
-                        "relation Read.NamedTable with options or streaming",
+                        "expression UnresolvedAttribute metadata column",
                     ));
                 }
-                if t.unparsed_identifier.is_empty() {
-                    return Err(Status::invalid_argument("missing table identifier"));
+                Expr::Column { name: split_name(&a.unparsed_identifier)?, plan_id: a.plan_id }
+            }
+            E::UnresolvedStar(s) => {
+                let target = match &s.unparsed_target {
+                    Some(t) => {
+                        let name = t
+                            .strip_suffix(".*")
+                            .filter(|n| !n.is_empty())
+                            .ok_or_else(|| Status::invalid_argument("invalid star target"))?;
+                        Some(split_name(name)?)
+                    }
+                    None => None,
+                };
+                Expr::Star { target, plan_id: s.plan_id }
+            }
+            E::NamedArgumentExpression(_) => {
+                return Err(crate::unsupported("named-arg", "named function argument"));
+            }
+            E::UnresolvedFunction(f) => {
+                if f.is_user_defined_function {
+                    return Err(crate::unsupported(
+                        "proto-option",
+                        "expression UnresolvedFunction user-defined function",
+                    ));
                 }
-                Node::Table { name: split_name(&t.unparsed_identifier)? }
-            }
-            ReadType::DataSource(_) if r.is_streaming => {
-                return Err(crate::unsupported("proto-option", "streaming DataFrameReader"));
-            }
-            ReadType::DataSource(d) => data_source(d, default_format)?,
-        },
-        R::Project(p) => Node::Project {
-            input: p.input.as_deref().map(plan).transpose()?.map(Box::new),
-            exprs: exprs(&p.expressions)?,
-        },
-        R::Filter(f) => Node::Filter {
-            input: input(&f.input)?,
-            cond: expr(required(f.condition.as_ref(), "filter condition")?)?,
-        },
-        R::Limit(l) => Node::Limit { input: input(&l.input)?, limit: Some(l.limit.into()), offset: None },
-        R::Offset(o) => Node::Limit { input: input(&o.input)?, limit: None, offset: Some(o.offset.into()) },
-        R::Sort(s) => {
-            if s.order.is_empty() {
-                return Err(Status::invalid_argument("missing sort order"));
-            }
-            Node::Sort {
-                global: s.is_global.unwrap_or(true),
-                sql_ordinals: false,
-                input: input(&s.input)?,
-                order: s.order.iter().map(sort_order).collect::<Result<_, _>>()?,
-            }
-        }
-        R::Range(r) => {
-            if r.step == 0 {
-                return Err(crate::errors::zero_range_step());
-            }
-            Node::Range {
-                start: r.start.unwrap_or(0),
-                end: r.end,
-                step: r.step,
-                partitions: r.num_partitions,
-            }
-        }
-        R::Aggregate(a) => {
-            let kind = if a.pivot.is_some() {
-                GroupType::Pivot
-            } else if !a.grouping_sets.is_empty() {
-                GroupType::GroupingSets
-            } else {
-                GroupType::try_from(a.group_type)
-                    .map_err(|_| Status::invalid_argument("invalid group type"))?
-            };
-            if kind != GroupType::Groupby {
-                return Err(crate::unsupported("proto-option", format!("relation Aggregate.{kind:?}")));
-            }
-            Node::Aggregate {
-                input: input(&a.input)?,
-                group: exprs(&a.grouping_expressions)?,
-                aggs: exprs(&a.aggregate_expressions)?,
-                keep_group: true,
-                having: None,
-            }
-        }
-        R::Join(j) => {
-            if j.join_data_type.is_some() {
-                return Err(crate::unsupported("proto-option", "relation Join with join_data_type"));
-            }
-            if j.join_condition.is_some() && !j.using_columns.is_empty() {
-                return Err(Status::invalid_argument("join cannot have both a condition and using columns"));
-            }
-            let kind = match j.join_type() {
-                JoinType::Inner => JoinKind::Inner,
-                JoinType::LeftOuter => JoinKind::LeftOuter,
-                JoinType::RightOuter => JoinKind::RightOuter,
-                JoinType::FullOuter => JoinKind::FullOuter,
-                JoinType::LeftSemi => JoinKind::LeftSemi,
-                JoinType::LeftAnti => JoinKind::LeftAnti,
-                JoinType::Cross => JoinKind::Cross,
-                JoinType::Unspecified => return Err(Status::invalid_argument("invalid join type")),
-            };
-            Node::Join {
-                left: input(&j.left)?,
-                right: input(&j.right)?,
-                kind,
-                on: j.join_condition.as_ref().map(expr).transpose()?,
-                using: j.using_columns.clone(),
-                natural: false,
-            }
-        }
-        R::SetOp(s) => {
-            let op = match s.set_op_type() {
-                SetOpType::Union => SetOpKind::Union,
-                SetOpType::Intersect => SetOpKind::Intersect,
-                SetOpType::Except => SetOpKind::Except,
-                SetOpType::Unspecified => return Err(Status::invalid_argument("invalid set operation type")),
-            };
-            if (s.by_name() && op != SetOpKind::Union) || (s.allow_missing_columns() && !s.by_name()) {
-                return Err(Status::invalid_argument("invalid set operation by-name options"));
-            }
-            Node::SetOp {
-                left: input(&s.left_input)?,
-                right: input(&s.right_input)?,
-                op,
-                all: s.is_all(),
-                by_name: s.by_name(),
-                allow_missing: s.allow_missing_columns(),
-            }
-        }
-        R::Deduplicate(d) => {
-            if d.within_watermark() {
-                return Err(crate::unsupported("proto-option", "relation Deduplicate within watermark"));
-            }
-            if d.all_columns_as_keys() != d.column_names.is_empty() {
-                return Err(crate::unsupported("proto-option", "inconsistent Deduplicate keys"));
-            }
-            Node::Distinct { input: input(&d.input)?, columns: d.column_names.clone() }
-        }
-        R::SubqueryAlias(a) => {
-            if !a.qualifier.is_empty() {
-                return Err(crate::unsupported("proto-option", "relation SubqueryAlias with qualifier"));
-            }
-            Node::Alias { input: input(&a.input)?, name: a.alias.clone(), columns: vec![] }
-        }
-        R::ToDf(t) => Node::ToDf { input: input(&t.input)?, names: t.column_names.clone() },
-        R::WithColumnsRenamed(r) => {
-            #[allow(deprecated)]
-            let pairs = if r.renames.is_empty() {
-                let mut pairs: Vec<_> =
-                    r.rename_columns_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                pairs.sort_unstable();
-                pairs
-            } else {
-                r.renames.iter().map(|p| (p.col_name.clone(), p.new_col_name.clone())).collect()
-            };
-            Node::Rename { input: input(&r.input)?, pairs }
-        }
-        R::Drop(d) => {
-            Node::Drop { input: input(&d.input)?, exprs: exprs(&d.columns)?, names: d.column_names.clone() }
-        }
-        R::WithColumns(w) => Node::WithColumns {
-            input: input(&w.input)?,
-            exprs: w.aliases.iter().map(alias).collect::<Result<_, _>>()?,
-        },
-        R::LocalRelation(l) => {
-            if l.data.is_none() && l.schema.is_none() {
-                return Err(Status::invalid_argument("local relation without data or schema"));
-            }
-            Node::LocalRelation { schema: l.schema.as_deref().map(schema).transpose()?, data: l.data.clone() }
-        }
-        R::UnresolvedTableValuedFunction(f) => {
-            Node::TableFunction { name: f.function_name.clone(), args: exprs(&f.arguments)? }
-        }
-        R::Sql(s) => {
-            #[allow(deprecated)]
-            if !s.args.is_empty()
-                || !s.pos_args.is_empty()
-                || !s.named_arguments.is_empty()
-                || !s.pos_arguments.is_empty()
-            {
-                return Err(crate::unsupported("sql-parameters", "relation Sql with parameters"));
-            }
-            from_sql::parse_query(&s.query)?.into_node()
-        }
-        R::Repartition(_) => return Err(crate::unsupported("repartition", "repartition by count")),
-        R::RepartitionByExpression(r) => {
-            if !r.partition_exprs.iter().all(|e| {
-                matches!(&e.expr_type,
-                Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column())
-            }) {
-                return Err(crate::unsupported("repartition-expr", "repartition requires plain columns"));
-            }
-            Node::RepartitionByColumn { input: input(&r.input)?, columns: exprs(&r.partition_exprs)? }
-        }
-        R::Hint(h) => return Err(crate::unsupported("hint", &h.name)),
-        R::Sample(_) => return Err(crate::unsupported("sample", "relation Sample")),
-        R::Tail(_) => return Err(crate::unsupported("tail", "relation Tail")),
-        R::ShowString(_) => return Err(crate::unsupported("show", "relation ShowString")),
-        other => return Err(unknown_variant("relation", other)),
-    };
-    Ok(Plan { plan_id, node })
-}
-
-fn exprs(es: &[pb::Expression]) -> Result<Vec<Expr>, Status> {
-    es.iter().map(expr).collect()
-}
-
-fn expr(e: &pb::Expression) -> Result<Expr, Status> {
-    use expression::ExprType as E;
-    use expression::cast::{CastToType, EvalMode};
-    Ok(match required(e.expr_type.as_ref(), "expression type")? {
-        E::Literal(l) => literal_expr(l)?,
-        E::UnresolvedExtractValue(x) => Expr::Function {
-            name: "[]".into(),
-            args: vec![
-                expr(required(x.child.as_deref(), "extraction child")?)?,
-                expr(required(x.extraction.as_deref(), "extraction key")?)?,
-            ],
-            distinct: false,
-            filter: None,
-        },
-        E::UnresolvedAttribute(a) => {
-            if a.is_metadata_column() {
-                return Err(crate::unsupported(
-                    "proto-option",
-                    "expression UnresolvedAttribute metadata column",
-                ));
-            }
-            Expr::Column { name: split_name(&a.unparsed_identifier)?, plan_id: a.plan_id }
-        }
-        E::UnresolvedStar(s) => {
-            let target = match &s.unparsed_target {
-                Some(t) => {
-                    let name = t
-                        .strip_suffix(".*")
-                        .filter(|n| !n.is_empty())
-                        .ok_or_else(|| Status::invalid_argument("invalid star target"))?;
-                    Some(split_name(name)?)
+                Expr::Function {
+                    name: f.function_name.clone(),
+                    args: self.exprs(&f.arguments)?,
+                    distinct: f.is_distinct,
+                    filter: None,
                 }
-                None => None,
-            };
-            Expr::Star { target, plan_id: s.plan_id }
-        }
-        E::NamedArgumentExpression(_) => {
-            return Err(crate::unsupported("named-arg", "named function argument"));
-        }
-        E::UnresolvedFunction(f) => {
-            if f.is_user_defined_function {
-                return Err(crate::unsupported(
-                    "proto-option",
-                    "expression UnresolvedFunction user-defined function",
-                ));
             }
-            Expr::Function {
+            E::CallFunction(f) => Expr::Function {
                 name: f.function_name.clone(),
-                args: exprs(&f.arguments)?,
-                distinct: f.is_distinct,
+                args: self.exprs(&f.arguments)?,
+                distinct: false,
                 filter: None,
+            },
+            E::Window(w) => Expr::Window {
+                function: Box::new(self.expr(required(w.window_function.as_deref(), "window function")?)?),
+                spec: Box::new(WindowSpec {
+                    partition: self.exprs(&w.partition_spec)?,
+                    order: w.order_spec.iter().map(|o| self.sort_order(o)).collect::<Result<_, _>>()?,
+                    frame: w.frame_spec.as_deref().map(|f| self.window_frame(f)).transpose()?,
+                }),
+                ignore_nulls: None,
+            },
+            E::SubqueryExpression(s) => {
+                let sub_ty = SubqueryType::try_from(s.subquery_type)
+                    .map_err(|_| Status::invalid_argument("invalid SubqueryExpression type"))?;
+                match sub_ty {
+                    SubqueryType::TableArg => {
+                        return Err(crate::unsupported("proto-option", "SubqueryExpression TABLE_ARG"));
+                    }
+                    SubqueryType::Unknown => {
+                        return Err(crate::unsupported("proto-option", "expression SubqueryExpression"));
+                    }
+                    SubqueryType::Scalar | SubqueryType::Exists | SubqueryType::In => {
+                        let ref_rel = *self.refs.get(&s.plan_id).ok_or_else(|| {
+                            Status::invalid_argument(format!(
+                                "missing relation in WithRelations for plan_id {}",
+                                s.plan_id
+                            ))
+                        })?;
+                        if !self.visiting.insert(s.plan_id) {
+                            return Err(Status::invalid_argument(format!(
+                                "cyclic WithRelations reference for plan_id {}",
+                                s.plan_id
+                            )));
+                        }
+                        if let Err(err) = self.budget.enter_ref() {
+                            self.visiting.remove(&s.plan_id);
+                            return Err(err);
+                        }
+                        let subplan = self.plan(ref_rel);
+                        self.budget.leave_ref();
+                        self.visiting.remove(&s.plan_id);
+                        let subplan = subplan?;
+                        match sub_ty {
+                            SubqueryType::Scalar => Expr::ScalarSubquery(Box::new(subplan)),
+                            SubqueryType::Exists => Expr::Exists {
+                                subquery: Box::new(subplan),
+                                negated: false,
+                            },
+                            SubqueryType::In => {
+                                if s.in_subquery_values.len() != 1 {
+                                    return Err(crate::unsupported(
+                                        "in-subquery",
+                                        "multi-column IN subquery",
+                                    ));
+                                }
+                                let lhs = self.expr(&s.in_subquery_values[0])?;
+                                Expr::InSubquery {
+                                    expr: Box::new(lhs),
+                                    subquery: Box::new(subplan),
+                                    negated: false,
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
-        }
-        E::CallFunction(f) => Expr::Function {
-            name: f.function_name.clone(),
-            args: exprs(&f.arguments)?,
-            distinct: false,
-            filter: None,
-        },
-        E::Window(w) => Expr::Window {
-            function: Box::new(expr(required(w.window_function.as_deref(), "window function")?)?),
-            spec: Box::new(WindowSpec {
-                partition: exprs(&w.partition_spec)?,
-                order: w.order_spec.iter().map(sort_order).collect::<Result<_, _>>()?,
-                frame: w.frame_spec.as_deref().map(window_frame).transpose()?,
-            }),
-            ignore_nulls: None,
-        },
-        E::ExpressionString(s) => from_sql::parse_expr(&s.expression)?,
-        E::Alias(a) => alias(a)?,
-        E::Cast(c) => {
-            let to = match required(c.cast_to_type.as_ref(), "cast target")? {
-                CastToType::Type(t) => data_type(t)?,
-                CastToType::TypeStr(s) => parse_ddl(s)?,
-            };
-            let mode =
-                EvalMode::try_from(c.eval_mode).map_err(|_| Status::invalid_argument("invalid cast mode"))?;
-            Expr::Cast {
-                expr: Box::new(expr(required(c.expr.as_deref(), "cast expression")?)?),
-                to,
-                mode: match mode {
-                    EvalMode::Unspecified => crate::ir::EvalMode::Unspecified,
-                    EvalMode::Legacy => crate::ir::EvalMode::Legacy,
-                    EvalMode::Ansi => crate::ir::EvalMode::Ansi,
-                    EvalMode::Try => crate::ir::EvalMode::Try,
-                },
-                keep_name: true,
+            E::ExpressionString(s) => from_sql::parse_expr(&s.expression)?,
+            E::Alias(a) => self.alias(a)?,
+            E::Cast(c) => {
+                let to = match required(c.cast_to_type.as_ref(), "cast target")? {
+                    CastToType::Type(t) => data_type(t)?,
+                    CastToType::TypeStr(s) => parse_ddl(s)?,
+                };
+                let mode =
+                    EvalMode::try_from(c.eval_mode).map_err(|_| Status::invalid_argument("invalid cast mode"))?;
+                Expr::Cast {
+                    expr: Box::new(self.expr(required(c.expr.as_deref(), "cast expression")?)?),
+                    to,
+                    mode: match mode {
+                        EvalMode::Unspecified => crate::ir::EvalMode::Unspecified,
+                        EvalMode::Legacy => crate::ir::EvalMode::Legacy,
+                        EvalMode::Ansi => crate::ir::EvalMode::Ansi,
+                        EvalMode::Try => crate::ir::EvalMode::Try,
+                    },
+                    keep_name: true,
+                }
             }
-        }
-        other => return Err(unknown_variant("expression", other)),
-    })
-}
-
-fn window_frame(f: &expression::window::WindowFrame) -> Result<WindowFrame, Status> {
-    use expression::window::window_frame::{FrameBoundary, FrameType, frame_boundary::Boundary};
-    let bound = |b: Option<&FrameBoundary>| -> Result<FrameBound, Status> {
-        Ok(match required(b.and_then(|b| b.boundary.as_ref()), "window frame boundary")? {
-            Boundary::CurrentRow(_) => FrameBound::CurrentRow,
-            Boundary::Unbounded(_) => FrameBound::Unbounded,
-            Boundary::Value(v) => FrameBound::offset(expr(v)?, false)?,
+            other => return Err(unknown_variant("expression", other)),
         })
-    };
-    let range = match f.frame_type() {
-        FrameType::Row => false,
-        FrameType::Range => true,
-        FrameType::Undefined => return Err(Status::invalid_argument("invalid window frame type")),
-    };
-    Ok(WindowFrame { range, lower: bound(f.lower.as_deref())?, upper: bound(f.upper.as_deref())? })
-}
-
-fn alias(a: &expression::Alias) -> Result<Expr, Status> {
-    if a.metadata.is_some() {
-        return Err(crate::unsupported("proto-option", "expression Alias with metadata"));
     }
-    let expr = Box::new(expr(required(a.expr.as_deref(), "alias expression")?)?);
-    Ok(match a.name.as_slice() {
-        [] => return Err(Status::invalid_argument("alias without a name")),
-        [name] => Expr::Alias { expr, name: name.clone() },
-        _ => Expr::MultiAlias { expr, names: a.name.clone() },
-    })
+
+    fn window_frame(&mut self, f: &'a expression::window::WindowFrame) -> Result<WindowFrame, Status> {
+        use expression::window::window_frame::{FrameBoundary, FrameType, frame_boundary::Boundary};
+        let mut bound = |b: Option<&'a FrameBoundary>| -> Result<FrameBound, Status> {
+            Ok(match required(b.and_then(|b| b.boundary.as_ref()), "window frame boundary")? {
+                Boundary::CurrentRow(_) => FrameBound::CurrentRow,
+                Boundary::Unbounded(_) => FrameBound::Unbounded,
+                Boundary::Value(v) => FrameBound::offset(self.expr(v)?, false)?,
+            })
+        };
+        let range = match f.frame_type() {
+            FrameType::Row => false,
+            FrameType::Range => true,
+            FrameType::Undefined => return Err(Status::invalid_argument("invalid window frame type")),
+        };
+        Ok(WindowFrame { range, lower: bound(f.lower.as_deref())?, upper: bound(f.upper.as_deref())? })
+    }
+
+    fn alias(&mut self, a: &'a expression::Alias) -> Result<Expr, Status> {
+        if a.metadata.is_some() {
+            return Err(crate::unsupported("proto-option", "expression Alias with metadata"));
+        }
+        let expr = Box::new(self.expr(required(a.expr.as_deref(), "alias expression")?)?);
+        Ok(match a.name.as_slice() {
+            [] => return Err(Status::invalid_argument("alias without a name")),
+            [name] => Expr::Alias { expr, name: name.clone() },
+            _ => Expr::MultiAlias { expr, names: a.name.clone() },
+        })
+    }
+
+    fn sort_order(&mut self, o: &'a expression::SortOrder) -> Result<SortOrder, Status> {
+        use expression::sort_order::{NullOrdering, SortDirection};
+        let direction = SortDirection::try_from(o.direction)
+            .map_err(|_| Status::invalid_argument("invalid sort direction"))?;
+        let nulls_first = match NullOrdering::try_from(o.null_ordering) {
+            Ok(NullOrdering::SortNullsUnspecified) => None,
+            Ok(NullOrdering::SortNullsFirst) => Some(true),
+            Ok(NullOrdering::SortNullsLast) => Some(false),
+            Err(_) => return Err(Status::invalid_argument("invalid null ordering")),
+        };
+        Ok(SortOrder {
+            expr: self.expr(required(o.child.as_deref(), "sort expression")?)?,
+            desc: direction == SortDirection::Descending,
+            nulls_first,
+        })
+    }
 }
 
-fn literal_expr(l: &expression::Literal) -> Result<Expr, Status> {
+pub fn plan_with_default(rel: &pb::Relation, default_format: &str) -> Result<Plan, Status> {
+    let mut budget = DecodeBudget::default();
+    DecodeCtx::new(default_format, &mut budget).plan(rel)
+}
+
+#[cfg(test)]
+fn expr(e: &pb::Expression) -> Result<Expr, Status> {
+    let mut budget = DecodeBudget::default();
+    DecodeCtx::new("parquet", &mut budget).expr(e)
+}
+
+#[cfg(test)]
+fn sort_order(o: &expression::SortOrder) -> Result<SortOrder, Status> {
+    let mut budget = DecodeBudget::default();
+    DecodeCtx::new("parquet", &mut budget).sort_order(o)
+}
+
+fn literal_expr(l: &expression::Literal, budget: &mut DecodeBudget) -> Result<Expr, Status> {
     let Some(expression::literal::LiteralType::Array(a)) = &l.literal_type else {
         return Ok(Expr::Literal(literal(l)?));
     };
-    let args = a.elements.iter().map(literal_expr).collect::<Result<_, _>>()?;
+    let mut args = Vec::with_capacity(a.elements.len().min(1024));
+    for elem in &a.elements {
+        budget.enter_expr()?;
+        let res = literal_expr(elem, budget);
+        budget.leave_expr();
+        args.push(res?);
+    }
     let expr = Box::new(Expr::Function { name: "array".into(), args, distinct: false, filter: None });
     #[allow(deprecated)]
     let to = match &l.data_type {
@@ -440,23 +728,6 @@ fn literal_expr(l: &expression::Literal) -> Result<Expr, Status> {
         ),
     };
     Ok(Expr::Cast { expr, to, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
-}
-
-fn sort_order(o: &expression::SortOrder) -> Result<SortOrder, Status> {
-    use expression::sort_order::{NullOrdering, SortDirection};
-    let direction = SortDirection::try_from(o.direction)
-        .map_err(|_| Status::invalid_argument("invalid sort direction"))?;
-    let nulls_first = match NullOrdering::try_from(o.null_ordering) {
-        Ok(NullOrdering::SortNullsUnspecified) => None,
-        Ok(NullOrdering::SortNullsFirst) => Some(true),
-        Ok(NullOrdering::SortNullsLast) => Some(false),
-        Err(_) => return Err(Status::invalid_argument("invalid null ordering")),
-    };
-    Ok(SortOrder {
-        expr: expr(required(o.child.as_deref(), "sort expression")?)?,
-        desc: direction == SortDirection::Descending,
-        nulls_first,
-    })
 }
 
 fn literal(l: &expression::Literal) -> Result<Literal, Status> {
@@ -759,7 +1030,7 @@ mod tests {
             spec.frame,
             Some(WindowFrame {
                 range: true,
-                lower: FrameBound::Offset { value: -2, scale: 0, preceding: false },
+                lower: FrameBound::Offset { value: -2, scale: 0, preceding: false, ty: crate::ir::FrameOffsetType::Long },
                 upper: FrameBound::Unbounded,
             })
         );
@@ -1034,5 +1305,150 @@ mod tests {
             vec![Field { name: "value".into(), ty: DataType::String, nullable: true }]
         );
         assert_eq!(expr(&e(E::Cast(Box::default()))).unwrap_err().code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn with_relations_diamond_dag_respects_decode_budget() {
+        // Build a 14-layer diamond DAG (ref depth 14 < MAX_DECODE_REF_DEPTH=16) where each
+        // level references the previous level twice via ScalarSubquery expressions.
+        // Total expanded nodes = 3 * 2^13 - 2 = 24,574 > MAX_DECODE_NODES (8,192), so this
+        // must trip `[U-expansion]` (node budget), NOT `[U-subquery]` (ref depth budget).
+        let sub_expr = |pid: i64| {
+            e(E::SubqueryExpression(pb::SubqueryExpression {
+                plan_id: pid,
+                subquery_type: pb::subquery_expression::SubqueryType::Scalar as i32,
+                in_subquery_values: vec![],
+                ..Default::default()
+            }))
+        };
+        let mut refs = Vec::new();
+        refs.push(*range(1));
+        for level in 2..=14i64 {
+            let prev = level - 1;
+            let add = e(E::UnresolvedFunction(expression::UnresolvedFunction {
+                function_name: "+".into(),
+                arguments: vec![sub_expr(prev), sub_expr(prev)],
+                ..Default::default()
+            }));
+            refs.push(rel(
+                level,
+                R::Project(Box::new(pb::Project {
+                    input: Some(range(100 + level)),
+                    expressions: vec![add],
+                })),
+            ));
+        }
+        let root = rel(
+            200,
+            R::Project(Box::new(pb::Project {
+                input: Some(range(201)),
+                expressions: vec![sub_expr(14)],
+            })),
+        );
+        let with_rels = rel(
+            202,
+            R::WithRelations(Box::new(pb::WithRelations {
+                root: Some(Box::new(root)),
+                references: refs,
+            })),
+        );
+        let err = plan(&with_rels).unwrap_err();
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert!(
+            err.message().contains("[U-expansion]"),
+            "expected [U-expansion] for shallow diamond WithRelations DAG, got: {err}"
+        );
+        assert!(
+            !err.message().contains("[U-subquery]"),
+            "must hit expansion budget before ref-depth budget: {err}"
+        );
+    }
+
+    #[test]
+    fn local_relation_decode_byte_budget() {
+        // A single 4 MiB LocalRelation referenced 17 times in one shallow Project (depth 1,
+        // ~20 nodes) totals 68 MiB > MAX_DECODE_LOCAL_BYTES (64 MiB) and must be rejected
+        // before cloning the 17th payload.
+        let sub_expr = |pid: i64| {
+            e(E::SubqueryExpression(pb::SubqueryExpression {
+                plan_id: pid,
+                subquery_type: pb::subquery_expression::SubqueryType::Scalar as i32,
+                in_subquery_values: vec![],
+                ..Default::default()
+            }))
+        };
+        let payload = vec![0u8; 4 * 1024 * 1024];
+        let local_ref = rel(
+            1,
+            R::LocalRelation(pb::LocalRelation {
+                data: Some(payload),
+                schema: None,
+            }),
+        );
+        let root = rel(
+            2,
+            R::Project(Box::new(pb::Project {
+                input: Some(range(3)),
+                expressions: (0..17).map(|_| sub_expr(1)).collect(),
+            })),
+        );
+        let with_rels = rel(
+            4,
+            R::WithRelations(Box::new(pb::WithRelations {
+                root: Some(Box::new(root)),
+                references: vec![local_ref],
+            })),
+        );
+        let err = plan(&with_rels).unwrap_err();
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert!(
+            err.message().contains("[U-expansion]")
+                && err.message().contains("local relation byte budget"),
+            "expected [U-expansion] local relation byte budget error, got: {err}"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn nested_array_literal_respects_expr_budget() {
+        // Build a 2-level nested array literal with 260 * 260 = 67,600 leaf literals
+        // (> MAX_DECODE_EXPRS = 65,536) inside a single pb::Expression.
+        let int_ty = pb::DataType { kind: Some(pb::data_type::Kind::Integer(Default::default())) };
+        let inner_arr_ty = pb::DataType {
+            kind: Some(pb::data_type::Kind::Array(Box::new(pb::data_type::Array {
+                element_type: Some(Box::new(int_ty.clone())),
+                contains_null: true,
+                ..Default::default()
+            }))),
+        };
+        let leaf = expression::Literal {
+            literal_type: Some(expression::literal::LiteralType::Integer(1)),
+            ..Default::default()
+        };
+        let inner = expression::Literal {
+            literal_type: Some(expression::literal::LiteralType::Array(
+                expression::literal::Array {
+                    element_type: Some(int_ty),
+                    elements: vec![leaf; 260],
+                },
+            )),
+            ..Default::default()
+        };
+        let outer = e(E::Literal(expression::Literal {
+            literal_type: Some(expression::literal::LiteralType::Array(
+                expression::literal::Array {
+                    element_type: Some(inner_arr_ty),
+                    elements: vec![inner; 260],
+                },
+            )),
+            ..Default::default()
+        }));
+        let err = expr(&outer).unwrap_err();
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert!(
+            err.message().contains("[U-expansion]")
+                && err.message().contains("expression expansion budget"),
+            "expected [U-expansion] expression expansion budget error, got: {err}"
+        );
     }
 }

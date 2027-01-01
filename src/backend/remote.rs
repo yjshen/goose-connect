@@ -761,6 +761,11 @@ fn diagnostic(q: Option<&CompiledPlan>, envelope: &Value) -> Option<RunError> {
         "invalid_sql" if q.is_none() => {
             Status::invalid_argument("invalid remote table or Iceberg snapshot request")
         }
+        "invalid_sql" => {
+            let msg = message.as_str().unwrap_or("");
+            let spark = crate::errors::scalar_subquery_too_many_rows_if_match(msg)?;
+            reject::runtime(spark.into_status())
+        }
         "user_error" | "division_by_zero" | "overflow" | "type_mismatch"
             if detail["category"] == "user" && detail["truncated"].is_boolean() =>
         {

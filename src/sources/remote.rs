@@ -128,6 +128,7 @@ impl PreparedScan for RemoteRequest {
                 qualifier: qualifier.clone(),
             });
         }
+        let first_fields = vec![guard.fields.first().map(|f| (f.name.clone(), f.ty.clone()))].into();
         Ok(BoundScan {
             scan: Scan {
                 inputs: vec![ScanInput::Remote(guard.target.clone())].into(),
@@ -135,6 +136,7 @@ impl PreparedScan for RemoteRequest {
                 columns,
                 row_anchor: None,
                 bounds: None,
+                first_fields,
             },
             attrs,
         })

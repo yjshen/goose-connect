@@ -1425,7 +1425,7 @@ dependencies = [
 [[package]]
 name = "goose-cli"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "annotate-snippets",
  "asyncband 0.8.1",
@@ -1457,7 +1457,7 @@ dependencies = [
 [[package]]
 name = "goose-common"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "hashcrew",
  "rkyv",
@@ -1510,7 +1510,7 @@ dependencies = [
 [[package]]
 name = "goose-control"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "asyncband 0.8.1",
  "blake3",
@@ -1537,7 +1537,7 @@ dependencies = [
 [[package]]
 name = "goose-dataframe"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "goose-exec",
@@ -1554,7 +1554,7 @@ dependencies = [
 [[package]]
 name = "goose-exec"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "crossbeam-deque",
  "datasketches",
@@ -1572,7 +1572,7 @@ dependencies = [
 [[package]]
 name = "goose-format"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1588,7 +1588,7 @@ dependencies = [
 [[package]]
 name = "goose-function"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "base64 0.23.1",
  "exn",
@@ -1641,7 +1641,7 @@ dependencies = [
 [[package]]
 name = "goose-io"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1697,7 +1697,7 @@ dependencies = [
 [[package]]
 name = "goose-ir"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1710,7 +1710,7 @@ dependencies = [
 [[package]]
 name = "goose-optimizer"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "goose-function",
  "goose-ir",
@@ -1720,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "goose-parquet"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1739,7 +1739,7 @@ dependencies = [
 [[package]]
 name = "goose-parser"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "nom",
@@ -1750,7 +1750,7 @@ dependencies = [
 [[package]]
 name = "goose-plan"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "base64 0.23.1",
  "exn",
@@ -1765,7 +1765,7 @@ dependencies = [
 [[package]]
 name = "goose-sample"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "goose-ir",
@@ -1777,7 +1777,7 @@ dependencies = [
 [[package]]
 name = "goose-session"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "goose-exec",
@@ -1794,7 +1794,7 @@ dependencies = [
 [[package]]
 name = "goose-sql"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "goose-function",
@@ -1806,7 +1806,7 @@ dependencies = [
 [[package]]
 name = "goose-types"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "goose-common",
  "rkyv",
@@ -1815,7 +1815,7 @@ dependencies = [
 [[package]]
 name = "goose-value"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1826,7 +1826,7 @@ dependencies = [
 [[package]]
 name = "goose-variant"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1837,7 +1837,7 @@ dependencies = [
 [[package]]
 name = "goose-vector"
 version = "0.1.0"
-source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+source = "git+https://github.com/yjshen/goosedb.git?rev=8ef84ec05f1874fe8409ef53bff023172b5d80f5#8ef84ec05f1874fe8409ef53bff023172b5d80f5"
 dependencies = [
  "exn",
  "goose-ir",

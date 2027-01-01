@@ -4,7 +4,7 @@
 //! Preserves Spark demand-based guard semantics from [`crate::analyze::place`]
 //! while emitting flat `goose-plan` IR and native Spark scalar/aggregate kernels.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,10 +14,12 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType as ArrowType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use goose_plan::{
-    ExpectedField, ExprId, ExprNode, MAX_PLAN_EXPRS, MAX_PLAN_NODES, MAX_PLAN_SCANS, NodeId,
-    PLAN_PROTOCOL_VERSION, PlanAggExpr, PlanBinaryOp, PlanEnvelope, PlanField, PlanFloat32,
-    PlanFloat64, PlanGroupExpr, PlanJoinKind, PlanLiteral, PlanNode, PlanOptions, PlanSortExpr,
-    PlanType, PlanUnaryOp, ProjectItem, ScanBinding,
+    ExprId, ExprNode, MAX_PLAN_EXPRS, MAX_PLAN_NODES, MAX_PLAN_SCANS, NodeId,
+    PLAN_PROTOCOL_VERSION, PlanAggExpr, PlanBinaryOp, PlanCteDef, PlanCteId, PlanEnvelope,
+    PlanExternalFunc, PlanField, PlanFloat32, PlanFloat64, PlanGroupExpr, PlanJoinKind,
+    PlanLiteral, PlanNode, PlanOptions, PlanRangeFrameBound, PlanRangeOffset, PlanRowFrameBound,
+    PlanSortExpr, PlanType, PlanUnaryOp, PlanWindowExpr, PlanWindowFrame, ProjectItem,
+    ScanBinding,
 };
 use tonic::Status;
 
@@ -28,7 +30,8 @@ use crate::errors::SparkErrorSite;
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::{
     self, AggCall, AggFunc, Attr, Binding, Budget, Expr, Id, Import, Input, JoinCond, JoinKind,
-    Kind, Leaf, Mode, Op, Ordinal, Read, SetOp, SetOrder, SortKey, Stage,
+    Kind, Leaf, Mode, Op, Ordinal, RangeBound, RangeOffset, Read, RowBound, SetOp, SetOrder,
+    SortKey, Stage, WindowCall, WindowFrame, WindowFunc, WindowSortKey,
 };
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
@@ -153,6 +156,10 @@ pub fn compile(
         pending_uploads: Vec::new(),
         import_bytes: 0,
         enforce_contract: false,
+        outer_envs: Vec::new(),
+        guard_aliases: HashMap::new(),
+        true_guards_of: HashMap::new(),
+        inlined_guards: HashMap::new(),
     };
 
     let (root, _) = builder.lower_stage(&read.plan, 1, StageTarget::Root)?;
@@ -231,6 +238,11 @@ fn status_to_spark_error(status: Status) -> SparkError {
     SparkError::internal_error(status.message())
 }
 
+/// Internal sentinel slot ID reserved for the dummy row-count column emitted by
+/// zero-column scans and empty leaves so `env.len()` always matches the exact
+/// physical column width of the underlying `PlanNode`.
+const DUMMY_ROW_ID: Id = u32::MAX;
+
 #[derive(Clone, Debug)]
 struct SlotEntry {
     id: Id,
@@ -250,6 +262,8 @@ enum StageTarget<'a> {
     Root,
     UnionBranch(BranchTarget<'a>),
     JoinChild,
+    CteDef,
+    Subquery,
 }
 
 struct PlanBuilder<'a> {
@@ -267,6 +281,14 @@ struct PlanBuilder<'a> {
     pending_uploads: Vec<(u32, Import)>,
     import_bytes: usize,
     enforce_contract: bool,
+    /// Stack of enclosing operator schemas for lowering `Kind::OuterRef`.
+    outer_envs: Vec<Vec<SlotEntry>>,
+    /// Elided `Test::True` guard-prefix slots (`p_id -> target_id`) for the current stage.
+    guard_aliases: HashMap<Id, Id>,
+    /// Transitive `Test::True` guards guaranteed by each slot in the current stage.
+    true_guards_of: HashMap<Id, HashSet<Id>>,
+    /// Single-use infallible `Test::True` guard slots inlined into their immediate consumer.
+    inlined_guards: HashMap<Id, Expr>,
 }
 
 impl PlanBuilder<'_> {
@@ -288,6 +310,23 @@ impl PlanBuilder<'_> {
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(expr);
         Ok(id)
+    }
+
+    fn build_balanced_and(&mut self, exprs: &[ExprId]) -> Result<ExprId, Status> {
+        match exprs {
+            [] => Err(Status::internal("empty fused filter conjunct list")),
+            [single] => Ok(*single),
+            _ => {
+                let mid = exprs.len() / 2;
+                let left = self.build_balanced_and(&exprs[..mid])?;
+                let right = self.build_balanced_and(&exprs[mid..])?;
+                self.push_expr(ExprNode::Binary {
+                    left,
+                    op: PlanBinaryOp::And,
+                    right,
+                })
+            }
+        }
     }
 
     fn push_scan(&mut self, binding: ScanBinding) -> Result<u32, Status> {
@@ -313,12 +352,18 @@ impl PlanBuilder<'_> {
         self.push_expr(ExprNode::Literal { value: lit })
     }
 
+    fn push_col_index(&mut self, index: usize) -> Result<ExprId, Status> {
+        let index = u32::try_from(index)
+            .map_err(|_| Status::internal("column index exceeds u32"))?;
+        self.push_expr(ExprNode::Column { index })
+    }
+
     fn push_col(&mut self, env: &[SlotEntry], id: Id) -> Result<ExprId, Status> {
         let idx = env
             .iter()
             .rposition(|slot| slot.id == id)
             .ok_or_else(|| Status::internal(format!("unresolved column id _{id}")))?;
-        self.push_expr(ExprNode::Column { index: idx })
+        self.push_col_index(idx)
     }
 
     fn col_type<'a>(&self, env: &'a [SlotEntry], id: Id) -> Result<&'a T, Status> {
@@ -432,6 +477,45 @@ impl PlanBuilder<'_> {
                                 depth: depth + 1,
                                 target: StageTarget::JoinChild,
                             });
+                        }
+                        Input::WithCtes {
+                            ctes,
+                            body,
+                            columns,
+                            ..
+                        } => {
+                            let mut lowered_ctes = Vec::with_capacity(ctes.len());
+                            for cte in ctes {
+                                let (cte_node, _) =
+                                    self.lower_stage(&cte.plan, depth + 1, StageTarget::CteDef)?;
+                                lowered_ctes.push(PlanCteDef {
+                                    id: PlanCteId(cte.id),
+                                    plan: cte_node,
+                                    materialized: cte.materialized,
+                                });
+                            }
+                            let (body_node, body_env) =
+                                self.lower_stage(body, depth + 1, StageTarget::CteDef)?;
+                            let with_node = self.push_node(PlanNode::WithCtes {
+                                ctes: lowered_ctes,
+                                body: body_node,
+                            })?;
+                            let mapped_env: Vec<SlotEntry> = columns
+                                .iter()
+                                .zip(body_env)
+                                .map(|(attr, slot)| SlotEntry {
+                                    id: attr.id,
+                                    name: slot.name,
+                                    ty: attr.ty.clone(),
+                                })
+                                .collect();
+                            completed = Some(self.finish_stage(
+                                stage,
+                                target,
+                                with_node,
+                                mapped_env,
+                                false,
+                            )?);
                         }
                     }
                 }
@@ -547,6 +631,25 @@ impl PlanBuilder<'_> {
         &mut self,
         stage: &Stage,
         target: StageTarget<'_>,
+        node: NodeId,
+        env: Vec<SlotEntry>,
+        has_ordinal: bool,
+    ) -> Result<(NodeId, Vec<SlotEntry>), Status> {
+        let opt = compute_redundant_guard_aliases(stage);
+        let prev_aliases = std::mem::replace(&mut self.guard_aliases, opt.aliases);
+        let prev_true_guards = std::mem::replace(&mut self.true_guards_of, opt.true_guards_of);
+        let prev_inlined = std::mem::replace(&mut self.inlined_guards, opt.inlined_guards);
+        let result = self.finish_stage_inner(stage, target, node, env, has_ordinal);
+        self.guard_aliases = prev_aliases;
+        self.true_guards_of = prev_true_guards;
+        self.inlined_guards = prev_inlined;
+        result
+    }
+
+    fn finish_stage_inner(
+        &mut self,
+        stage: &Stage,
+        target: StageTarget<'_>,
         mut node: NodeId,
         mut env: Vec<SlotEntry>,
         mut has_ordinal: bool,
@@ -554,30 +657,90 @@ impl PlanBuilder<'_> {
 
         // Compute backward liveness across stage.ops so deep chained projections stay O(N)
         // instead of carrying dead columns quadratically.
-        let live_after = compute_live_after(stage, target);
+        let mut live_after = compute_live_after(stage, target);
+        if !self.guard_aliases.is_empty() || !self.inlined_guards.is_empty() {
+            for live in &mut live_after {
+                let mut extra = HashSet::new();
+                for id in live.iter() {
+                    if let Some(&t) = self.guard_aliases.get(id) {
+                        extra.insert(t);
+                    }
+                    if let Some(inlined) = self.inlined_guards.get(id) {
+                        inlined.refs(&mut extra);
+                    }
+                }
+                // Also resolve any guard alias inside inlined refs.
+                let extra_aliases: Vec<Id> = extra
+                    .iter()
+                    .filter_map(|id| self.guard_aliases.get(id).copied())
+                    .collect();
+                live.extend(extra);
+                live.extend(extra_aliases);
+            }
+        }
 
         let mut op_idx = 0usize;
         while op_idx < stage.ops.len() {
-            // Fuse a pure, infallible single-use filter predicate slot directly into `Filter`
-            // so GooseDB can push predicates like `l_shipdate <= DATE '1998-09-02'` down to
-            // Parquet/Iceberg scans without changing fallible guard evaluation order.
-            if let Some(Op::Let(Binding::Slot {
-                id: slot_id,
-                expr: slot_expr,
-                materialize: false,
-            })) = stage.ops.get(op_idx)
-                && let Some(Op::Filter(cond)) = stage.ops.get(op_idx + 1)
-                && cond.id() == Some(*slot_id)
-                && !slot_expr.fallible()
-                && !slot_expr.produces_draw()
-                && !live_after[op_idx + 1].contains(slot_id)
+            if let Op::Let(Binding::Slot { id, .. }) = &stage.ops[op_idx]
+                && (self.guard_aliases.contains_key(id) || self.inlined_guards.contains_key(id))
             {
-                let pred = self.lower_expr(slot_expr, &env)?;
+                op_idx += 1;
+                continue;
+            }
+            // Fuse a contiguous run of pure, infallible single-use filter predicate slots
+            // (including `Kind::Guard(prev, Test::True, body)` chains emitted by `place.rs` for
+            // multi-conjunct `WHERE` clauses) into batched helper `Project`s + a single
+            // `PlanNode::Filter` with a balanced `AND` tree. This keeps wide `WHERE` chains well
+            // under `MAX_PLAN_DEPTH` and lets GooseDB push predicates down and decorrelate
+            // correlated `WHERE` conjuncts without stranding `OuterColumn`s.
+            if let Some(fused) = try_fuse_infallible_filter_chain(
+                &stage.ops,
+                op_idx,
+                &live_after,
+                &self.guard_aliases,
+                &self.inlined_guards,
+            ) {
+                for batch in fused.helper_batches {
+                    let mut items = Vec::with_capacity(env.len() + batch.len());
+                    let mut next_env = Vec::with_capacity(env.len() + batch.len());
+                    for (idx, slot) in env.iter().enumerate() {
+                        let col_expr = self.push_col_index(idx)?;
+                        items.push(ProjectItem {
+                            expr: col_expr,
+                            alias: slot.name.clone(),
+                        });
+                        next_env.push(slot.clone());
+                    }
+                    for (id, expr) in batch {
+                        let expr_id = self.lower_expr(expr, &env)?;
+                        let alias = format!("_{id}");
+                        items.push(ProjectItem {
+                            expr: expr_id,
+                            alias: alias.clone(),
+                        });
+                        next_env.push(SlotEntry {
+                            id,
+                            name: alias,
+                            ty: expr.ty.clone(),
+                        });
+                    }
+                    node = self.push_node(PlanNode::Project { input: node, items })?;
+                    env = next_env;
+                }
+                let mut conj_ids = Vec::with_capacity(fused.conjuncts.len());
+                for conj in fused.conjuncts {
+                    let eid = match conj {
+                        FusedConjunct::Col(id) => self.push_col(&env, id)?,
+                        FusedConjunct::Expr(expr) => self.lower_expr(expr, &env)?,
+                    };
+                    conj_ids.push(eid);
+                }
+                let pred = self.build_balanced_and(&conj_ids)?;
                 node = self.push_node(PlanNode::Filter {
                     input: node,
                     predicate: pred,
                 })?;
-                op_idx += 2;
+                op_idx = fused.next_idx;
                 continue;
             }
 
@@ -596,7 +759,7 @@ impl PlanBuilder<'_> {
                     let mut next_env = Vec::new();
                     for (idx, slot) in env.iter().enumerate() {
                         if live.contains(&slot.id) {
-                            let col_expr = self.push_expr(ExprNode::Column { index: idx })?;
+                            let col_expr = self.push_col_index(idx)?;
                             items.push(ProjectItem {
                                 expr: col_expr,
                                 alias: slot.name.clone(),
@@ -624,7 +787,7 @@ impl PlanBuilder<'_> {
                     let mut next_env = Vec::new();
                     for (idx, slot) in env.iter().enumerate() {
                         if live.contains(&slot.id) {
-                            let col_expr = self.push_expr(ExprNode::Column { index: idx })?;
+                            let col_expr = self.push_col_index(idx)?;
                             items.push(ProjectItem {
                                 expr: col_expr,
                                 alias: slot.name.clone(),
@@ -665,16 +828,10 @@ impl PlanBuilder<'_> {
                         let exprs = self.lower_sort_keys(order, &env)?;
                         node = self.push_node(PlanNode::Sort { input: node, exprs })?;
                     }
-                    let skip = usize::try_from(*offset)
-                        .map_err(|_| Status::internal("Limit offset exceeds usize"))?;
-                    let fetch = count
-                        .map(usize::try_from)
-                        .transpose()
-                        .map_err(|_| Status::internal("Limit count exceeds usize"))?;
                     node = self.push_node(PlanNode::Limit {
                         input: node,
-                        skip,
-                        fetch,
+                        skip: *offset,
+                        fetch: *count,
                     })?;
                 }
                 Op::Aggregate { keys, calls } => {
@@ -683,12 +840,25 @@ impl PlanBuilder<'_> {
                     env = agg_env;
                     has_ordinal = false;
                 }
+                Op::Window {
+                    partition,
+                    order,
+                    calls,
+                } => {
+                    let (win_node, win_env) =
+                        self.lower_window(node, partition, order, calls, &env)?;
+                    node = win_node;
+                    env = win_env;
+                    has_ordinal = false;
+                }
             }
             op_idx += 1;
         }
 
-        // Apply final stage ordering on the root stage before dropping private sort/ordinal keys.
-        if matches!(target, StageTarget::Root) && !stage.order.is_empty() {
+        // Apply final stage ordering on the root or subquery stage before dropping private keys.
+        if matches!(target, StageTarget::Root | StageTarget::Subquery | StageTarget::CteDef)
+            && !stage.order.is_empty()
+        {
             let exprs = self.lower_sort_keys(&stage.order, &env)?;
             node = self.push_node(PlanNode::Sort { input: node, exprs })?;
         }
@@ -716,10 +886,18 @@ impl PlanBuilder<'_> {
             while env.iter().any(|s| s.name == rn_alias) {
                 rn_alias.push('_');
             }
-            node = self.push_node(PlanNode::RowNumber {
+            node = self.push_node(PlanNode::Window {
                 input: node,
+                partition_by: Vec::new(),
                 order_by,
-                alias: rn_alias.clone(),
+                window_exprs: vec![PlanWindowExpr {
+                    func: "row_number".into(),
+                    args: Vec::new(),
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: rn_alias.clone(),
+                }],
             })?;
             let col_index = env.len();
             env.push(SlotEntry {
@@ -764,7 +942,7 @@ impl PlanBuilder<'_> {
                         });
                     }
                 }
-                StageTarget::JoinChild => {
+                StageTarget::JoinChild | StageTarget::CteDef | StageTarget::Subquery => {
                     let alias = format!("_j{pos}_{}", attr.id);
                     items.push(ProjectItem {
                         expr: col_expr,
@@ -816,7 +994,7 @@ impl PlanBuilder<'_> {
             });
 
             let pos_expr = if let Some(rn_idx) = branch_row_number_idx {
-                self.push_expr(ExprNode::Column { index: rn_idx })?
+                self.push_col_index(rn_idx)?
             } else if has_ordinal && env.iter().any(|s| s.id == Ordinal.id()) {
                 self.push_col(&env, Ordinal.id())?
             } else {
@@ -917,12 +1095,8 @@ impl PlanBuilder<'_> {
         // keeping `ExternalScalar` and theta predicates in `HashJoin.filter`.
         let mut cond_parts = Vec::with_capacity(on.len() + usize::from(filter.is_some()));
         for (i, c) in on.iter().enumerate() {
-            let l_col = self.push_expr(ExprNode::Column {
-                index: left_key_indices[i],
-            })?;
-            let r_col = self.push_expr(ExprNode::Column {
-                index: left_len + right_key_indices[i],
-            })?;
+            let l_col = self.push_col_index(left_key_indices[i])?;
+            let r_col = self.push_col_index(left_len + right_key_indices[i])?;
             let op = if c.null_safe {
                 PlanBinaryOp::IsNotDistinctFrom
             } else {
@@ -1030,7 +1204,7 @@ impl PlanBuilder<'_> {
         let mut items = Vec::with_capacity(columns.len());
         let mut out_env = Vec::with_capacity(columns.len());
         for (pos, attr) in columns[..split].iter().enumerate() {
-            let expr = self.push_expr(ExprNode::Column { index: pos })?;
+            let expr = self.push_col_index(pos)?;
             let alias = format!("_{}", attr.id);
             items.push(ProjectItem {
                 expr,
@@ -1044,9 +1218,7 @@ impl PlanBuilder<'_> {
         }
         if !kind.drops_right() {
             for (pos, attr) in columns[split..].iter().enumerate() {
-                let expr = self.push_expr(ExprNode::Column {
-                    index: left_len + pos,
-                })?;
+                let expr = self.push_col_index(left_len + pos)?;
                 let alias = format!("_{}", attr.id);
                 items.push(ProjectItem {
                     expr,
@@ -1074,7 +1246,7 @@ impl PlanBuilder<'_> {
     ) -> Result<NodeId, Status> {
         let mut items = Vec::with_capacity(env.len() + extras.len());
         for (idx, slot) in env.iter().enumerate() {
-            let expr = self.push_expr(ExprNode::Column { index: idx })?;
+            let expr = self.push_col_index(idx)?;
             items.push(ProjectItem {
                 expr,
                 alias: slot.name.clone(),
@@ -1097,7 +1269,7 @@ impl PlanBuilder<'_> {
     }
 
     fn canonicalize_float_column(&mut self, col_idx: usize, ty: &T) -> Result<ExprId, Status> {
-        let col0 = self.push_expr(ExprNode::Column { index: col_idx })?;
+        let col0 = self.push_col_index(col_idx)?;
         let zero_lit = self.push_lit(zero_literal(ty)?)?;
         let is_zero = self.push_expr(ExprNode::Binary {
             left: col0,
@@ -1106,13 +1278,13 @@ impl PlanBuilder<'_> {
         })?;
         let pos_zero = self.push_lit(zero_literal(ty)?)?;
 
-        let col1 = self.push_expr(ExprNode::Column { index: col_idx })?;
+        let col1 = self.push_col_index(col_idx)?;
         let is_nan = self.push_expr(ExprNode::ScalarFunction {
             name: "is_nan".into(),
             args: vec![col1],
         })?;
         let canon_nan = self.push_lit(canonical_nan_literal(ty)?)?;
-        let col2 = self.push_expr(ExprNode::Column { index: col_idx })?;
+        let col2 = self.push_col_index(col_idx)?;
         self.push_expr(ExprNode::Case {
             operand: None,
             when_then: vec![(is_zero, pos_zero), (is_nan, canon_nan)],
@@ -1279,7 +1451,15 @@ impl PlanBuilder<'_> {
                         }],
                         rows: Vec::new(),
                     })?;
-                    Ok((node, Vec::new(), false))
+                    Ok((
+                        node,
+                        vec![SlotEntry {
+                            id: DUMMY_ROW_ID,
+                            name: "_row".into(),
+                            ty: T::Int,
+                        }],
+                        false,
+                    ))
                 } else {
                     let mut schema = Vec::with_capacity(cols.len());
                     let mut env = Vec::with_capacity(cols.len());
@@ -1348,7 +1528,7 @@ impl PlanBuilder<'_> {
                 let mut items = Vec::with_capacity(columns.len() + 2);
                 let mut env = Vec::with_capacity(columns.len() + 2);
                 for (idx, (id, field)) in columns.iter().zip(&fields).enumerate() {
-                    let col_expr = self.push_expr(ExprNode::Column { index: idx })?;
+                    let col_expr = self.push_col_index(idx)?;
                     let alias = format!("_{id}");
                     items.push(ProjectItem {
                         expr: col_expr,
@@ -1361,7 +1541,7 @@ impl PlanBuilder<'_> {
                     });
                 }
                 let ord_idx = fields.len();
-                let ord_col = self.push_expr(ExprNode::Column { index: ord_idx })?;
+                let ord_col = self.push_col_index(ord_idx)?;
                 let ord_alias = format!("_{ord}");
                 items.push(ProjectItem {
                     expr: ord_col,
@@ -1373,7 +1553,7 @@ impl PlanBuilder<'_> {
                     ty: T::Long,
                 });
 
-                let ord0_col = self.push_expr(ExprNode::Column { index: ord_idx })?;
+                let ord0_col = self.push_col_index(ord_idx)?;
                 let ord0_name = format!("_{}", Ordinal.id());
                 items.push(ProjectItem {
                     expr: ord0_col,
@@ -1389,6 +1569,20 @@ impl PlanBuilder<'_> {
                 Ok((proj, env, true))
             }
             Leaf::Scan(scan) => self.lower_scan(scan),
+            Leaf::CteRef { id, columns } => {
+                let node = self.push_node(PlanNode::CteRef {
+                    id: PlanCteId(*id),
+                })?;
+                let env = columns
+                    .iter()
+                    .map(|c| SlotEntry {
+                        id: c.id,
+                        name: format!("_{}", c.id),
+                        ty: c.ty.clone(),
+                    })
+                    .collect();
+                Ok((node, env, false))
+            }
         }
     }
 
@@ -1550,7 +1744,15 @@ impl PlanBuilder<'_> {
                 }],
                 rows: Vec::new(),
             })?;
-            return Ok((node, Vec::new(), false));
+            return Ok((
+                node,
+                vec![SlotEntry {
+                    id: DUMMY_ROW_ID,
+                    name: "_row".into(),
+                    ty: T::Int,
+                }],
+                false,
+            ));
         }
         let mut schema = Vec::with_capacity(columns.len());
         let mut env = Vec::with_capacity(columns.len());
@@ -1597,40 +1799,67 @@ impl PlanBuilder<'_> {
         }
 
         let first_idx = non_empty[0].0;
-        let uniform_projection = scan.columns.iter().all(|col| {
-            let Some(first_phys) = col.indices.get(first_idx).copied().flatten() else {
-                return false;
-            };
-            let Some(first_name) = col.names.get(first_idx).and_then(|n| n.as_deref()) else {
-                return false;
-            };
-            non_empty.iter().all(|&(i, _)| {
-                col.indices.get(i).copied().flatten() == Some(first_phys)
-                    && col.names.get(i).and_then(|n| n.as_deref()) == Some(first_name)
+        let uniform_projection = if scan.columns.is_empty() {
+            let first_field = scan.first_fields.get(first_idx).and_then(|f| f.as_ref());
+            first_field.is_some()
+                && non_empty
+                    .iter()
+                    .all(|&(i, _)| scan.first_fields.get(i).and_then(|f| f.as_ref()) == first_field)
+        } else {
+            scan.columns.iter().all(|col| {
+                let Some(first_phys) = col.indices.get(first_idx).copied().flatten() else {
+                    return false;
+                };
+                let Some(first_name) = col.names.get(first_idx).and_then(|n| n.as_deref()) else {
+                    return false;
+                };
+                non_empty.iter().all(|&(i, _)| {
+                    col.indices.get(i).copied().flatten() == Some(first_phys)
+                        && col.names.get(i).and_then(|n| n.as_deref()) == Some(first_name)
+                })
             })
-        });
+        };
 
         if uniform_projection {
             let locations: Vec<String> = non_empty.iter().map(|(_, p)| (*p).to_owned()).collect();
             let scan_id = self.push_scan(ScanBinding::ParquetFiles { locations })?;
             if scan.columns.is_empty() {
+                let (name, ty) = scan
+                    .first_fields
+                    .get(first_idx)
+                    .and_then(|f| f.as_ref())
+                    .ok_or_else(|| Status::internal("missing column 0 metadata for expected_schema"))?;
                 let node = self.push_node(PlanNode::TableScan {
                     scan_id,
                     projection: Some(vec![0]),
-                    expected_schema: None,
+                    expected_schema: Some(vec![PlanField {
+                        name: name.clone(),
+                        data_type: lower_type(ty)?,
+                        nullable: true,
+                    }]),
                 })?;
-                return Ok((node, Vec::new(), false));
+                return Ok((
+                    node,
+                    vec![SlotEntry {
+                        id: DUMMY_ROW_ID,
+                        name: name.clone(),
+                        ty: ty.clone(),
+                    }],
+                    false,
+                ));
             }
             let mut projection = Vec::with_capacity(scan.columns.len());
             let mut expected = Vec::with_capacity(scan.columns.len());
             let mut env = Vec::with_capacity(scan.columns.len());
             for col in &scan.columns {
                 let phys_idx = col.indices[first_idx].expect("verified uniform physical index");
+                let phys_u32 = u32::try_from(phys_idx)
+                    .map_err(|_| Status::internal("physical projection index exceeds u32"))?;
                 let phys_name = col.names[first_idx]
                     .clone()
                     .ok_or_else(|| Status::internal("missing physical Parquet column name"))?;
-                projection.push(phys_idx);
-                expected.push(ExpectedField {
+                projection.push(phys_u32);
+                expected.push(PlanField {
                     name: phys_name,
                     data_type: lower_type(&col.ty)?,
                     nullable: true,
@@ -1681,13 +1910,35 @@ impl PlanBuilder<'_> {
         align_empty_row: bool,
     ) -> Result<(NodeId, Vec<SlotEntry>, u32), Status> {
         let scan_id = self.push_scan(binding)?;
+        let first_field_guard = |scan: &Scan, idx: usize| -> Result<Vec<PlanField>, Status> {
+            let (name, ty) = scan
+                .first_fields
+                .get(idx)
+                .and_then(|f| f.as_ref())
+                .ok_or_else(|| {
+                    Status::internal("missing physical column 0 metadata for expected_schema")
+                })?;
+            Ok(vec![PlanField {
+                name: name.clone(),
+                data_type: lower_type(ty)?,
+                nullable: true,
+            }])
+        };
         if scan.columns.is_empty() {
+            let expected = first_field_guard(scan, input_idx)?;
+            let (first_name, first_ty) = scan
+                .first_fields
+                .get(input_idx)
+                .and_then(|f| f.as_ref())
+                .ok_or_else(|| {
+                    Status::internal("missing physical column 0 metadata for expected_schema")
+                })?;
             let mut node = self.push_node(PlanNode::TableScan {
                 scan_id,
                 projection: Some(vec![0]),
-                expected_schema: None,
+                expected_schema: Some(expected),
             })?;
-            if align_empty_row {
+            let dummy = if align_empty_row {
                 let one = self.push_lit(PlanLiteral::Int32(1))?;
                 node = self.push_node(PlanNode::Project {
                     input: node,
@@ -1696,8 +1947,19 @@ impl PlanBuilder<'_> {
                         alias: "_row".into(),
                     }],
                 })?;
-            }
-            return Ok((node, Vec::new(), scan_id));
+                SlotEntry {
+                    id: DUMMY_ROW_ID,
+                    name: "_row".into(),
+                    ty: T::Int,
+                }
+            } else {
+                SlotEntry {
+                    id: DUMMY_ROW_ID,
+                    name: first_name.clone(),
+                    ty: first_ty.clone(),
+                }
+            };
+            return Ok((node, vec![dummy], scan_id));
         }
 
         let all_present = scan
@@ -1711,56 +1973,77 @@ impl PlanBuilder<'_> {
             let mut env = Vec::with_capacity(scan.columns.len());
             for col in &scan.columns {
                 let phys_idx = col.indices[input_idx].expect("present column index");
-                projection.push(phys_idx);
-                if let Some(name) = col.names.get(input_idx).and_then(Option::as_ref) {
-                    expected.push(ExpectedField {
-                        name: name.clone(),
-                        data_type: lower_type(&col.ty)?,
-                        nullable: true,
-                    });
-                }
+                let phys_u32 = u32::try_from(phys_idx)
+                    .map_err(|_| Status::internal("physical projection index exceeds u32"))?;
+                let name = col
+                    .names
+                    .get(input_idx)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        Status::internal("missing physical column name for expected_schema")
+                    })?;
+                projection.push(phys_u32);
+                expected.push(PlanField {
+                    name: name.clone(),
+                    data_type: lower_type(&col.ty)?,
+                    nullable: true,
+                });
                 env.push(SlotEntry {
                     id: col.id,
                     name: format!("_{}", col.id),
                     ty: col.ty.clone(),
                 });
             }
-            let expected_schema = (expected.len() == scan.columns.len()).then_some(expected);
             let node = self.push_node(PlanNode::TableScan {
                 scan_id,
                 projection: Some(projection),
-                expected_schema,
+                expected_schema: Some(expected),
             })?;
             return Ok((node, env, scan_id));
         }
 
         // Some columns are missing from this file -> project present columns, fill missing with NULL.
         let mut present_indices = Vec::new();
+        let mut present_expected = Vec::new();
         let mut present_slot_map = Vec::with_capacity(scan.columns.len());
         for col in &scan.columns {
             if let Some(phys_idx) = col.indices.get(input_idx).copied().flatten() {
+                let phys_u32 = u32::try_from(phys_idx)
+                    .map_err(|_| Status::internal("physical projection index exceeds u32"))?;
+                let name = col
+                    .names
+                    .get(input_idx)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        Status::internal("missing physical column name for expected_schema")
+                    })?;
                 let slot = present_indices.len();
-                present_indices.push(phys_idx);
+                present_indices.push(phys_u32);
+                present_expected.push(PlanField {
+                    name: name.clone(),
+                    data_type: lower_type(&col.ty)?,
+                    nullable: true,
+                });
                 present_slot_map.push(Some(slot));
             } else {
                 present_slot_map.push(None);
             }
         }
-        let scan_projection = if present_indices.is_empty() {
-            Some(vec![0])
+        let (scan_projection, scan_expected) = if present_indices.is_empty() {
+            (Some(vec![0]), Some(first_field_guard(scan, input_idx)?))
         } else {
-            Some(present_indices)
+            (Some(present_indices), Some(present_expected))
         };
         let scan_node = self.push_node(PlanNode::TableScan {
             scan_id,
             projection: scan_projection,
-            expected_schema: None,
+            expected_schema: scan_expected,
         })?;
         let mut items = Vec::with_capacity(scan.columns.len());
         let mut env = Vec::with_capacity(scan.columns.len());
         for (col, mapped) in scan.columns.iter().zip(present_slot_map) {
             let expr = match mapped {
-                Some(slot) => self.push_expr(ExprNode::Column { index: slot })?,
+                Some(slot) => self.push_col_index(slot)?,
                 None => self.push_lit(PlanLiteral::Null(lower_type(&col.ty)?))?,
             };
             let alias = format!("_{}", col.id);
@@ -1894,7 +2177,7 @@ impl PlanBuilder<'_> {
                     expr: *expr_id,
                     alias: format!("_agg_k{idx}"),
                 });
-                *expr_id = self.push_expr(ExprNode::Column { index: col_idx })?;
+                *expr_id = self.push_col_index(col_idx)?;
             }
             for (idx, call) in lowered_calls.iter_mut().enumerate() {
                 if let Some(arg_id) = &mut call.arg {
@@ -1903,7 +2186,7 @@ impl PlanBuilder<'_> {
                         expr: *arg_id,
                         alias: format!("_agg_a{idx}"),
                     });
-                    *arg_id = self.push_expr(ExprNode::Column { index: col_idx })?;
+                    *arg_id = self.push_col_index(col_idx)?;
                 }
                 if let Some(flt_id) = &mut call.filter {
                     let col_idx = proj_items.len();
@@ -1911,7 +2194,7 @@ impl PlanBuilder<'_> {
                         expr: *flt_id,
                         alias: format!("_agg_f{idx}"),
                     });
-                    *flt_id = self.push_expr(ExprNode::Column { index: col_idx })?;
+                    *flt_id = self.push_col_index(col_idx)?;
                 }
             }
             if !proj_items.is_empty() {
@@ -2049,10 +2332,12 @@ impl PlanBuilder<'_> {
                     .encode()
                     .map_err(Status::internal)?;
                     PlanAggExpr::External {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: name.into(),
-                        version: KERNEL_VERSION,
-                        payload,
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: name.into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
                         args: vec![arg_id],
                         distinct: false,
                         filter: call.filter,
@@ -2082,7 +2367,7 @@ impl PlanBuilder<'_> {
         if post_casts.iter().any(Option::is_some) {
             let mut items = Vec::with_capacity(out_env.len());
             for (idx, (slot, cast_ty)) in out_env.iter().zip(post_casts).enumerate() {
-                let mut expr = self.push_expr(ExprNode::Column { index: idx })?;
+                let mut expr = self.push_col_index(idx)?;
                 if let Some(ty) = cast_ty {
                     expr = self.push_expr(ExprNode::Cast {
                         expr,
@@ -2102,6 +2387,318 @@ impl PlanBuilder<'_> {
         }
 
         Ok((agg_node, out_env))
+    }
+
+    fn lower_window(
+        &mut self,
+        mut input: NodeId,
+        partition: &[Expr],
+        order: &[WindowSortKey],
+        calls: &[(Id, WindowCall)],
+        env: &[SlotEntry],
+    ) -> Result<(NodeId, Vec<SlotEntry>), Status> {
+        let mut lowered_part = Vec::with_capacity(partition.len());
+        for p in partition {
+            lowered_part.push(self.lower_canonical_float(p, env)?);
+        }
+        let mut lowered_order = Vec::with_capacity(order.len());
+        for o in order {
+            let expr = self.lower_canonical_float(&o.expr, env)?;
+            lowered_order.push(PlanSortExpr {
+                expr,
+                asc: !o.desc,
+                nulls_first: o.first,
+            });
+        }
+
+        struct LoweredWin {
+            id: Id,
+            func: WindowFunc,
+            args: Vec<ExprId>,
+            keep_literal_arg_idx: Option<usize>,
+            frame: Option<PlanWindowFrame>,
+            filter: Option<ExprId>,
+            ignore_nulls: bool,
+            empty_frame: bool,
+            ty: T,
+        }
+
+        let mut lowered_calls = Vec::with_capacity(calls.len());
+        for (id, call) in calls {
+            let empty_frame = is_empty_window_frame(call.frame.as_ref());
+            if empty_frame {
+                lowered_calls.push(LoweredWin {
+                    id: *id,
+                    func: call.func,
+                    args: Vec::new(),
+                    keep_literal_arg_idx: None,
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    empty_frame: true,
+                    ty: call.ty.clone(),
+                });
+                continue;
+            }
+            let keep_literal_arg_idx = match call.func {
+                WindowFunc::Ntile => Some(0),
+                WindowFunc::Lag | WindowFunc::Lead => Some(1),
+                _ => None,
+            };
+            let mut lowered_args = Vec::with_capacity(call.args.len());
+            for (arg_idx, arg) in call.args.iter().enumerate() {
+                let mut expr_id = self.lower_expr(arg, env)?;
+                if arg_idx == 0
+                    && ((call.func == WindowFunc::Sum && arg.ty == T::Float)
+                        || (call.func == WindowFunc::Avg
+                            && (crate::types::is_integral(&arg.ty) || arg.ty == T::Float)))
+                {
+                    expr_id = self.push_expr(ExprNode::Cast {
+                        expr: expr_id,
+                        data_type: PlanType::Float64,
+                        try_cast: false,
+                    })?;
+                }
+                lowered_args.push(expr_id);
+            }
+            let filter = call
+                .filter
+                .as_ref()
+                .map(|f| self.lower_expr(f, env))
+                .transpose()?;
+            let frame = call.frame.as_ref().map(lower_window_frame);
+            lowered_calls.push(LoweredWin {
+                id: *id,
+                func: call.func,
+                args: lowered_args,
+                keep_literal_arg_idx,
+                frame,
+                filter,
+                ignore_nulls: call.ignore_nulls,
+                empty_frame: false,
+                ty: call.ty.clone(),
+            });
+        }
+
+        let has_real_window = lowered_calls.iter().any(|c| !c.empty_frame);
+        let has_empty_frame = lowered_calls.iter().any(|c| c.empty_frame);
+
+        let orig_env_len = env.len();
+        if !has_real_window {
+            let mut items = Vec::with_capacity(orig_env_len + lowered_calls.len());
+            let mut out_env = Vec::with_capacity(orig_env_len + lowered_calls.len());
+            for (idx, slot) in env.iter().enumerate() {
+                let col_expr = self.push_col_index(idx)?;
+                items.push(ProjectItem {
+                    expr: col_expr,
+                    alias: slot.name.clone(),
+                });
+                out_env.push(slot.clone());
+            }
+            for c in lowered_calls {
+                let lit = if matches!(c.func, WindowFunc::CountStar | WindowFunc::Count) {
+                    PlanLiteral::Int64(0)
+                } else {
+                    PlanLiteral::Null(lower_type(&c.ty)?)
+                };
+                let expr = self.push_lit(lit)?;
+                let alias = format!("_{}", c.id);
+                items.push(ProjectItem {
+                    expr,
+                    alias: alias.clone(),
+                });
+                out_env.push(SlotEntry {
+                    id: c.id,
+                    name: alias,
+                    ty: c.ty,
+                });
+            }
+            let proj = self.push_node(PlanNode::Project { input, items })?;
+            return Ok((proj, out_env));
+        }
+
+        let is_col = |exprs: &[ExprNode], eid: ExprId| {
+            matches!(exprs[eid.0 as usize], ExprNode::Column { .. })
+        };
+        let needs_pre_project = lowered_part.iter().any(|&e| !is_col(&self.exprs, e))
+            || lowered_order.iter().any(|o| !is_col(&self.exprs, o.expr))
+            || lowered_calls.iter().any(|c| {
+                !c.empty_frame
+                    && (c.filter.is_some_and(|e| !is_col(&self.exprs, e))
+                        || c.args.iter().enumerate().any(|(idx, &e)| {
+                            c.keep_literal_arg_idx != Some(idx) && !is_col(&self.exprs, e)
+                        }))
+            });
+
+        let mut used_names: HashSet<String> = env.iter().map(|s| s.name.clone()).collect();
+        let mut temp_count = 0usize;
+        if needs_pre_project {
+            let mut proj_items = Vec::with_capacity(orig_env_len + 8);
+            for (idx, slot) in env.iter().enumerate() {
+                let col_expr = self.push_col_index(idx)?;
+                proj_items.push(ProjectItem {
+                    expr: col_expr,
+                    alias: slot.name.clone(),
+                });
+            }
+            let mut add_temp = |this: &mut Self, expr_id: &mut ExprId, prefix: &str| -> Result<(), Status> {
+                if matches!(this.exprs[expr_id.0 as usize], ExprNode::Column { .. }) {
+                    return Ok(());
+                }
+                let col_idx = proj_items.len();
+                let mut alias = format!("_wtmp_{prefix}_{temp_count}");
+                while !used_names.insert(alias.clone()) {
+                    alias.push('_');
+                }
+                temp_count += 1;
+                proj_items.push(ProjectItem {
+                    expr: *expr_id,
+                    alias,
+                });
+                *expr_id = this.push_col_index(col_idx)?;
+                Ok(())
+            };
+            for p in &mut lowered_part {
+                add_temp(self, p, "p")?;
+            }
+            for o in &mut lowered_order {
+                add_temp(self, &mut o.expr, "o")?;
+            }
+            for c in &mut lowered_calls {
+                if c.empty_frame {
+                    continue;
+                }
+                if let Some(f) = &mut c.filter {
+                    add_temp(self, f, "f")?;
+                }
+                for (idx, a) in c.args.iter_mut().enumerate() {
+                    if c.keep_literal_arg_idx != Some(idx) {
+                        add_temp(self, a, "a")?;
+                    }
+                }
+            }
+            input = self.push_node(PlanNode::Project {
+                input,
+                items: proj_items,
+            })?;
+        }
+
+        let mut window_exprs = Vec::with_capacity(lowered_calls.len());
+        let mut out_plan: Vec<(Option<usize>, bool, WindowFunc)> =
+            Vec::with_capacity(lowered_calls.len());
+        let mut win_aliases: Vec<String> = Vec::with_capacity(lowered_calls.len());
+        let mut out_env = env.to_vec();
+        for c in lowered_calls {
+            if c.empty_frame {
+                out_plan.push((None, false, c.func));
+                win_aliases.push(format!("_{}", c.id));
+                out_env.push(SlotEntry {
+                    id: c.id,
+                    name: format!("_{}", c.id),
+                    ty: c.ty,
+                });
+                continue;
+            }
+            let func_name = match c.func {
+                WindowFunc::RowNumber => "row_number",
+                WindowFunc::Rank => "rank",
+                WindowFunc::DenseRank => "dense_rank",
+                WindowFunc::Ntile => "ntile",
+                WindowFunc::PercentRank => "percent_rank",
+                WindowFunc::CumeDist => "cume_dist",
+                WindowFunc::Lag => "lag",
+                WindowFunc::Lead => "lead",
+                WindowFunc::FirstValue => "first_value",
+                WindowFunc::LastValue => "last_value",
+                WindowFunc::CountStar | WindowFunc::Count => "count",
+                WindowFunc::Min => "min",
+                WindowFunc::Max => "max",
+                WindowFunc::Sum => "sum",
+                WindowFunc::Avg => "avg",
+            };
+            let mut alias = format!("_w_{}", c.id);
+            while !used_names.insert(alias.clone()) {
+                alias.push('_');
+            }
+            let needs_int32_cast = matches!(
+                c.func,
+                WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank | WindowFunc::Ntile
+            );
+            let win_idx = window_exprs.len();
+            out_plan.push((Some(win_idx), needs_int32_cast, c.func));
+            win_aliases.push(alias.clone());
+            window_exprs.push(PlanWindowExpr {
+                func: func_name.into(),
+                args: c.args,
+                frame: c.frame,
+                filter: c.filter,
+                ignore_nulls: c.ignore_nulls,
+                alias,
+            });
+            out_env.push(SlotEntry {
+                id: c.id,
+                name: format!("_{}", c.id),
+                ty: c.ty,
+            });
+        }
+
+        let mut win_node = self.push_node(PlanNode::Window {
+            input,
+            partition_by: lowered_part,
+            order_by: lowered_order,
+            window_exprs,
+        })?;
+
+        let needs_post_project =
+            temp_count > 0 || has_empty_frame || out_plan.iter().any(|&(_, cast, _)| cast);
+        if needs_post_project {
+            let mut items = Vec::with_capacity(out_env.len());
+            for (idx, slot) in env.iter().enumerate() {
+                let expr = self.push_col_index(idx)?;
+                items.push(ProjectItem {
+                    expr,
+                    alias: slot.name.clone(),
+                });
+            }
+            let win_col_base = orig_env_len + temp_count;
+            for (slot, (win_idx, needs_int32, func)) in
+                out_env[orig_env_len..].iter().zip(out_plan)
+            {
+                let mut expr = match win_idx {
+                    Some(i) => self.push_col_index(win_col_base + i)?,
+                    None => {
+                        let lit = if matches!(func, WindowFunc::CountStar | WindowFunc::Count) {
+                            PlanLiteral::Int64(0)
+                        } else {
+                            PlanLiteral::Null(lower_type(&slot.ty)?)
+                        };
+                        self.push_lit(lit)?
+                    }
+                };
+                if needs_int32 {
+                    expr = self.push_expr(ExprNode::Cast {
+                        expr,
+                        data_type: PlanType::Int32,
+                        try_cast: false,
+                    })?;
+                }
+                items.push(ProjectItem {
+                    expr,
+                    alias: slot.name.clone(),
+                });
+            }
+            win_node = self.push_node(PlanNode::Project {
+                input: win_node,
+                items,
+            })?;
+        } else {
+            // Preserve the exact window aliases on `out_env`.
+            for (slot, alias) in out_env[orig_env_len..].iter_mut().zip(win_aliases) {
+                slot.name = alias;
+            }
+        }
+
+        Ok((win_node, out_env))
     }
 
     fn lower_call_decimal_operand(
@@ -2513,21 +3110,108 @@ impl PlanBuilder<'_> {
         match &expr.kind {
             Kind::With(..) => Err(Status::internal("unplaced Kind::With survived placement")),
             Kind::Ref(id) => self.push_col(env, *id),
+            Kind::OuterRef { depth, id } => {
+                let idx = self
+                    .outer_envs
+                    .len()
+                    .checked_sub(*depth as usize)
+                    .ok_or_else(|| Status::internal(format!("outer reference depth {depth} out of range")))?;
+                let col_idx = self.outer_envs[idx]
+                    .iter()
+                    .rposition(|slot| slot.id == *id)
+                    .ok_or_else(|| {
+                        Status::internal(format!("unresolved outer column id _{id} at depth {depth}"))
+                    })?;
+                let col_u32 = u32::try_from(col_idx)
+                    .map_err(|_| Status::internal("outer column index exceeds u32"))?;
+                self.push_expr(ExprNode::OuterColumn {
+                    depth: *depth,
+                    index: col_u32,
+                })
+            }
+            Kind::ScalarSubquery { subquery, .. } => {
+                self.outer_envs.push(env.to_vec());
+                let res = self.lower_stage(subquery, 1, StageTarget::Subquery);
+                self.outer_envs.pop();
+                let (sub_node, _) = res?;
+                self.push_expr(ExprNode::ScalarSubquery { subquery: sub_node })
+            }
+            Kind::Exists { subquery, negated, .. } => {
+                self.outer_envs.push(env.to_vec());
+                let res = self.lower_stage(subquery, 1, StageTarget::Subquery);
+                self.outer_envs.pop();
+                let (sub_node, _) = res?;
+                self.push_expr(ExprNode::Exists {
+                    subquery: sub_node,
+                    negated: *negated,
+                })
+            }
+            Kind::InSubquery {
+                expr: lhs,
+                subquery,
+                negated,
+                ..
+            } => {
+                let lhs_id = self.lower_expr(lhs, env)?;
+                self.outer_envs.push(env.to_vec());
+                let res = self.lower_stage(subquery, 1, StageTarget::Subquery);
+                self.outer_envs.pop();
+                let (sub_node, _) = res?;
+                let raw = self.push_expr(ExprNode::InSubquery {
+                    expr: lhs_id,
+                    subquery: sub_node,
+                    negated: *negated,
+                })?;
+                // Spark 4.3.0 ExistenceJoin semantics: `NOT` was already pushed via
+                // De Morgan during analysis; each resulting IN / NOT IN yields
+                // `COALESCE(SQL_3VL, false)`.
+                let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                self.push_expr(ExprNode::ScalarFunction {
+                    name: "coalesce".into(),
+                    args: vec![raw, false_lit],
+                })
+            }
             Kind::Lit(lit) => {
                 let value = lower_literal(lit, &expr.ty)?;
                 self.push_lit(value)
             }
             Kind::Guard(cond_id, test, body) => {
-                let cond_ty = self.col_type(env, *cond_id)?.clone();
-                let atom = self.push_col(env, *cond_id)?;
-                let when_expr = self.lower_test_cond(atom, &cond_ty, *test)?;
-                let then_expr = self.lower_expr(body, env)?;
-                let else_expr = self.push_lit(PlanLiteral::Null(lower_type(&expr.ty)?))?;
-                self.push_expr(ExprNode::Case {
-                    operand: None,
-                    when_then: vec![(when_expr, then_expr)],
-                    else_expr: Some(else_expr),
-                })
+                if matches!(test, Test::True) {
+                    let ra = self.guard_aliases.get(cond_id).copied().unwrap_or(*cond_id);
+                    if let Kind::Guard(inner_g, Test::True, _) = &body.kind {
+                        let rb = self.guard_aliases.get(inner_g).copied().unwrap_or(*inner_g);
+                        if self.true_guards_of.get(&rb).is_some_and(|s| s.contains(&ra)) {
+                            return self.lower_expr(body, env);
+                        }
+                    }
+                    let (atom, cond_ty) = if let Some(inlined) = self.inlined_guards.get(&ra).cloned() {
+                        let e = self.lower_expr(&inlined, env)?;
+                        (e, inlined.ty)
+                    } else {
+                        let ty = self.col_type(env, ra)?.clone();
+                        let e = self.push_col(env, ra)?;
+                        (e, ty)
+                    };
+                    let when_expr = self.lower_test_cond(atom, &cond_ty, Test::True)?;
+                    let then_expr = self.lower_expr(body, env)?;
+                    let else_expr = self.push_lit(PlanLiteral::Null(lower_type(&expr.ty)?))?;
+                    self.push_expr(ExprNode::Case {
+                        operand: None,
+                        when_then: vec![(when_expr, then_expr)],
+                        else_expr: Some(else_expr),
+                    })
+                } else {
+                    let cond_ty = self.col_type(env, *cond_id)?.clone();
+                    let atom = self.push_col(env, *cond_id)?;
+                    let when_expr = self.lower_test_cond(atom, &cond_ty, *test)?;
+                    let then_expr = self.lower_expr(body, env)?;
+                    let else_expr = self.push_lit(PlanLiteral::Null(lower_type(&expr.ty)?))?;
+                    self.push_expr(ExprNode::Case {
+                        operand: None,
+                        when_then: vec![(when_expr, then_expr)],
+                        else_expr: Some(else_expr),
+                    })
+                }
             }
             Kind::Call(bound, args) => self.lower_call(bound, args, &expr.ty, env),
         }
@@ -2595,10 +3279,12 @@ impl PlanBuilder<'_> {
                         )
                     };
                     return self.push_expr(ExprNode::ExternalScalar {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: kernel_name.into(),
-                        version: KERNEL_VERSION,
-                        payload: Vec::new(),
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: kernel_name.into(),
+                            version: KERNEL_VERSION,
+                            payload: Vec::new(),
+                        },
                         args: vec![lhs, rhs],
                     });
                 }
@@ -2626,10 +3312,12 @@ impl PlanBuilder<'_> {
                 if mode == Mode::Ansi && matches!(ret_ty, T::Byte | T::Short | T::Int | T::Long) {
                     let child = self.lower_expr(&args[0], env)?;
                     return self.push_expr(ExprNode::ExternalScalar {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "neg".into(),
-                        version: KERNEL_VERSION,
-                        payload: Vec::new(),
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "neg".into(),
+                            version: KERNEL_VERSION,
+                            payload: Vec::new(),
+                        },
                         args: vec![child],
                     });
                 }
@@ -2739,10 +3427,12 @@ impl PlanBuilder<'_> {
         });
         let encoded = payload.encode().map_err(Status::internal)?;
         let call = self.push_expr(ExprNode::ExternalScalar {
-            namespace: SPARK_NAMESPACE.into(),
-            name: "raise_error".into(),
-            version: KERNEL_VERSION,
-            payload: encoded,
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: "raise_error".into(),
+                version: KERNEL_VERSION,
+                payload: encoded,
+            },
             args: call_args,
         })?;
         if wrap_variant {
@@ -3144,6 +3834,503 @@ fn expr_uses_seeded(expr: &Expr) -> bool {
     expr.any(|b| b.body.any(|t| matches!(t, Tpl::Seeded(_))))
 }
 
+enum FusedConjunct<'a> {
+    Col(Id),
+    Expr(&'a Expr),
+}
+
+struct FusedFilterChain<'a> {
+    next_idx: usize,
+    helper_batches: Vec<Vec<(Id, &'a Expr)>>,
+    conjuncts: Vec<FusedConjunct<'a>>,
+}
+
+/// Detects a contiguous sequence of infallible, non-volatile, dead-after-filter
+/// `Op::Let(Binding::Slot)` ops ending in `Op::Filter(Ref(last_id))`, where each slot
+/// is guarded only by `Test::True` (as emitted by `place.rs::Placement::filter`).
+/// Batches any intermediate helper slots referenced by later bodies into layered
+/// `Project` nodes and fuses all guard/predicate slots into a balanced `AND` `Filter`.
+fn mark_non_true_guard_uses(expr: &Expr, out: &mut HashSet<Id>) {
+    match &expr.kind {
+        Kind::Ref(id) => {
+            out.insert(*id);
+        }
+        Kind::Guard(g_id, Test::True, body) => {
+            mark_non_true_guard_uses(body, out);
+            let _ = g_id;
+        }
+        Kind::Guard(g_id, _, body) => {
+            out.insert(*g_id);
+            mark_non_true_guard_uses(body, out);
+        }
+        Kind::Call(_, args) => {
+            for arg in args {
+                mark_non_true_guard_uses(arg, out);
+            }
+        }
+        Kind::ScalarSubquery { outer_refs, .. } | Kind::Exists { outer_refs, .. } => {
+            out.extend(outer_refs.iter().copied());
+        }
+        Kind::InSubquery { expr, outer_refs, .. } => {
+            mark_non_true_guard_uses(expr, out);
+            out.extend(outer_refs.iter().copied());
+        }
+        Kind::With(id, val, body) => {
+            out.insert(*id);
+            mark_non_true_guard_uses(val, out);
+            mark_non_true_guard_uses(body, out);
+        }
+        Kind::Lit(_) | Kind::OuterRef { .. } => {}
+    }
+}
+
+struct StageGuardOpt {
+    aliases: HashMap<Id, Id>,
+    true_guards_of: HashMap<Id, HashSet<Id>>,
+    inlined_guards: HashMap<Id, Expr>,
+}
+
+fn strip_redundant_outer_guards<'a>(
+    mut expr: &'a Expr,
+    aliases: &HashMap<Id, Id>,
+    true_guards_of: &HashMap<Id, HashSet<Id>>,
+) -> &'a Expr {
+    while let Kind::Guard(g_id, Test::True, body) = &expr.kind {
+        let ra = aliases.get(g_id).copied().unwrap_or(*g_id);
+        if let Kind::Guard(inner_g, Test::True, _) = &body.kind {
+            let rb = aliases.get(inner_g).copied().unwrap_or(*inner_g);
+            if true_guards_of.get(&rb).is_some_and(|s| s.contains(&ra)) {
+                expr = body.as_ref();
+                continue;
+            }
+        }
+        break;
+    }
+    expr
+}
+
+fn count_effective_true_guard_uses(
+    expr: &Expr,
+    aliases: &HashMap<Id, Id>,
+    true_guards_of: &HashMap<Id, HashSet<Id>>,
+    counts: &mut HashMap<Id, usize>,
+) {
+    match &expr.kind {
+        Kind::Guard(g_id, Test::True, body) => {
+            let ra = aliases.get(g_id).copied().unwrap_or(*g_id);
+            if let Kind::Guard(inner_g, Test::True, _) = &body.kind {
+                let rb = aliases.get(inner_g).copied().unwrap_or(*inner_g);
+                if true_guards_of.get(&rb).is_some_and(|s| s.contains(&ra)) {
+                    count_effective_true_guard_uses(body, aliases, true_guards_of, counts);
+                    return;
+                }
+            }
+            *counts.entry(ra).or_insert(0) += 1;
+            count_effective_true_guard_uses(body, aliases, true_guards_of, counts);
+        }
+        Kind::Guard(_, _, body) => {
+            count_effective_true_guard_uses(body, aliases, true_guards_of, counts);
+        }
+        Kind::Call(_, args) => {
+            for arg in args {
+                count_effective_true_guard_uses(arg, aliases, true_guards_of, counts);
+            }
+        }
+        Kind::InSubquery { expr, .. } => {
+            count_effective_true_guard_uses(expr, aliases, true_guards_of, counts);
+        }
+        Kind::With(_, val, body) => {
+            count_effective_true_guard_uses(val, aliases, true_guards_of, counts);
+            count_effective_true_guard_uses(body, aliases, true_guards_of, counts);
+        }
+        Kind::Ref(_)
+        | Kind::Lit(_)
+        | Kind::OuterRef { .. }
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. } => {}
+    }
+}
+
+/// Identifies `Placement::guarded` prefix-helper slots (`Guard(a, True, true)` or
+/// `Guard(a, True, Guard(b, True, true))` where `b` is already `Test::True`-guarded by `a`)
+/// and single-use infallible `Test::True` guard slots, avoiding redundant `PlanNode::Project`
+/// layers on wide filter chains while preserving exact short-circuit and error semantics.
+fn compute_redundant_guard_aliases(stage: &Stage) -> StageGuardOpt {
+    let mut non_true_uses: HashSet<Id> = stage.output.iter().map(|a| a.id).collect();
+    for key in &stage.order {
+        non_true_uses.insert(key.id);
+    }
+    for op in &stage.ops {
+        match op {
+            Op::Let(Binding::Slot { expr, .. }) | Op::Filter(expr) => {
+                mark_non_true_guard_uses(expr, &mut non_true_uses);
+            }
+            Op::Let(Binding::Project(items)) => {
+                for (_, expr) in items {
+                    mark_non_true_guard_uses(expr, &mut non_true_uses);
+                }
+            }
+            Op::Aggregate { keys, calls } => {
+                for (_, expr) in keys {
+                    mark_non_true_guard_uses(expr, &mut non_true_uses);
+                }
+                for (_, call) in calls {
+                    if let Some(arg) = &call.arg {
+                        mark_non_true_guard_uses(arg, &mut non_true_uses);
+                    }
+                    if let Some(filter) = &call.filter {
+                        mark_non_true_guard_uses(filter, &mut non_true_uses);
+                    }
+                }
+            }
+            Op::Window { partition, order, calls } => {
+                for expr in partition {
+                    mark_non_true_guard_uses(expr, &mut non_true_uses);
+                }
+                for key in order {
+                    mark_non_true_guard_uses(&key.expr, &mut non_true_uses);
+                }
+                for (_, call) in calls {
+                    for arg in &call.args {
+                        mark_non_true_guard_uses(arg, &mut non_true_uses);
+                    }
+                    if let Some(filter) = &call.filter {
+                        mark_non_true_guard_uses(filter, &mut non_true_uses);
+                    }
+                }
+            }
+            Op::Sort(keys) => {
+                for key in keys {
+                    non_true_uses.insert(key.id);
+                }
+            }
+            Op::Limit { .. } => {}
+        }
+    }
+
+    let mut aliases: HashMap<Id, Id> = HashMap::new();
+    let mut true_guards_of: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for op in &stage.ops {
+        let Op::Let(Binding::Slot {
+            id,
+            expr,
+            materialize: false,
+        }) = op
+        else {
+            continue;
+        };
+        let mut guards = Vec::new();
+        let mut cur = expr;
+        while let Kind::Guard(g_id, Test::True, inner) = &cur.kind {
+            guards.push(aliases.get(g_id).copied().unwrap_or(*g_id));
+            cur = inner.as_ref();
+        }
+        if !non_true_uses.contains(id) && matches!(cur.kind, Kind::Lit(L::Boolean(true))) {
+            match guards.as_slice() {
+                [a] => {
+                    aliases.insert(*id, *a);
+                    continue;
+                }
+                [a, b] if true_guards_of.get(b).is_some_and(|s| s.contains(a)) => {
+                    aliases.insert(*id, *b);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !guards.is_empty() {
+            true_guards_of.insert(*id, guards.into_iter().collect());
+        }
+    }
+
+    // Count effective `Test::True` guard uses (ignoring elided prefix ops and redundant
+    // outer guards) to identify single-use infallible guard slots safe to inline.
+    let mut guard_use_counts: HashMap<Id, usize> = HashMap::new();
+    for op in &stage.ops {
+        match op {
+            Op::Let(Binding::Slot { id, expr, .. }) => {
+                if aliases.contains_key(id) {
+                    continue;
+                }
+                count_effective_true_guard_uses(expr, &aliases, &true_guards_of, &mut guard_use_counts);
+            }
+            Op::Filter(expr) => {
+                count_effective_true_guard_uses(expr, &aliases, &true_guards_of, &mut guard_use_counts);
+            }
+            Op::Let(Binding::Project(items)) => {
+                for (_, expr) in items {
+                    count_effective_true_guard_uses(expr, &aliases, &true_guards_of, &mut guard_use_counts);
+                }
+            }
+            Op::Aggregate { keys, calls } => {
+                for (_, expr) in keys {
+                    count_effective_true_guard_uses(expr, &aliases, &true_guards_of, &mut guard_use_counts);
+                }
+                for (_, call) in calls {
+                    if let Some(arg) = &call.arg {
+                        count_effective_true_guard_uses(arg, &aliases, &true_guards_of, &mut guard_use_counts);
+                    }
+                    if let Some(filter) = &call.filter {
+                        count_effective_true_guard_uses(filter, &aliases, &true_guards_of, &mut guard_use_counts);
+                    }
+                }
+            }
+            Op::Window { partition, order, calls } => {
+                for expr in partition {
+                    count_effective_true_guard_uses(expr, &aliases, &true_guards_of, &mut guard_use_counts);
+                }
+                for key in order {
+                    count_effective_true_guard_uses(&key.expr, &aliases, &true_guards_of, &mut guard_use_counts);
+                }
+                for (_, call) in calls {
+                    for arg in &call.args {
+                        count_effective_true_guard_uses(arg, &aliases, &true_guards_of, &mut guard_use_counts);
+                    }
+                    if let Some(filter) = &call.filter {
+                        count_effective_true_guard_uses(filter, &aliases, &true_guards_of, &mut guard_use_counts);
+                    }
+                }
+            }
+            Op::Sort(_) | Op::Limit { .. } => {}
+        }
+    }
+
+    let mut inlined_guards: HashMap<Id, Expr> = HashMap::new();
+    // Only inline single-use guard slots on very deep stages approaching `MAX_PLAN_DEPTH`
+    // so ordinary `WHERE` chains keep flat `AND` filters for predicate pushdown & decorrelation.
+    if stage.ops.len() > 128 {
+        for i in 0..stage.ops.len() {
+            let Op::Let(Binding::Slot {
+                id: s1,
+                expr: e1,
+                materialize: false,
+            }) = &stage.ops[i]
+            else {
+                continue;
+            };
+            if aliases.contains_key(s1)
+                || non_true_uses.contains(s1)
+                || e1.fallible()
+                || e1.produces_draw()
+                || guard_use_counts.get(s1) != Some(&1)
+            {
+                continue;
+            }
+            // Keep expression nesting shallow: do not chain already-inlined guards.
+            let stripped_e1 = strip_redundant_outer_guards(e1, &aliases, &true_guards_of);
+            let mut e1_refs = HashSet::new();
+            stripped_e1.refs(&mut e1_refs);
+            if e1_refs
+                .iter()
+                .any(|r| inlined_guards.contains_key(&aliases.get(r).copied().unwrap_or(*r)))
+            {
+                continue;
+            }
+            // Verify the next non-elided op is a Slot that consumes `s1` as a `Test::True` guard.
+            let mut next_idx = i + 1;
+            while let Some(Op::Let(Binding::Slot { id, .. })) = stage.ops.get(next_idx) {
+                if aliases.contains_key(id) {
+                    next_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(Op::Let(Binding::Slot {
+                expr: e2,
+                materialize: false,
+                ..
+            })) = stage.ops.get(next_idx)
+            {
+                let mut next_uses = HashMap::new();
+                count_effective_true_guard_uses(e2, &aliases, &true_guards_of, &mut next_uses);
+                if next_uses.get(s1) == Some(&1) {
+                    inlined_guards.insert(*s1, stripped_e1.clone());
+                }
+            }
+        }
+    }
+
+    StageGuardOpt {
+        aliases,
+        true_guards_of,
+        inlined_guards,
+    }
+}
+
+fn try_fuse_infallible_filter_chain<'a>(
+    ops: &'a [Op],
+    start: usize,
+    live_after: &[HashSet<Id>],
+    guard_aliases: &HashMap<Id, Id>,
+    inlined_guards: &HashMap<Id, Expr>,
+) -> Option<FusedFilterChain<'a>> {
+    let mut chain_ids = HashSet::new();
+    let mut raw_slots: Vec<(Id, &'a Expr)> = Vec::new();
+    let mut idx = start;
+    while let Some(Op::Let(Binding::Slot {
+        id,
+        expr,
+        materialize: false,
+    })) = ops.get(idx)
+    {
+        if expr.fallible()
+            || expr.produces_draw()
+            || guard_aliases.contains_key(id)
+            || inlined_guards.contains_key(id)
+        {
+            return None;
+        }
+        chain_ids.insert(*id);
+        raw_slots.push((*id, expr));
+        idx += 1;
+    }
+    if raw_slots.is_empty() {
+        return None;
+    }
+    let Some(Op::Filter(cond)) = ops.get(idx) else {
+        return None;
+    };
+    let last_id = raw_slots.last()?.0;
+    if cond.id() != Some(last_id) {
+        return None;
+    }
+    let live_after_filter = &live_after[idx];
+    if chain_ids.iter().any(|id| live_after_filter.contains(id)) {
+        return None;
+    }
+
+    // Compute the strict dominating guard set backwards from `last_id`.
+    // Only outer `Test::True` guards that strictly dominate the final filter
+    // predicate may be hoisted into the fused top-level AND. Any intermediate
+    // slot with a non-dominating guard (e.g. a branch inside nested IF/CASE)
+    // aborts fusion.
+    let mut slot_map: HashMap<Id, (usize, &'a Expr)> = HashMap::with_capacity(raw_slots.len());
+    for (pos, &(id, expr)) in raw_slots.iter().enumerate() {
+        slot_map.insert(id, (pos, expr));
+    }
+    let mut dominating: HashSet<Id> = HashSet::new();
+    dominating.insert(last_id);
+    let mut work = vec![last_id];
+    while let Some(cur_id) = work.pop() {
+        let (pos, mut expr) = slot_map[&cur_id];
+        while let Kind::Guard(g_id, test, inner) = &expr.kind {
+            if !matches!(test, Test::True) {
+                return None;
+            }
+            let resolved_g = guard_aliases.get(g_id).copied().unwrap_or(*g_id);
+            if inlined_guards.contains_key(&resolved_g) {
+                return None;
+            }
+            if let Some(&(g_pos, _)) = slot_map.get(&resolved_g) {
+                if g_pos >= pos {
+                    return None;
+                }
+                if dominating.insert(resolved_g) {
+                    work.push(resolved_g);
+                }
+            }
+            expr = inner.as_ref();
+        }
+    }
+
+    let mut seen_before = HashSet::new();
+    let mut pre_guard_set = HashSet::new();
+    let mut pre_chain_guards: Vec<Id> = Vec::new();
+    let mut used_in_body = HashSet::new();
+    let mut unwrapped: Vec<(Id, &'a Expr, bool, Vec<Id>)> = Vec::with_capacity(raw_slots.len());
+
+    for (id, mut expr) in raw_slots {
+        let is_dom = dominating.contains(&id);
+        let mut had_guard = false;
+        if is_dom {
+            while let Kind::Guard(g_id, test, inner) = &expr.kind {
+                if !matches!(test, Test::True) {
+                    return None;
+                }
+                had_guard = true;
+                let resolved_g = guard_aliases.get(g_id).copied().unwrap_or(*g_id);
+                if inlined_guards.contains_key(&resolved_g) {
+                    return None;
+                }
+                if chain_ids.contains(&resolved_g) {
+                    if !seen_before.contains(&resolved_g) {
+                        return None;
+                    }
+                } else if pre_guard_set.insert(resolved_g) {
+                    pre_chain_guards.push(resolved_g);
+                }
+                expr = inner.as_ref();
+            }
+        } else if matches!(expr.kind, Kind::Guard(..)) {
+            // Non-dominating branch guard (e.g. nested IF/CASE branch): abort fusion.
+            return None;
+        }
+        let mut refs = HashSet::new();
+        expr.refs(&mut refs);
+        let mut chain_refs = Vec::new();
+        for r in refs {
+            if chain_ids.contains(&r) {
+                if !seen_before.contains(&r) {
+                    return None;
+                }
+                used_in_body.insert(r);
+                chain_refs.push(r);
+            }
+        }
+        unwrapped.push((id, expr, had_guard, chain_refs));
+        seen_before.insert(id);
+    }
+
+    // Do not strip guards from any slot whose guarded NULL semantics are
+    // observed by a downstream expression body in the chain.
+    if unwrapped
+        .iter()
+        .any(|(id, _, had_guard, _)| *had_guard && used_in_body.contains(id))
+    {
+        return None;
+    }
+
+    let mut helper_batches: Vec<Vec<(Id, &'a Expr)>> = Vec::new();
+    let mut current_batch: Vec<(Id, &'a Expr)> = Vec::new();
+    let mut current_batch_ids = HashSet::new();
+    for (id, expr, _, chain_refs) in &unwrapped {
+        if !used_in_body.contains(id) {
+            continue;
+        }
+        if chain_refs.iter().any(|r| current_batch_ids.contains(r)) && !current_batch.is_empty() {
+            helper_batches.push(std::mem::take(&mut current_batch));
+            current_batch_ids.clear();
+        }
+        current_batch.push((*id, *expr));
+        current_batch_ids.insert(*id);
+    }
+    if !current_batch.is_empty() {
+        helper_batches.push(current_batch);
+    }
+
+    let mut conjuncts = Vec::with_capacity(pre_chain_guards.len() + dominating.len());
+    for g_id in pre_chain_guards {
+        conjuncts.push(FusedConjunct::Col(g_id));
+    }
+    for (id, expr, _, _) in &unwrapped {
+        if dominating.contains(id) {
+            if used_in_body.contains(id) {
+                conjuncts.push(FusedConjunct::Col(*id));
+            } else if !matches!(expr.kind, Kind::Lit(L::Boolean(true))) {
+                conjuncts.push(FusedConjunct::Expr(*expr));
+            }
+        }
+    }
+    if conjuncts.is_empty() {
+        return None;
+    }
+    Some(FusedFilterChain {
+        next_idx: idx + 1,
+        helper_batches,
+        conjuncts,
+    })
+}
+
 fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>> {
     let mut live: HashSet<Id> = stage.output.iter().map(|a| a.id).collect();
     if !matches!(target, StageTarget::JoinChild) {
@@ -3219,9 +4406,82 @@ fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>
                     }
                 }
             }
+            Op::Window {
+                partition,
+                order,
+                calls,
+            } => {
+                for (id, _) in calls {
+                    live.remove(id);
+                }
+                for expr in partition
+                    .iter()
+                    .chain(order.iter().map(|k| &k.expr))
+                    .chain(calls.iter().flat_map(|(_, c)| c.filter.iter().chain(&c.args)))
+                {
+                    expr.refs(&mut live);
+                    if expr_uses_seeded(expr) {
+                        live.insert(Ordinal.id());
+                    }
+                }
+            }
         }
     }
     live_after
+}
+
+fn is_empty_window_frame(frame: Option<&WindowFrame>) -> bool {
+    matches!(
+        frame,
+        Some(
+            WindowFrame::Rows { start: RowBound::CurrentRow, end: RowBound::Preceding(_) }
+                | WindowFrame::Rows { start: RowBound::Following(_), end: RowBound::CurrentRow }
+                | WindowFrame::Range { start: RangeBound::CurrentRow, end: RangeBound::Preceding(_) }
+                | WindowFrame::Range { start: RangeBound::Following(_), end: RangeBound::CurrentRow }
+        )
+    )
+}
+
+fn lower_window_frame(frame: &WindowFrame) -> PlanWindowFrame {
+    match frame {
+        WindowFrame::Rows { start, end } => PlanWindowFrame::Rows {
+            start: lower_row_bound(*start),
+            end: lower_row_bound(*end),
+        },
+        WindowFrame::Range { start, end } => PlanWindowFrame::Range {
+            start: lower_range_bound(start),
+            end: lower_range_bound(end),
+        },
+    }
+}
+
+fn lower_row_bound(b: RowBound) -> PlanRowFrameBound {
+    match b {
+        RowBound::UnboundedPreceding => PlanRowFrameBound::UnboundedPreceding,
+        RowBound::Preceding(n) => PlanRowFrameBound::Preceding(n),
+        RowBound::CurrentRow => PlanRowFrameBound::CurrentRow,
+        RowBound::Following(n) => PlanRowFrameBound::Following(n),
+        RowBound::UnboundedFollowing => PlanRowFrameBound::UnboundedFollowing,
+    }
+}
+
+fn lower_range_bound(b: &RangeBound) -> PlanRangeFrameBound {
+    match b {
+        RangeBound::UnboundedPreceding => PlanRangeFrameBound::UnboundedPreceding,
+        RangeBound::Preceding(o) => PlanRangeFrameBound::Preceding(lower_range_offset(o)),
+        RangeBound::CurrentRow => PlanRangeFrameBound::CurrentRow,
+        RangeBound::Following(o) => PlanRangeFrameBound::Following(lower_range_offset(o)),
+        RangeBound::UnboundedFollowing => PlanRangeFrameBound::UnboundedFollowing,
+    }
+}
+
+fn lower_range_offset(o: &RangeOffset) -> PlanRangeOffset {
+    match o {
+        RangeOffset::Exact { value, scale } => PlanRangeOffset::Exact {
+            value: value.to_string(),
+            scale: *scale,
+        },
+    }
 }
 
 fn lower_type(ty: &T) -> Result<PlanType, Status> {
@@ -3931,6 +5191,10 @@ mod tests {
             pending_uploads: Vec::new(),
             import_bytes: 0,
             enforce_contract: false,
+            outer_envs: Vec::new(),
+            guard_aliases: HashMap::new(),
+            true_guards_of: HashMap::new(),
+            inlined_guards: HashMap::new(),
         };
         let leaf = builder
             .push_node(PlanNode::Values {
@@ -4042,6 +5306,7 @@ mod tests {
             }],
             row_anchor: None,
             bounds: None,
+            first_fields: vec![Some(("id".into(), T::Long))].into(),
         }));
         let err = compile_embedded(read, &AtomicBool::new(false)).unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
@@ -4090,16 +5355,16 @@ mod tests {
             assert_eq!(actual, expected, "{sql}");
         }
 
-        // Grouped and ordered branch keeps its order in a UNION ALL via PlanNode::RowNumber.
+        // Grouped and ordered branch keeps its order in a UNION ALL via PlanNode::Window.
         let sql = "(SELECT id, count(*) AS c FROM range(3) GROUP BY id ORDER BY id DESC) UNION ALL (SELECT 10L, 1L)";
         let compiled = compile_sql(sql, &[]).unwrap();
         assert!(
-            compiled
-                .envelope
-                .nodes
-                .iter()
-                .any(|n| matches!(n, PlanNode::RowNumber { .. })),
-            "expected PlanNode::RowNumber for sorted UNION ALL branch"
+            compiled.envelope.nodes.iter().any(|n| matches!(
+                n,
+                PlanNode::Window { window_exprs, .. }
+                    if window_exprs.len() == 1 && window_exprs[0].func == "row_number"
+            )),
+            "expected PlanNode::Window(row_number) for sorted UNION ALL branch"
         );
         let db = open_db();
         let session = db.session(SessionOptions::new()).unwrap();
@@ -4204,6 +5469,7 @@ mod tests {
             }],
             row_anchor: None,
             bounds: None,
+            first_fields: vec![Some(("id".into(), T::Long)), Some(("id".into(), T::Long))].into(),
         }));
         read.plan.output[0].nullable = true;
         let compiled = compile_embedded(read, &AtomicBool::new(false)).unwrap();

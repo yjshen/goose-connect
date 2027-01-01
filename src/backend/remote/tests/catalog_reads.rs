@@ -219,7 +219,7 @@ async fn iceberg_execution_never_retries_without_the_requested_snapshot() {
         assert_eq!(posts[0], json!({"table": "main.orders", "snapshot_id": 9223372036854775807_i64}));
         assert_eq!(
             posts[1]["plan"]["scans"][0],
-            json!({"kind": "catalog_table", "name": "main.orders", "snapshot_id": 9223372036854775807_i64})
+            json!({"kind": "catalog_table", "name": "main.orders", "snapshot_id": "9223372036854775807"})
         );
     }
 }

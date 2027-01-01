@@ -305,7 +305,18 @@ impl PreparedScan for PreparedParquet {
             .iter()
             .try_fold(0u64, |n, file| n.checked_add(file.as_ref()?.rows))
             .map(|rows| ScanBounds { rows, ranges });
-        Ok(BoundScan { scan: Scan { inputs, columns, guards, row_anchor: None, bounds }, attrs })
+        let first_fields: Arc<[Option<(String, T)>]> = physical
+            .iter()
+            .map(|file| {
+                file.values()
+                    .find(|(idx, _)| *idx == 0)
+                    .map(|(_, f)| (f.name.clone(), f.ty.clone()))
+            })
+            .collect();
+        Ok(BoundScan {
+            scan: Scan { inputs, columns, guards, row_anchor: None, bounds, first_fields },
+            attrs,
+        })
     }
 }
 

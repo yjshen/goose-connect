@@ -140,7 +140,7 @@ fn refs_known(e: &Expr, cols: &Columns) -> bool {
     fn walk(e: &Expr, cols: &Columns, bound: &mut Vec<Id>) -> bool {
         match &e.kind {
             Kind::Ref(id) => bound.contains(id) || cols.contains_key(id),
-            Kind::Lit(_) => true,
+            Kind::OuterRef { .. } | Kind::Lit(_) => true,
             Kind::Call(_, args) => args.iter().all(|a| walk(a, cols, bound)),
             Kind::Guard(id, _, body) => (bound.contains(id) || cols.contains_key(id)) && walk(body, cols, bound),
             Kind::With(id, value, body) => {
@@ -151,6 +151,13 @@ fn refs_known(e: &Expr, cols: &Columns) -> bool {
                 let ok = walk(body, cols, bound);
                 bound.pop();
                 ok
+            }
+            Kind::ScalarSubquery { outer_refs, .. } | Kind::Exists { outer_refs, .. } => {
+                outer_refs.iter().all(|id| bound.contains(id) || cols.contains_key(id))
+            }
+            Kind::InSubquery { expr, outer_refs, .. } => {
+                walk(expr, cols, bound)
+                    && outer_refs.iter().all(|id| bound.contains(id) || cols.contains_key(id))
             }
         }
     }
@@ -343,6 +350,33 @@ fn rewrite(
             }
             return res;
         }
+        Kind::InSubquery { expr, subquery, negated, outer_refs } => {
+            let expr = simplify(*expr, false, aliases, cols, budget)?;
+            // Spark 4.3.0 NullPropagation (`expressions.scala:960-963`):
+            // An uncorrelated `NULL IN (sub)` simplifies to `IF(EXISTS(sub), NULL, FALSE)`,
+            // and `NULL NOT IN (sub)` to `IF(EXISTS(sub), NULL, TRUE)`.
+            if null(&expr) && outer_refs.is_empty() {
+                let exists = Expr {
+                    kind: Kind::Exists { subquery, negated: false, outer_refs: Vec::new() },
+                    ty: T::Boolean,
+                    nullable: false,
+                };
+                let ctx = crate::logical::Ctx {
+                    mode: Mode::Ansi,
+                    tz: std::sync::Arc::from("UTC"),
+                    now: 0,
+                    legacy_size_of_null: false,
+                };
+                return F::If.bind(
+                    vec![exists, Expr::null(T::Boolean), Expr::lit(L::Boolean(negated))?],
+                    &ctx,
+                );
+            }
+            return Ok(Expr {
+                kind: Kind::InSubquery { expr: Box::new(expr), subquery, negated, outer_refs },
+                ..e
+            });
+        }
         Kind::Call(b, a) => (b, a),
         _ => return Ok(e),
     };
@@ -384,6 +418,20 @@ fn rewrite(
             }
         }
         F::Not => {
+            if let Kind::InSubquery { expr, subquery, negated, outer_refs } = a[0].kind.clone() {
+                return Ok(Expr {
+                    kind: Kind::InSubquery { expr, subquery, negated: !negated, outer_refs },
+                    ty: T::Boolean,
+                    nullable: a[0].nullable,
+                });
+            }
+            if let Kind::Exists { subquery, negated, outer_refs } = a[0].kind.clone() {
+                return Ok(Expr {
+                    kind: Kind::Exists { subquery, negated: !negated, outer_refs },
+                    ty: T::Boolean,
+                    nullable: false,
+                });
+            }
             if let Kind::Call(child, args) = &a[0].kind {
                 if child.def.id == F::Not {
                     return Ok(args[0].clone());
@@ -392,7 +440,10 @@ fn rewrite(
                     let dual = if child.def.id == F::And { F::Or } else { F::And };
                     let negated = args
                         .iter()
-                        .map(|arg| F::Not.bind(vec![arg.clone()], &b.ctx))
+                        .map(|arg| {
+                            let n = F::Not.bind(vec![arg.clone()], &b.ctx)?;
+                            simplify(n, predicate, aliases, cols, budget)
+                        })
                         .collect::<Result<Vec<_>>>()?;
                     return dual.bind(negated, &b.ctx);
                 }
@@ -404,7 +455,12 @@ fn rewrite(
             for i in 0..2 {
                 if let Some(v) = boolean(&a[i]) {
                     let other = a.remove(1 - i);
-                    return if v == (op == F::Eq) { Ok(other) } else { F::Not.bind(vec![other], &b.ctx) };
+                    return if v == (op == F::Eq) {
+                        Ok(other)
+                    } else {
+                        let n = F::Not.bind(vec![other], &b.ctx)?;
+                        simplify(n, predicate, aliases, cols, budget)
+                    };
                 }
             }
         }

@@ -833,9 +833,6 @@ fn window_frame(f: &sql::WindowFrame, depth: usize) -> Result<WindowFrame, Statu
 
 fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, Status> {
     use sql::FunctionArguments as Args;
-    if f.filter.is_some() && f.over.is_some() {
-        return Err(crate::unsupported("agg-filter", "FILTER in window aggregate"));
-    }
     if !f.within_group.is_empty() {
         return Err(unsup("WITHIN GROUP"));
     }
@@ -1010,19 +1007,26 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             negate(call("<=>", vec![expr(x)?, expr(y)?]), matches!(e, E::IsDistinctFrom(..)))
         }
         E::In { expr: x, target, negated, .. } => {
-            let mut args = vec![expr(x)?];
             match target {
                 sql::InTarget::List(items) => {
+                    let mut args = vec![expr(x)?];
                     for item in items {
                         args.push(expr(item)?);
                     }
+                    negate(call("in", args), *negated)
                 }
-                sql::InTarget::Subquery(_) => {
-                    return Err(crate::unsupported("in-subquery", "sql IN subquery"));
+                sql::InTarget::Subquery(q) => {
+                    if matches!(x.as_ref(), sql::Expr::Tuple(_)) {
+                        return Err(crate::unsupported("in-subquery", "multi-column IN subquery"));
+                    }
+                    Expr::InSubquery {
+                        expr: Box::new(expr(x)?),
+                        subquery: Box::new(query(q)?),
+                        negated: *negated,
+                    }
                 }
                 _ => return Err(unsup("IN target")),
             }
-            negate(call("in", args), *negated)
         }
         E::Between { expr: x, low, high, negated } => {
             negate(call("between", vec![expr(x)?, expr(low)?, expr(high)?]), *negated)
@@ -1104,7 +1108,11 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::Struct { values, fields } if fields.is_empty() => {
             call("struct", values.iter().map(expr).collect::<Result<_, _>>()?)
         }
-        E::Exists { .. } | E::Subquery(_) => return Err(crate::unsupported("subquery", "sql subquery")),
+        E::Exists { subquery, negated } => Expr::Exists {
+            subquery: Box::new(query(subquery)?),
+            negated: *negated,
+        },
+        E::Subquery(q) => Expr::ScalarSubquery(Box::new(query(q)?)),
         E::GroupingSets(_) => return Err(unsup("GROUPING SETS")),
         E::Cube(_) => return Err(unsup("CUBE")),
         E::Rollup(_) => return Err(unsup("ROLLUP")),
@@ -1595,7 +1603,7 @@ mod tests {
             spec.frame,
             Some(WindowFrame {
                 range: false,
-                lower: FrameBound::Offset { value: -2, scale: 0, preceding: true },
+                lower: FrameBound::Offset { value: -2, scale: 0, preceding: true, ty: crate::ir::FrameOffsetType::Int },
                 upper: FrameBound::CurrentRow,
             })
         );
@@ -2111,9 +2119,7 @@ mod tests {
             "INTERVAL '1 day'",
             "first(a IGNORE NULLS)",
             "x LIKE 'a' ESCAPE '!'",
-            "(SELECT 1)",
-            "EXISTS(SELECT 1)",
-            "a IN (SELECT a FROM t)",
+            "(a, b) IN (SELECT a, b FROM t)",
             "sum(a) OVER (ORDER BY a GROUPS CURRENT ROW)",
             "max(a) IGNORE NULLS",
             "percentile(0.5) WITHIN GROUP (ORDER BY a)",

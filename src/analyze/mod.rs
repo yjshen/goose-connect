@@ -3,6 +3,7 @@ mod aggregate;
 mod facts;
 pub mod place;
 mod simplify;
+mod window;
 use crate::errors::{analysis, plain_analysis};
 use crate::scalar::{Func, Params, StateKind};
 use crate::sources::{EvidenceMap, SOURCES, ScanKey};
@@ -80,9 +81,48 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         plans: HashMap::new(),
         lateral: vec![],
         generator_aliases: vec![],
+        ctes: vec![],
+        cte_risk: HashMap::new(),
+        outer_scopes: vec![],
+        cte_outer_boundary: 0,
+        stage_depth: 1,
+        allow_window: false,
+        pending_windows: vec![],
+        forbid_subquery: false,
     };
     let analyzed = *b.analyze_stage(p, 1)?;
     Ok(Read { plan: analyzed.stage, imports: b.imports, rules: b.rules, budget: b.budget })
+}
+
+#[derive(Clone)]
+struct CteEntry {
+    id: CteId,
+    output: Vec<Attr>,
+}
+
+struct OuterScope {
+    output: Vec<Attr>,
+    using_hidden: Vec<Attr>,
+    plans: Plans,
+    captured: Vec<(Id, String)>,
+}
+
+struct SavedStage {
+    input: Option<Input>,
+    ops: Vec<Op>,
+    output: Vec<Attr>,
+    aggregates: Vec<AggregateStage>,
+    plan_ids: std::collections::HashSet<i64>,
+    hidden: Vec<Attr>,
+    using_hidden: Vec<Attr>,
+    order_input: Vec<Attr>,
+    sql_order: bool,
+    plans: Plans,
+    lateral: Vec<String>,
+    generator_aliases: Vec<String>,
+    allow_window: bool,
+    pending_windows: Vec<window::ExtractedWindow>,
+    forbid_subquery: bool,
 }
 
 struct Binder<'a> {
@@ -105,6 +145,19 @@ struct Binder<'a> {
     plans: Plans,
     lateral: Vec<String>,
     generator_aliases: Vec<String>,
+    // Lexical stack of CTE scopes (innermost last).
+    ctes: Vec<HashMap<String, CteEntry>>,
+    // Transitive (has_draw, has_fallible) risk per analyzed CTE definition.
+    cte_risk: HashMap<CteId, (bool, bool)>,
+    // Enclosing query scopes for correlated subqueries (innermost last).
+    outer_scopes: Vec<OuterScope>,
+    // Minimum outer_scopes index accessible from inside a CTE definition.
+    cte_outer_boundary: usize,
+    // Current stage recursion depth (preserved across subquery entry).
+    stage_depth: usize,
+    allow_window: bool,
+    pending_windows: Vec<window::ExtractedWindow>,
+    forbid_subquery: bool,
 }
 
 struct Analyzed {
@@ -272,7 +325,70 @@ fn number(e: &E) -> Result<i64> {
     match e {
         E::Literal(L::Int(v)) => Ok((*v).into()),
         E::Literal(L::Long(v)) => Ok(*v),
+        E::ScalarSubquery(_) | E::Exists { .. } | E::InSubquery { .. } => {
+            Err(unsupported("subquery", "subquery in Range argument"))
+        }
         _ => Err(unsupported("range-arg", "non-literal Range argument")),
+    }
+}
+
+fn plan_has_filter_aggregate(plan: &ir::Plan) -> bool {
+    match &plan.node {
+        Node::Filter { input, cond } => {
+            aggregate::contains(cond) || plan_has_filter_aggregate(input)
+        }
+        Node::Project { input, .. } => input.as_deref().is_some_and(plan_has_filter_aggregate),
+        Node::WithColumns { input, .. }
+        | Node::Alias { input, .. }
+        | Node::ToDf { input, .. }
+        | Node::Drop { input, .. }
+        | Node::Rename { input, .. }
+        | Node::Limit { input, .. }
+        | Node::Sort { input, .. }
+        | Node::Distinct { input, .. }
+        | Node::LateralView { input, .. }
+        | Node::RepartitionByColumn { input, .. } => plan_has_filter_aggregate(input),
+        Node::Aggregate { input, having, .. } => {
+            having.as_ref().is_some_and(expr_has_subquery_filter_agg)
+                || plan_has_filter_aggregate(input)
+        }
+        Node::Join { left, right, .. } | Node::SetOp { left, right, .. } => {
+            plan_has_filter_aggregate(left) || plan_has_filter_aggregate(right)
+        }
+        Node::WithCtes { input, ctes } => {
+            plan_has_filter_aggregate(input)
+                || ctes.iter().any(|(_, p)| plan_has_filter_aggregate(p))
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_subquery_filter_agg(e: &E) -> bool {
+    match e {
+        E::ScalarSubquery(p) | E::Exists { subquery: p, .. } => plan_has_filter_aggregate(p),
+        E::InSubquery { expr, subquery, .. } => {
+            expr_has_subquery_filter_agg(expr) || plan_has_filter_aggregate(subquery)
+        }
+        E::Function { args, filter, .. } => {
+            args.iter().chain(filter.as_deref()).any(expr_has_subquery_filter_agg)
+        }
+        E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => {
+            expr_has_subquery_filter_agg(expr)
+        }
+        _ => false,
+    }
+}
+
+fn expr_contains_generator(e: &E) -> bool {
+    match e {
+        E::Function { name, args, filter, .. } => {
+            scalar::is_generator(name)
+                || args.iter().chain(filter.as_deref()).any(expr_contains_generator)
+        }
+        E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => {
+            expr_contains_generator(expr)
+        }
+        _ => false,
     }
 }
 
@@ -464,18 +580,365 @@ fn balance_and(mut terms: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
     Func::And.bind(vec![balance_and(terms, ctx)?, balance_and(right, ctx)?], ctx)
 }
 
+fn rebase_outer_in_stage(stage: &mut Stage, target_depth: u32, origin: &HashMap<Id, Id>) {
+    fn walk_expr(e: &mut Expr, target_depth: u32, origin: &HashMap<Id, Id>) {
+        match &mut e.kind {
+            Kind::OuterRef { depth, id } if *depth == target_depth => {
+                if let Some(&mapped) = origin.get(id) {
+                    *id = mapped;
+                }
+            }
+            Kind::Call(_, args) => {
+                for a in args {
+                    walk_expr(a, target_depth, origin);
+                }
+            }
+            Kind::With(_, v, b) => {
+                walk_expr(v, target_depth, origin);
+                walk_expr(b, target_depth, origin);
+            }
+            Kind::Guard(_, _, b) => walk_expr(b, target_depth, origin),
+            Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+                rebase_outer_in_stage(subquery, target_depth + 1, origin);
+            }
+            Kind::InSubquery { expr, subquery, .. } => {
+                walk_expr(expr, target_depth, origin);
+                rebase_outer_in_stage(subquery, target_depth + 1, origin);
+            }
+            Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => {}
+        }
+    }
+    match &mut stage.input {
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            for r in rows {
+                for e in r {
+                    walk_expr(e, target_depth, origin);
+                }
+            }
+        }
+        Input::Leaf(_) => {}
+        Input::Set { left, right, .. } => {
+            rebase_outer_in_stage(left, target_depth, origin);
+            rebase_outer_in_stage(right, target_depth, origin);
+        }
+        Input::Join { left, right, filter, .. } => {
+            rebase_outer_in_stage(left, target_depth, origin);
+            rebase_outer_in_stage(right, target_depth, origin);
+            if let Some(f) = filter {
+                walk_expr(f, target_depth, origin);
+            }
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            for cte in ctes {
+                rebase_outer_in_stage(&mut cte.plan, target_depth, origin);
+            }
+            rebase_outer_in_stage(body, target_depth, origin);
+        }
+    }
+    for op in &mut stage.ops {
+        match op {
+            Op::Let(Binding::Project(items)) => {
+                for (_, e) in items {
+                    walk_expr(e, target_depth, origin);
+                }
+            }
+            Op::Let(Binding::Slot { expr, .. }) | Op::Filter(expr) => {
+                walk_expr(expr, target_depth, origin);
+            }
+            Op::Aggregate { keys, calls } => {
+                for (_, e) in keys {
+                    walk_expr(e, target_depth, origin);
+                }
+                for (_, c) in calls {
+                    if let Some(a) = &mut c.arg {
+                        walk_expr(a, target_depth, origin);
+                    }
+                    if let Some(f) = &mut c.filter {
+                        walk_expr(f, target_depth, origin);
+                    }
+                }
+            }
+            Op::Window { partition, order, calls } => {
+                for e in partition {
+                    walk_expr(e, target_depth, origin);
+                }
+                for k in order {
+                    walk_expr(&mut k.expr, target_depth, origin);
+                }
+                for (_, c) in calls {
+                    for a in &mut c.args {
+                        walk_expr(a, target_depth, origin);
+                    }
+                    if let Some(f) = &mut c.filter {
+                        walk_expr(f, target_depth, origin);
+                    }
+                }
+            }
+            Op::Sort(_) | Op::Limit { .. } => {}
+        }
+    }
+}
+
 // Move a key expression from join columns into its child's domain.
 fn rebase(x: Expr, origin: &HashMap<Id, Id>) -> Expr {
     let kind = match x.kind {
         Kind::Ref(id) => Kind::Ref(origin.get(&id).copied().unwrap_or(id)),
+        Kind::OuterRef { depth, id } => Kind::OuterRef { depth, id },
         Kind::Call(b, args) => Kind::Call(b, args.into_iter().map(|a| rebase(a, origin)).collect()),
         Kind::With(id, v, body) => {
             Kind::With(id, Box::new(rebase(*v, origin)), Box::new(rebase(*body, origin)))
         }
         Kind::Guard(id, t, body) => Kind::Guard(id, t, Box::new(rebase(*body, origin))),
+        Kind::ScalarSubquery { mut subquery, outer_refs } => {
+            rebase_outer_in_stage(&mut subquery, 1, origin);
+            let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
+            Kind::ScalarSubquery { subquery, outer_refs }
+        }
+        Kind::Exists { mut subquery, negated, outer_refs } => {
+            rebase_outer_in_stage(&mut subquery, 1, origin);
+            let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
+            Kind::Exists { subquery, negated, outer_refs }
+        }
+        Kind::InSubquery { expr, mut subquery, negated, outer_refs } => {
+            rebase_outer_in_stage(&mut subquery, 1, origin);
+            let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
+            Kind::InSubquery { expr: Box::new(rebase(*expr, origin)), subquery, negated, outer_refs }
+        }
         lit @ Kind::Lit(_) => lit,
     };
     Expr { kind, ..x }
+}
+
+fn count_cte_refs_in_expr(e: &Expr, counts: &mut HashMap<CteId, usize>) {
+    match &e.kind {
+        Kind::Call(_, args) => {
+            for a in args {
+                count_cte_refs_in_expr(a, counts);
+            }
+        }
+        Kind::With(_, v, b) => {
+            count_cte_refs_in_expr(v, counts);
+            count_cte_refs_in_expr(b, counts);
+        }
+        Kind::Guard(_, _, b) => count_cte_refs_in_expr(b, counts),
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            count_cte_refs(subquery, counts);
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            count_cte_refs_in_expr(expr, counts);
+            count_cte_refs(subquery, counts);
+        }
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => {}
+    }
+}
+
+fn add_saturated_cte_refs(dst: &mut HashMap<CteId, usize>, id: CteId, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let entry = dst.entry(id).or_default();
+    *entry = entry.saturating_add(delta).min(2);
+}
+
+fn count_cte_refs(stage: &Stage, counts: &mut HashMap<CteId, usize>) {
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, .. }) => {
+            add_saturated_cte_refs(counts, *id, 1);
+        }
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            for r in rows {
+                for e in r {
+                    count_cte_refs_in_expr(e, counts);
+                }
+            }
+        }
+        Input::Leaf(_) => {}
+        Input::Set { left, right, .. } => {
+            count_cte_refs(left, counts);
+            count_cte_refs(right, counts);
+        }
+        Input::Join { left, right, filter, .. } => {
+            count_cte_refs(left, counts);
+            count_cte_refs(right, counts);
+            if let Some(f) = filter {
+                count_cte_refs_in_expr(f, counts);
+            }
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            let mut local_counts: HashMap<CteId, usize> = HashMap::new();
+            count_cte_refs(body, &mut local_counts);
+            let mut inner_ids = std::collections::HashSet::with_capacity(ctes.len());
+            for cte in ctes {
+                inner_ids.insert(cte.id);
+            }
+            for cte in ctes.iter().rev() {
+                let parent_refs = local_counts.get(&cte.id).copied().unwrap_or(0);
+                if parent_refs > 0 {
+                    let mut dep_counts = HashMap::new();
+                    count_cte_refs(&cte.plan, &mut dep_counts);
+                    for (dep_id, dep_n) in dep_counts {
+                        add_saturated_cte_refs(
+                            &mut local_counts,
+                            dep_id,
+                            parent_refs.saturating_mul(dep_n),
+                        );
+                    }
+                }
+            }
+            for (id, n) in local_counts {
+                if !inner_ids.contains(&id) {
+                    add_saturated_cte_refs(counts, id, n);
+                }
+            }
+        }
+    }
+    for op in &stage.ops {
+        for e in op.exprs() {
+            count_cte_refs_in_expr(e, counts);
+        }
+    }
+}
+
+fn expr_has_draw(e: &Expr, cte_risk: &HashMap<CteId, (bool, bool)>) -> bool {
+    if e.produces_draw() || place::seeded(e) {
+        return true;
+    }
+    match &e.kind {
+        Kind::Call(_, args) => args.iter().any(|a| expr_has_draw(a, cte_risk)),
+        Kind::With(_, v, b) => expr_has_draw(v, cte_risk) || expr_has_draw(b, cte_risk),
+        Kind::Guard(_, _, b) => expr_has_draw(b, cte_risk),
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            stage_has_draw(subquery, cte_risk)
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            expr_has_draw(expr, cte_risk) || stage_has_draw(subquery, cte_risk)
+        }
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
+    }
+}
+
+fn stage_has_draw(stage: &Stage, cte_risk: &HashMap<CteId, (bool, bool)>) -> bool {
+    if stage.ops.iter().flat_map(Op::exprs).any(|e| expr_has_draw(e, cte_risk)) {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, .. }) => cte_risk.get(id).is_some_and(|r| r.0),
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            rows.iter().flatten().any(|e| expr_has_draw(e, cte_risk))
+        }
+        Input::Leaf(_) => false,
+        Input::Set { left, right, .. } => {
+            stage_has_draw(left, cte_risk) || stage_has_draw(right, cte_risk)
+        }
+        Input::Join { left, right, filter, .. } => {
+            stage_has_draw(left, cte_risk)
+                || stage_has_draw(right, cte_risk)
+                || filter.as_ref().is_some_and(|e| expr_has_draw(e, cte_risk))
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            ctes.iter().any(|c| stage_has_draw(&c.plan, cte_risk)) || stage_has_draw(body, cte_risk)
+        }
+    }
+}
+
+fn expr_has_fallible(e: &Expr, cte_risk: &HashMap<CteId, (bool, bool)>) -> bool {
+    if e.fallible() {
+        return true;
+    }
+    match &e.kind {
+        Kind::Call(_, args) => args.iter().any(|a| expr_has_fallible(a, cte_risk)),
+        Kind::With(_, v, b) => expr_has_fallible(v, cte_risk) || expr_has_fallible(b, cte_risk),
+        Kind::Guard(_, _, b) => expr_has_fallible(b, cte_risk),
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            stage_has_fallible(subquery, cte_risk)
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            expr_has_fallible(expr, cte_risk) || stage_has_fallible(subquery, cte_risk)
+        }
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
+    }
+}
+
+fn stage_has_fallible(stage: &Stage, cte_risk: &HashMap<CteId, (bool, bool)>) -> bool {
+    if stage.ops.iter().flat_map(Op::exprs).any(|e| expr_has_fallible(e, cte_risk)) {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, .. }) => cte_risk.get(id).is_some_and(|r| r.1),
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            rows.iter().flatten().any(|e| expr_has_fallible(e, cte_risk))
+        }
+        Input::Leaf(_) => false,
+        Input::Set { left, right, .. } => {
+            stage_has_fallible(left, cte_risk) || stage_has_fallible(right, cte_risk)
+        }
+        Input::Join { left, right, filter, .. } => {
+            stage_has_fallible(left, cte_risk)
+                || stage_has_fallible(right, cte_risk)
+                || filter.as_ref().is_some_and(|e| expr_has_fallible(e, cte_risk))
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            ctes.iter().any(|c| stage_has_fallible(&c.plan, cte_risk))
+                || stage_has_fallible(body, cte_risk)
+        }
+    }
+}
+
+fn expr_has_correlated_scalar_subquery(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::ScalarSubquery { outer_refs, .. } => !outer_refs.is_empty(),
+        Kind::Call(_, args) => args.iter().any(expr_has_correlated_scalar_subquery),
+        Kind::With(_, v, b) => {
+            expr_has_correlated_scalar_subquery(v) || expr_has_correlated_scalar_subquery(b)
+        }
+        Kind::Guard(_, _, b) => expr_has_correlated_scalar_subquery(b),
+        Kind::InSubquery { expr, .. } => expr_has_correlated_scalar_subquery(expr),
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) | Kind::Exists { .. } => false,
+    }
+}
+
+fn contains_in_subquery(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::InSubquery { .. } => true,
+        Kind::Call(b, args) if matches!(b.def.id, Func::Not | Func::And | Func::Or) => {
+            args.iter().any(contains_in_subquery)
+        }
+        _ => false,
+    }
+}
+
+/// Pushes `NOT` down through `NOT`/`AND`/`OR` subtrees containing `InSubquery`
+/// via De Morgan's laws to match Spark 4.3.0's `BooleanSimplification` +
+/// `RewritePredicateSubquery` (`ExistenceJoin`) null semantics.
+fn push_not_in_subquery(e: Expr, ctx: &Ctx) -> Result<Expr> {
+    let nullable = e.nullable;
+    match e.kind {
+        Kind::InSubquery { expr, subquery, negated, outer_refs } => Ok(Expr {
+            kind: Kind::InSubquery { expr, subquery, negated: !negated, outer_refs },
+            ty: T::Boolean,
+            nullable,
+        }),
+        Kind::Call(b, mut args) if b.def.id == Func::Not && contains_in_subquery(&args[0]) => {
+            Ok(args.remove(0))
+        }
+        Kind::Call(b, mut args)
+            if b.def.id == Func::And
+                && (contains_in_subquery(&args[0]) || contains_in_subquery(&args[1])) =>
+        {
+            let r = push_not_in_subquery(args.pop().unwrap(), ctx)?;
+            let l = push_not_in_subquery(args.pop().unwrap(), ctx)?;
+            Func::Or.bind(vec![l, r], ctx)
+        }
+        Kind::Call(b, mut args)
+            if b.def.id == Func::Or
+                && (contains_in_subquery(&args[0]) || contains_in_subquery(&args[1])) =>
+        {
+            let r = push_not_in_subquery(args.pop().unwrap(), ctx)?;
+            let l = push_not_in_subquery(args.pop().unwrap(), ctx)?;
+            Func::And.bind(vec![l, r], ctx)
+        }
+        _ => Func::Not.bind(vec![e], ctx),
+    }
 }
 
 // A stage is a spine of unary nodes above one input. Strip the spine
@@ -593,23 +1056,338 @@ impl Binder<'_> {
     // frame stays small: every heavy step is a separate, non-inlined call.
     fn analyze_stage(&mut self, p: ir::Plan, depth: usize) -> Result<Box<Analyzed>> {
         check_stage_depth(depth)?;
-        let mut spine = self.spine(p)?;
-        let plan_id = spine.root.plan_id;
-        match std::mem::replace(&mut spine.root.node, Node::Empty { one_row: false }) {
-            Node::SetOp { op: ir::SetOpKind::Union, all, by_name, allow_missing, left, right }
-                if !allow_missing || by_name =>
-            {
-                let children = self.children(left, right, depth, false)?;
-                self.set_node(children, all, by_name, allow_missing, plan_id, spine.sort.take())?;
+        let prev_depth = self.stage_depth;
+        self.stage_depth = depth;
+        let res = (|| {
+            let mut spine = self.spine(p)?;
+            let plan_id = spine.root.plan_id;
+            match std::mem::replace(&mut spine.root.node, Node::Empty { one_row: false }) {
+                Node::SetOp { op: ir::SetOpKind::Union, all, by_name, allow_missing, left, right }
+                    if !allow_missing || by_name =>
+                {
+                    let children = self.children(left, right, depth, false)?;
+                    self.set_node(children, all, by_name, allow_missing, plan_id, spine.sort.take())?;
+                }
+                Node::Join { left, right, kind, on, using, natural } => {
+                    let children = self.children(left, right, depth, true)?;
+                    self.join(children, kind, on, &using, natural)?;
+                    self.finish_node(plan_id, spine.sort.take(), false)?;
+                }
+                Node::WithCtes { input, ctes } => {
+                    self.with_ctes(*input, ctes, depth, plan_id, spine.sort.take())?;
+                }
+                node => self.source(node, plan_id, spine.sort.take())?,
             }
-            Node::Join { left, right, kind, on, using, natural } => {
-                let children = self.children(left, right, depth, true)?;
-                self.join(children, kind, on, &using, natural)?;
-                self.finish_node(plan_id, spine.sort.take(), false)?;
-            }
-            node => self.source(node, plan_id, spine.sort.take())?,
+            self.finish_stage(spine)
+        })();
+        self.stage_depth = prev_depth;
+        res
+    }
+
+    fn save_stage(&mut self) -> SavedStage {
+        SavedStage {
+            input: self.input.take(),
+            ops: std::mem::take(&mut self.ops),
+            output: std::mem::take(&mut self.output),
+            aggregates: std::mem::take(&mut self.aggregates),
+            plan_ids: std::mem::take(&mut self.plan_ids),
+            hidden: std::mem::take(&mut self.hidden),
+            using_hidden: std::mem::take(&mut self.using_hidden),
+            order_input: std::mem::take(&mut self.order_input),
+            sql_order: std::mem::replace(&mut self.sql_order, false),
+            plans: std::mem::take(&mut self.plans),
+            lateral: std::mem::take(&mut self.lateral),
+            generator_aliases: std::mem::take(&mut self.generator_aliases),
+            allow_window: std::mem::replace(&mut self.allow_window, false),
+            pending_windows: std::mem::take(&mut self.pending_windows),
+            forbid_subquery: std::mem::replace(&mut self.forbid_subquery, false),
         }
-        self.finish_stage(spine)
+    }
+
+    fn restore_stage(&mut self, saved: SavedStage) {
+        self.input = saved.input;
+        self.ops = saved.ops;
+        self.output = saved.output;
+        self.aggregates = saved.aggregates;
+        self.plan_ids = saved.plan_ids;
+        self.hidden = saved.hidden;
+        self.using_hidden = saved.using_hidden;
+        self.order_input = saved.order_input;
+        self.sql_order = saved.sql_order;
+        self.plans = saved.plans;
+        self.lateral = saved.lateral;
+        self.generator_aliases = saved.generator_aliases;
+        self.allow_window = saved.allow_window;
+        self.pending_windows = saved.pending_windows;
+        self.forbid_subquery = saved.forbid_subquery;
+    }
+
+    #[inline(never)]
+    fn with_ctes(
+        &mut self,
+        body_plan: ir::Plan,
+        ctes: Vec<(String, ir::Plan)>,
+        depth: usize,
+        plan_id: Option<i64>,
+        sort: Option<Sort>,
+    ) -> Result<()> {
+        self.ctes.push(HashMap::new());
+        let mut analyzed_defs: Vec<(CteId, Stage)> = Vec::with_capacity(ctes.len());
+        let outer_plan_ids = std::mem::take(&mut self.plan_ids);
+        let prev_boundary = self.cte_outer_boundary;
+        self.cte_outer_boundary = self.outer_scopes.len();
+
+        let def_result: Result<()> = (|| {
+            for (name, cte_plan) in ctes {
+                check_names([&name])?;
+                let cte_analyzed = *self.analyze_stage(cte_plan, depth + 1)?;
+                self.plan_ids.clear();
+                let cte_id = self.budget.cte_id()?;
+                let risk = (
+                    stage_has_draw(&cte_analyzed.stage, &self.cte_risk),
+                    stage_has_fallible(&cte_analyzed.stage, &self.cte_risk),
+                );
+                self.cte_risk.insert(cte_id, risk);
+                let entry = CteEntry { id: cte_id, output: cte_analyzed.stage.output.clone() };
+                analyzed_defs.push((cte_id, cte_analyzed.stage));
+                self.ctes.last_mut().expect("cte frame").insert(name.to_ascii_lowercase(), entry);
+            }
+            Ok(())
+        })();
+
+        self.cte_outer_boundary = prev_boundary;
+        if let Err(err) = def_result {
+            self.ctes.pop();
+            self.plan_ids = outer_plan_ids;
+            return Err(err);
+        }
+
+        self.plan_ids = outer_plan_ids;
+        let body_res = self.analyze_stage(body_plan, depth + 1);
+        self.ctes.pop();
+        let mut body_analyzed = *body_res?;
+
+        // Count transitive effective references starting from the body (saturated
+        // at 2) so unused CTEs (already validated above) are dropped and any
+        // directly or transitively multi-referenced volatile/fallible CTE is rejected.
+        let mut ref_counts: HashMap<CteId, usize> = HashMap::new();
+        count_cte_refs(&body_analyzed.stage, &mut ref_counts);
+        for (cte_id, cte_stage) in analyzed_defs.iter().rev() {
+            let parent_refs = ref_counts.get(cte_id).copied().unwrap_or(0);
+            if parent_refs > 0 {
+                let mut dep_counts: HashMap<CteId, usize> = HashMap::new();
+                count_cte_refs(cte_stage, &mut dep_counts);
+                for (dep_id, dep_n) in dep_counts {
+                    add_saturated_cte_refs(
+                        &mut ref_counts,
+                        dep_id,
+                        parent_refs.saturating_mul(dep_n),
+                    );
+                }
+            }
+        }
+
+        let mut live_defs = Vec::new();
+        for (cte_id, cte_stage) in analyzed_defs {
+            let refs = ref_counts.get(&cte_id).copied().unwrap_or(0);
+            if refs == 0 {
+                continue;
+            }
+            let (has_draw, has_fallible) = self.cte_risk.get(&cte_id).copied().unwrap_or((false, false));
+            if refs > 1 && (has_draw || has_fallible) {
+                return Err(unsupported("multi", "volatile or fallible multi-referenced CTE"));
+            }
+            live_defs.push(CteDef { id: cte_id, plan: cte_stage, materialized: false });
+        }
+
+        if live_defs.is_empty() {
+            self.input = Some(std::mem::replace(
+                &mut body_analyzed.stage.input,
+                Input::Leaf(Leaf::One),
+            ));
+            self.ops = std::mem::take(&mut body_analyzed.stage.ops);
+            self.output = std::mem::take(&mut body_analyzed.stage.output);
+            self.aggregates = std::mem::take(&mut body_analyzed.stage.aggregates);
+            self.plans = body_analyzed.plans;
+            self.using_hidden = body_analyzed.using_hidden;
+            return self.finish_node(plan_id, sort, false);
+        }
+
+        let mut columns = Vec::with_capacity(body_analyzed.stage.output.len());
+        let mut remap: HashMap<Id, Id> = HashMap::new();
+        for a in &body_analyzed.stage.output {
+            let id = match remap.get(&a.id) {
+                Some(&existing) => existing,
+                None => {
+                    let fresh = self.budget.id()?;
+                    remap.insert(a.id, fresh);
+                    fresh
+                }
+            };
+            columns.push(Attr { id, ..a.clone() });
+        }
+        self.output = columns.clone();
+        self.input = Some(Input::WithCtes {
+            ctes: live_defs,
+            body: Box::new(body_analyzed.stage),
+            columns,
+            rows: None,
+        });
+        for (pid, occs) in body_analyzed.plans {
+            for occ in occs {
+                let remap_attr = |a: Attr| match remap.get(&a.id) {
+                    Some(&id) => Attr { id, ..a },
+                    None => a,
+                };
+                self.plans.entry(pid).or_default().push(Occurrence {
+                    attrs: occ.attrs.into_iter().map(remap_attr).collect(),
+                    metadata: occ.metadata.into_iter().map(remap_attr).collect(),
+                    was_hidden: occ.was_hidden.into_iter().map(|id| remap.get(&id).copied().unwrap_or(id)).collect(),
+                    ..occ
+                });
+            }
+        }
+        self.finish_node(plan_id, sort, false)
+    }
+
+    fn lookup_cte(&self, name: &str) -> Option<&CteEntry> {
+        let lower = name.to_ascii_lowercase();
+        self.ctes.iter().rev().find_map(|frame| frame.get(&lower))
+    }
+
+    #[inline(never)]
+    fn bind_subquery_plan(
+        &mut self,
+        plan: &ir::Plan,
+        group: Option<&aggregate::Grouping>,
+    ) -> Result<(Stage, Vec<Id>, Vec<String>)> {
+        if self.forbid_subquery {
+            return Err(unsupported("subquery", "subquery in ORDER BY"));
+        }
+        if group.is_some() && plan_has_filter_aggregate(plan) {
+            return Err(unsupported("subquery", "outer aggregate inside HAVING subquery WHERE"));
+        }
+        if self.outer_scopes.len() >= 16 {
+            return Err(unsupported("subquery", "subquery nesting depth exceeded"));
+        }
+        let scope = if let Some(g) = group {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (_, a) in &g.keys {
+                if seen.insert(a.id) {
+                    out.push(a.clone());
+                }
+            }
+            for a in &g.output {
+                if seen.insert(a.id) {
+                    out.push(a.clone());
+                }
+            }
+            OuterScope { output: out, using_hidden: vec![], plans: HashMap::new(), captured: vec![] }
+        } else {
+            OuterScope {
+                output: self.output.clone(),
+                using_hidden: self.using_hidden.clone(),
+                plans: self.plans.clone(),
+                captured: vec![],
+            }
+        };
+        self.outer_scopes.push(scope);
+        let saved = self.save_stage();
+        let sub_depth = self.stage_depth + 1;
+        let res = self.analyze_stage(plan.clone(), sub_depth);
+        self.restore_stage(saved);
+        let popped = self.outer_scopes.pop().expect("outer scope");
+        let sub = res?.stage;
+        if stage_has_draw(&sub, &self.cte_risk) || stage_has_fallible(&sub, &self.cte_risk) {
+            return Err(unsupported("subquery", "fallible or volatile subquery"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut outer_refs = Vec::new();
+        let mut outer_names = Vec::new();
+        for (id, name) in popped.captured {
+            if seen.insert(id) {
+                outer_refs.push(id);
+                outer_names.push(name);
+            }
+        }
+        Ok((sub, outer_refs, outer_names))
+    }
+
+    fn resolve_outer_column(&mut self, name: &[String], plan_id: Option<i64>) -> Result<Option<(String, Expr)>> {
+        check_names(name)?;
+        let len = self.outer_scopes.len();
+        for rev_idx in 0..len {
+            let scope_idx = len - 1 - rev_idx;
+            let found = {
+                let scope = &self.outer_scopes[scope_idx];
+                if let Some(pid) = plan_id {
+                    if let Some(occs) = scope.plans.get(&pid) {
+                        let mut found_vis: Vec<(&Attr, bool)> = vec![];
+                        let mut found_hid: Vec<(&Attr, bool)> = vec![];
+                        let mut pruned = false;
+                        for occ in occs {
+                            let (attr, from_meta) = match lookup(&occ.attrs, name)? {
+                                Some(a) => (a, false),
+                                None if name.len() > 1 => match lookup(&occ.metadata, name)? {
+                                    Some(a) => (a, true),
+                                    None => continue,
+                                },
+                                None => continue,
+                            };
+                            let in_output = scope.output.iter().any(|a| a.id == attr.id);
+                            let in_hidden = scope.using_hidden.iter().any(|a| a.id == attr.id);
+                            if !in_output && !in_hidden {
+                                if !occ.dropped_by_join {
+                                    pruned = true;
+                                }
+                            } else if in_output && !from_meta && !occ.was_hidden.contains(&attr.id) {
+                                if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
+                                    found_vis.push((attr, occ.direct));
+                                }
+                            } else if !found_hid.iter().any(|(f, _)| f.id == attr.id) {
+                                found_hid.push((attr, occ.direct));
+                            }
+                        }
+                        let found_slice = if !found_vis.is_empty() { &found_vis } else { &found_hid };
+                        let mut direct = found_slice.iter().filter(|(_, d)| *d);
+                        match (found_slice.as_slice(), direct.next(), direct.next()) {
+                            ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Some((*attr).clone()),
+                            ([], ..) if pruned => {
+                                return Err(unsupported("missing-reference", "pruned DataFrame column"));
+                            }
+                            ([], ..) => None,
+                            _ => return Err(ambiguous_frame(name)),
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(a) = lookup(&scope.output, name)? {
+                    Some(a.clone())
+                } else if name.len() > 1 {
+                    lookup(&scope.using_hidden, name)?.cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(attr) = found {
+                if scope_idx < self.cte_outer_boundary {
+                    return Err(unsupported("multi", "correlated CTE inside subquery"));
+                }
+                self.outer_scopes[scope_idx].captured.push((attr.id, attr.name.clone()));
+                let depth = (rev_idx + 1) as u32;
+                let label = name.last().cloned().unwrap_or_else(|| attr.name.clone());
+                return Ok(Some((
+                    label,
+                    Expr {
+                        kind: Kind::OuterRef { depth, id: attr.id },
+                        ty: attr.ty,
+                        nullable: attr.nullable,
+                    },
+                )));
+            }
+        }
+        Ok(None)
     }
 
     // A join plan_id may recur only as the same DataFrame in both branches;
@@ -852,6 +1630,12 @@ impl Binder<'_> {
                 }
                 if x.produces_draw() || place::seeded(&x) {
                     return Err(unsupported("join", "volatile expression in a join read"));
+                }
+                if expr_has_correlated_scalar_subquery(&x) {
+                    return Err(analysis(
+                        "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY",
+                        ["Join".into()],
+                    ));
                 }
                 split_on(x, &origin, &mut keys, &mut residual);
             }
@@ -1497,7 +2281,32 @@ impl Binder<'_> {
                 return Err(unsupported("multi", "set or CTE"));
             }
             Node::Files(raw) => self.scan(ScanKey::Files(raw))?,
-            Node::Table { name } => self.scan(ScanKey::Table(name))?,
+            Node::Table { name } => {
+                if let [single] = name.as_slice()
+                    && let Some(entry) = self.lookup_cte(single).cloned()
+                {
+                    let mut id_map: HashMap<Id, Id> = HashMap::new();
+                    let mut attrs = Vec::with_capacity(entry.output.len());
+                    for a in &entry.output {
+                        let id = match id_map.entry(a.id) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                *e.insert(self.budget.id()?)
+                            }
+                        };
+                        attrs.push(Attr {
+                            id,
+                            name: a.name.clone(),
+                            ty: a.ty.clone(),
+                            nullable: a.nullable,
+                            qualifier: Some(single.clone()),
+                        });
+                    }
+                    self.leaf(Leaf::CteRef { id: entry.id, columns: attrs.clone() }, attrs)?;
+                } else {
+                    self.scan(ScanKey::Table(name))?;
+                }
+            }
             Node::Drop { .. } => return Err(unsupported("drop-column", "DataFrame.drop")),
             Node::Rename { .. } => return Err(unsupported("rename-column", "withColumnsRenamed")),
             Node::LateralView { .. } => return Err(unsupported("lateral-view", "lateral view")),
@@ -1571,6 +2380,9 @@ impl Binder<'_> {
                 if aggregate::contains(&cond) {
                     return Err(self.invalid_aggregate("Filter", &cond)?);
                 }
+                if window::contains(&cond) {
+                    return Err(scalar::FuncKind::Window.reject("expression"));
+                }
                 let (name, x) = self.expr(&cond)?;
                 self.filter(name, x)?;
             }
@@ -1628,11 +2440,14 @@ impl Binder<'_> {
             self.order_input.clear();
         }
         self.sql_order = sql_ordinals;
+        let prev_forbid = self.forbid_subquery;
+        self.forbid_subquery = true;
         let mut keys = vec![];
         let mut lets = vec![];
         let mut needed = std::collections::HashSet::new();
         let ordinal_error =
             |i: i64, size: usize| analysis("ORDER_BY_POS_OUT_OF_RANGE", [i.to_string(), size.to_string()]);
+        let loop_res: Result<()> = (|| {
         for k in order {
             if aggregate::contains(&k.expr) {
                 return Err(self.invalid_aggregate("Sort", &k.expr)?);
@@ -1684,7 +2499,11 @@ impl Binder<'_> {
             };
             keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
         }
+        Ok(())
+        })();
+        self.forbid_subquery = prev_forbid;
         self.sql_order = false;
+        loop_res?;
         // Add missing attributes to the child once, before any
         // private keys. Stage.output remains the SELECT list.
         if let Some(Op::Let(Binding::Project(items))) = self.ops.last_mut() {
@@ -1742,6 +2561,15 @@ impl Binder<'_> {
                 }
             }
         }
+        let prev_allow_window = self.allow_window;
+        let prev_pending_windows = std::mem::take(&mut self.pending_windows);
+        self.allow_window = exprs.iter().any(window::contains);
+        if self.allow_window && exprs.iter().any(expr_contains_generator) {
+            self.allow_window = prev_allow_window;
+            self.pending_windows = prev_pending_windows;
+            return Err(unsupported("window-call", "generator alongside window function"));
+        }
+        let loop_res: Result<()> = (|| {
         for e in exprs {
             if let E::Star { target, plan_id } = e {
                 check_names(target.iter().flatten())?;
@@ -1795,10 +2623,21 @@ impl Binder<'_> {
                 self.lateral.push(name.clone());
             }
             let attr = if let E::Column { name: parts, plan_id } = &e {
-                // A plan-qualified reference carries the original node's qualifier.
-                let mut attr = self.column(parts, *plan_id)?.ok_or_else(|| unresolved_frame(parts))?.clone();
-                attr.name = name;
-                attr
+                if matches!(x.kind, Kind::OuterRef { .. }) {
+                    // Outer column reference inside a correlated subquery SELECT list
+                    // (including proto columns carrying an outer plan_id).
+                    let a = self.attr(name, x.ty.clone(), x.nullable)?;
+                    items.push((a.id, x));
+                    a
+                } else if let Some(mut attr) = self.column(parts, *plan_id)?.cloned() {
+                    // A plan-qualified reference carries the original node's qualifier.
+                    attr.name = name;
+                    attr
+                } else {
+                    let a = self.attr(name, x.ty.clone(), x.nullable)?;
+                    items.push((a.id, x));
+                    a
+                }
             } else {
                 let a = self.attr(name, x.ty.clone(), x.nullable)?;
                 items.push((a.id, x));
@@ -1818,6 +2657,14 @@ impl Binder<'_> {
             if !replaced {
                 out.push(attr)
             }
+        }
+        Ok(())
+        })();
+        self.allow_window = prev_allow_window;
+        let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending_windows);
+        loop_res?;
+        if !extracted_windows.is_empty() {
+            self.emit_window_stages(extracted_windows);
         }
         for c in &out {
             if !items.iter().any(|(i, _)| *i == c.id) {
@@ -1871,35 +2718,51 @@ impl Binder<'_> {
         }
         match e {
             E::Column { name, plan_id } => {
-                let found = self.column(name, *plan_id)?;
-                if found.is_none() {
-                    if let [base, .., _] = name.as_slice()
-                        && let Some(attr) = self.column(std::slice::from_ref(base), *plan_id)?
-                        && matches!(attr.ty, T::Null | T::Struct(_) | T::Map(..) | T::Array(..))
-                    {
-                        return Err(unsupported("field-extract", "nested field access"));
-                    }
-                    if !self.sql_order && self.hidden.iter().any(|a| matches_column(a, name)) {
-                        return Err(unsupported(
-                            "missing-reference",
-                            "expression needs a pruned input column",
-                        ));
-                    }
-                    if let [n] = name.as_slice()
-                        && self.generator_aliases.iter().any(|s| s.eq_ignore_ascii_case(n))
-                    {
-                        return Err(scalar::FuncKind::Generator.reject(n));
-                    }
-                    if matches!(name.as_slice(), [n] if self.lateral.iter().any(|s| s.eq_ignore_ascii_case(n)))
-                    {
-                        return Err(unsupported(
-                            "lateral-alias",
-                            "reference to an earlier select-list alias",
-                        ));
-                    }
+                let local_found = if let Some(pid) = plan_id
+                    && !self.plans.contains_key(pid)
+                    && !self.outer_scopes.is_empty()
+                {
+                    None
+                } else {
+                    self.column(name, *plan_id)?.cloned()
+                };
+                if let Some(a) = local_found {
+                    return Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()));
                 }
-                let a = found.ok_or_else(|| unresolved_column(name, &self.output))?;
-                Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()))
+                if !self.outer_scopes.is_empty()
+                    && let Some(outer) = self.resolve_outer_column(name, *plan_id)?
+                {
+                    return Ok(outer);
+                }
+                if plan_id.is_some() {
+                    // Re-run self.column to emit the exact Spark DataFrame error.
+                    let _ = self.column(name, *plan_id)?;
+                }
+                if let [base, .., _] = name.as_slice()
+                    && let Some(attr) = self.column(std::slice::from_ref(base), *plan_id)?
+                    && matches!(attr.ty, T::Null | T::Struct(_) | T::Map(..) | T::Array(..))
+                {
+                    return Err(unsupported("field-extract", "nested field access"));
+                }
+                if !self.sql_order && self.hidden.iter().any(|a| matches_column(a, name)) {
+                    return Err(unsupported(
+                        "missing-reference",
+                        "expression needs a pruned input column",
+                    ));
+                }
+                if let [n] = name.as_slice()
+                    && self.generator_aliases.iter().any(|s| s.eq_ignore_ascii_case(n))
+                {
+                    return Err(scalar::FuncKind::Generator.reject(n));
+                }
+                if matches!(name.as_slice(), [n] if self.lateral.iter().any(|s| s.eq_ignore_ascii_case(n)))
+                {
+                    return Err(unsupported(
+                        "lateral-alias",
+                        "reference to an earlier select-list alias",
+                    ));
+                }
+                Err(unresolved_column(name, &self.output))
             }
             E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group, filtered_update)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
@@ -2046,7 +2909,98 @@ impl Binder<'_> {
                 let x = expand(&name, args, ctx, &mut self.budget)?;
                 Ok((label, x))
             }
-            E::Window { .. } => Err(scalar::FuncKind::Window.reject("expression")),
+            E::Window { function, spec, ignore_nulls } => {
+                if !self.allow_window {
+                    return Err(scalar::FuncKind::Window.reject("expression"));
+                }
+                self.allow_window = false;
+                let res = self.bind_window_expr(function, spec, *ignore_nulls, group);
+                self.allow_window = true;
+                let (label, extracted) = res?;
+                let id = extracted.id;
+                let ty = extracted.call.ty.clone();
+                let nullable = extracted.call.nullable;
+                self.pending_windows.push(extracted);
+                Ok((label, Expr { kind: Kind::Ref(id), ty, nullable }))
+            }
+            E::ScalarSubquery(plan) => {
+                let (sub, outer_refs, outer_names) =
+                    self.bind_subquery_plan(plan, group.as_deref())?;
+                if sub.output.len() != 1 {
+                    return Err(analysis(
+                        "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN",
+                        [sub.output.len().to_string()],
+                    ));
+                }
+                let ty = sub.output[0].ty.clone();
+                Ok((
+                    format!("scalarsubquery({})", outer_names.join(", ")),
+                    Expr {
+                        kind: Kind::ScalarSubquery { subquery: Box::new(sub), outer_refs },
+                        ty,
+                        nullable: true,
+                    },
+                ))
+            }
+            E::Exists { subquery, negated } => {
+                let (sub, outer_refs, _) = self.bind_subquery_plan(subquery, group.as_deref())?;
+                if sub.output.is_empty() {
+                    return Err(unsupported("subquery", "zero-column EXISTS subquery"));
+                }
+                let label = if *negated { "(NOT exists())" } else { "exists()" };
+                Ok((
+                    label.into(),
+                    Expr {
+                        kind: Kind::Exists { subquery: Box::new(sub), negated: *negated, outer_refs },
+                        ty: T::Boolean,
+                        nullable: false,
+                    },
+                ))
+            }
+            E::InSubquery { expr, subquery, negated } => {
+                let (lhs_lbl, mut lhs) = self.scoped_expr(expr, group.as_deref_mut())?;
+                let (mut sub, outer_refs, _) =
+                    self.bind_subquery_plan(subquery, group.as_deref())?;
+                if sub.output.len() != 1 {
+                    return Err(unsupported("in-subquery", "IN subquery must return 1 column"));
+                }
+                let rhs_ty = sub.output[0].ty.clone();
+                let common = types::common_type(&lhs.ty, &rhs_ty, self.rules.ctx.mode == Mode::Ansi)
+                    .ok_or_else(|| unsupported("in-subquery", "incompatible IN subquery types"))?;
+                if !place::join_key_type(&common) && !matches!(common, T::Date | T::Timestamp | T::Null) {
+                    return Err(unsupported("in-subquery", "unsupported IN subquery key type"));
+                }
+                if lhs.ty != common {
+                    lhs = types::implicit_cast(lhs, &common, &self.rules.ctx)?;
+                }
+                if rhs_ty != common {
+                    let cast = types::implicit_cast(sub.output[0].reference(), &common, &self.rules.ctx)?;
+                    let id = self.budget.id()?;
+                    sub.output[0].id = id;
+                    sub.output[0].ty = common;
+                    sub.output[0].nullable = cast.nullable;
+                    sub.ops.push(Op::Let(Binding::Project(vec![(id, cast)])));
+                }
+                let nullable = lhs.nullable || sub.output[0].nullable;
+                let label = if *negated {
+                    format!("(NOT ({lhs_lbl} IN (listquery())))")
+                } else {
+                    format!("({lhs_lbl} IN (listquery()))")
+                };
+                Ok((
+                    label,
+                    Expr {
+                        kind: Kind::InSubquery {
+                            expr: Box::new(lhs),
+                            subquery: Box::new(sub),
+                            negated: *negated,
+                            outer_refs,
+                        },
+                        ty: T::Boolean,
+                        nullable,
+                    },
+                ))
+            }
             E::Function { filter: Some(_), .. } => Err(unsupported("agg-filter", "FILTER outside aggregate")),
             E::Function { .. } => Err(unsupported("distinct-call", "distinct function")),
             E::MultiAlias { .. } => Err(unsupported("multi-alias", "multiple aliases")),
@@ -2161,6 +3115,18 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
         });
     }
     let canonical = canonical_name(name);
+    if canonical == "not" && a.len() == 1 {
+        if contains_in_subquery(&a[0]) {
+            return push_not_in_subquery(a.remove(0), ctx);
+        }
+        if let Kind::Exists { subquery, negated, outer_refs } = a[0].kind.clone() {
+            return Ok(Expr {
+                kind: Kind::Exists { subquery, negated: !negated, outer_refs },
+                ty: T::Boolean,
+                nullable: false,
+            });
+        }
+    }
     let def = scalar::lookup(canonical)?;
     for (i, x) in a.iter_mut().enumerate() {
         if def.folds_argument(i) && x.foldable() && !x.atom() {

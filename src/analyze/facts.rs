@@ -211,6 +211,13 @@ pub(super) fn input(leaf: &Leaf, cols: &mut Columns, aggregating: bool) -> Sourc
             }
             *rows
         }
+        Leaf::CteRef { columns, .. } => {
+            cols.extend(columns.iter().map(|c| (c.id, Fact { nonnull: !c.nullable, ..Fact::default() })));
+            return SourceProperties {
+                rows: Rows { static_min_rows: 0, static_max_rows: u64::MAX },
+                has_ordinal: false,
+            };
+        }
     };
     SourceProperties { rows: Rows::exact(n), has_ordinal: true }
 }
@@ -243,6 +250,153 @@ fn integral_domain(t: &T) -> Option<Interval> {
     };
     let half = 1i128 << (bits - 1);
     Some((-half, half - 1))
+}
+
+pub(super) fn window_column(nullable: bool) -> Fact {
+    Fact { nonnull: !nullable, ..Fact::default() }
+}
+
+pub(super) fn window_agg_safe(call: &WindowCall, rows: Rows, cols: &Columns) -> bool {
+    let Some(arg) = call.args.first() else {
+        return true;
+    };
+    let n = rows.static_max_rows;
+    let input = infer(arg, cols);
+    match call.func {
+        WindowFunc::Sum if types::is_integral(&arg.ty) => {
+            if n == u64::MAX {
+                return false;
+            }
+            let interval = if n == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+                (0, 0)
+            } else {
+                let Some(r) = input.range.or(input.contribution).or_else(|| integral_domain(&arg.ty)) else {
+                    return false;
+                };
+                r
+            };
+            let (l, h) = interval;
+            if l > h || !fits(&arg.ty, interval) {
+                return false;
+            }
+            let count = i128::from(n);
+            fits(&T::Long, (count * l.min(0), count * h.max(0)))
+        }
+        WindowFunc::Sum | WindowFunc::Avg if types::is_fractional(&arg.ty) => {
+            n <= 2 || input.integer_origin.is_some_and(|r| exact_double(n, r))
+        }
+        WindowFunc::Avg if types::is_integral(&arg.ty) => {
+            if n == u64::MAX {
+                return false;
+            }
+            let interval = if n == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+                (0, 0)
+            } else {
+                let Some(r) = input.range.or(input.contribution).or_else(|| integral_domain(&arg.ty)) else {
+                    return false;
+                };
+                r
+            };
+            let (l, h) = interval;
+            l <= h && fits(&arg.ty, interval) && exact_double(n, interval)
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn window_range_offset_safe(
+    key: &Expr,
+    desc: bool,
+    start: &RangeBound,
+    end: &RangeBound,
+    cols: &Columns,
+) -> bool {
+    let mut offsets: Vec<(i128, i8, bool)> = Vec::new();
+    for bound in [start, end] {
+        match bound {
+            RangeBound::Preceding(RangeOffset::Exact { value, scale }) => {
+                offsets.push((*value, *scale, true));
+            }
+            RangeBound::Following(RangeOffset::Exact { value, scale }) => {
+                offsets.push((*value, *scale, false));
+            }
+            _ => {}
+        }
+    }
+    if offsets.is_empty() {
+        return true;
+    }
+    let input = infer(key, cols);
+    if types::is_integral(&key.ty) {
+        let Some((lo, hi)) = input.range else {
+            return false;
+        };
+        if lo > hi || !fits(&key.ty, (lo, hi)) {
+            return false;
+        }
+        for (value, scale, preceding) in offsets {
+            if scale != 0 {
+                return false;
+            }
+            // Spark computes `Add(key, boundOffset)` in `key.ty`, flipping sign for DESC.
+            let raw_signed = if preceding {
+                match value.checked_neg() {
+                    Some(v) => v,
+                    None => return false,
+                }
+            } else {
+                value
+            };
+            let bound_offset = if desc {
+                match raw_signed.checked_neg() {
+                    Some(v) => v,
+                    None => return false,
+                }
+            } else {
+                raw_signed
+            };
+            if !fits(&key.ty, (raw_signed, raw_signed))
+                || !fits(&key.ty, (bound_offset, bound_offset))
+            {
+                return false;
+            }
+            let Some(new_lo) = lo.checked_add(bound_offset) else {
+                return false;
+            };
+            let Some(new_hi) = hi.checked_add(bound_offset) else {
+                return false;
+            };
+            if !fits(&key.ty, (new_lo.min(new_hi), new_lo.max(new_hi))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if let T::Decimal(p, s) = key.ty {
+        let Some(key_mag) = input.decimal_magnitude else {
+            return false;
+        };
+        let Some(limit) = 10u128.checked_pow(u32::from(p)).map(|v| v - 1) else {
+            return false;
+        };
+        for (value, scale, _) in offsets {
+            if i32::from(scale) > i32::from(s) {
+                return false;
+            }
+            let shift = (i32::from(s) - i32::from(scale)) as u32;
+            let Some(mult) = 10u128.checked_pow(shift) else {
+                return false;
+            };
+            let Some(scaled_off) = value.unsigned_abs().checked_mul(mult) else {
+                return false;
+            };
+            if key_mag.checked_add(scaled_off).is_none_or(|m| m > limit) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn exact_double(n: u64, (l, h): Interval) -> bool {
@@ -501,6 +655,19 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             if let Some(c) = cols.get(i) {
                 f = *c;
             }
+        }
+        Kind::OuterRef { .. } | Kind::Exists { .. } => {}
+        Kind::ScalarSubquery { .. } => {
+            if e.fallible() {
+                f.risk = true;
+                f.partial = true;
+            }
+        }
+        Kind::InSubquery { expr, .. } => {
+            let inner = infer(expr, cols);
+            f.volatile = inner.volatile;
+            f.risk = inner.risk;
+            f.partial = inner.partial;
         }
         Kind::Lit(l) => {
             let is_null = matches!(l, L::Null(_));

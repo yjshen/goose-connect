@@ -460,10 +460,12 @@ async fn run_gate_p0_matrix(backend: &PlanBackend, label: &str) {
                 },
                 ExprNode::Column { index: 0 },
                 ExprNode::ExternalScalar {
-                    namespace: SPARK_NAMESPACE.into(),
-                    name: "raise_error".into(),
-                    version: KERNEL_VERSION,
-                    payload: payload.clone(),
+                    func: goose_plan::PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "raise_error".into(),
+                        version: KERNEL_VERSION,
+                        payload: payload.clone(),
+                    },
                     args: vec![ExprId(3)],
                 },
                 ExprNode::Literal {
@@ -515,8 +517,8 @@ async fn run_gate_p0_matrix(backend: &PlanBackend, label: &str) {
         assert!(
             env.exprs.iter().any(|e| matches!(
                 e,
-                ExprNode::ExternalScalar { namespace, name, version: 1, .. }
-                if namespace == "spark" && name == "try_add"
+                ExprNode::ExternalScalar { func, .. }
+                if func.namespace == "spark" && func.name == "try_add" && func.version == 1
             )),
             "[{label}] case 5a must lower to spark.try_add"
         );
@@ -549,8 +551,8 @@ async fn run_gate_p0_matrix(backend: &PlanBackend, label: &str) {
         assert!(
             env.exprs.iter().any(|e| matches!(
                 e,
-                ExprNode::ExternalScalar { namespace, name, version: 1, .. }
-                if namespace == "spark" && name == "add"
+                ExprNode::ExternalScalar { func, .. }
+                if func.namespace == "spark" && func.name == "add" && func.version == 1
             )),
             "[{label}] case 6 must lower to spark.add"
         );
@@ -730,12 +732,14 @@ async fn gate_p0_remote_http_distributed_two_workers_end_to_end() {
 
 #[test]
 fn gate_p0_rejects_unported_p1_p2_operators_cleanly() {
-    // Window functions remain unsupported and must fail cleanly with U-window-call.
-    let plan = crate::from_sql::parse_query("SELECT row_number() OVER (ORDER BY id) FROM range(3)")
-        .expect("parse window query");
+    // Unsupported window functions (e.g. decimal window SUM) must fail cleanly with U-window-call.
+    let plan = crate::from_sql::parse_query(
+        "SELECT sum(CAST(id AS DECIMAL(10, 2))) OVER (ORDER BY id) FROM range(3)",
+    )
+    .expect("parse window query");
     let err = crate::analyze::analyze(plan, &Snapshot::default(), &HashMap::new())
         .err()
-        .expect("window function should return clean U-window-call error");
+        .expect("decimal window SUM should return clean U-window-call error");
     assert_eq!(err.code(), tonic::Code::Unimplemented);
     assert!(
         err.message().contains("[U-window-call]"),
@@ -880,20 +884,24 @@ fn p1_regression_spark_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
                 ],
                 aggr_exprs: vec![
                     goose_plan::PlanAggExpr::External {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "sum".into(),
-                        version: KERNEL_VERSION,
-                        payload: payload.clone(),
+                        func: goose_plan::PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "sum".into(),
+                            version: KERNEL_VERSION,
+                            payload: payload.clone(),
+                        },
                         args: vec![ExprId(2)],
                         distinct: false,
                         filter: None,
                         alias: "s".into(),
                     },
                     goose_plan::PlanAggExpr::External {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "avg".into(),
-                        version: KERNEL_VERSION,
-                        payload: payload.clone(),
+                        func: goose_plan::PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "avg".into(),
+                            version: KERNEL_VERSION,
+                            payload: payload.clone(),
+                        },
                         args: vec![ExprId(2)],
                         distinct: false,
                         filter: None,
@@ -969,20 +977,24 @@ fn p1_regression_spark_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
                 ],
                 aggr_exprs: vec![
                     goose_plan::PlanAggExpr::External {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "sum".into(),
-                        version: KERNEL_VERSION,
-                        payload: payload.clone(),
+                        func: goose_plan::PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "sum".into(),
+                            version: KERNEL_VERSION,
+                            payload: payload.clone(),
+                        },
                         args: vec![ExprId(2)],
                         distinct: false,
                         filter: None,
                         alias: "s".into(),
                     },
                     goose_plan::PlanAggExpr::External {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "avg".into(),
-                        version: KERNEL_VERSION,
-                        payload,
+                        func: goose_plan::PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "avg".into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
                         args: vec![ExprId(2)],
                         distinct: false,
                         filter: None,

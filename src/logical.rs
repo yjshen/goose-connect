@@ -6,6 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 use tonic::Status;
 
 pub type Id = u32;
+pub type CteId = u32;
 pub type Result<A> = std::result::Result<A, Status>;
 pub type Items = Vec<(Id, Expr)>;
 
@@ -51,12 +52,31 @@ pub struct Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Ref(Id),
+    OuterRef {
+        depth: u32,
+        id: Id,
+    },
     Lit(Literal),
     Call(Arc<Bound>, Vec<Expr>),
     // Analysis only. The body references the typed definition by its fresh id.
     With(Id, Box<Expr>, Box<Expr>),
     // The guard condition is an atom from an earlier evaluation step.
     Guard(Id, Test, Box<Expr>),
+    ScalarSubquery {
+        subquery: Box<Stage>,
+        outer_refs: Vec<Id>,
+    },
+    Exists {
+        subquery: Box<Stage>,
+        negated: bool,
+        outer_refs: Vec<Id>,
+    },
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Box<Stage>,
+        negated: bool,
+        outer_refs: Vec<Id>,
+    },
 }
 
 impl Expr {
@@ -84,7 +104,21 @@ impl Expr {
             Kind::Call(b, a) => check(b) || a.iter().any(|e| e.any(check)),
             Kind::With(_, c, x) => c.any(check) || x.any(check),
             Kind::Guard(_, _, x) => x.any(check),
-            _ => false,
+            Kind::InSubquery { expr, .. } => expr.any(check),
+            Kind::Ref(_)
+            | Kind::OuterRef { .. }
+            | Kind::Lit(_)
+            | Kind::ScalarSubquery { .. }
+            | Kind::Exists { .. } => false,
+        }
+    }
+    pub fn has_subquery(&self) -> bool {
+        match &self.kind {
+            Kind::ScalarSubquery { .. } | Kind::Exists { .. } | Kind::InSubquery { .. } => true,
+            Kind::Call(_, a) => a.iter().any(Self::has_subquery),
+            Kind::With(_, c, x) => c.has_subquery() || x.has_subquery(),
+            Kind::Guard(_, _, x) => x.has_subquery(),
+            Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
         }
     }
     // A reference can depend on a draw (Fact::volatile) without evaluating one.
@@ -92,7 +126,17 @@ impl Expr {
         self.any(|b| b.def.stability == crate::scalar::Stability::Volatile)
     }
     pub fn fallible(&self) -> bool {
-        self.any(|b| b.fallible)
+        fn walk(e: &Expr) -> bool {
+            match &e.kind {
+                Kind::Call(b, a) => b.fallible || a.iter().any(walk),
+                Kind::With(_, c, x) => walk(c) || walk(x),
+                Kind::Guard(_, _, x) => walk(x),
+                Kind::InSubquery { expr, .. } => walk(expr),
+                Kind::ScalarSubquery { subquery, .. } => !stage_at_most_one_row(subquery),
+                Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) | Kind::Exists { .. } => false,
+            }
+        }
+        walk(self)
     }
     pub fn foldable(&self) -> bool {
         fn scoped(e: &Expr, constants: &mut Vec<Id>) -> bool {
@@ -117,6 +161,7 @@ impl Expr {
             Kind::Ref(id) => {
                 ids.insert(*id);
             }
+            Kind::OuterRef { .. } => {}
             Kind::Call(_, a) => {
                 for e in a {
                     e.refs(ids)
@@ -130,6 +175,13 @@ impl Expr {
                 c.refs(ids);
                 x.refs(ids);
             }
+            Kind::ScalarSubquery { outer_refs, .. } | Kind::Exists { outer_refs, .. } => {
+                ids.extend(outer_refs.iter().copied());
+            }
+            Kind::InSubquery { expr, outer_refs, .. } => {
+                expr.refs(ids);
+                ids.extend(outer_refs.iter().copied());
+            }
             Kind::Lit(_) => {}
         }
     }
@@ -138,6 +190,7 @@ impl Expr {
             Kind::Call(_, a) => a.iter().map(Self::size).sum(),
             Kind::With(_, c, x) => c.size() + x.size(),
             Kind::Guard(_, _, x) => x.size(),
+            Kind::InSubquery { expr, .. } => expr.size(),
             Kind::Lit(Literal::String(s)) => s.len(),
             _ => 0,
         }
@@ -220,6 +273,80 @@ pub enum LocalBounds {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CteDef {
+    pub id: CteId,
+    pub plan: Stage,
+    pub materialized: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile,
+    PercentRank,
+    CumeDist,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    CountStar,
+    Count,
+    Min,
+    Max,
+    Sum,
+    Avg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowBound {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOffset {
+    Exact { value: i128, scale: i8 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeBound {
+    UnboundedPreceding,
+    Preceding(RangeOffset),
+    CurrentRow,
+    Following(RangeOffset),
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowFrame {
+    Rows { start: RowBound, end: RowBound },
+    Range { start: RangeBound, end: RangeBound },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowSortKey {
+    pub expr: Expr,
+    pub desc: bool,
+    pub first: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowCall {
+    pub func: WindowFunc,
+    pub args: Vec<Expr>,
+    pub frame: Option<WindowFrame>,
+    pub filter: Option<Expr>,
+    pub ignore_nulls: bool,
+    pub ty: T,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Leaf {
     Range { id: Id, start: i64, end: i64, step: i64, partitions: Option<i32> },
     One,
@@ -227,6 +354,7 @@ pub enum Leaf {
     Local { import: ImportId, columns: Vec<Id>, ord: Id, rows: u64, ranges: Vec<LocalBounds> },
     Values { columns: Vec<Id>, ord: Id, rows: Vec<Vec<Expr>> },
     Empty(Vec<(Id, T)>),
+    CteRef { id: CteId, columns: Vec<Attr> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +444,12 @@ pub enum Input {
         split: usize,
         rows: Option<Rows>,
     },
+    WithCtes {
+        ctes: Vec<CteDef>,
+        body: Box<Stage>,
+        columns: Vec<Attr>,
+        rows: Option<Rows>,
+    },
 }
 
 // A projection binds a group of expressions together. Placement lowers it
@@ -330,6 +464,7 @@ pub enum Binding {
 pub enum Op {
     Let(Binding),
     Aggregate { keys: Items, calls: Vec<(Id, AggCall)> },
+    Window { partition: Vec<Expr>, order: Vec<WindowSortKey>, calls: Vec<(Id, WindowCall)> },
     Filter(Expr),
     Sort(Vec<SortKey>),
     Limit { count: Option<u64>, offset: u64, order: Vec<SortKey> },
@@ -347,6 +482,11 @@ impl Op {
                 .iter()
                 .map(|(_, x)| x)
                 .chain(calls.iter().flat_map(|(_, call)| call.filter.iter().chain(&call.arg)))
+                .collect(),
+            Self::Window { partition, order, calls } => partition
+                .iter()
+                .chain(order.iter().map(|k| &k.expr))
+                .chain(calls.iter().flat_map(|(_, call)| call.filter.iter().chain(&call.args)))
                 .collect(),
             Self::Filter(e) | Self::Let(Binding::Slot { expr: e, .. }) => vec![e],
             Self::Sort(_) | Self::Limit { .. } => vec![],
@@ -369,6 +509,39 @@ pub fn check_stage_depth(depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Returns true only when `stage` is statically guaranteed to emit at most one
+/// row (so a `ScalarSubquery` wrapping it cannot raise `SCALAR_SUBQUERY_TOO_MANY_ROWS`).
+pub fn stage_at_most_one_row(stage: &Stage) -> bool {
+    if stage.ops.iter().any(|op| {
+        matches!(op, Op::Limit { count: Some(n), .. } if *n <= 1)
+            || matches!(op, Op::Aggregate { keys, .. } if keys.is_empty())
+    }) {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::One | Leaf::Empty(_)) => true,
+        Input::Leaf(Leaf::Values { rows, .. }) => rows.len() <= 1,
+        Input::Leaf(Leaf::Range { start, end, step, .. }) => {
+            if *step == 0 {
+                return false;
+            }
+            let diff = i128::from(*end) - i128::from(*start);
+            let s = i128::from(*step);
+            let count = if (s > 0 && diff <= 0) || (s < 0 && diff >= 0) {
+                0
+            } else {
+                let abs_diff = diff.unsigned_abs();
+                let abs_step = s.unsigned_abs();
+                abs_diff.div_ceil(abs_step)
+            };
+            count <= 1
+        }
+        Input::Leaf(Leaf::Local { rows, .. }) => *rows <= 1,
+        Input::WithCtes { body, .. } => stage_at_most_one_row(body),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     pub input: Input,
@@ -387,10 +560,19 @@ impl Drop for Stage {
         }
         let mut pending = vec![std::mem::replace(&mut self.input, Input::Leaf(Leaf::One))];
         while let Some(input) = pending.pop() {
-            if let Input::Set { mut left, mut right, .. } | Input::Join { mut left, mut right, .. } = input {
-                for child in [&mut left, &mut right] {
-                    pending.push(std::mem::replace(&mut child.input, Input::Leaf(Leaf::One)));
+            match input {
+                Input::Set { mut left, mut right, .. } | Input::Join { mut left, mut right, .. } => {
+                    for child in [&mut left, &mut right] {
+                        pending.push(std::mem::replace(&mut child.input, Input::Leaf(Leaf::One)));
+                    }
                 }
+                Input::WithCtes { mut ctes, mut body, .. } => {
+                    for cte in &mut ctes {
+                        pending.push(std::mem::replace(&mut cte.plan.input, Input::Leaf(Leaf::One)));
+                    }
+                    pending.push(std::mem::replace(&mut body.input, Input::Leaf(Leaf::One)));
+                }
+                Input::Leaf(_) => {}
             }
         }
     }
@@ -428,12 +610,22 @@ pub struct OccurrenceId(pub u32);
 #[derive(Clone, Default)]
 pub struct Budget {
     next: Id,
+    next_cte: CteId,
     occurrence: u32,
     cost: usize,
 }
 
 impl Budget {
     pub const LIMIT: usize = 1_048_576;
+
+    pub fn cte_id(&mut self) -> Result<CteId> {
+        if self.next_cte >= 256 {
+            return Err(crate::unsupported("expansion", "CTE budget"));
+        }
+        let id = self.next_cte;
+        self.next_cte += 1;
+        Ok(id)
+    }
 
     pub fn occurrence(&mut self) -> Result<OccurrenceId> {
         self.charge(1)?;

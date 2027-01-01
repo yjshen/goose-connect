@@ -82,6 +82,7 @@ fn stage_exports_only_declared_columns_and_replays_row_bounds() {
         }],
         row_anchor: None,
         bounds: None,
+        first_fields: vec![Some(("id".into(), T::Long))].into(),
     }));
     bad_scan.plan.output[0].nullable = false;
     assert_eq!(verify_placed(&bad_scan).unwrap_err().message(), "output nullability mismatch");
@@ -192,7 +193,7 @@ fn sort_and_prefix_are_one_statement() {
             !q.envelope
                 .nodes
                 .iter()
-                .any(|n| matches!(n, goose_plan::PlanNode::RowNumber { .. })),
+                .any(|n| matches!(n, goose_plan::PlanNode::Window { .. })),
             "{sql}"
         );
     }
@@ -410,6 +411,7 @@ fn scan() -> Leaf {
         }],
         bounds: None,
         row_anchor: None,
+        first_fields: vec![Some(("id".into(), T::Long))].into(),
     })
 }
 

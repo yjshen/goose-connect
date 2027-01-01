@@ -20,7 +20,8 @@ pub(super) fn range_rows(start: i64, end: i64, step: i64) -> u64 {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn place(r: &mut Read) -> Result<()> {
     let strict = contains_join(&r.plan);
-    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, false)?;
+    let ctes = HashMap::new();
+    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, false, &ctes)?;
     verify_placed(r)
 }
 
@@ -35,7 +36,8 @@ pub fn place(r: &mut Read) -> Result<()> {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn place_for_plan(r: &mut Read) -> Result<()> {
     let strict = contains_join(&r.plan);
-    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, true)?;
+    let ctes = HashMap::new();
+    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, true, &ctes)?;
     verify_placed_with(r, true)
 }
 
@@ -47,6 +49,10 @@ fn contains_join(plan: &Stage) -> bool {
         match &stage.input {
             Input::Join { .. } => return true,
             Input::Set { left, right, .. } => pending.extend([&**left, &**right]),
+            Input::WithCtes { ctes, body, .. } => {
+                pending.push(body);
+                pending.extend(ctes.iter().map(|c| &c.plan));
+            }
             Input::Leaf(_) => {}
         }
     }
@@ -61,7 +67,7 @@ fn place_stage(
     depth: usize,
     strict: bool,
 ) -> Result<VerifiedOutput> {
-    place_stage_with(plan, budget, ctx, depth, strict, false)
+    place_stage_with(plan, budget, ctx, depth, strict, false, &HashMap::new())
 }
 
 fn place_stage_with(
@@ -71,6 +77,7 @@ fn place_stage_with(
     depth: usize,
     strict: bool,
     allow_guarded_nullable_producers: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
@@ -85,17 +92,51 @@ fn place_stage_with(
     let mut input = Boundary::default();
     match &mut plan.input {
         Input::Set { left, right, columns, rows, order, .. } => {
-            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
-            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
+            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers, ctes)?;
+            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers, ctes)?;
             *rows = Some(l.rows.union(r.rows));
             if l.ordered && r.ordered {
                 *order = Some(SetOrder { branch: budget.id()?, position: budget.id()? });
             }
             input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
         }
+        Input::WithCtes { ctes: defs, body, columns, rows } => {
+            let mut child_ctes = ctes.clone();
+            for def in defs.iter_mut() {
+                let out = place_stage_with(
+                    &mut def.plan,
+                    budget,
+                    ctx,
+                    depth + 1,
+                    strict,
+                    allow_guarded_nullable_producers,
+                    &child_ctes,
+                )?;
+                child_ctes.insert(def.id, out);
+            }
+            let body_out = place_stage_with(
+                body,
+                budget,
+                ctx,
+                depth + 1,
+                strict,
+                allow_guarded_nullable_producers,
+                &child_ctes,
+            )?;
+            *rows = Some(body_out.rows);
+            let mut facts = Columns::new();
+            for (out_attr, (_, fact)) in columns.iter().zip(&body_out.columns) {
+                facts.insert(out_attr.id, facts::join_column(*fact, false));
+            }
+            input = Boundary {
+                columns: facts,
+                fallible: body_out.fallible,
+                peer_rows: body_out.peer_rows,
+            };
+        }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
-            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
-            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
+            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers, ctes)?;
+            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers, ctes)?;
             if let Some(expr) = filter.take() {
                 let mut child_cols: Columns =
                     l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
@@ -118,12 +159,13 @@ fn place_stage_with(
                     return Err(unsupported("join", "fallible or volatile join condition"));
                 }
                 let mut env = HashMap::new();
-                let expr = inline_with(expr, &mut env, budget, 1)?;
+                let mut expr = inline_with(expr, &mut env, budget, 1)?;
                 check_expr_depth(&expr, 1)?;
                 if forbidden(&expr) {
                     return Err(unsupported("join", "fallible or volatile join condition"));
                 }
                 check_join_filter_values(&expr, &mut child_cols, 1)?;
+                place_subqueries_in_expr(&mut expr, budget, ctx, allow_guarded_nullable_producers, ctes)?;
                 *filter = Some(expr);
             }
             let has_cond = !on.is_empty() || filter.is_some();
@@ -166,7 +208,12 @@ fn place_stage_with(
                                     walk(v, left_ids, right_ids) || walk(body, left_ids, right_ids)
                                 }
                                 Kind::Guard(_, _, body) => walk(body, left_ids, right_ids),
-                                Kind::Ref(_) | Kind::Lit(_) => false,
+                                Kind::InSubquery { expr, .. } => walk(expr, left_ids, right_ids),
+                                Kind::Ref(_)
+                                | Kind::OuterRef { .. }
+                                | Kind::Lit(_)
+                                | Kind::ScalarSubquery { .. }
+                                | Kind::Exists { .. } => false,
                             }
                         }
                         walk(e, &left_ids, &right_ids)
@@ -198,12 +245,44 @@ fn place_stage_with(
         }
         Input::Leaf(_) => {}
     }
-    normalize(plan, budget, &input.columns, strict && !allow_guarded_nullable_producers)?;
-    let output = schedule_with(plan, budget, ctx, input, allow_guarded_nullable_producers)?;
+    normalize_with(plan, budget, &input.columns, strict && !allow_guarded_nullable_producers, ctes)?;
+    let output = schedule_with(plan, budget, ctx, input, allow_guarded_nullable_producers, ctes)?;
     if strict && !allow_guarded_nullable_producers && (output.fallible || output.peer_rows) {
         return Err(unsupported("join", "fallible or peer-selected stage in a join read"));
     }
     Ok(output)
+}
+
+fn place_subqueries_in_expr(
+    e: &mut Expr,
+    budget: &mut Budget,
+    ctx: &Ctx,
+    allow_guarded_nullable_producers: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
+) -> Result<()> {
+    match &mut e.kind {
+        Kind::Call(_, args) => {
+            for a in args {
+                place_subqueries_in_expr(a, budget, ctx, allow_guarded_nullable_producers, ctes)?;
+            }
+        }
+        Kind::With(_, v, b) => {
+            place_subqueries_in_expr(v, budget, ctx, allow_guarded_nullable_producers, ctes)?;
+            place_subqueries_in_expr(b, budget, ctx, allow_guarded_nullable_producers, ctes)?;
+        }
+        Kind::Guard(_, _, b) => {
+            place_subqueries_in_expr(b, budget, ctx, allow_guarded_nullable_producers, ctes)?;
+        }
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            place_stage_with(subquery, budget, ctx, 1, false, allow_guarded_nullable_producers, ctes)?;
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            place_subqueries_in_expr(expr, budget, ctx, allow_guarded_nullable_producers, ctes)?;
+            place_stage_with(subquery, budget, ctx, 1, false, allow_guarded_nullable_producers, ctes)?;
+        }
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => {}
+    }
+    Ok(())
 }
 
 fn has_draw(plan: &Stage) -> bool {
@@ -235,7 +314,12 @@ fn check_expr_depth(e: &Expr, depth: usize) -> Result<()> {
             check_expr_depth(body, depth + 1)?;
         }
         Kind::Guard(_, _, body) => check_expr_depth(body, depth + 1)?,
-        Kind::Ref(_) | Kind::Lit(_) => {}
+        Kind::InSubquery { expr, .. } => check_expr_depth(expr, depth + 1)?,
+        Kind::Ref(_)
+        | Kind::OuterRef { .. }
+        | Kind::Lit(_)
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. } => {}
     }
     Ok(())
 }
@@ -265,7 +349,12 @@ fn check_join_filter_values(e: &Expr, cols: &mut Columns, depth: usize) -> Resul
             res?;
         }
         Kind::Guard(_, _, body) => check_join_filter_values(body, cols, depth + 1)?,
-        Kind::Ref(_) | Kind::Lit(_) => {}
+        Kind::InSubquery { expr, .. } => check_join_filter_values(expr, cols, depth + 1)?,
+        Kind::Ref(_)
+        | Kind::OuterRef { .. }
+        | Kind::Lit(_)
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. } => {}
     }
     Ok(())
 }
@@ -307,8 +396,18 @@ fn inline_with(
                 .collect::<Result<_>>()?;
             b.rebind(args)
         }
+        Kind::InSubquery { expr, subquery, negated, outer_refs } => {
+            let expr = inline_with(*expr, env, budget, depth + 1)?;
+            Ok(Expr {
+                kind: Kind::InSubquery { expr: Box::new(expr), subquery, negated, outer_refs },
+                ..e
+            })
+        }
         Kind::Guard(..) => Err(unsupported("join", "guarded expression in join filter")),
-        Kind::Lit(_) => Ok(e),
+        Kind::Lit(_)
+        | Kind::OuterRef { .. }
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. } => Ok(e),
     }
 }
 
@@ -530,6 +629,22 @@ fn verify_join_filter(
             }
             Kind::With(..) => return Err(Status::internal("unplaced shared input in join filter")),
             Kind::Guard(..) => return Err(Status::internal("guard in join filter")),
+            Kind::OuterRef { .. } => {}
+            Kind::ScalarSubquery { outer_refs, .. } | Kind::Exists { outer_refs, .. } => {
+                for id in outer_refs {
+                    if !outputs[0].contains_key(id) && !outputs[1].contains_key(id) {
+                        return Err(Status::internal("dangling join filter subquery outer reference"));
+                    }
+                }
+            }
+            Kind::InSubquery { expr, outer_refs, .. } => {
+                walk(expr, outputs, child_cols, for_plan, depth + 1)?;
+                for id in outer_refs {
+                    if !outputs[0].contains_key(id) && !outputs[1].contains_key(id) {
+                        return Err(Status::internal("dangling join filter subquery outer reference"));
+                    }
+                }
+            }
             Kind::Call(b, args) => {
                 b.verify(args, &x.ty, x.nullable)?;
                 if (!for_plan && (b.fallible || b.occurrence_id.is_some() || b.body.has_raise()))
@@ -558,10 +673,21 @@ fn source_facts(
     cols: &mut Columns,
     set: &Columns,
     aggregating: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
 ) -> Result<facts::SourceProperties> {
     match source {
+        Input::Leaf(Leaf::CteRef { id, columns }) => {
+            if let Some(cte_out) = ctes.get(id) {
+                for (col, (_, fact)) in columns.iter().zip(&cte_out.columns) {
+                    cols.insert(col.id, facts::join_column(*fact, false));
+                }
+                Ok(facts::SourceProperties { rows: cte_out.rows, has_ordinal: false })
+            } else {
+                Ok(facts::input(&Leaf::CteRef { id: *id, columns: columns.clone() }, cols, aggregating))
+            }
+        }
         Input::Leaf(leaf) => Ok(facts::input(leaf, cols, aggregating)),
-        Input::Set { rows, .. } | Input::Join { rows, .. } => {
+        Input::Set { rows, .. } | Input::Join { rows, .. } | Input::WithCtes { rows, .. } => {
             cols.clone_from(set);
             Ok(facts::SourceProperties {
                 rows: rows.ok_or_else(|| Status::internal("missing set row bounds"))?,
@@ -720,6 +846,24 @@ fn prune(source: &mut Input, ops: &mut Vec<Op>, output: &[Attr]) -> bool {
                     }
                 }
             }
+            Op::Window { partition, order, calls } => {
+                calls.retain(|(id, _)| live.contains(id));
+                if calls.is_empty() {
+                    *op = Op::Let(Binding::Project(vec![]));
+                } else {
+                    for p in partition {
+                        p.refs(&mut live);
+                    }
+                    for o in order {
+                        o.expr.refs(&mut live);
+                    }
+                    for (_, call) in calls {
+                        for x in call.filter.iter().chain(&call.args) {
+                            x.refs(&mut live);
+                        }
+                    }
+                }
+            }
             Op::Sort(keys) => live.extend(keys.iter().map(|k| k.id)),
             Op::Let(Binding::Slot { id, .. }) if !live.contains(id) => {
                 *op = Op::Let(Binding::Project(vec![]))
@@ -777,7 +921,18 @@ fn simplify_value(
 // S1-S3 shrink live operators or reduce Filter-above-Sort inversions.
 // S4-S8 shrink expressions or replace an alias with an atom. S9 runs once
 // on the resulting filter list, so inferred guards never feed this loop.
+#[cfg(test)]
 fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool) -> Result<()> {
+    normalize_with(plan, budget, set, strict, &HashMap::new())
+}
+
+fn normalize_with(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    set: &Columns,
+    strict: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
+) -> Result<()> {
     let source = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
     // dead filter. Recheck cells after VALUES coercions before cutting a prefix.
@@ -786,7 +941,8 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool)
     {
         return Err(unsupported("local", "fallible inline table"));
     }
-    let aggregating = !plan.aggregates.is_empty();
+    let aggregating = !plan.aggregates.is_empty()
+        || plan.ops.iter().any(|op| matches!(op, Op::Window { .. }));
     let mut dropped_partial = false;
     loop {
         // Only Empty can be pruned or introduced here. Never clone a subtree.
@@ -803,7 +959,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool)
         let last_slice = plan.ops.iter().rposition(|op| matches!(op, Op::Limit { .. }));
         let iter = std::mem::take(&mut plan.ops).into_iter();
         let mut cols = Columns::new();
-        let mut rows = source_facts(source, &mut cols, set, false)?.rows;
+        let mut rows = source_facts(source, &mut cols, set, false, ctes)?.rows;
         let mut ops = vec![];
         let mut aliases = HashMap::new();
         let mut previous_sort = None;
@@ -848,7 +1004,7 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool)
                 *source = Input::Leaf(Leaf::Empty(empty_cols));
                 ops.clear();
                 cols.clear();
-                source_facts(source, &mut cols, set, false)?;
+                source_facts(source, &mut cols, set, false, ctes)?;
                 aliases.clear();
             } else {
                 empty_tuple = false;
@@ -878,6 +1034,55 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns, strict: bool)
                     previous_sort = None;
                     aliases.clear();
                     ops.push(Op::Aggregate { keys, calls });
+                }
+                Op::Window { mut partition, mut order, mut calls } => {
+                    for p in &mut partition {
+                        if strict && infer(p, &cols).risk {
+                            return Err(unsupported("join", "fallible expression in a join read"));
+                        }
+                        *p = simplify_value(
+                            std::mem::replace(p, Expr::null(T::Null)),
+                            &aliases,
+                            &mut cols,
+                            budget,
+                            true,
+                        )?;
+                    }
+                    for o in &mut order {
+                        if strict && infer(&o.expr, &cols).risk {
+                            return Err(unsupported("join", "fallible expression in a join read"));
+                        }
+                        o.expr = simplify_value(
+                            std::mem::replace(&mut o.expr, Expr::null(T::Null)),
+                            &aliases,
+                            &mut cols,
+                            budget,
+                            true,
+                        )?;
+                    }
+                    for (id, call) in &mut calls {
+                        if let Some(pred) = call.filter.take() {
+                            if strict && infer(&pred, &cols).risk {
+                                return Err(unsupported("join", "fallible expression in a join read"));
+                            }
+                            call.filter = Some(simplify(pred, true, &aliases, &mut cols, budget)?);
+                        }
+                        for arg in &mut call.args {
+                            if strict && infer(arg, &cols).risk {
+                                return Err(unsupported("join", "fallible expression in a join read"));
+                            }
+                            *arg = simplify_value(
+                                std::mem::replace(arg, Expr::null(T::Null)),
+                                &aliases,
+                                &mut cols,
+                                budget,
+                                true,
+                            )?;
+                        }
+                        cols.insert(*id, facts::window_column(call.nullable));
+                    }
+                    previous_sort = None;
+                    ops.push(Op::Window { partition, order, calls });
                 }
                 Op::Let(Binding::Project(mut items)) => {
                     for (id, x) in &mut items {
@@ -1071,6 +1276,8 @@ type Path = Vec<(Id, Test)>;
 // the syntactic Project. Its recorded guard must dominate all later uses.
 struct Placement<'a> {
     budget: &'a mut Budget,
+    ctx: &'a Ctx,
+    ctes: &'a HashMap<CteId, VerifiedOutput>,
     ops: Vec<Op>,
     cols: Columns,
     pending: HashMap<Id, Expr>,
@@ -1212,7 +1419,62 @@ impl Placement<'_> {
                 self.force(id, path)?;
                 return Ok(e);
             }
-            Kind::Lit(_) => return Ok(e),
+            Kind::OuterRef { .. } | Kind::Lit(_) => return Ok(e),
+            Kind::ScalarSubquery { mut subquery, outer_refs } => {
+                for id in &outer_refs {
+                    self.force(*id, path)?;
+                }
+                place_stage_with(
+                    &mut subquery,
+                    self.budget,
+                    self.ctx,
+                    1,
+                    false,
+                    self.allow_guarded_nullable_producers,
+                    self.ctes,
+                )?;
+                return Ok(Expr {
+                    kind: Kind::ScalarSubquery { subquery, outer_refs },
+                    ..e
+                });
+            }
+            Kind::Exists { mut subquery, negated, outer_refs } => {
+                for id in &outer_refs {
+                    self.force(*id, path)?;
+                }
+                place_stage_with(
+                    &mut subquery,
+                    self.budget,
+                    self.ctx,
+                    1,
+                    false,
+                    self.allow_guarded_nullable_producers,
+                    self.ctes,
+                )?;
+                return Ok(Expr {
+                    kind: Kind::Exists { subquery, negated, outer_refs },
+                    ..e
+                });
+            }
+            Kind::InSubquery { expr, mut subquery, negated, outer_refs } => {
+                for id in &outer_refs {
+                    self.force(*id, path)?;
+                }
+                let expr = self.lower(*expr, path)?;
+                place_stage_with(
+                    &mut subquery,
+                    self.budget,
+                    self.ctx,
+                    1,
+                    false,
+                    self.allow_guarded_nullable_producers,
+                    self.ctes,
+                )?;
+                return Ok(Expr {
+                    kind: Kind::InSubquery { expr: Box::new(expr), subquery, negated, outer_refs },
+                    ..e
+                });
+            }
             Kind::With(id, x, body) => {
                 self.cols.insert(id, infer(&x, &self.cols));
                 self.pending.insert(id, *x);
@@ -1477,7 +1739,7 @@ fn schedule(
     ctx: &Ctx,
     input: Boundary,
 ) -> Result<VerifiedOutput> {
-    schedule_with(plan, budget, ctx, input, false)
+    schedule_with(plan, budget, ctx, input, false, &HashMap::new())
 }
 
 fn schedule_with(
@@ -1486,6 +1748,7 @@ fn schedule_with(
     ctx: &Ctx,
     input: Boundary,
     allow_guarded_nullable_producers: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
 ) -> Result<VerifiedOutput> {
     let source = &mut plan.input;
     let mut set_order = match source {
@@ -1493,6 +1756,7 @@ fn schedule_with(
         _ => None,
     };
     clamp(source, &plan.ops);
+    let has_windows = plan.ops.iter().any(|op| matches!(op, Op::Window { .. }));
     let mut ops = std::mem::take(&mut plan.ops).into_iter();
     if let Input::Leaf(Leaf::Values { rows, .. }) = source {
         // VALUES precedes every slot. Discharge foldable With keys here,
@@ -1502,7 +1766,7 @@ fn schedule_with(
         let mut refs = HashSet::new();
         for cell in rows.iter_mut().flatten().filter(|x| !x.atom()) {
             let value = std::mem::replace(cell, Expr::null(T::Null));
-            *cell = simplify_value(value, &aliases, &mut empty_cols, budget, !plan.aggregates.is_empty())?;
+            *cell = simplify_value(value, &aliases, &mut empty_cols, budget, !plan.aggregates.is_empty() || has_windows)?;
             cell.refs(&mut refs);
             if !refs.is_empty() {
                 return Err(unsupported("local", "unfolded shared input in VALUES"));
@@ -1511,10 +1775,12 @@ fn schedule_with(
     }
     let mut cols = Columns::new();
     let facts::SourceProperties { mut rows, has_ordinal } =
-        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty())?;
+        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty() || has_windows, ctes)?;
     let mut group_keys = HashSet::new();
     let mut p = Placement {
         budget,
+        ctx,
+        ctes,
         ops: vec![],
         cols,
         pending: HashMap::new(),
@@ -1566,6 +1832,61 @@ fn schedule_with(
                 random_order = false;
                 order.clear();
                 p.ops.push(Op::Aggregate { keys, calls });
+            }
+            Op::Window { mut partition, order: mut win_order, mut calls } => {
+                for key in &mut partition {
+                    let x = std::mem::replace(key, Expr::null(T::Null));
+                    *key = p.atom(x)?;
+                }
+                for key in &mut win_order {
+                    let x = std::mem::replace(&mut key.expr, Expr::null(T::Null));
+                    key.expr = p.atom(x)?;
+                }
+                for (_, call) in &mut calls {
+                    call.filter = call.filter.take().map(|f| p.column(f)).transpose()?;
+                    // Spark `Analyzer.scala:3633-3639`: window aggregate arguments and FILTER
+                    // predicates are extracted independently before the window operator.
+                    // Never guard fallible arguments with FILTER (which would mask ANSI errors).
+                    for arg in &mut call.args {
+                        let x = std::mem::replace(arg, Expr::null(T::Null));
+                        *arg = p.atom(x)?;
+                    }
+                    if matches!(call.func, WindowFunc::Sum | WindowFunc::Avg)
+                        && !facts::window_agg_safe(call, rows, &p.cols)
+                    {
+                        return Err(unsupported(
+                            "window-call",
+                            "unproved window aggregate exactness or overflow",
+                        ));
+                    }
+                    if let Some(WindowFrame::Range { start, end }) = &call.frame
+                        && (matches!(start, RangeBound::Preceding(_) | RangeBound::Following(_))
+                            || matches!(end, RangeBound::Preceding(_) | RangeBound::Following(_)))
+                        && !(win_order.len() == 1
+                            && facts::window_range_offset_safe(
+                                &win_order[0].expr,
+                                win_order[0].desc,
+                                start,
+                                end,
+                                &p.cols,
+                            ))
+                    {
+                        return Err(unsupported(
+                            "window-call",
+                            "unproved RANGE offset overflow",
+                        ));
+                    }
+                }
+                for (id, call) in &calls {
+                    p.cols.insert(*id, facts::window_column(call.nullable));
+                }
+                ordinal = None;
+                set_order = None;
+                unique = false;
+                random_order = false;
+                p.filter_barrier = None;
+                order.clear();
+                p.ops.push(Op::Window { partition, order: win_order, calls });
             }
             Op::Let(Binding::Project(items)) => {
                 if ordinal.is_none() && items.iter().any(|(_, x)| x.produces_draw()) {
@@ -1804,7 +2125,8 @@ fn verify_placed(r: &Read) -> Result<()> {
 
 fn verify_placed_with(r: &Read, for_plan: bool) -> Result<()> {
     let strict = contains_join(&r.plan);
-    let output = verify_stage_with(&r.plan, &r.imports, 1, &mut HashSet::new(), strict, for_plan)?;
+    let ctes = HashMap::new();
+    let output = verify_stage_with(&r.plan, &r.imports, 1, &mut HashSet::new(), strict, for_plan, &ctes)?;
     debug_assert_eq!(output.columns.len(), r.plan.output.len());
     debug_assert!(output.rows.static_min_rows <= output.rows.static_max_rows);
     Ok(())
@@ -1818,7 +2140,7 @@ fn verify_stage(
     allocated: &mut HashSet<Id>,
     strict: bool,
 ) -> Result<VerifiedOutput> {
-    verify_stage_with(plan, imports, depth, allocated, strict, false)
+    verify_stage_with(plan, imports, depth, allocated, strict, false, &HashMap::new())
 }
 
 fn verify_stage_with(
@@ -1828,6 +2150,7 @@ fn verify_stage_with(
     allocated: &mut HashSet<Id>,
     strict: bool,
     for_plan: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
@@ -1842,16 +2165,52 @@ fn verify_stage_with(
     let input = match &plan.input {
         Input::Leaf(_) => Boundary::default(),
         Input::Set { op: SetOp::UnionAll, left, right, columns, rows, order } => {
-            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan)?;
-            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan)?;
+            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan, ctes)?;
+            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan, ctes)?;
             if *rows != Some(l.rows.union(r.rows)) || order.is_some() != (l.ordered && r.ordered) {
                 return Err(Status::internal("invalid set row bounds or order"));
             }
             boundary(columns, &l, &r, &plan.ops, &plan.output)?
         }
+        Input::WithCtes { ctes: defs, body, columns, rows } => {
+            let mut child_ctes = ctes.clone();
+            for def in defs {
+                let out = verify_stage_with(
+                    &def.plan,
+                    imports,
+                    depth + 1,
+                    allocated,
+                    strict,
+                    for_plan,
+                    &child_ctes,
+                )?;
+                child_ctes.insert(def.id, out);
+            }
+            let body_out = verify_stage_with(
+                body,
+                imports,
+                depth + 1,
+                allocated,
+                strict,
+                for_plan,
+                &child_ctes,
+            )?;
+            if *rows != Some(body_out.rows) || columns.len() != body_out.columns.len() {
+                return Err(Status::internal("invalid WithCtes row bounds or arity"));
+            }
+            let mut facts = Columns::new();
+            for (out_attr, (_, fact)) in columns.iter().zip(&body_out.columns) {
+                facts.insert(out_attr.id, facts::join_column(*fact, false));
+            }
+            Boundary {
+                columns: facts,
+                fallible: body_out.fallible,
+                peer_rows: body_out.peer_rows,
+            }
+        }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
-            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan)?;
-            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan)?;
+            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan, ctes)?;
+            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan, ctes)?;
             let has_cond = !on.is_empty() || filter.is_some();
             if *rows != Some(l.rows.join(r.rows, *kind, has_cond)) {
                 return Err(Status::internal("invalid join row bounds"));
@@ -1863,7 +2222,7 @@ fn verify_stage_with(
             join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r, for_plan)?
         }
     };
-    let output = verify_pipeline(plan, imports, input, allocated, strict, for_plan)?;
+    let output = verify_pipeline(plan, imports, input, allocated, strict, for_plan, ctes)?;
     if strict && !for_plan && (output.fallible || output.peer_rows) {
         return Err(Status::internal("fallible or peer-selected stage in a join read"));
     }
@@ -1877,6 +2236,7 @@ fn verify_pipeline(
     allocated: &mut HashSet<Id>,
     strict: bool,
     for_plan: bool,
+    ctes: &HashMap<CteId, VerifiedOutput>,
 ) -> Result<VerifiedOutput> {
     let mut stages = plan.aggregates.iter();
     let mut group_keys = HashSet::new();
@@ -1980,6 +2340,24 @@ fn verify_pipeline(
                 return Err(Status::internal("reference nullability mismatch"));
             }
             Kind::Ref(id) => guards.check(*id, path)?,
+            Kind::OuterRef { .. } => {}
+            Kind::ScalarSubquery { outer_refs, .. } | Kind::Exists { outer_refs, .. } => {
+                for id in outer_refs {
+                    if !ids.contains(id) {
+                        return Err(Status::internal("dangling subquery outer reference"));
+                    }
+                    guards.check(*id, path)?;
+                }
+            }
+            Kind::InSubquery { expr, outer_refs, .. } => {
+                for id in outer_refs {
+                    if !ids.contains(id) {
+                        return Err(Status::internal("dangling subquery outer reference"));
+                    }
+                    guards.check(*id, path)?;
+                }
+                verify(expr, ids, seen, nullability, occurrences, calls, guards, path)?;
+            }
             Kind::Lit(l) => {
                 let expected = types::literal(l)?;
                 if expected.ty != x.ty || matches!(l, L::Null(_)) && !x.nullable {
@@ -2054,6 +2432,26 @@ fn verify_pipeline(
                 nullability.insert(a.id, a.nullable);
             }
         }
+        Input::WithCtes { columns, .. } => {
+            for a in columns {
+                if seen.get(&a.id).is_some_and(|t| *t != &a.ty) {
+                    return Err(Status::internal("invalid WithCtes definition"));
+                }
+                seen.insert(a.id, &a.ty);
+                ids.insert(a.id);
+                nullability.insert(a.id, a.nullable);
+            }
+        }
+        Input::Leaf(Leaf::CteRef { columns, .. }) => {
+            for a in columns {
+                if seen.get(&a.id).is_some_and(|t| *t != &a.ty) {
+                    return Err(Status::internal("invalid CteRef definition"));
+                }
+                seen.insert(a.id, &a.ty);
+                ids.insert(a.id);
+                nullability.insert(a.id, a.nullable);
+            }
+        }
         Input::Leaf(Leaf::Range { id, .. }) => {
             ids.insert(*id);
             seen.insert(*id, &T::Long);
@@ -2125,8 +2523,9 @@ fn verify_pipeline(
     if ids.contains(&0) {
         return Err(Status::internal("invalid source definition"));
     }
+    let has_windows = plan.ops.iter().any(|op| matches!(op, Op::Window { .. }));
     let facts::SourceProperties { mut rows, mut has_ordinal } =
-        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty())?;
+        source_facts(source, &mut cols, &input.columns, !plan.aggregates.is_empty() || has_windows, ctes)?;
     for (i, op) in plan.ops.iter().enumerate() {
         let inputs: Vec<_> = if let Op::Aggregate { keys, calls } = op {
             keys.iter()
@@ -2136,6 +2535,18 @@ fn verify_pipeline(
                         .iter()
                         .map(|x| (x, None))
                         .chain(c.arg.iter().map(|x| (x, c.filter.as_ref().and_then(Expr::id))))
+                }))
+                .collect()
+        } else if let Op::Window { partition, order, calls } = op {
+            partition
+                .iter()
+                .map(|x| (x, None))
+                .chain(order.iter().map(|k| (&k.expr, None)))
+                .chain(calls.iter().flat_map(|(_, c)| {
+                    c.filter
+                        .iter()
+                        .map(|x| (x, None))
+                        .chain(c.args.iter().map(|x| (x, None)))
                 }))
                 .collect()
         } else {
@@ -2289,6 +2700,19 @@ fn verify_pipeline(
                 effective_order.clear();
                 set_order = None;
                 unique = keys.is_empty();
+            }
+            Op::Window { calls, .. } => {
+                for (id, c) in calls {
+                    if seen.insert(*id, &c.ty).is_some() || !ids.insert(*id) {
+                        return Err(Status::internal("reused window definition"));
+                    }
+                    nullability.insert(*id, c.nullable);
+                    cols.insert(*id, facts::window_column(c.nullable));
+                }
+                has_ordinal = false;
+                effective_order.clear();
+                set_order = None;
+                unique = false;
             }
             Op::Let(Binding::Slot { id, expr, materialize })
                 if (!materialize || has_ordinal)

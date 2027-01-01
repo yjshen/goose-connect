@@ -182,6 +182,7 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "ARITHMETIC_OVERFLOW" => (Some("22003"), "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error.", &["message", "alternative", "config"]),
         "BINARY_ARITHMETIC_OVERFLOW" => (Some("22003"), "<value1> <symbol> <value2> caused overflow. Use <functionName> to ignore overflow problem and return NULL.", &["value1", "symbol", "value2", "functionName"]),
         "WRONG_NUM_ARGS.WITHOUT_SUGGESTION" => (Some("42605"), "The <functionName> requires <expectedNum> parameters but the actual number is <actualNum>. Please, refer to '<docroot>' for a fix.", &["functionName", "expectedNum", "actualNum", "docroot"]),
+        "WRONG_NUM_ARGS.WITH_SUGGESTION" => (Some("42605"), "The <functionName> requires <expectedNum> parameters but the actual number is <actualNum>. If you have to call this function with <legacyNum> parameters, set the legacy configuration <legacyConfKey> to <legacyConfValue>.", &["functionName", "expectedNum", "actualNum", "legacyNum", "legacyConfKey", "legacyConfValue"]),
         "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION" => (Some("22003"), "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead.", &["value", "precision", "scale", "config"]),
         "INVALID_INDEX_OF_ZERO" => (Some("22003"), "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).", &[]),
         "INVALID_ARRAY_INDEX" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
@@ -229,6 +230,9 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "DUPLICATED_CTE_NAMES" => (Some("42602"), "CTE definition can't have duplicate names: <duplicateNames>.", &["duplicateNames"]),
         "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be integer type, but got <dataType>.", &["expr", "name", "dataType"]),
         "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Window frame upper bound <upper> does not follow the lower bound <lower>.", &["sqlExpr", "upper", "lower"]),
+        "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The lower bound of a window frame must be <comparison> to the upper bound.", &["sqlExpr", "comparison"]),
+        "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The data type of the <location> bound <exprType> does not match the expected data type <expectedType>.", &["sqlExpr", "location", "exprType", "expectedType"]),
+        "DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: A range window frame cannot be used in an unordered window specification.", &["sqlExpr"]),
         "UNRESOLVED_ROUTINE" => (Some("42883"), "Cannot resolve routine <routineName> on search path <searchPath>.", &["routineName", "searchPath"]),
         "MISSING_WINDOW_SPECIFICATION" => (Some("42P20"), "Window specification is not defined in the WINDOW clause for <windowName>. For more information about WINDOW clauses, please refer to '<docroot>/sql-ref-syntax-qry-select-window.html'.", &["windowName", "docroot"]),
         "INVALID_NUMERIC_LITERAL_RANGE" => (Some("22003"), "Numeric literal <rawStrippedQualifier> is outside the valid range for <typeName> with minimum value of <minValue> and maximum value of <maxValue>. Please adjust the value accordingly.", &["rawStrippedQualifier", "typeName", "minValue", "maxValue"]),
@@ -237,6 +241,13 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_IDENTIFIER" => (Some("42602"), "The unquoted identifier <ident> is invalid and must be back quoted as: `<ident>`. Unquoted identifiers can only contain ASCII letters ('a' - 'z', 'A' - 'Z'), digits ('0' - '9'), and underbar ('_'). Unquoted identifiers must also not start with a digit. Different data sources and meta stores may impose additional restrictions on valid identifiers.", &["ident"]),
         "UNSUPPORTED_TYPED_LITERAL" => (Some("0A000"), "Literals of the type <unsupportedType> are not supported. Supported types are <supportedTypes>.", &["unsupportedType", "supportedTypes"]),
         "INVALID_TYPED_LITERAL" => (Some("42604"), "The value of the typed literal <valueType> is invalid: <value>.", &["valueType", "value"]),
+        "SCALAR_SUBQUERY_TOO_MANY_ROWS" => (Some("21000"), "More than one row returned by a subquery used as an expression.", &[]),
+        "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN" => (Some("42823"), "Scalar subquery must return only one column, but got <number>.", &["number"]),
+        "WINDOW_FUNCTION_FRAME_NOT_ORDERED" => (Some("42601"), "Window function <wf_name> requires the window to be ordered. You need to add an ORDER BY clause. For example: SELECT <wf_expr> OVER (PARTITION BY window_partition ORDER BY window_ordering) FROM table.", &["wf_name", "wf_expr"]),
+        "WINDOW_FUNCTION_AND_FRAME_MISMATCH" => (Some("42K0E"), "<funcName> function can only be evaluated in an ordered row-based window frame with a single offset: <windowExpr>.", &["funcName", "windowExpr"]),
+        "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE" => (Some("42601"), "Window function <funcName> requires an OVER clause.", &["funcName"]),
+        "WINDOW_FUNCTION_NOT_ALLOWED_IN_CLAUSE" => (Some("42601"), "It is not allowed to use window functions inside <clauseName> clause.", &["clauseName"]),
+        "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY" => (Some("0A000"), "Unsupported subquery expression: Correlated scalar subqueries can only be used in filters, aggregations, projections, and UPDATE/MERGE/DELETE commands:\n<treeNode>", &["treeNode"]),
         _ => {
             debug_assert!(false, "unregistered Spark condition: {condition}");
             return None;
@@ -326,6 +337,36 @@ pub fn plain_analysis(condition: &'static str, values: impl Into<Vec<String>>) -
 
 pub fn analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
     SparkErrorSite::new(condition, SparkExceptionKind::Analysis).error(values.into()).into_status()
+}
+
+/// Maps GooseDB's scalar subquery cardinality failure to Spark's
+/// `SCALAR_SUBQUERY_TOO_MANY_ROWS` (`SQLSTATE 21000`).
+///
+/// Only matches the exact engine message (or coordinator's `Remote worker <addr> error: `
+/// wrapper around that exact message); callers must also verify that the GooseDB
+/// error code is `ErrorCode::InvalidSql` (`"invalid_sql"`).
+pub fn scalar_subquery_too_many_rows_if_match(message: &str) -> Option<SparkError> {
+    let msg = message.trim();
+    let exact = msg == "Scalar subquery returned more than one row"
+        || msg
+            .strip_prefix("Remote worker ")
+            .and_then(|rest| rest.split_once(" error: "))
+            .is_some_and(|(addr, tail)| {
+                !addr.is_empty()
+                    && !addr.chars().any(char::is_whitespace)
+                    && tail == "Scalar subquery returned more than one row"
+            });
+    if exact {
+        Some(
+            SparkErrorSite::new(
+                "SCALAR_SUBQUERY_TOO_MANY_ROWS",
+                SparkExceptionKind::SparkException,
+            )
+            .error(vec![]),
+        )
+    } else {
+        None
+    }
 }
 
 // Carry the typed parser error to the RPC boundary without parsing a rendered message.
@@ -472,6 +513,15 @@ pub(crate) fn substitute_template(template: &str, params: &[(String, String)]) -
 }
 
 #[cfg(test)]
+pub(crate) fn decode_error_class_and_state(s: Status) -> (String, String) {
+    let info = tests::decode(s);
+    (
+        info.metadata.get("errorClass").cloned().unwrap_or_default(),
+        info.metadata.get("sqlState").cloned().unwrap_or_default(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use SparkExceptionKind::*;
@@ -489,7 +539,7 @@ pub(crate) mod tests {
         assert_eq!(decode(left), decode(right));
     }
 
-    fn decode(s: Status) -> ErrorInfo {
+    pub(super) fn decode(s: Status) -> ErrorInfo {
         let rpc = RpcStatus::decode(s.details()).unwrap();
         assert_eq!(rpc.code, s.code() as i32);
         assert_eq!(rpc.message, s.message());
@@ -819,7 +869,12 @@ pub(crate) mod tests {
                     continue;
                 }
                 // Standalone test modules contain fixture metadata, not production error sites.
-                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("tests.rs") {
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with("tests.rs"))
+                {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
@@ -849,6 +904,8 @@ pub(crate) mod tests {
                             | "TRY_CAST"
                             | "BINARY_OP_DIFF_TYPES"
                             | "BINARY_OP_WRONG_TYPE"
+                            | "DENSE_RANK"
+                            | "PERCENT_RANK"
                     ) || word.starts_with("GOOSE_CONNECT_")
                     {
                         continue;

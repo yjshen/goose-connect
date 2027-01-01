@@ -118,52 +118,171 @@ impl ScanKey {
 
 /// Over-collect even under currently unsupported operators. No preparation
 /// or discovery failure can take precedence over the enclosing operator.
-/// All child plans live in `Node`. Expression subqueries are rejected at decode.
+/// Tracks lexical CTE names so CTE references are never sent to remote catalog
+/// discovery, while descending into CTE bodies and expression subqueries to
+/// discover all real table/file scans.
 pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
-    let mut requests = Requests::new();
-    let mut pending = vec![plan];
-    while let Some(plan) = pending.pop() {
-        let key = match &plan.node {
-            Node::Files(raw) => ScanKey::Files(raw.clone()),
-            Node::Table { name } => ScanKey::Table(name.clone()),
-            Node::Join { left, right, .. } | Node::SetOp { left, right, .. } => {
-                pending.extend([left.as_ref(), right.as_ref()]);
-                continue;
+    use std::collections::HashSet;
+
+    fn collect_expr<'a>(
+        e: &'a crate::ir::Expr,
+        ctes: &HashSet<String>,
+        conf: &HashMap<String, String>,
+        requests: &mut Requests,
+    ) {
+        use crate::ir::Expr;
+        match e {
+            Expr::Literal(_) | Expr::Column { .. } | Expr::Star { .. } => {}
+            Expr::Alias { expr, .. } | Expr::MultiAlias { expr, .. } | Expr::Cast { expr, .. } => {
+                collect_expr(expr, ctes, conf, requests);
             }
-            Node::WithCtes { input, ctes } => {
-                pending.push(input);
-                pending.extend(ctes.iter().map(|(_, child)| child));
-                continue;
+            Expr::Function { args, filter, .. } => {
+                for arg in args {
+                    collect_expr(arg, ctes, conf, requests);
+                }
+                if let Some(f) = filter {
+                    collect_expr(f, ctes, conf, requests);
+                }
             }
-            Node::Project { input: Some(input), .. }
-            | Node::Filter { input, .. }
-            | Node::Limit { input, .. }
-            | Node::Sort { input, .. }
-            | Node::Alias { input, .. }
-            | Node::WithColumns { input, .. }
-            | Node::ToDf { input, .. }
-            | Node::Drop { input, .. }
-            | Node::Rename { input, .. }
-            | Node::LateralView { input, .. }
-            | Node::RepartitionByColumn { input, .. }
-            | Node::Distinct { input, .. }
-            | Node::Aggregate { input, .. } => {
-                pending.push(input);
-                continue;
+            Expr::Window { function, spec, .. } => {
+                collect_expr(function, ctes, conf, requests);
+                for p in &spec.partition {
+                    collect_expr(p, ctes, conf, requests);
+                }
+                for o in &spec.order {
+                    collect_expr(&o.expr, ctes, conf, requests);
+                }
             }
-            Node::Project { input: None, .. }
-            | Node::LocalRelation { .. }
-            | Node::Range { .. }
-            | Node::Values(_)
-            | Node::TableFunction { .. }
-            | Node::Empty { .. } => continue,
-        };
-        let request = requests.entry(key).or_insert_with_key(|key| ScanRequest {
-            discovery: key.prepare(conf).map(|scan| scan.discovery()),
-            leaf_count: 0,
-        });
-        request.leaf_count += 1;
+            Expr::ScalarSubquery(sub) | Expr::Exists { subquery: sub, .. } => {
+                collect_plan(sub, ctes, conf, requests);
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                collect_expr(expr, ctes, conf, requests);
+                collect_plan(subquery, ctes, conf, requests);
+            }
+        }
     }
+
+    fn collect_plan(
+        plan: &Plan,
+        ctes: &HashSet<String>,
+        conf: &HashMap<String, String>,
+        requests: &mut Requests,
+    ) {
+        let mut stack: Vec<(&Plan, HashSet<String>)> = vec![(plan, ctes.clone())];
+        while let Some((cur, scope)) = stack.pop() {
+            let key = match &cur.node {
+                Node::Files(raw) => ScanKey::Files(raw.clone()),
+                Node::Table { name } => {
+                    if name.len() == 1 && scope.contains(&name[0].to_ascii_lowercase()) {
+                        continue;
+                    }
+                    ScanKey::Table(name.clone())
+                }
+                Node::Join { left, right, on, .. } => {
+                    if let Some(cond) = on {
+                        collect_expr(cond, &scope, conf, requests);
+                    }
+                    stack.push((right.as_ref(), scope.clone()));
+                    stack.push((left.as_ref(), scope));
+                    continue;
+                }
+                Node::SetOp { left, right, .. } => {
+                    stack.push((right.as_ref(), scope.clone()));
+                    stack.push((left.as_ref(), scope));
+                    continue;
+                }
+                Node::WithCtes { input, ctes: defs } => {
+                    let mut next_scope = scope;
+                    for (name, child) in defs {
+                        // A CTE definition sees outer CTEs and earlier sibling CTEs, not itself.
+                        collect_plan(child, &next_scope, conf, requests);
+                        next_scope.insert(name.to_ascii_lowercase());
+                    }
+                    stack.push((input.as_ref(), next_scope));
+                    continue;
+                }
+                Node::Project { input, exprs } => {
+                    for e in exprs {
+                        collect_expr(e, &scope, conf, requests);
+                    }
+                    if let Some(input) = input {
+                        stack.push((input.as_ref(), scope));
+                    }
+                    continue;
+                }
+                Node::WithColumns { input, exprs } | Node::Drop { input, exprs, .. } => {
+                    for e in exprs {
+                        collect_expr(e, &scope, conf, requests);
+                    }
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::Filter { input, cond } => {
+                    collect_expr(cond, &scope, conf, requests);
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::Sort { input, order, .. } => {
+                    for o in order {
+                        collect_expr(&o.expr, &scope, conf, requests);
+                    }
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::Aggregate { input, group, aggs, having, .. } => {
+                    for e in group.iter().chain(aggs).chain(having.as_ref()) {
+                        collect_expr(e, &scope, conf, requests);
+                    }
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::LateralView { input, generator, .. } => {
+                    collect_expr(generator, &scope, conf, requests);
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::RepartitionByColumn { input, columns } => {
+                    for e in columns {
+                        collect_expr(e, &scope, conf, requests);
+                    }
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::Values(rows) => {
+                    for row in rows {
+                        for e in row {
+                            collect_expr(e, &scope, conf, requests);
+                        }
+                    }
+                    continue;
+                }
+                Node::TableFunction { args, .. } => {
+                    for e in args {
+                        collect_expr(e, &scope, conf, requests);
+                    }
+                    continue;
+                }
+                Node::Limit { input, .. }
+                | Node::Alias { input, .. }
+                | Node::ToDf { input, .. }
+                | Node::Rename { input, .. }
+                | Node::Distinct { input, .. } => {
+                    stack.push((input.as_ref(), scope));
+                    continue;
+                }
+                Node::LocalRelation { .. } | Node::Range { .. } | Node::Empty { .. } => continue,
+            };
+            let request = requests.entry(key).or_insert_with_key(|key| ScanRequest {
+                discovery: key.prepare(conf).map(|scan| scan.discovery()),
+                leaf_count: 0,
+            });
+            request.leaf_count += 1;
+        }
+    }
+
+    let mut requests = Requests::new();
+    collect_plan(plan, &HashSet::new(), conf, &mut requests);
     requests
 }
 
@@ -232,6 +351,9 @@ pub struct Scan {
     pub columns: Vec<ScanColumn>,
     pub row_anchor: Option<Id>,
     pub bounds: Option<ScanBounds>,
+    /// Physical column 0 `(name, type)` per input, retained across projection
+    /// pruning so row-count-only scans still emit mandatory `expected_schema`.
+    pub first_fields: Arc<[Option<(String, T)>]>,
 }
 
 pub struct BoundScan {

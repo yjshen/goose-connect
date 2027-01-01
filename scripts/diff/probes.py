@@ -67,6 +67,7 @@ REJECTIONS = {
     "U-element-at-null-index": lambda s: required_array(s, "element_at(a, CAST(NULL AS INT))"),
     "U-field-extract": "SELECT col.a FROM (SELECT NULL AS col) t",
     "U-generator": "SELECT col+1 AS col2, explode(array(1,2,3)) AS col",
+    "U-in-subquery": "SELECT (1, 2) IN (SELECT 1, 2)",
     "U-literal": "SELECT DATE '999999-03-18'",
     "U-named-arg": "SELECT abs(expr => 1)",
     "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",

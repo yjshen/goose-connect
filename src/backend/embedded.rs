@@ -167,6 +167,11 @@ pub(crate) fn failure(q: &CompiledPlan, error: &goose_dataframe::DataFrameError)
     if let Some(detail) = &report.user_error {
         return user_error_status(detail, &report.message);
     }
+    if report.code == goose_common::ErrorCode::InvalidSql
+        && let Some(spark) = crate::errors::scalar_subquery_too_many_rows_if_match(&report.message)
+    {
+        return spark.into_status();
+    }
     runtime_error(q, &report.message)
 }
 
@@ -177,14 +182,21 @@ pub(crate) fn arrow_failure(q: &CompiledPlan, error: arrow_schema::ArrowError) -
             "Cannot get next batch from input stream. Error code: 5. Producer error: GooseError:",
         )
         && let Ok(report) = serde_json::from_str::<serde_json::Value>(report)
-        && matches!(
+    {
+        if matches!(
             report["error_code"].as_str(),
             Some("user_error" | "division_by_zero" | "overflow" | "type_mismatch")
-        )
-        && report["category"] == "user"
-        && let Some(detail) = parse_user_error_detail(&report["user_error"])
-    {
-        return user_error_status(&detail, report["error"].as_str().unwrap_or(""));
+        ) && report["category"] == "user"
+            && let Some(detail) = parse_user_error_detail(&report["user_error"])
+        {
+            return user_error_status(&detail, report["error"].as_str().unwrap_or(""));
+        }
+        if report["error_code"].as_str() == Some("invalid_sql")
+            && let Some(msg) = report["error"].as_str()
+            && let Some(spark) = crate::errors::scalar_subquery_too_many_rows_if_match(msg)
+        {
+            return spark.into_status();
+        }
     }
     runtime_error(q, error.to_string())
 }

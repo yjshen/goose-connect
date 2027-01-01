@@ -54,6 +54,7 @@ impl PreparedScan for PreparedMock {
                 }],
                 bounds: None,
                 row_anchor: None,
+                first_fields: vec![Some(("value".into(), T::Int))].into(),
             },
             attrs: vec![Attr { id, name: "x".into(), ty: T::Int, nullable: true, qualifier: None }],
         })
@@ -109,17 +110,18 @@ async fn discovery_errors_are_deferred_and_only_identical_scans_share_evidence()
     });
     let op = Operation::new(HashMap::new()).unwrap();
     let requests = collect(&outer, &op.conf.settings);
-    assert_eq!(requests.len(), 3);
+    // Lexical CTE `shadow` is never sent to remote catalog discovery; only the two distinct
+    // file scans (`missing` shared across `shadow`/`copy`, plus `other`) are collected.
+    assert_eq!(requests.len(), 2);
     let mut evidence = discover_embedded(&op, requests).await;
-    assert_eq!(evidence.len(), 3);
+    assert_eq!(evidence.len(), 2);
     assert!(evidence.values().all(Result::is_err));
     let key = ScanKey::Table(vec!["shadow".into()]);
-    assert!(evidence[&key].as_ref().unwrap_err().message().contains("[U-source]"));
     evidence.insert(key, Err(Status::permission_denied("shadowed name")));
     let resolve = |plan| analyze::analyze(plan, &op.conf, &evidence);
     assert!(resolve(from_sql::parse_query("SELECT 1").unwrap()).is_ok());
     let failure = |plan| resolve(plan).err().unwrap();
-    assert!(failure(outer).message().contains("[U-multi]"));
+    assert!(failure(outer).message().contains("[PATH_NOT_FOUND]"));
     assert_eq!(failure(table).code(), tonic::Code::PermissionDenied);
     let status = failure(missing);
     assert!(status.message().contains("[PATH_NOT_FOUND]"));

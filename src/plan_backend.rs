@@ -10,6 +10,8 @@ mod gate_p1_tests;
 #[cfg(test)]
 mod gate_p2_tests;
 #[cfg(test)]
+mod gate_p3_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use goose_common::UserErrorDetail;
+use goose_common::{ErrorCode, UserErrorDetail};
 use goose_dataframe::{DataFrameError, Database, QueryStream, Session, SessionOptions};
 use goose_plan::PlanEnvelope;
 use reqwest::Client;
@@ -36,6 +38,11 @@ pub fn dataframe_error_to_spark(err: &DataFrameError) -> SparkError {
     let report = err.error_report();
     if let Some(detail) = &report.user_error {
         return SparkError::from_user_error(detail, &report.message);
+    }
+    if report.code == ErrorCode::InvalidSql
+        && let Some(spark) = crate::errors::scalar_subquery_too_many_rows_if_match(&report.message)
+    {
+        return spark;
     }
     SparkError::internal_error(report.message)
 }
@@ -61,6 +68,16 @@ pub fn http_error_json_to_spark(body: &Value) -> SparkError {
         && let Some(detail) = parse_user_error_detail_json(val)
     {
         return SparkError::from_user_error(&detail, fallback_msg);
+    }
+    let error_code = body
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .or_else(|| body.pointer("/error/error_code").and_then(Value::as_str))
+        .or_else(|| body.get("error_code").and_then(Value::as_str));
+    if error_code == Some("invalid_sql")
+        && let Some(spark) = crate::errors::scalar_subquery_too_many_rows_if_match(fallback_msg)
+    {
+        return spark;
     }
     SparkError::internal_error(fallback_msg)
 }

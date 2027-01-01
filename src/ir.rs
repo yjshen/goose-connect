@@ -139,6 +139,16 @@ pub enum Expr {
         spec: Box<WindowSpec>,
         ignore_nulls: Option<bool>,
     },
+    ScalarSubquery(Box<Plan>),
+    Exists {
+        subquery: Box<Plan>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Box<Plan>,
+        negated: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,25 +166,40 @@ pub struct WindowFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOffsetType {
+    Byte,
+    Short,
+    Int,
+    Long,
+    Decimal(u8, i8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameBound {
     /// Lower means unbounded preceding, upper means unbounded following.
     Unbounded,
     CurrentRow,
     /// Signed displacement in units of 10^-scale. Keep SQL PRECEDING separate
-    /// from Connect's negative FOLLOWING for Spark's generated column name.
+    /// from Connect's negative FOLLOWING for Spark's generated column name, and
+    /// preserve the literal's Spark type for strict `ROWS` (`INT`) validation.
     Offset {
         value: i128,
         scale: i8,
         preceding: bool,
+        ty: FrameOffsetType,
     },
 }
 
 impl FrameBound {
     pub fn offset(expr: Expr, preceding: bool) -> Result<Self, Status> {
-        let (value, scale) = match expr {
-            Expr::Literal(Literal::Int(n)) => (i128::from(n), 0),
-            Expr::Literal(Literal::Long(n)) => (i128::from(n), 0),
-            Expr::Literal(Literal::Decimal { value, scale, .. }) if scale >= 0 => (value, scale),
+        let (value, scale, ty) = match expr {
+            Expr::Literal(Literal::Byte(n)) => (i128::from(n), 0, FrameOffsetType::Byte),
+            Expr::Literal(Literal::Short(n)) => (i128::from(n), 0, FrameOffsetType::Short),
+            Expr::Literal(Literal::Int(n)) => (i128::from(n), 0, FrameOffsetType::Int),
+            Expr::Literal(Literal::Long(n)) => (i128::from(n), 0, FrameOffsetType::Long),
+            Expr::Literal(Literal::Decimal { value, precision, scale }) if scale >= 0 => {
+                (value, scale, FrameOffsetType::Decimal(precision, scale))
+            }
             _ => {
                 return Err(crate::unsupported(
                     "window-call",
@@ -182,7 +207,7 @@ impl FrameBound {
                 ));
             }
         };
-        Ok(Self::Offset { value: if preceding { -value } else { value }, scale, preceding })
+        Ok(Self::Offset { value: if preceding { -value } else { value }, scale, preceding, ty })
     }
 }
 

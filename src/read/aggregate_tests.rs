@@ -283,8 +283,8 @@ fn aggregate_admission() {
         goose_plan::PlanNode::Aggregate { aggr_exprs, .. }
             if aggr_exprs.iter().any(|a| matches!(
                 a,
-                goose_plan::PlanAggExpr::External { namespace, name, .. }
-                    if namespace == "spark" && name == "avg"
+                goose_plan::PlanAggExpr::External { func, .. }
+                    if func.namespace == "spark" && func.name == "avg"
             ))
     )));
 }
@@ -1041,7 +1041,7 @@ fn unsafe_filter_evaluation_is_refused_before_execution() {
         "SELECT AVG(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
         "SELECT MIN(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
         "SELECT MAX(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT sum(id) FILTER (WHERE id > 0) OVER () FROM range(3)",
+        "SELECT lag(id) FILTER (WHERE id > 0) OVER (ORDER BY id) FROM range(3)",
         "SELECT MAX(1 + CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (true,'2147483647'),(true,'bad') t(p,s)",
         "SELECT COUNT(*) FILTER (WHERE 1 + CAST(s AS INT) > 0) FROM VALUES ('2147483647'),('bad') t(s)",
         "SELECT sum(1/CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (true,'2'),(false,'bad') t(p,s)",
@@ -1128,8 +1128,8 @@ fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
             goose_plan::PlanNode::Aggregate { aggr_exprs, .. }
                 if aggr_exprs.iter().any(|a| matches!(
                     a,
-                    goose_plan::PlanAggExpr::External { namespace, name, .. }
-                        if namespace == "spark" && name == "sum"
+                    goose_plan::PlanAggExpr::External { func, .. }
+                        if func.namespace == "spark" && func.name == "sum"
                 ))
         )));
     }
