@@ -240,8 +240,20 @@ class Coordinator(unittest.TestCase):
                         self.assertEqual(actual.get("error"), expected["error"])
                     else:
                         self.assertEqual(actual["result"], expected["result"])
-        queries = ("SELECT id, id+2 AS n FROM range(100000) ORDER BY id DESC LIMIT 12",
-                   "SELECT id FROM range(0)", "SELECT 1.25 AS d, TIMESTAMP '2020-01-01 12:00:00' AS t")
+        queries = (
+            "SELECT id, id+2 AS n FROM range(100000) ORDER BY id DESC LIMIT 12",
+            "SELECT id FROM range(0)",
+            "SELECT 1.25 AS d, TIMESTAMP '2020-01-01 12:00:00' AS t",
+            "SELECT SUM(DISTINCT x), AVG(DISTINCT x), TRY_SUM(DISTINCT x), TRY_AVG(DISTINCT x) "
+            "FROM VALUES (1L), (1L), (3L), (NULL) t(x)",
+            "SELECT SUM(DISTINCT d), AVG(DISTINCT d), TRY_SUM(DISTINCT d), TRY_AVG(DISTINCT d) "
+            "FROM VALUES (CAST(1.50 AS DECIMAL(10, 2))), (CAST(1.50 AS DECIMAL(10, 2))), "
+            "(CAST(2.50 AS DECIMAL(10, 2))) t(d)",
+            "SELECT TRY_SUM(DISTINCT x), TRY_AVG(DISTINCT x) "
+            "FROM VALUES (9223372036854775807L), (9223372036854775807L), (1L) t(x)",
+            "SELECT SUM(DISTINCT x) FILTER (WHERE p), AVG(DISTINCT x) FILTER (WHERE p) "
+            "FROM VALUES (true, 10L), (true, 10L), (true, 20L), (false, 9223372036854775807L) t(p, x)",
+        )
         with spark(self.embedded) as embedded, spark(self.remote) as remote:
             for query in queries:
                 left, right = embedded.sql(query), remote.sql(query)

@@ -26,12 +26,14 @@ pub enum AggFunc {
 pub struct AggCall {
     pub func: AggFunc,
     pub arg: Option<Expr>,       // None iff CountStar; placed form is always an atom (Ref or Lit)
+    pub distinct: bool,          // lowered directly to PlanAggExpr::External { distinct } for SUM/AVG/TRY_SUM/TRY_AVG
+    pub filter: Option<Expr>,    // optional Boolean filter predicate; placed form is an atom
     pub ty: T,
     pub nullable: bool,
-    pub proof: Option<AggProof>, // required for Sum and Avg in Slice 2A
+    pub ansi: bool,
 }
 ```
-- **Slice 2A minimalism (C6)**: Omit unused `filter`, `distinct`, and `mode` fields until Slice 2B (`FILTER` and `COUNT(DISTINCT)`). Represent `COUNT(*)` as `AggFunc::CountStar` (not an empty `Vec<Expr>` sentinel).
+- **Minimal single-argument IR**: `AggCall` carries `distinct`, `filter`, and `ansi` on a single `arg: Option<Expr>` (multi-arg `COUNT(DISTINCT a, b)` is rewritten into two `Op::Aggregate` stages in `analyze`). Represent `COUNT(*)` as `AggFunc::CountStar` (not an empty `Vec<Expr>` sentinel).
 - **Key-preservation invariant (C2)**: Global vs grouped aggregation is distinguished by `keys.is_empty()`. Rule S and `simplify` MUST NEVER delete or fold grouping keys (constant keys such as `GROUP BY 1` or `GROUP BY 'a'` remain keys so empty input yields 0 rows, not 1 global row!). `verify_placed` asserts key count is preserved from bind to placed plan. Zero-column `DISTINCT` is rejected in Slice 2A.
 - **Two-scope resolution (`src/analyze/mod.rs`)**:
   - Detect non-window aggregate calls recursively inside a `Project` (excluding subqueries and window bodies) and promote that `SELECT` to a global aggregate. Route SQL no-`FROM` `Empty { one_row: true }` to `Op::One`.
@@ -57,41 +59,39 @@ pub struct AggCall {
 - **Separate `Ordinal` vs `Anchor` capabilities (C4)**:
   - `Ordinal` (unique stable source ordinal `_0`, authorizing `Tpl::Seeded` and `LIMIT` tie-breaking) is NEVER produced by `Op::Aggregate` or `Op::Scan`. Post-aggregate `Tpl::Seeded` always rejects with `U-seed-source`.
   - `Anchor` (non-null scalar preventing GooseDB constant folding of `Tpl::Raise`) is stage-local: after an `Op::Aggregate`, if any downstream `Tpl::Raise` needs an anchor, use a live `COUNT`/`COUNT(*)` slot or add an internal hidden `COUNT(*)` marked as anchor (exempt from liveness pruning, omitted from output schema, verified by `verify_placed`). Because `COUNT(*)` is non-null even on empty global aggregates, `SELECT 1 DIV COUNT(*) FROM range(0)` safely raises `DIVIDE_BY_ZERO`.
-- **No internal aggregate failures in Slice 2A (C4)**:
-  - Every `SUM` and `AVG` in Slice 2A carries a verified `AggProof` guaranteeing no overflow and exact double representation; `COUNT`/`MIN`/`MAX` are total. Thus `verify_placed` enforces that every `SUM`/`AVG` has a valid `AggProof`, and no GooseDB aggregate overflow text decoding is needed in 2A.
+- **Direct External UDAF lowering (Track A Tier 2 / GooseDB `96af3959`)**:
+  - `SUM`, `AVG`, `TRY_SUM`, and `TRY_AVG` (both non-DISTINCT and DISTINCT, across all integral, fractional, Decimal, and `VOID`/`Null` inputs) lower directly to `PlanAggExpr::External { distinct }` using Spark-exact UDAF kernels (`spark_sum_*`, `spark_avg_*`, `spark_try_sum_*`, `spark_try_avg_*`) with native ANSI overflow / Legacy wrap / Try NULL semantics and float `-0.0`/`NaN` canonicalization. The earlier Slice 2A/2B `AggProof` enum and builtin fallback path have been removed.
 - **`verify_placed` scope reset**:
-  - Track globally seen IDs separately from currently visible IDs. At `Op::Aggregate`, verify incoming refs & dominance, key count preservation, atom args, valid signatures & proofs, fresh output IDs, then reset visible scope to `{key IDs, call IDs}` and clear `has_ordinal`, `filter_barrier`, and prior sort order.
+  - Track globally seen IDs separately from currently visible IDs. At `Op::Aggregate`, verify incoming refs & dominance, key count preservation, atom args, valid signatures, fresh output IDs, then reset visible scope to `{key IDs, call IDs}` and clear `has_ordinal`, `filter_barrier`, and prior sort order.
 
 ---
 
-## 3. Slice 2A Admission Matrix & Binding Conditions
+## 3. Current Aggregate Admission Matrix (Updated through Track A Tier 2 / GooseDB `96af3959`)
 
-| Feature | Slice 2A Contract |
+| Feature | Contract |
 |---|---|
 | `COUNT(*)` | Admitted (`AggFunc::CountStar`). Labels: SQL `count(1)`, Connect `count`. Non-null `Long`. |
-| `COUNT(x)` | Single argument only (`COUNT()` and multi-arg rejected). Argument closure MUST be total (C5: reject fallible `COUNT` arguments such as `COUNT(1 DIV id)` rather than implementing Spark's nullability-sensitive elision). |
-| `MIN` / `MAX` | Signed integers (`Byte`/`Short`/`Int`/`Long`), `Boolean`, `String` (default binary collation, include non-ASCII byte-order test), `Date`, microsecond `Timestamp`. Reject `Float`, `Double`, `Decimal` in 2A. |
-| `SUM` | Signed integers (`Byte`/`Short`/`Int`/`Long` → `Long`, nullable) with static overflow proof (`N * min(l, 0) >= i64::MIN` and `N * max(h, 0) <= i64::MAX` using input row-count & interval facts from `range`/`VALUES`/`LocalRelation`). Unproved/unbounded `SUM` and `Float`/`Double`/`Decimal` `SUM` rejected cleanly in 2A. |
-| `AVG` / `MEAN` | Lowered unconditionally to `AVG(CAST(arg AS DOUBLE))` (C6: never emit native `AVG(BIGINT)`, never emit `SUM/COUNT`) with static exact-double proof (`N <= 2^53` and `N * max(|l|, |h|) <= 2^53`). Reject unproved/unbounded and `Float`/`Double`/`Decimal` `AVG` in 2A. |
-| `GROUP BY` keys & `DISTINCT` | Explicit type whitelist: signed integers, `Boolean`, `String` (binary collation), `Date`, microsecond `Timestamp`. Reject `Float`/`Double` keys and `DISTINCT` over float columns in 2A (C5). |
+| `COUNT(x)` | Single argument (`COUNT()` rejected; multi-arg `COUNT(DISTINCT a, b)` rewritten into two `Op::Aggregate` stages). Non-nullable non-DISTINCT fallible arguments rejected (Spark elides them). |
+| `MIN` / `MAX` | Signed integers (`Byte`/`Short`/`Int`/`Long`), `Boolean`, `String` (default binary collation), `Date`, microsecond `Timestamp`, `Decimal`, and `Float`/`Double` (when signed-zero ties are provably impossible). |
+| `SUM` / `TRY_SUM` | All integral (`Byte`/`Short`/`Int`/`Long` → `Long`), fractional (`Float`/`Double` → `Double`), `Decimal(p, s)`, and `VOID`/`Null` inputs, both non-DISTINCT and DISTINCT, lowered directly to `PlanAggExpr::External { distinct }` with Spark-exact ANSI overflow / Legacy wrap / Try NULL semantics. |
+| `AVG` / `MEAN` / `TRY_AVG` | All integral, fractional, `Decimal(p, s)`, and `VOID`/`Null` inputs, both non-DISTINCT and DISTINCT, lowered directly to `PlanAggExpr::External { distinct }` with Spark-exact precision/scale and ANSI/Legacy/Try semantics. |
+| `GROUP BY` keys & `DISTINCT` | Signed integers, `Boolean`, `String` (binary collation), `Date`, microsecond `Timestamp`, `Decimal`, and canonicalized `Float`/`Double` (`-0.0 -> +0.0`, canonical `NaN`). |
 | `HAVING` | `Op::Filter` over aggregate output scope + private aggregate slots. |
-| Spark Wire Errors (`src/errors.rs`) | Add `MISSING_GROUP_BY`, `MISSING_AGGREGATION` (`42803`), `GROUP_BY_AGGREGATE`, `GROUP_BY_POS_AGGREGATE` (`42903`), `GROUP_BY_POS_OUT_OF_RANGE` (`42805`), `NESTED_AGGREGATE_FUNCTION` (`42607`), `AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION` (`42845`), `UNSUPPORTED_EXPR_FOR_OPERATOR` (`42K0E`). |
+| Spark Wire Errors (`src/errors.rs`) | `MISSING_GROUP_BY`, `MISSING_AGGREGATION` (`42803`), `GROUP_BY_AGGREGATE`, `GROUP_BY_POS_AGGREGATE` (`42903`), `GROUP_BY_POS_OUT_OF_RANGE` (`42805`), `NESTED_AGGREGATE_FUNCTION` (`42607`), `AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION` (`42845`), `UNSUPPORTED_EXPR_FOR_OPERATOR` (`42K0E`). |
 
 ---
 
-## 4. Implementation Sequence & Acceptance Criteria
+## 4. Historical Slice 2A / 2B Evolution Notes
 
-1. **C1 (First commit)**: Fix `scripts/diff/compare` with explicit per-case unordered multiset opt-in (preserving schema, duplicates, and `-0.0` vs `+0.0`; never inferring from SQL text) + add `compare(ref, ref)` self-test in `scripts/diff/test_diff.py`.
-2. **Pre-check proof coverage on the 42 targets (C6)**: Verify `LocalRelation` / `VALUES` / `range()` interval facts cover the `SUM`/`AVG` cases in the 22 Golden + 20 Diff acceptance list before coding (extending `LocalRelation` scalar min/max tracking at bind/import if needed).
-3. **Slice 2A Implementation**: `Op::Aggregate` across `ir.rs`, `from_proto.rs`, `from_sql.rs`, `errors.rs`, `logical.rs`, `analyze/{mod,facts,place,simplify}.rs`, `emit.rs`, with comprehensive Rust tests + live Spark Connect 4.3.0 verification against the 22 Golden + 20 Diff targets + Parquet `COUNT(*)`/`GROUP BY`/`MIN`/`MAX`/`SUM`/`AVG` + golden ratchet bump.
-4. **Slice 2B (Follow-up)**: `FILTER`, `COUNT(DISTINCT)` (single + tuple), float key normalization + `AVG(DOUBLE)` / `SUM(DOUBLE)` / `MIN`/`MAX(DOUBLE)`, `Decimal` `SUM`/`AVG`, and checked-overflow support.
+(Superseded for `SUM`/`AVG`/`TRY_SUM`/`TRY_AVG` by direct `PlanAggExpr::External { distinct }` lowering on GooseDB `96af3959`, which removed the `AggProof` enum and builtin fallback path.)
+
+1. **Slice 2A**: Introduced `Op::Aggregate`, multiset-aware `scripts/diff/compare`, and basic `COUNT`/`MIN`/`MAX`/bounded `SUM`/`AVG`.
+2. **Slice 2B**: Added `FILTER (WHERE ...)`, `COUNT(DISTINCT)` (single + multi-arg logical rewrite), float key canonicalization, and `Decimal` aggregates.
+3. **Track A Tier 2 (`96af3959`)**: Replaced all numeric `AggProof` / builtin fallback paths with direct `PlanAggExpr::External { distinct }` for `SUM`, `AVG`, `TRY_SUM`, and `TRY_AVG` (including unbounded ANSI overflow, `Decimal` `AVG`, and `DISTINCT` across all numeric types).
 
 ---
 
-## 5. Slice 2B Design Addendum (Approved — Extended Aggregates, Zero-Hack Subset)
-
-Status: **Approved** (Design Roundtable: Lead + Claude Fable 5.2 + GPT-6.3 Astra; all 12 Fable binding conditions incorporated; Spark 4.3.0 `AggregateCodegenSupport` CSE behavior live-verified).
-Explicitly excluded without hacks (tracked as GooseDB upstream capabilities): unbounded ANSI integer `SUM` intermediate overflow (`c_pd_sum`, since stock GooseDB accumulates in `i128` and checks only at finalization), `AVG(Decimal)` (stock GooseDB converts through binary64 and Spark's `adjustPrecisionScale` differs from arbitrary precision HALF_UP), and unproved multi-row floating-point reductions.
+## 5. `FILTER`, Multi-Arg `COUNT(DISTINCT)`, and Float Key Rules
 
 ### 5.1 Minimal IR Evolution (Fable #12)
 Keep `AggCall` single-argument (`arg: Option<Expr>`, NEVER `Vec<Expr>`, because multi-arg `COUNT(DISTINCT a, b)` is rewritten logically in `analyze` into two `Op::Aggregate` stages before placement!):
@@ -99,22 +99,22 @@ Keep `AggCall` single-argument (`arg: Option<Expr>`, NEVER `Vec<Expr>`, because 
 pub struct AggCall {
     pub func: AggFunc,
     pub arg: Option<Expr>,       // None iff CountStar; placed form is always an atom
-    pub distinct: bool,          // true only for single-arg COUNT/SUM/AVG DISTINCT (MIN/MAX normalized to false at bind)
+    pub distinct: bool,          // true only for single-arg COUNT/SUM/AVG/TRY_SUM/TRY_AVG DISTINCT (MIN/MAX normalized to false at bind)
     pub filter: Option<Expr>,    // optional Boolean filter predicate; placed form is an atom
     pub ty: T,
     pub nullable: bool,
-    pub proof: Option<AggProof>, // typed enum verified fail-closed by (func, ty) in verify_placed
+    pub ansi: bool,
 }
 ```
 - Normalize `MIN(DISTINCT x)` and `MAX(DISTINCT x)` to `distinct = false` at bind time while preserving Spark display names.
 - Include `(func, arg, distinct, filter)` in aggregate slot CSE keys so different `FILTER` predicates never share a slot.
-- Make `AggProof` a typed enum (`IntSum`, `IntAvg`, `DoubleSum`, `DoubleAvg`, `DecimalSum`, `FloatExtremum`) and enforce fail-closed `(func, ty)` validation in `verify_placed`.
+- Lower `SUM`, `AVG`, `TRY_SUM`, and `TRY_AVG` directly via `PlanAggExpr::External { distinct }` (GooseDB `96af3959` natively handles `distinct: true` with spill and float canonicalization, superseding the removed `AggProof` enum).
 
 ### 5.2 `FILTER (WHERE ...)` Rules (Fable #1–#4)
-1. **Spark codegen CSE guard (Fable #1)**. Spark can hoist shared update expressions above `FILTER`. Even one `AVG` or nullable Decimal `SUM` can reference its argument twice. Reject fallible arguments to filtered `AVG` and Decimal `SUM`, and reject `FILTER` on window aggregates.
+1. **Spark codegen CSE guard (Fable #1)**: Spark can hoist shared update expressions above `FILTER`. Reject fallible arguments where Spark codegen can evaluate them unguarded; aggregate window functions support `FILTER (WHERE ...)` cleanly (non-aggregate window functions and nested aggregates/windows inside `FILTER` are rejected under `[U-window-call]` / `[U-agg-filter]`).
 2. **Explicit `CASE` guard (Fable #2)**: Always place fallible `FILTER`-guarded aggregate arguments under `Test::True(predicate_slot)` (`IS TRUE` semantics — `NULL` predicate skips argument evaluation), emitting native GooseDB `FILTER (WHERE ...)` around the guarded argument. Never rely on GooseDB's internal mask-first evaluation order alone.
-3. **Competing error priority (Fable #3)**. A filtered stage may have at most one failure site across keys, predicates and arguments. A fallible parent and child count separately because extracting the child can change which row fails first.
-4. **Liveness, totality and proofs (Fable #4)**. Prune dead calls with their predicates. Require total `COUNT` arguments. For every aggregate with a fallible predicate, reject input-independent arguments unless proven non-null. Constant folding can otherwise remove the predicate. Use only child row bounds and require total expressions when combining `FILTER` with `DISTINCT`.
+3. **Competing error priority (Fable #3)**: A filtered stage may have at most one failure site across keys, predicates and arguments. A fallible parent and child count separately because extracting the child can change which row fails first.
+4. **Liveness and totality (Fable #4)**: Prune dead calls with their predicates. Require total non-nullable non-DISTINCT `COUNT` arguments. For every aggregate with a fallible predicate, reject input-independent arguments unless proven non-null (constant folding can otherwise remove the predicate). Require total arguments when combining `FILTER` with `DISTINCT` where order could differ.
 
 ### 5.3 Multi-Argument `COUNT(DISTINCT a, b)` Logical Rewrite (Fable #5)
 5. Rewrite multi-argument `COUNT(DISTINCT a, b)` strictly inside `analyze` into TWO full `Op::Aggregate` stages (both passing through `facts`, `place`, and `verify_placed`; never an emitter string/JSON/hash hack!):
@@ -125,10 +125,9 @@ pub struct AggCall {
    - Float/Double tuple args apply Condition #7 canonicalization on inner keys; fallible tuple args are rejected.
    - Preserve Spark display names (`count(DISTINCT 3, 2)`).
 
-### 5.4 Float / Double & Decimal Rules (Fable #6–#11)
+### 5.4 Float / Double & Decimal Rules
 6. **Float / Double `MIN` / `MAX` (Fable #6)**: NEVER normalize `-0.0` to `+0.0` in `MIN`/`MAX` output (Spark preserves `-0.0` when only `-0.0` is present!). Admit `Float`/`Double` `MIN`/`MAX` ONLY when zero-sign ties are provably impossible (interval excludes 0, source is integer/Decimal cast, source is already a canonicalized key, or `N <= 1`); refuse otherwise.
 7. **Canonical Float / Double grouping keys (Fable #7)**: Normalize `Float`/`Double` grouping keys (`GROUP BY`, `DISTINCT`, inner multi-arg `COUNT(DISTINCT)`) using explicit `CASE WHEN x = CAST(0 AS ...) THEN CAST(0 AS ...) WHEN is_nan(x) THEN CAST('NaN' AS ...) ELSE x END` (using `REAL` for `Float32`, `DOUBLE` for `Float64`; never `x + 0.0`). Post-agg references use the normalized key slot; measures still read the raw unnormalized input column.
-8. **Decimal scope (Fable #8)**. Allow Decimal keys, `DISTINCT`, extrema and bounded `SUM`. Require `N * M <= min(10^P - 1, i64::MAX)` for maximum absolute unscaled input `M` and output precision `P = min(38, p + 10)`. Spark can strip scale-preserving widening casts and accumulate in a Long. Cast the result to `DECIMAL(P, s)`. Defer Decimal `AVG`.
-9. **Double `SUM` / `AVG` proofs (Fable #9)**. Widen Float inputs to Double before accumulation. Require `N <= 2` or exact integer origin with `N <= 2^53 && N * max(|l|, |h|) <= 2^53`. The separate failure-order check still rejects `c_pd_agg_filter_div` because both the cast and division can fail.
+8. **External `SUM` / `AVG` / `TRY_SUM` / `TRY_AVG` (Track A Tier 2)**: All integral, fractional, `Decimal(p, s)`, and `VOID` inputs (both DISTINCT and non-DISTINCT) execute through Spark-exact `PlanAggExpr::External` kernels in `src/spark_kernels/agg.rs`, with ANSI overflow fallibility tracked via `facts::agg_call_can_overflow` (no static `AggProof` gate required).
 10. **String→Double aggregate coercion (Fable #10)**: Perform Spark numeric coercion (`sum('2')`, `mean('2')`) in the analyzer using Spark-verified cast lowering (never GooseDB's raw `CAST(str AS DOUBLE)` which diverges on `1d`/hex/`Infinity`), or accept analysis-foldable verified string literals with general Spark naming (`sum(2)`, `mean(2)`).
 11. **Diff comparator opt-in (Fable #11)**: Keep `c_r3_randomgroup` unordered opt-in explicit in `scripts/diff/compare` only after verifying `local[1]` vs `local[4]` snapshots are valid permuted group rows; do not add spurious `ORDER BY` to emitted SQL.

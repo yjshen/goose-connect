@@ -536,16 +536,14 @@ fn aggregate_verifier_replays_scope_proofs_and_cardinality() {
     let original = r.plan.clone();
     let Op::Let(Binding::Slot { expr: nonatom, .. }) = r.plan.ops[index - 1].clone() else { panic!() };
     assert!(!nonatom.atom());
-    for change in 0..7 {
+    for change in 0..5 {
         r.plan = original.clone();
         let Op::Aggregate { keys, calls } = &mut r.plan.ops[index] else { panic!() };
         match change {
             0 => keys.clear(),
-            1 => calls[0].1.proof = None,
-            2 => calls[1].1.proof = Some(AggProof::IntAvg { rows: 0, interval: (0, 2) }),
-            3 => calls[0].1.arg = Some(nonatom.clone()),
-            4 => keys[0].0 = 1,
-            5 => calls[1].1.nullable = false,
+            1 => calls[0].1.arg = Some(nonatom.clone()),
+            2 => keys[0].0 = 1,
+            3 => calls[1].1.nullable = false,
             _ => calls[0].1.arg.as_mut().unwrap().ty = T::Byte,
         }
         assert!(verify_placed_with(&r).is_err(), "mutation {change}");
@@ -573,48 +571,27 @@ fn aggregate_empty_prefix_and_unbounded_scan() {
     assert!(matches!(&r.plan.input, Input::Leaf(Leaf::Empty(cols)) if cols.len() == 1));
     assert!(matches!(&r.plan.ops[..], [Op::Aggregate { .. }]));
     assert!(!r.plan.ops.iter().any(Op::fallible));
-    for op in ["sum", "avg"] {
-        // Non-distinct SUM/AVG on unbounded scan lowers to native spark UDAF.
+    for op in ["sum", "avg", "try_sum", "try_avg"] {
+        // Both non-distinct and DISTINCT SUM/AVG/TRY_SUM/TRY_AVG on unbounded scans
+        // lower to native spark.sum@1 / spark.avg@1 external UDAFs without static proofs.
         let mut r = bind(&format!("SELECT {op}(id) FROM VALUES (CAST(NULL AS BIGINT)) t(id)"));
         r.plan.input = Input::Leaf(scan());
         place_for_plan(&mut r).unwrap();
-        // DISTINCT SUM/AVG on unbounded scan still requires a numeric proof.
         let mut rd = bind(&format!("SELECT {op}(DISTINCT id) FROM VALUES (CAST(NULL AS BIGINT)) t(id)"));
         rd.plan.input = Input::Leaf(scan());
-        assert!(place_for_plan(&mut rd).unwrap_err().message().contains("[U-aggregate-call]"));
+        place_for_plan(&mut rd).unwrap();
     }
 }
 
 #[test]
-fn aggregate_proofs_replay_slice_and_filter_domains() {
+fn aggregate_distinct_and_non_distinct_admitted_on_unbounded_scans() {
     let mut r = bind("SELECT sum(x) FROM (SELECT id x FROM range(10) LIMIT 3)");
     place_for_plan(&mut r).unwrap();
-    let proof = |r: &Read| {
-        r.plan
-            .ops
-            .iter()
-            .find_map(|op| match op {
-                Op::Aggregate { calls, .. } => calls[0].1.proof,
-                _ => None,
-            })
-            .unwrap()
-    };
-    assert!(matches!(proof(&r), AggProof::IntSum { rows: 3, .. }));
-    let filtered = || {
-        let mut r = bind("SELECT sum(DISTINCT id) FROM VALUES (CAST(NULL AS BIGINT)) t(id) WHERE id BETWEEN 0 AND 10");
-        r.plan.input = Input::Leaf(scan());
-        r
-    };
-    let mut unbounded = filtered();
-    // Bounded values alone cannot prove DISTINCT sum without a row cap.
-    let err = place_for_plan(&mut unbounded).unwrap_err();
-    assert!(err.message().contains("[U-aggregate-call]"), "{err}");
-    let mut r = filtered();
-    let Input::Leaf(Leaf::Scan(input)) = &mut r.plan.input else { panic!() };
-    input.bounds = Some(crate::sources::ScanBounds { rows: 20, ranges: HashMap::new() });
-    place_for_plan(&mut r).unwrap();
-    assert_eq!(proof(&r), AggProof::IntSum { rows: 20, interval: (0, 10) });
     verify_placed_with(&r).unwrap();
+    let mut unbounded = bind("SELECT sum(DISTINCT id) FROM VALUES (CAST(NULL AS BIGINT)) t(id) WHERE id BETWEEN 0 AND 10");
+    unbounded.plan.input = Input::Leaf(scan());
+    place_for_plan(&mut unbounded).unwrap();
+    verify_placed_with(&unbounded).unwrap();
 }
 
 #[test]
@@ -755,45 +732,14 @@ fn aggregate_guard_verifier_checks_extracted_operands_and_filters() {
 }
 
 #[test]
-fn aggregate_verifier_checks_distinct_decimal_intermediate_overflow() {
-    let mut r = bind("SELECT sum(DISTINCT CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(1)");
+fn aggregate_verifier_accepts_distinct_external_signatures() {
+    let mut r = bind(
+        "SELECT sum(DISTINCT 1), avg(DISTINCT 1), try_sum(DISTINCT 1), try_avg(DISTINCT 1), \
+         sum(DISTINCT 2e0), avg(DISTINCT 2e0), sum(DISTINCT 1.5), avg(DISTINCT 1.5), \
+         max(1e0), count(*)",
+    );
     place_for_plan(&mut r).unwrap();
-    let Input::Leaf(Leaf::Range { end, .. }) = &mut r.plan.input else { panic!() };
-    *end = 2;
-    let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
-    let Some(AggProof::DecimalSum { rows, .. }) = &mut calls[0].1.proof else { panic!() };
-    *rows = 2;
-    assert_eq!(verify_placed_with(&r).unwrap_err().message(), "unproved aggregate signature or bounds");
-}
-
-#[test]
-fn aggregate_proofs_are_typed_and_mandatory() {
-    let mut r = bind("SELECT sum(1),avg(1),sum(2e0),avg(2e0),sum(1.5),max(1e0),count(*)");
-    place_for_plan(&mut r).unwrap();
-    let Op::Aggregate { calls, .. } = r.plan.ops.last().unwrap() else { panic!() };
-    let proofs = calls.iter().map(|(_, c)| c.proof).collect::<Vec<_>>();
-    use AggProof::*;
-    assert!(matches!(
-        proofs.as_slice(),
-        [
-            Some(IntSum { .. }),
-            Some(IntAvg { .. }),
-            Some(DoubleSum { .. }),
-            Some(DoubleAvg { .. }),
-            Some(DecimalSum { .. }),
-            None,
-            None
-        ]
-    ));
-    for (i, &expected) in proofs.iter().enumerate() {
-        for &proof in &proofs {
-            let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
-            calls[i].1.proof = proof;
-            assert_eq!(verify_placed_with(&r).is_ok(), expected == proof, "proof {i} {proof:?}");
-        }
-        let Op::Aggregate { calls, .. } = r.plan.ops.last_mut().unwrap() else { panic!() };
-        calls[i].1.proof = expected;
-    }
+    verify_placed_with(&r).unwrap();
 }
 
 #[test]
@@ -933,11 +879,13 @@ fn set_bounds_do_not_turn_overflow_into_a_finite_proof() {
     assert_eq!(rows.static_max_rows, u64::MAX);
     rows.slice(Some(3), 2);
     assert_eq!(rows, Rows::exact(3));
+    // Unbounded DISTINCT SUM over huge UNION ALL lowers cleanly to native spark.sum@1.
     let mut r = bind(
         "SELECT sum(DISTINCT id) FROM (SELECT id FROM range(9223372036854775807)
         UNION ALL SELECT id FROM range(9223372036854775807) UNION ALL SELECT id FROM range(2))",
     );
-    assert!(place_for_plan(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
+    place_for_plan(&mut r).unwrap();
+    verify_placed_with(&r).unwrap();
 }
 
 #[test]
@@ -1287,26 +1235,21 @@ fn join_rows_are_a_checked_product() {
         Rows::exact(3).join(unknown, JoinKind::LeftAnti, true),
         Rows { static_min_rows: 0, static_max_rows: 3 }
     );
-    // An unknown product can never satisfy a finite DISTINCT SUM bound.
+    // Huge cross joins admit DISTINCT SUM directly via native spark.sum@1 external UDAF.
     let mut r = bind("SELECT sum(DISTINCT a.id) FROM range(3037000500) a CROSS JOIN range(3037000500) b");
-    assert!(place_for_plan(&mut r).unwrap_err().message().contains("unproved aggregate bounds"));
-    // 4.3e9 * 4.3e9 > u64::MAX: no Int, Decimal or Double DISTINCT SUM proof, and COUNT
-    // keeps no exact row evidence.
+    place_for_plan(&mut r).unwrap();
     let cross = "FROM range(4300000000) a CROSS JOIN range(4300000000) b";
     for sum in ["sum(DISTINCT a.id)", "sum(DISTINCT CAST(a.id AS DECIMAL(20, 0)))", "sum(DISTINCT CAST(a.id AS DOUBLE))"] {
         let mut r = bind(&format!("SELECT {sum} {cross}"));
-        assert!(place_for_plan(&mut r).unwrap_err().message().contains("unproved aggregate bounds"), "{sum}");
+        place_for_plan(&mut r).unwrap();
     }
     let mut r = bind(&format!("SELECT count(*) {cross}"));
     place_for_plan(&mut r).unwrap();
     let (.., rows) = join_parts(&mut r);
     assert_eq!(*rows, Some(unknown));
-    let Op::Aggregate { calls, .. } = &r.plan.ops[0] else { panic!("{:?}", r.plan.ops) };
-    assert_eq!(calls[0].1.proof, None);
     let mut r = bind("SELECT sum(a.id), count(*) FROM range(10) a JOIN range(10) b ON a.id = b.id");
     place_for_plan(&mut r).unwrap();
-    let Op::Aggregate { calls, .. } = &r.plan.ops[0] else { panic!("{:?}", r.plan.ops) };
-    assert_eq!(calls[0].1.proof, Some(AggProof::IntSum { rows: 100, interval: (0, 9) }));
+    verify_placed_with(&r).unwrap();
 }
 
 #[test]
@@ -1593,7 +1536,7 @@ fn join_volatility_transitive_guard_and_relaxed_predicates() {
     // 1. Opposite-side equi-key (`b.id <> 1`),
     // 2. Sibling alias deriving from opposite-side equi-key (`b.h <> 1`),
     // 3. Multi-layer alias projection (inside child and above JOIN),
-    // 4. Same-side filter on fallible child (`a.id <> 1`, `a.k2 <> 2`) on GooseDB e05bdb21.
+    // 4. Same-side filter referencing a non-pushable ExternalScalar column (`a.k2 <> 2`).
     for sql in [
         "SELECT rand() FROM range(2) a JOIN range(2) b ON a.id = b.id",
         "SELECT * FROM (SELECT rand(1) r FROM range(2)) a CROSS JOIN range(2) b",
@@ -1601,10 +1544,8 @@ fn join_volatility_transitive_guard_and_relaxed_predicates() {
         "SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN range(3) b ON a.id = b.id WHERE b.id <> 1",
         "SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN (SELECT id AS k, id AS h FROM range(3)) b ON a.id = b.k WHERE b.h <> 1",
         "SELECT r2 FROM (SELECT r1 AS r2, h1 AS h2 FROM (SELECT a.r AS r1, b.h AS h1 FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN (SELECT x AS k, y AS h FROM (SELECT id AS x, id AS y FROM range(3)) inner_b) b ON a.id = b.k) j1) j2 WHERE h2 <> 1",
-        "SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN range(3) b ON a.id = b.id WHERE a.id <> 1",
         "SELECT a.r FROM (SELECT id, id * 2 k2, 10 DIV (id - 1) r FROM range(3)) a JOIN range(3) b ON a.id = b.id WHERE a.k2 <> 2",
         "WITH b AS (SELECT id AS k, id AS h FROM range(3)) SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN b ON a.id = b.k WHERE b.h <> 1",
-        "WITH a AS (SELECT id, 10 DIV (id - 1) r FROM range(3)) SELECT a.r FROM a JOIN range(3) b ON a.id = b.id WHERE a.id <> 1",
         "SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN (SELECT id AS k, id AS h FROM range(3) UNION ALL SELECT id AS k, id AS h FROM range(3)) b ON a.id = b.k WHERE b.h <> 1",
         "SELECT (SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN (SELECT id AS k, id AS h FROM range(3)) b ON a.id = b.k WHERE b.h <> 1 LIMIT 1)",
         "SELECT a.r FROM (SELECT id, CAST(s AS INT) r FROM VALUES (0, '10'), (1, '20') t(id, s)) a JOIN VALUES (0, true), (1, false) b(id, flag) ON a.id = b.id WHERE b.id <> 1",
@@ -1617,14 +1558,17 @@ fn join_volatility_transitive_guard_and_relaxed_predicates() {
         let err = analyzed.and_then(|mut r| place_for_plan(&mut r)).unwrap_err();
         assert!(err.message().contains("[U-join]"), "{sql}: {err}");
     }
-    // Single-side fallible INNER JOIN predicates and completely unrelated opposite-side
-    // post-join WHERE filters over genuinely fallible join children are admitted cleanly.
+    // Single-side fallible INNER JOIN predicates, unrelated opposite-side post-join WHERE
+    // filters, and same-side pure native post-join filters (unlocked by GooseDB `96af3959`
+    // `push.rs:248`) over genuinely fallible join children are admitted cleanly.
     for (sql, expected_rows) in [
         ("SELECT * FROM range(2) a JOIN VALUES (0,'1'),(5,'bad') b(k,s) ON a.id=b.k AND CAST(b.s AS INT)>0", 1),
         ("SELECT * FROM range(2) a JOIN VALUES (0,'1'),(5,'bad') b(k,s) ON a.id=b.k WHERE CAST(b.s AS INT)>0", 1),
         ("SELECT a.id FROM range(2) a JOIN VALUES (0,'1'),(5,'bad') b(id,s) ON a.id=b.id AND ((a.id=0 AND CAST(b.s AS INT)>0) OR (a.id=1 AND b.s='ok'))", 1),
         ("SELECT a.r FROM (SELECT id, CAST(s AS INT) r FROM VALUES (0, '10'), (1, '20') t(id, s)) a JOIN VALUES (0, true), (1, false) b(id, flag) ON a.id = b.id WHERE b.flag = true", 1),
         ("WITH b AS (SELECT id, flag FROM VALUES (0, true), (1, false) t(id, flag)) SELECT a.r FROM (SELECT id, CAST(s AS INT) r FROM VALUES (0, '10'), (1, '20') t(id, s)) a JOIN b ON a.id = b.id WHERE b.flag = true", 1),
+        ("SELECT a.r FROM (SELECT id, 10 DIV (id - 1) r FROM range(3)) a JOIN range(3) b ON a.id = b.id WHERE a.id <> 1", 2),
+        ("WITH a AS (SELECT id, 10 DIV (id - 1) r FROM range(3)) SELECT a.r FROM a JOIN range(3) b ON a.id = b.id WHERE a.id <> 1", 2),
     ] {
         let batches = crate::read::tests::run(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();

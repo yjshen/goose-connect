@@ -21,6 +21,7 @@ use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
     builder.register_scalar(Arc::new(SparkRandnUdf))?;
+    builder.register_scalar(Arc::new(SparkVolatileBarrierUdf))?;
     Ok(())
 }
 
@@ -198,5 +199,93 @@ impl UdfState for SparkRandnState {
             values: out.freeze(),
             nulls: None,
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.volatile_barrier@1 — stateless Volatility::Volatile identity barrier
+// ---------------------------------------------------------------------------
+//
+// Marks a Spark volatile `Project` (`materialize: true`) as volatile to
+// GooseDB's optimizer (`project_exprs_non_volatile` in `push.rs:463` and
+// `must_retain_expr` in `projection_pruning.rs:270`) without moving,
+// duplicating, or reordering any RNG draw.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarrierPayload {
+    pub nullable: bool,
+}
+
+impl BarrierPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize barrier payload: {e}"))
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid barrier payload: {e}"))
+    }
+}
+
+struct SparkVolatileBarrierUdf;
+
+impl ScalarUdf for SparkVolatileBarrierUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "volatile_barrier", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument(
+                "volatile_barrier expects 1 runtime arg".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types.len() != 1 {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "volatile_barrier expects 1 argument".into(),
+            )));
+        }
+        let cfg = BarrierPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        Ok((
+            UdfFacts {
+                return_type: arg_types[0].clone(),
+                volatility: Volatility::Volatile,
+                fallibility: Fallibility::Infallible,
+                nullable: cfg.nullable,
+                null_handling: NullHandling::CalledOnNullInput,
+            },
+            Arc::new(SparkVolatileBarrierBound),
+        ))
+    }
+}
+
+struct SparkVolatileBarrierBound;
+
+impl BoundUdf for SparkVolatileBarrierBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkVolatileBarrierState))
+    }
+}
+
+struct SparkVolatileBarrierState;
+
+impl UdfState for SparkVolatileBarrierState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        Ok(batch.args()[0].clone())
     }
 }

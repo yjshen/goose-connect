@@ -435,64 +435,64 @@ fn exact_double(n: u64, (l, h): Interval) -> bool {
     n <= 1 << 53 && l <= h && i128::from(n) * l.abs().max(h.abs()) <= 1 << 53
 }
 
-// None is reserved for total aggregate signatures. Missing evidence for any
-// other signature is an error, both at placement and on independent replay.
-pub(super) fn proof(call: &AggCall, rows: Rows, cols: &Columns) -> Result<Option<AggProof>> {
-    let unproved = || crate::unsupported("aggregate-call", "unproved aggregate bounds");
-    let arg = call.arg.as_ref();
-    if call.func.signature(arg) != Some((call.ty.clone(), call.nullable)) {
-        return Err(unproved());
+/// Returns true when evaluating/finalizing `call` itself can raise a runtime overflow
+/// error (ANSI integral/Decimal `SUM` or Decimal `AVG` whose bounds are not statically
+/// proven non-overflowing). Used by `place.rs` so fallible aggregates propagate stage
+/// fallibility into multi-ref CTE and post-join safety guards.
+pub(super) fn agg_call_can_overflow(call: &AggCall, rows: Rows, cols: &Columns) -> bool {
+    if !call.ansi {
+        return false;
+    }
+    let Some(arg) = call.arg.as_ref() else {
+        return false;
+    };
+    if rows.static_max_rows == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+        return false;
+    }
+    match call.func {
+        AggFunc::Sum if types::is_integral(&arg.ty) => integral_sum_range(call, rows, cols).is_none(),
+        AggFunc::Sum if matches!(arg.ty, T::Decimal(_, _)) => {
+            if rows.static_max_rows == u64::MAX {
+                return true;
+            }
+            let T::Decimal(p, _) = arg.ty else {
+                return true;
+            };
+            let out_p = p.saturating_add(10).min(38);
+            let Some(mag) = infer(arg, cols).decimal_magnitude else {
+                return true;
+            };
+            let max_unscaled = 10u128.pow(u32::from(out_p)) - 1;
+            u128::from(rows.static_max_rows)
+                .checked_mul(mag)
+                .is_none_or(|sum| sum > max_unscaled)
+        }
+        AggFunc::Avg if matches!(arg.ty, T::Decimal(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// Conservative output interval for an integral `SUM` when the input row count and
+/// per-row bounds prove no intermediate `BIGINT` overflow can occur.
+fn integral_sum_range(call: &AggCall, rows: Rows, cols: &Columns) -> Option<Interval> {
+    let arg = call.arg.as_ref()?;
+    if !types::is_integral(&arg.ty) || call.ty != T::Long {
+        return None;
     }
     let n = rows.static_max_rows;
-    let input = arg.map(|x| infer(x, cols)).unwrap_or_default();
-    let evidence = match (call.func, arg.map(|x| &x.ty), &call.ty) {
-        (AggFunc::CountStar | AggFunc::Count | AggFunc::Min | AggFunc::Max, _, _) => return Ok(None),
-        (AggFunc::Sum, Some(T::Decimal(p, _)), T::Decimal(precision, _)) => {
-            let magnitude = input.decimal_magnitude.unwrap_or_else(|| 10u128.pow((*p).into()) - 1);
-            // Spark DecimalAggregates can remove a scale-preserving widening
-            // cast and sum unscaled values in a Long. Cover both accumulators
-            // without depending on whether placement split the cast into slots.
-            let max = (10u128.pow((*precision).into()) - 1).min(i64::MAX as u128);
-            if n == u64::MAX || n > 0 && magnitude > max / u128::from(n) {
-                return Err(unproved());
-            }
-            AggProof::DecimalSum { rows: n, magnitude, precision: *precision }
-        }
-        (AggFunc::Sum | AggFunc::Avg, Some(T::Float | T::Double), T::Double) => {
-            let integer_origin = if n <= 2 {
-                None
-            } else {
-                Some(input.integer_origin.filter(|r| exact_double(n, *r)).ok_or_else(unproved)?)
-            };
-            if call.func == AggFunc::Sum {
-                AggProof::DoubleSum { rows: n, integer_origin }
-            } else {
-                AggProof::DoubleAvg { rows: n, integer_origin }
-            }
-        }
-        (AggFunc::Sum | AggFunc::Avg, Some(t), _) if types::is_integral(t) => {
-            let interval = if n == 0 || matches!(arg.unwrap().kind, Kind::Lit(L::Null(_))) {
-                (0, 0)
-            } else {
-                input.range.or(input.contribution).or_else(|| integral_domain(t)).ok_or_else(unproved)?
-            };
-            let (l, h) = interval;
-            if n == u64::MAX || l > h || !fits(t, interval) {
-                return Err(unproved());
-            }
-            // Even the i64 endpoints times a u64 count fit in i128.
-            let count = i128::from(n);
-            match call.func {
-                AggFunc::Sum if fits(&T::Long, (count * l.min(0), count * h.max(0))) => {
-                    AggProof::IntSum { rows: n, interval }
-                }
-                AggFunc::Avg if exact_double(n, interval) => AggProof::IntAvg { rows: n, interval },
-                _ => return Err(unproved()),
-            }
-        }
-        _ => return Err(unproved()),
+    let input = infer(arg, cols);
+    let interval = if n == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+        (0, 0)
+    } else {
+        input.range.or(input.contribution).or_else(|| integral_domain(&arg.ty))?
     };
-    Ok(Some(evidence))
+    let (l, h) = interval;
+    if n == u64::MAX || l > h || !fits(&arg.ty, interval) {
+        return None;
+    }
+    let count = i128::from(n);
+    let out = (count * l.min(0), count * h.max(0));
+    fits(&T::Long, out).then_some(out)
 }
 
 // An aggregate closes the child domain. No child IDs, ordering, or
@@ -521,15 +521,7 @@ pub(super) fn aggregate(
                 (rows.static_max_rows <= i64::MAX as u64).then_some((0, i128::from(rows.static_max_rows)))
             }
             AggFunc::Min | AggFunc::Max => input.range,
-            AggFunc::Sum => match proof(c, rows, cols) {
-                Ok(Some(AggProof::IntSum { rows, interval: (l, h) })) => {
-                    let n = i128::from(rows);
-                    Some((n * l.min(0), n * h.max(0)))
-                }
-                // Normalization can precede proof admission. Never infer an
-                // integer interval for a partial or non-integral reduction.
-                _ => None,
-            },
+            AggFunc::Sum => integral_sum_range(c, rows, cols),
             AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg => None,
         };
         let volatile = input.volatile || c.filter.as_ref().is_some_and(|p| infer(p, cols).volatile);

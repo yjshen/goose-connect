@@ -157,7 +157,9 @@ impl AggFunc {
             (Self::Sum | Self::Avg | Self::TrySum | Self::TryAvg, Some(x)) if types::is_fractional(&x.ty) => {
                 Some((T::Double, true))
             }
-            (Self::TrySum | Self::TryAvg, Some(Expr { ty: T::Null, .. })) => Some((T::Double, true)),
+            (Self::Sum | Self::Avg | Self::TrySum | Self::TryAvg, Some(Expr { ty: T::Null, .. })) => {
+                Some((T::Double, true))
+            }
             (Self::Sum | Self::TrySum, Some(Expr { ty: T::Decimal(p, s), .. }))
                 if (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
             {
@@ -185,7 +187,7 @@ impl AggCall {
             .signature(arg.as_ref())
             .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;
         let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
-        Ok(Self { func, arg, distinct, filter, ty, nullable, ansi, proof: None })
+        Ok(Self { func, arg, distinct, filter, ty, nullable, ansi })
     }
 
     fn result(&self, id: Id) -> Expr {

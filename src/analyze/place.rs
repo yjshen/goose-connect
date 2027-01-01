@@ -214,13 +214,38 @@ fn join_input_deps(
 #[inline(never)]
 fn with_ctes_boundary_and_deps(
     columns: &[Attr],
+    defs: &[CteDef],
     body_out: &VerifiedOutput,
     strict: bool,
-) -> (Boundary, Vec<(Id, HashSet<Id>)>) {
+) -> (Box<Boundary>, Vec<(Id, HashSet<Id>)>) {
     let mut facts = Columns::new();
+    let mut col_pushable = HashMap::new();
+    let mut col_non_key_agg = HashMap::new();
+    let mut col_fallible = HashMap::new();
+    let mut col_lower_barrier = HashMap::new();
+    let mut col_overflow_agg_key = HashMap::new();
     let mut deps = Vec::new();
     for (pos, (out_attr, (_, fact))) in columns.iter().zip(&body_out.columns).enumerate() {
         facts.insert(out_attr.id, facts::join_column(*fact, false));
+        col_pushable.insert(
+            out_attr.id,
+            body_out.col_pushable.get(pos).copied().unwrap_or(false),
+        );
+        col_non_key_agg.insert(
+            out_attr.id,
+            body_out.col_non_key_agg.get(pos).copied().unwrap_or(false),
+        );
+        col_fallible.insert(
+            out_attr.id,
+            body_out.col_fallible.get(pos).copied().unwrap_or(false),
+        );
+        col_lower_barrier.insert(
+            out_attr.id,
+            body_out.col_lower_barrier.get(pos).copied().unwrap_or(false),
+        );
+        if let Some(ok) = body_out.col_overflow_agg_key.get(pos).copied().flatten() {
+            col_overflow_agg_key.insert(out_attr.id, ok);
+        }
         if strict {
             let mut d = body_out
                 .col_deps
@@ -232,13 +257,30 @@ fn with_ctes_boundary_and_deps(
             deps.push((out_attr.id, d));
         }
     }
+    let mut escaped_ctes = HashSet::new();
+    let mut own_fallible = body_out.own_fallible;
+    for &cte_id in &body_out.fallible_ctes {
+        if defs.iter().any(|d| d.id == cte_id) {
+            own_fallible = true;
+        } else {
+            escaped_ctes.insert(cte_id);
+        }
+    }
     (
-        Boundary {
+        Box::new(Boundary {
             columns: facts,
+            col_pushable,
+            col_non_key_agg,
+            col_fallible,
+            col_lower_barrier,
+            col_overflow_agg_key,
             fallible: body_out.fallible,
+            own_fallible,
+            fallible_ctes: escaped_ctes,
             fallible_set: false,
             peer_rows: body_out.peer_rows,
-        },
+            has_filter: body_out.has_filter,
+        }),
         deps,
     )
 }
@@ -247,14 +289,42 @@ fn with_ctes_boundary_and_deps(
 fn cte_ref_boundary_and_deps(
     id: CteId,
     columns: &[Attr],
-    ctes: &HashMap<CteId, VerifiedOutput>,
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
     strict: bool,
-) -> (Boundary, Vec<(Id, HashSet<Id>)>) {
-    let mut input = Boundary::default();
+) -> (Box<Boundary>, Vec<(Id, HashSet<Id>)>) {
+    let mut input = Box::new(Boundary::default());
     let mut deps = Vec::new();
     if let Some(cte_out) = ctes.get(&id) {
         input.fallible = cte_out.fallible;
+        if cte_out.fallible {
+            if cte_out.own_fallible {
+                input.fallible_ctes.insert(id);
+            }
+            input.fallible_ctes.extend(cte_out.fallible_ctes.iter().copied());
+        }
         input.peer_rows = cte_out.peer_rows;
+        input.has_filter = cte_out.has_filter;
+        for (pos, col) in columns.iter().enumerate() {
+            input.col_pushable.insert(
+                col.id,
+                cte_out.col_pushable.get(pos).copied().unwrap_or(false),
+            );
+            input.col_non_key_agg.insert(
+                col.id,
+                cte_out.col_non_key_agg.get(pos).copied().unwrap_or(false),
+            );
+            input.col_fallible.insert(
+                col.id,
+                cte_out.col_fallible.get(pos).copied().unwrap_or(false),
+            );
+            input.col_lower_barrier.insert(
+                col.id,
+                cte_out.col_lower_barrier.get(pos).copied().unwrap_or(false),
+            );
+            if let Some(ok) = cte_out.col_overflow_agg_key.get(pos).copied().flatten() {
+                input.col_overflow_agg_key.insert(col.id, ok);
+            }
+        }
         if strict
             && let Some(col_deps) = cte_out.col_deps.as_deref()
         {
@@ -268,6 +338,13 @@ fn cte_ref_boundary_and_deps(
     (input, deps)
 }
 
+#[derive(Default)]
+struct SubqueryEffects {
+    fallible: bool,
+    own_fallible: bool,
+    fallible_ctes: HashSet<CteId>,
+}
+
 #[inline(never)]
 fn place_join_filter(
     expr: Expr,
@@ -275,8 +352,8 @@ fn place_join_filter(
     r: &VerifiedOutput,
     budget: &mut Budget,
     ctx: &Ctx,
-    ctes: &HashMap<CteId, VerifiedOutput>,
-) -> Result<Expr> {
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+) -> Result<(Expr, SubqueryEffects)> {
     let mut child_cols: Columns =
         l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
     let forbidden = |x: &Expr| x.produces_draw() || seeded(x);
@@ -296,15 +373,683 @@ fn place_join_filter(
         return Err(unsupported("join", "fallible or volatile join condition"));
     }
     check_join_filter_values(&expr, &mut child_cols, 1)?;
-    place_subqueries_in_expr(&mut expr, budget, ctx, ctes)?;
-    Ok(expr)
+    let mut effects = SubqueryEffects::default();
+    place_subqueries_in_expr(&mut expr, budget, ctx, ctes, &mut effects)?;
+    Ok((expr, effects))
+}
+
+/// Returns `true` only when `b` lowers to a pure native, infallible,
+/// non-`ExternalScalar` GooseDB expression that `PredicatePushdown` (`push.rs:249`,
+/// `safety.rs:78`) always accepts for filter pushdown and projection mapping.
+fn is_native_pushable_call(b: &crate::scalar::Bound) -> bool {
+    !b.fallible
+        && b.def.stability != crate::scalar::Stability::Volatile
+        && (matches!(
+            b.def.id,
+            F::Eq
+                | F::Ne
+                | F::Lt
+                | F::Le
+                | F::Gt
+                | F::Ge
+                | F::NullSafe
+                | F::And
+                | F::Or
+                | F::Not
+                | F::IsNull
+                | F::IsNotNull
+                | F::If
+                | F::CaseWhen
+                | F::Coalesce
+                | F::Positive
+        ) || (b.def.id == F::Cast && matches!(&b.body, Tpl::Arg(0))))
+}
+
+fn is_native_pushable_with(
+    e: &Expr,
+    bound: &mut HashSet<Id>,
+    ref_ok: &impl Fn(Id) -> bool,
+) -> bool {
+    match &e.kind {
+        Kind::Ref(id) => bound.contains(id) || ref_ok(*id),
+        Kind::Lit(_) => true,
+        Kind::Call(b, args) => {
+            let literal_widening_cast = b.def.id == F::Cast
+                && !b.fallible
+                && b.def.stability != crate::scalar::Stability::Volatile
+                && matches!(&b.body, Tpl::Cast(inner, _, false) if matches!(inner.as_ref(), Tpl::Arg(0)))
+                && args.len() == 1
+                && matches!(args[0].kind, Kind::Lit(_));
+            (is_native_pushable_call(b) || literal_widening_cast)
+                && args.iter().all(|a| is_native_pushable_with(a, bound, ref_ok))
+        }
+        Kind::With(id, v, body) => {
+            if !is_native_pushable_with(v, bound, ref_ok) {
+                return false;
+            }
+            let inserted = bound.insert(*id);
+            let ok = is_native_pushable_with(body, bound, ref_ok);
+            if inserted {
+                bound.remove(id);
+            }
+            ok
+        }
+        Kind::Guard(..)
+        | Kind::OuterRef { .. }
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. }
+        | Kind::InSubquery { .. } => false,
+    }
+}
+
+fn is_native_pushable_expr(e: &Expr, pushable: &HashMap<Id, bool>) -> bool {
+    let mut bound = HashSet::new();
+    is_native_pushable_with(e, &mut bound, &|id| {
+        pushable.get(&id).copied().unwrap_or(false)
+    })
+}
+
+pub(crate) fn is_native_pushable_over(e: &Expr, allowed: &HashSet<Id>) -> bool {
+    let mut bound = HashSet::new();
+    is_native_pushable_with(e, &mut bound, &|id| allowed.contains(&id))
+}
+
+/// Type-based ANSI aggregate overflow check shared between `lower_plan.rs` (which marks
+/// potentially overflowing aggregate outputs in `self.fallible_ids` to trigger `CASE` filter
+/// barriers) and `place.rs` (which tracks the exact same barrier closure so cross-stage
+/// post-aggregate grouping-key filters never drift from `lower_plan.rs`).
+pub(crate) fn agg_call_type_can_overflow(call: &AggCall) -> bool {
+    call.ansi
+        && match (call.func, call.arg.as_ref().map(|a| &a.ty)) {
+            (
+                AggFunc::Sum,
+                Some(T::Byte | T::Short | T::Int | T::Long | T::Decimal(_, _)),
+            )
+            | (AggFunc::Avg, Some(T::Decimal(_, _))) => true,
+            _ => false,
+        }
+}
+
+/// P2-1 (Astra Round 5, 6, 7 & 8; Opus Round 7 & 8): Reject post-aggregate pure grouping-key
+/// predicates above an overflow-possible `Aggregate` when GooseDB `push.rs:249` /
+/// `safety.rs:76-79` cannot push them below `Aggregate` (e.g. `ExternalScalar` calls like
+/// `lower(k) = 'b'`, float grouping keys marked coarse by `push.rs:619`, outer filters
+/// blocked behind an `ExternalScalar`/fallible `HAVING` filter via `push.rs:437, 249`,
+/// same-filter mixed `ExternalScalar` + grouping-key predicates, or cross-stage grouping-key
+/// conjuncts guarded by or following a `lower_plan.rs` barrier-triggering predicate).
+/// Spark `Optimizer.scala:2338, 2587` pushes deterministic grouping-key predicates before
+/// the aggregate (avoiding overflow on filtered-out groups).
+fn check_and_export_post_agg_group_key_filters(
+    plan: &Stage,
+    input_lower_barrier: &HashMap<Id, bool>,
+    input_overflow_agg_key: &HashMap<Id, bool>,
+    agg_fallible_ids: &HashSet<Id>,
+    enforce: bool,
+) -> Result<(Vec<Option<bool>>, Vec<bool>)> {
+    let mut gk_ids: HashSet<Id> = input_overflow_agg_key.keys().copied().collect();
+    let mut gk_pushable: HashMap<Id, bool> = input_overflow_agg_key.clone();
+    // Conservative superset of `lower_plan.rs`'s `self.fallible_ids` (using the shared
+    // `agg_call_type_can_overflow` rule), which determines whether `lower_plan.rs` wraps a
+    // trailing conjunct or stacked `Op::Filter` in a `CASE` barrier.
+    let mut barrier_ids: HashSet<Id> = input_lower_barrier
+        .iter()
+        .filter_map(|(&id, &b)| b.then_some(id))
+        .collect();
+    // Grouping keys produced by an `Op::Aggregate` in THIS stage (matching `lower_plan.rs`'s
+    // `agg_group_key_ids`, which hoists pure grouping-key conjuncts unguarded out of `Guard`
+    // chains and stacked post-agg filters). Imported CTE/Union/Join keys are NOT hoisted.
+    let mut in_stage_agg_keys: HashSet<Id> = HashSet::new();
+    // Mirrors `lower_plan.rs`'s `seen_fallible_slot` for non-subquery fallible `Op::Let`s:
+    // once set, any `Op::Filter` creates a `CASE`-barrier anchor for subsequent stacked filters.
+    let mut seen_fallible_slot = false;
+    // Tracks whether an earlier `Op::Filter` in this stage touched `barrier_ids` or ran after
+    // `seen_fallible_slot` (causing `lower_plan.rs` to fold/guard later stacked filters into
+    // `CASE` unless hoisted via `in_stage_agg_keys`).
+    let mut seen_barrier_filter = false;
+    // Tracks whether each slot's expression is free of `ExternalScalar` / volatile / fallible
+    // calls (for GooseDB `push.rs:249` filter-merge blocking across CTE/HAVING boundaries).
+    // Subquery expressions (`core.has_subquery()`) are decorrelated into joins before
+    // `PredicatePushdown` runs, so they do not trip `push.rs:249`.
+    let mut slot_native_249: HashMap<Id, bool> = HashMap::new();
+    let mut slots: HashMap<Id, &Expr> = HashMap::new();
+
+    fn strip_guards(mut e: &Expr) -> &Expr {
+        while let Kind::Guard(_, _, inner) = &e.kind {
+            e = inner;
+        }
+        e
+    }
+
+    fn strip_guards_tracking<'a>(
+        mut e: &'a Expr,
+        barrier_ids: &HashSet<Id>,
+    ) -> (&'a Expr, bool) {
+        let mut guarded_by_barrier = false;
+        while let Kind::Guard(g, _, inner) = &e.kind {
+            if barrier_ids.contains(g) {
+                guarded_by_barrier = true;
+            }
+            e = inner;
+        }
+        (e, guarded_by_barrier)
+    }
+
+    // Iterative worklist (O(N), no depth truncation) collecting conjuncts alongside whether
+    // each conjunct sits behind a `lower_plan.rs` barrier-triggering `Kind::Guard` slot.
+    // A prerequisite slot `g` can be visited both unguarded (at its true SSA evaluation
+    // point before a barrier) and redundantly inside a later interned guard prefix; a slot
+    // reached unguarded at least once is evaluated unguarded in `lower_plan.rs`.
+    fn collect_conjuncts<'a>(
+        root: &'a Expr,
+        slots: &HashMap<Id, &'a Expr>,
+        barrier_ids: &HashSet<Id>,
+        out: &mut Vec<(&'a Expr, bool)>,
+    ) {
+        let mut stack: Vec<(&'a Expr, Option<Id>, bool)> = vec![(root, None, false)];
+        let mut visited: HashSet<(Id, bool)> = HashSet::new();
+        let mut unguarded_slots: HashSet<Id> = HashSet::new();
+        let mut raw: Vec<(Option<Id>, &'a Expr, bool)> = Vec::new();
+        while let Some((e, origin, guarded)) = stack.pop() {
+            match &e.kind {
+                Kind::Call(b, args) if b.def.id == F::And && args.len() == 2 => {
+                    stack.push((&args[1], origin, guarded));
+                    stack.push((&args[0], origin, guarded));
+                }
+                Kind::Guard(g, Test::True, body) => {
+                    let g_is_barrier = barrier_ids.contains(g);
+                    let body_guarded = guarded || g_is_barrier;
+                    // Preserve `origin` across non-barrier internal guards of `origin` so
+                    // `unguarded_slots` recognizes when this slot was already evaluated
+                    // unguarded; clear `origin` if `g` itself introduces a new barrier.
+                    let body_origin = if g_is_barrier { None } else { origin };
+                    stack.push((body, body_origin, body_guarded));
+                    if !guarded {
+                        unguarded_slots.insert(*g);
+                    }
+                    // `g` is evaluated BEFORE `body`, so it inherits the outer `guarded`
+                    // state (never `body_guarded`).
+                    if visited.insert((*g, guarded))
+                        && let Some(&g_expr) = slots.get(g)
+                    {
+                        stack.push((g_expr, Some(*g), guarded));
+                    }
+                }
+                Kind::Ref(id) => {
+                    if !guarded {
+                        unguarded_slots.insert(*id);
+                    }
+                    if let Some(&slot_expr) = slots.get(id)
+                        && (matches!(&slot_expr.kind, Kind::Guard(_, Test::True, _))
+                            || matches!(&slot_expr.kind, Kind::Call(b, args) if b.def.id == F::And && args.len() == 2))
+                    {
+                        if visited.insert((*id, guarded)) {
+                            stack.push((slot_expr, Some(*id), guarded));
+                        }
+                    } else {
+                        raw.push((Some(*id), e, guarded));
+                    }
+                }
+                _ => raw.push((origin, e, guarded)),
+            }
+        }
+        for (origin, e, guarded) in raw {
+            let eff_guarded =
+                guarded && !origin.is_some_and(|id| unguarded_slots.contains(&id));
+            out.push((e, eff_guarded));
+        }
+    }
+
+    let is_native_249 = |e: &Expr, native_map: &HashMap<Id, bool>| -> bool {
+        let mut bound = HashSet::new();
+        is_native_pushable_with(e, &mut bound, &|id| {
+            native_map.get(&id).copied().unwrap_or(true)
+        })
+    };
+
+    for op in &plan.ops {
+        match op {
+            Op::Aggregate { keys, calls } => {
+                let prev_gk_ids = std::mem::take(&mut gk_ids);
+                let prev_gk_pushable = std::mem::take(&mut gk_pushable);
+                in_stage_agg_keys.clear();
+                seen_fallible_slot = false;
+                seen_barrier_filter = false;
+                let has_ovf = calls.iter().any(|(id, _)| agg_fallible_ids.contains(id));
+                if !keys.is_empty() && has_ovf {
+                    for (id, x) in keys {
+                        gk_ids.insert(*id);
+                        // GooseDB `push.rs:619` marks float/double grouping keys coarse.
+                        let mut pushable = !types::is_fractional(&x.ty);
+                        // Opus B2: If this key also derives from an inner overflow-possible
+                        // aggregate key, preserve any inner non-pushability (e.g. an inner
+                        // CTE with an ExternalScalar HAVING filter).
+                        let core = strip_guards(x);
+                        if !prev_gk_ids.is_empty()
+                            && !core.has_subquery()
+                            && !core.produces_draw()
+                        {
+                            let mut refs = HashSet::new();
+                            core.refs(&mut refs);
+                            if !refs.is_empty() && refs.iter().all(|r| prev_gk_ids.contains(r)) {
+                                pushable &= is_native_pushable_expr(core, &prev_gk_pushable);
+                            }
+                        }
+                        gk_pushable.insert(*id, pushable);
+                        if pushable && !x.fallible() {
+                            in_stage_agg_keys.insert(*id);
+                        }
+                        slot_native_249.insert(*id, true);
+                    }
+                } else if !keys.is_empty() && !prev_gk_ids.is_empty() {
+                    // Opus N2: Preserve overflow-agg grouping-key lineage through an outer
+                    // non-overflow `Aggregate` whose grouping keys derive from inner keys.
+                    for (id, x) in keys {
+                        let core = strip_guards(x);
+                        if !core.has_subquery() && !core.produces_draw() {
+                            let mut refs = HashSet::new();
+                            core.refs(&mut refs);
+                            if !refs.is_empty() && refs.iter().all(|r| prev_gk_ids.contains(r)) {
+                                let pushable = !types::is_fractional(&x.ty)
+                                    && is_native_pushable_expr(core, &prev_gk_pushable);
+                                gk_ids.insert(*id);
+                                gk_pushable.insert(*id, pushable);
+                                if pushable && !x.fallible() {
+                                    in_stage_agg_keys.insert(*id);
+                                }
+                            }
+                        }
+                        slot_native_249.insert(*id, true);
+                    }
+                }
+                for (id, x) in keys {
+                    let mut kr = HashSet::new();
+                    x.refs(&mut kr);
+                    if (x.fallible() && !x.has_subquery())
+                        || kr.iter().any(|r| barrier_ids.contains(r))
+                    {
+                        barrier_ids.insert(*id);
+                        // Astra Round 9 P1: Match `lower_plan.rs:1283-1287`, which excludes
+                        // keys in `self.fallible_ids` from `agg_group_key_ids`.
+                        in_stage_agg_keys.remove(id);
+                    }
+                }
+                for (id, call) in calls {
+                    slot_native_249.insert(*id, true);
+                    let mut cr = HashSet::new();
+                    if let Some(a) = &call.arg {
+                        a.refs(&mut cr);
+                    }
+                    if let Some(f) = &call.filter {
+                        f.refs(&mut cr);
+                    }
+                    if agg_call_type_can_overflow(call)
+                        || call.arg.as_ref().is_some_and(|a| a.fallible() && !a.has_subquery())
+                        || call.filter.as_ref().is_some_and(|f| f.fallible() && !f.has_subquery())
+                        || cr.iter().any(|r| barrier_ids.contains(r))
+                    {
+                        barrier_ids.insert(*id);
+                    }
+                }
+            }
+            Op::Window { .. } | Op::Limit { .. } => {
+                gk_ids.clear();
+                gk_pushable.clear();
+                in_stage_agg_keys.clear();
+                seen_fallible_slot = false;
+                seen_barrier_filter = false;
+            }
+            Op::Sort(_) => {
+                in_stage_agg_keys.clear();
+            }
+            Op::Let(Binding::Project(items)) => {
+                let mut proj_fallible = false;
+                for (id, x) in items {
+                    slots.insert(*id, x);
+                    let mut all_refs = HashSet::new();
+                    x.refs(&mut all_refs);
+                    if (x.fallible() && !x.has_subquery())
+                        || all_refs.iter().any(|r| barrier_ids.contains(r))
+                    {
+                        barrier_ids.insert(*id);
+                    }
+                    let core = strip_guards(x);
+                    let n249 = core.has_subquery() || is_native_249(core, &slot_native_249);
+                    slot_native_249.insert(*id, n249);
+                    if x.fallible() && !x.has_subquery() {
+                        proj_fallible = true;
+                    }
+                    if !gk_ids.is_empty() && !core.has_subquery() && !core.produces_draw() {
+                        let mut refs = HashSet::new();
+                        core.refs(&mut refs);
+                        if !refs.is_empty() && refs.iter().all(|r| gk_ids.contains(r)) {
+                            gk_ids.insert(*id);
+                            gk_pushable.insert(*id, is_native_pushable_expr(core, &gk_pushable));
+                            if !in_stage_agg_keys.is_empty()
+                                && is_native_pushable_over(core, &in_stage_agg_keys)
+                            {
+                                in_stage_agg_keys.insert(*id);
+                            }
+                        }
+                    }
+                }
+                if proj_fallible {
+                    seen_fallible_slot = true;
+                    in_stage_agg_keys.clear();
+                }
+            }
+            Op::Let(Binding::Slot { id, expr, materialize }) => {
+                slots.insert(*id, expr);
+                let mut all_refs = HashSet::new();
+                expr.refs(&mut all_refs);
+                if (expr.fallible() && !expr.has_subquery())
+                    || all_refs.iter().any(|r| barrier_ids.contains(r))
+                {
+                    barrier_ids.insert(*id);
+                }
+                let core = strip_guards(expr);
+                let n249 = core.has_subquery() || is_native_249(core, &slot_native_249);
+                slot_native_249.insert(*id, n249);
+                if !gk_ids.is_empty() && !core.has_subquery() && !core.produces_draw() {
+                    let mut refs = HashSet::new();
+                    core.refs(&mut refs);
+                    if !refs.is_empty() && refs.iter().all(|r| gk_ids.contains(r)) {
+                        gk_ids.insert(*id);
+                        gk_pushable.insert(*id, is_native_pushable_expr(core, &gk_pushable));
+                        if !in_stage_agg_keys.is_empty()
+                            && is_native_pushable_over(core, &in_stage_agg_keys)
+                        {
+                            in_stage_agg_keys.insert(*id);
+                        }
+                    }
+                }
+                if *materialize {
+                    // `materialize: true` emits `spark.volatile_barrier@1`, which blocks
+                    // `push.rs:463` from pushing downstream filters past this `Project`.
+                    for ok in gk_pushable.values_mut() {
+                        *ok = false;
+                    }
+                    in_stage_agg_keys.clear();
+                }
+                if expr.fallible() && !expr.has_subquery() {
+                    seen_fallible_slot = true;
+                    in_stage_agg_keys.clear();
+                }
+            }
+            Op::Filter(cond) if !gk_ids.is_empty() => {
+                let mut conjuncts = Vec::new();
+                collect_conjuncts(cond, &slots, &barrier_ids, &mut conjuncts);
+                // Opus B1: Compute `filter_blocks_249` BEFORE enforcing pure-gk conjuncts
+                // in this same `Op::Filter` (e.g. `HAVING lower(CAST(SUM(v) AS STRING)) = '2'
+                // AND k = 'b'`). If any non-subquery conjunct contains an `ExternalScalar` /
+                // fallible / volatile call, GooseDB `push.rs:249` refuses to push the entire
+                // merged filter.
+                let filter_blocks_249 = conjuncts.iter().any(|&(c, _)| {
+                    let core = strip_guards(c);
+                    !core.has_subquery() && !is_native_249(core, &slot_native_249)
+                });
+                if filter_blocks_249 {
+                    for ok in gk_pushable.values_mut() {
+                        *ok = false;
+                    }
+                }
+                let mut filter_triggers_barrier = false;
+                let last_real_conjunct_idx = conjuncts
+                    .iter()
+                    .rposition(|&(c, _)| !matches!(strip_guards(c).kind, Kind::Lit(L::Boolean(true))));
+                let has_multiple_conjuncts = conjuncts.len() > 1;
+                let multi_conjunct_after_fallible = seen_fallible_slot && has_multiple_conjuncts;
+                for (idx, (c, guarded)) in conjuncts.into_iter().enumerate() {
+                    let (core, inner_guarded) = strip_guards_tracking(c, &barrier_ids);
+                    let mut all_refs = HashSet::new();
+                    c.refs(&mut all_refs);
+                    let c_touches_barrier = (core.fallible() && !core.has_subquery())
+                        || all_refs.iter().any(|r| barrier_ids.contains(r));
+                    if c_touches_barrier {
+                        filter_triggers_barrier = true;
+                    }
+                    // Astra Round 10 & 11 / Opus Round 11: If `c` itself touches `barrier_ids`
+                    // and at least one real conjunct follows `c` in evaluation order (e.g.
+                    // `HAVING (n <=> 2L) AND NOT (s <=> 0L)` or `HAVING (n <=> 2L) AND
+                    // COUNT(*) > 0L`), `lower_plan.rs` starts a `CASE WHEN c THEN rest ELSE
+                    // FALSE END` group at `c`, preventing pushdown below `Aggregate`. When `c`
+                    // is the final conjunct (e.g. `HAVING COUNT(*) > 0L AND (n <=> 2L)`),
+                    // `rest` is empty so `lower_plan.rs` emits flat `AND` and `c` pushes down.
+                    let has_following_conjunct =
+                        last_real_conjunct_idx.is_some_and(|last| idx < last);
+                    let guarded_by_barrier = seen_barrier_filter
+                        || multi_conjunct_after_fallible
+                        || (c_touches_barrier && has_following_conjunct)
+                        || guarded
+                        || inner_guarded;
+                    if core.has_subquery() || core.produces_draw() {
+                        continue;
+                    }
+                    let mut refs = HashSet::new();
+                    core.refs(&mut refs);
+                    if !refs.is_empty() && refs.iter().all(|r| gk_ids.contains(r)) && enforce {
+                        let non_pushable = !is_native_pushable_expr(core, &gk_pushable);
+                        // Astra P1 / Opus Note 1: A pure grouping-key conjunct sitting
+                        // behind or after any `lower_plan.rs` barrier-triggering predicate
+                        // lowers to a `CASE` barrier unless `lower_plan.rs` hoists it via
+                        // `in_stage_agg_keys`.
+                        let unhoisted_guarded = guarded_by_barrier
+                            && !refs.iter().all(|r| in_stage_agg_keys.contains(r));
+                        if non_pushable || unhoisted_guarded {
+                            return Err(unsupported(
+                                "agg-filter",
+                                "non-pushable grouping-key predicate above fallible aggregate",
+                            ));
+                        }
+                    }
+                }
+                if filter_triggers_barrier || seen_fallible_slot {
+                    seen_barrier_filter = true;
+                }
+            }
+            Op::Filter(_) => {}
+        }
+    }
+    let col_overflow_agg_key = plan
+        .output
+        .iter()
+        .map(|a| {
+            gk_ids
+                .contains(&a.id)
+                .then(|| gk_pushable.get(&a.id).copied().unwrap_or(false))
+        })
+        .collect();
+    let col_lower_barrier = plan
+        .output
+        .iter()
+        .map(|a| barrier_ids.contains(&a.id))
+        .collect();
+    Ok((col_overflow_agg_key, col_lower_barrier))
 }
 
 #[inline(never)]
+fn expr_refs_fallible_col(expr: &Expr, col_fallible: &HashMap<Id, bool>) -> bool {
+    let mut refs = HashSet::new();
+    expr.refs(&mut refs);
+    refs.iter().any(|id| col_fallible.get(id).copied().unwrap_or(false))
+}
+
+fn compute_stage_col_pushable(
+    plan: &Stage,
+    input_pushable: &HashMap<Id, bool>,
+    input_non_key_agg: &HashMap<Id, bool>,
+    input_fallible: &HashMap<Id, bool>,
+    agg_fallible_ids: &HashSet<Id>,
+) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let mut map = input_pushable.clone();
+    let mut non_key_agg = input_non_key_agg.clone();
+    let mut col_fallible = input_fallible.clone();
+    match &plan.input {
+        Input::Leaf(Leaf::Range { id, .. }) => {
+            map.insert(*id, true);
+        }
+        Input::Leaf(Leaf::Values { columns, .. }) | Input::Leaf(Leaf::Local { columns, .. }) => {
+            for &id in columns {
+                map.insert(id, true);
+            }
+        }
+        Input::Leaf(Leaf::Scan(scan)) => {
+            for c in &scan.columns {
+                map.insert(c.id, true);
+            }
+        }
+        Input::Leaf(Leaf::Empty(cols)) => {
+            for &(id, _) in cols {
+                map.insert(id, true);
+            }
+        }
+        Input::Leaf(Leaf::One)
+        | Input::Leaf(Leaf::CteRef { .. })
+        | Input::Set { .. }
+        | Input::Join { .. }
+        | Input::WithCtes { .. } => {}
+    }
+    for op in &plan.ops {
+        match op {
+            Op::Let(Binding::Project(items)) => {
+                for (id, x) in items {
+                    let ok = is_native_pushable_expr(x, &map);
+                    map.insert(*id, ok);
+                    let f = x.fallible() || expr_refs_fallible_col(x, &col_fallible);
+                    col_fallible.insert(*id, f);
+                    if x.fallible() {
+                        non_key_agg.clear();
+                    } else if let Some(src) = x.id()
+                        && non_key_agg.get(&src).copied().unwrap_or(false)
+                    {
+                        non_key_agg.insert(*id, true);
+                    }
+                }
+            }
+            Op::Let(Binding::Slot { id, expr, .. }) => {
+                let ok = is_native_pushable_expr(expr, &map);
+                map.insert(*id, ok);
+                let f = expr.fallible() || expr_refs_fallible_col(expr, &col_fallible);
+                col_fallible.insert(*id, f);
+                if expr.fallible() {
+                    non_key_agg.clear();
+                } else if let Some(src) = expr.id()
+                    && non_key_agg.get(&src).copied().unwrap_or(false)
+                {
+                    non_key_agg.insert(*id, true);
+                }
+            }
+            Op::Filter(cond) => {
+                // In GooseDB `push.rs:447`, pushing an outer filter into an existing
+                // `Filter` merges the inner predicate BEFORE the outer predicate. If
+                // the inner predicate is fallible or contains an `ExternalScalar`,
+                // pushdown stops and the inner predicate runs first.
+                if !is_native_pushable_expr(cond, &map) {
+                    for ok in map.values_mut() {
+                        *ok = false;
+                    }
+                }
+                if cond.fallible() {
+                    non_key_agg.clear();
+                }
+            }
+            Op::Aggregate { keys, calls } => {
+                let mut next = HashMap::new();
+                let mut next_non_key = HashMap::new();
+                let mut next_fallible = HashMap::new();
+                for (id, x) in keys {
+                    let ok = !types::is_fractional(&x.ty) && is_native_pushable_expr(x, &map);
+                    next.insert(*id, ok);
+                    next_fallible.insert(
+                        *id,
+                        x.fallible() || expr_refs_fallible_col(x, &col_fallible),
+                    );
+                }
+                for (id, call) in calls {
+                    next.insert(*id, false);
+                    next_non_key.insert(*id, true);
+                    let f = agg_fallible_ids.contains(id)
+                        || call
+                            .arg
+                            .as_ref()
+                            .is_some_and(|a| a.fallible() || expr_refs_fallible_col(a, &col_fallible))
+                        || call
+                            .filter
+                            .as_ref()
+                            .is_some_and(|p| p.fallible() || expr_refs_fallible_col(p, &col_fallible));
+                    next_fallible.insert(*id, f);
+                }
+                map = next;
+                non_key_agg = next_non_key;
+                col_fallible = next_fallible;
+            }
+            Op::Window { partition, calls, .. } => {
+                let part_ids: HashSet<Id> = partition.iter().filter_map(Expr::id).collect();
+                for (id, ok) in &mut map {
+                    if !part_ids.contains(id) {
+                        *ok = false;
+                    }
+                }
+                for (id, call) in calls {
+                    map.insert(*id, false);
+                    let f = call
+                        .args
+                        .iter()
+                        .any(|a| a.fallible() || expr_refs_fallible_col(a, &col_fallible))
+                        || call
+                            .filter
+                            .as_ref()
+                            .is_some_and(|p| p.fallible() || expr_refs_fallible_col(p, &col_fallible));
+                    col_fallible.insert(*id, f);
+                }
+                non_key_agg.clear();
+            }
+            Op::Limit { .. } => {
+                for ok in map.values_mut() {
+                    *ok = false;
+                }
+                non_key_agg.clear();
+            }
+            Op::Sort(_) => {}
+        }
+    }
+    let pushable_out = plan
+        .output
+        .iter()
+        .map(|a| map.get(&a.id).copied().unwrap_or(false))
+        .collect();
+    let non_key_agg_out = plan
+        .output
+        .iter()
+        .map(|a| non_key_agg.get(&a.id).copied().unwrap_or(false))
+        .collect();
+    let fallible_out = plan
+        .output
+        .iter()
+        .map(|a| col_fallible.get(&a.id).copied().unwrap_or(false))
+        .collect();
+    (pushable_out, non_key_agg_out, fallible_out)
+}
+
+fn split_and_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Kind::Call(b, args) = &e.kind
+        && b.def.id == F::And
+    {
+        for a in args {
+            split_and_conjuncts(a, out);
+        }
+    } else {
+        out.push(e);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn check_join_post_filter_guard(
+    kind: JoinKind,
     l: &VerifiedOutput,
     r: &VerifiedOutput,
     on: &[JoinCond],
+    filter: Option<&Expr>,
     columns: &[Attr],
     visible_left: usize,
     ops: &[Op],
@@ -312,18 +1057,58 @@ fn check_join_post_filter_guard(
     if !l.fallible && !r.fallible {
         return Ok(());
     }
-    // On locked GooseDB e05bdb21 (`push.rs:246-249`), post-join filters are not pushed
-    // past unreferenced `ExternalScalar` projections on the same side, and
-    // `propagate.rs:639-650` does not propagate `NotEq` across equi-join keys. Guard:
-    // 1. All visible columns of any fallible child (same-side post-join filters),
-    // 2. Any opposite-side visible column that is an equi-join key or derives from the
-    //    same underlying column inside the opposite child stage (including CTEs and
-    //    UNION ALL). Unrelated opposite-side filters remain unblocked.
+    // P2-3a & P2-3b (Astra Round 5):
+    // Track whether each side has a filter either inside its child stage OR in the
+    // JOIN's own ON residual `filter` (e.g. `ON a.id = b.id AND b.id <> 1L`).
+    let mut l_has_filter = l.has_filter;
+    let mut r_has_filter = r.has_filter;
+    if let Some(res) = filter {
+        let l_child_ids: HashSet<Id> = l.columns.iter().map(|(a, _)| a.id).collect();
+        let r_child_ids: HashSet<Id> = r.columns.iter().map(|(a, _)| a.id).collect();
+        let mut refs = HashSet::new();
+        res.refs(&mut refs);
+        if refs.iter().any(|id| l_child_ids.contains(id)) {
+            l_has_filter = true;
+        }
+        if refs.iter().any(|id| r_child_ids.contains(id)) {
+            r_has_filter = true;
+        }
+    }
+    // On GooseDB `96af3959`, `push.rs:248` now pushes pure native, infallible,
+    // non-`ExternalScalar` predicates across `Join` and deterministic `Project`
+    // nodes with unreferenced `ExternalScalar` outputs on unpadded join sides.
+    // Still guard:
+    // 1. Opposite-side visible columns that are equi-join keys or derive from the
+    //    same underlying column inside the opposite child stage, because GooseDB
+    //    `propagate.rs:641` does not propagate `NotEq` / negated predicates across
+    //    equi-join keys (`c_pd_join_transitive`).
+    // 2. Same-side post-join filter conjuncts that GooseDB will not push below a
+    //    fallible child projection (padded outer-join sides, conjuncts containing
+    //    `ExternalScalar` or fallible calls, or conjuncts referencing non-pushable
+    //    columns of the fallible child).
     let visible_right = columns.len().saturating_sub(visible_left);
-    let mut guarded_keys = HashSet::new();
+    let mut guarded_opposite_keys = HashSet::new();
+    let l_side_ids: HashSet<Id> = columns[..visible_left].iter().map(|c| c.id).collect();
+    let r_side_ids: HashSet<Id> = columns[visible_left..].iter().map(|c| c.id).collect();
+    let l_non_key_agg_ids: HashSet<Id> = columns[..visible_left]
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, c)| l.col_non_key_agg.get(pos).copied().unwrap_or(false).then_some(c.id))
+        .collect();
+    let r_non_key_agg_ids: HashSet<Id> = columns[visible_left..]
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, c)| r.col_non_key_agg.get(pos).copied().unwrap_or(false).then_some(c.id))
+        .collect();
+    let mut l_pushable_ids = HashSet::new();
+    let mut r_pushable_ids = HashSet::new();
     if l.fallible {
-        for col in &columns[..visible_left] {
-            guarded_keys.insert(col.id);
+        if !kind.pads_left() {
+            for (pos, col) in columns[..visible_left].iter().enumerate() {
+                if l.col_pushable.get(pos).copied().unwrap_or(false) {
+                    l_pushable_ids.insert(col.id);
+                }
+            }
         }
         if !on.is_empty() {
             let r_deps = r.col_deps.as_deref();
@@ -342,14 +1127,18 @@ fn check_join_post_filter_guard(
                     .and_then(|v| v.get(pos))
                     .map_or_else(|| key_roots.contains(&a.id), |d| d.iter().any(|root| key_roots.contains(root)));
                 if intersects {
-                    guarded_keys.insert(columns[visible_left + pos].id);
+                    guarded_opposite_keys.insert(columns[visible_left + pos].id);
                 }
             }
         }
     }
     if r.fallible {
-        for col in &columns[visible_left..] {
-            guarded_keys.insert(col.id);
+        if !kind.pads_right() {
+            for (pos, col) in columns[visible_left..].iter().enumerate() {
+                if r.col_pushable.get(pos).copied().unwrap_or(false) {
+                    r_pushable_ids.insert(col.id);
+                }
+            }
         }
         if !on.is_empty() {
             let l_deps = l.col_deps.as_deref();
@@ -368,19 +1157,18 @@ fn check_join_post_filter_guard(
                     .and_then(|v| v.get(pos))
                     .map_or_else(|| key_roots.contains(&a.id), |d| d.iter().any(|root| key_roots.contains(root)));
                 if intersects {
-                    guarded_keys.insert(columns[pos].id);
+                    guarded_opposite_keys.insert(columns[pos].id);
                 }
             }
         }
     }
-    if !guarded_keys.is_empty() && outer_filter_references_any(ops, &guarded_keys) {
-        return Err(unsupported("join", "fallible child stage under post-join filter"));
+    let mut base_pushable: HashMap<Id, bool> = HashMap::new();
+    for col in &columns[..visible_left] {
+        base_pushable.insert(col.id, !l.fallible || l_pushable_ids.contains(&col.id));
     }
-    Ok(())
-}
-
-fn outer_filter_references_any(ops: &[Op], targets: &HashSet<Id>) -> bool {
-    let mut aliases: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for col in &columns[visible_left..] {
+        base_pushable.insert(col.id, !r.fallible || r_pushable_ids.contains(&col.id));
+    }
     let expand = |expr: &Expr, aliases: &HashMap<Id, HashSet<Id>>| -> HashSet<Id> {
         let mut raw = HashSet::new();
         expr.refs(&mut raw);
@@ -394,27 +1182,1006 @@ fn outer_filter_references_any(ops: &[Op], targets: &HashSet<Id>) -> bool {
         }
         out
     };
+    // Pre-pass: detect cross-side conjuncts in post-join `WHERE` clauses (e.g.
+    // `CROSS JOIN ... WHERE a.id = b.id AND b.id <> 1L`, which GooseDB `push.rs:875`
+    // converts into an equi-join key while `propagate.rs:641` still does not propagate
+    // `NotEq` across it). Add the opposite-side columns (and their `col_deps` siblings)
+    // to `where_equi_opposite_keys` so any other conjunct filtering them is rejected.
+    // Also check Spark `EliminateOuterJoin.canFilterOutNull` conservatively so
+    // `WHERE b.flag IS NOT NULL` flips `LeftOuter -> Inner`, while `WHERE b.flag IS NULL`
+    // does NOT eliminate the outer join.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NullEval {
+        Untouched,
+        DefTrue,
+        DefFalse,
+        DefNull,
+        MayReject,
+    }
+    fn eval_id_with_padded_null(
+        id: Id,
+        padded_cols: &HashSet<Id>,
+        slot_exprs: &HashMap<Id, &Expr>,
+        pre_agg_eval: &HashMap<Id, NullEval>,
+        memo: &mut HashMap<Id, NullEval>,
+    ) -> NullEval {
+        if let Some(&v) = memo.get(&id) {
+            return v;
+        }
+        let v = if padded_cols.contains(&id) {
+            NullEval::DefNull
+        } else if let Some(&v) = pre_agg_eval.get(&id) {
+            v
+        } else if let Some(&slot_e) = slot_exprs.get(&id) {
+            eval_with_padded_null(slot_e, padded_cols, slot_exprs, pre_agg_eval, memo)
+        } else {
+            NullEval::Untouched
+        };
+        memo.insert(id, v);
+        v
+    }
+    fn eval_with_padded_null(
+        e: &Expr,
+        padded_cols: &HashSet<Id>,
+        slot_exprs: &HashMap<Id, &Expr>,
+        pre_agg_eval: &HashMap<Id, NullEval>,
+        memo: &mut HashMap<Id, NullEval>,
+    ) -> NullEval {
+        match &e.kind {
+            Kind::Ref(id) => {
+                eval_id_with_padded_null(*id, padded_cols, slot_exprs, pre_agg_eval, memo)
+            }
+            Kind::Lit(L::Null(_)) => NullEval::DefNull,
+            Kind::Lit(L::Boolean(true)) => NullEval::DefTrue,
+            Kind::Lit(L::Boolean(false)) => NullEval::DefFalse,
+            Kind::Lit(_) => NullEval::Untouched,
+            Kind::Guard(g, Test::True, body) => {
+                let gv = eval_id_with_padded_null(*g, padded_cols, slot_exprs, pre_agg_eval, memo);
+                let bv = eval_with_padded_null(body, padded_cols, slot_exprs, pre_agg_eval, memo);
+                match (gv, bv) {
+                    (NullEval::DefFalse | NullEval::DefNull | NullEval::MayReject, _)
+                    | (_, NullEval::DefFalse | NullEval::DefNull | NullEval::MayReject) => {
+                        NullEval::MayReject
+                    }
+                    (NullEval::DefTrue, NullEval::DefTrue) => NullEval::DefTrue,
+                    _ => NullEval::Untouched,
+                }
+            }
+            Kind::Guard(g, _, body) => {
+                // Opus Note 4: Also inspect the guard slot `g` for non-`True` guards
+                // (`Test::False`, `Test::NotNull`).
+                let gv = eval_id_with_padded_null(*g, padded_cols, slot_exprs, pre_agg_eval, memo);
+                if gv != NullEval::Untouched {
+                    return NullEval::MayReject;
+                }
+                match eval_with_padded_null(body, padded_cols, slot_exprs, pre_agg_eval, memo) {
+                    NullEval::Untouched => NullEval::Untouched,
+                    _ => NullEval::MayReject,
+                }
+            }
+            Kind::Call(b, args) => match (b.def.id, args.as_slice()) {
+                (F::IsNull, [a]) => {
+                    match eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo) {
+                        NullEval::DefNull => NullEval::DefTrue,
+                        NullEval::Untouched => NullEval::Untouched,
+                        _ => NullEval::MayReject,
+                    }
+                }
+                (F::IsNotNull, [a]) => {
+                    match eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo) {
+                        NullEval::DefNull => NullEval::DefFalse,
+                        NullEval::Untouched => NullEval::Untouched,
+                        _ => NullEval::MayReject,
+                    }
+                }
+                (F::Not, [a]) => {
+                    match eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo) {
+                        NullEval::DefTrue => NullEval::DefFalse,
+                        NullEval::DefFalse => NullEval::DefTrue,
+                        NullEval::DefNull => NullEval::DefNull,
+                        NullEval::Untouched => NullEval::Untouched,
+                        NullEval::MayReject => NullEval::MayReject,
+                    }
+                }
+                (F::And, [lhs, rhs]) => {
+                    let lv =
+                        eval_with_padded_null(lhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    let rv =
+                        eval_with_padded_null(rhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    match (lv, rv) {
+                        (NullEval::DefFalse | NullEval::DefNull | NullEval::MayReject, _)
+                        | (_, NullEval::DefFalse | NullEval::DefNull | NullEval::MayReject) => {
+                            NullEval::MayReject
+                        }
+                        (NullEval::DefTrue, NullEval::DefTrue) => NullEval::DefTrue,
+                        _ => NullEval::Untouched,
+                    }
+                }
+                (F::Or, [lhs, rhs]) => {
+                    let lv =
+                        eval_with_padded_null(lhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    let rv =
+                        eval_with_padded_null(rhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    match (lv, rv) {
+                        (NullEval::DefTrue, _) | (_, NullEval::DefTrue) => NullEval::DefTrue,
+                        (NullEval::Untouched, NullEval::Untouched) => NullEval::Untouched,
+                        _ => NullEval::MayReject,
+                    }
+                }
+                (F::NullSafe, [lhs, rhs]) => {
+                    let lv =
+                        eval_with_padded_null(lhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    let rv =
+                        eval_with_padded_null(rhs, padded_cols, slot_exprs, pre_agg_eval, memo);
+                    match (lv, rv) {
+                        (NullEval::DefNull, NullEval::DefNull) => NullEval::DefTrue,
+                        (NullEval::Untouched, NullEval::Untouched) => NullEval::Untouched,
+                        _ => NullEval::MayReject,
+                    }
+                }
+                (F::Cast, [a]) => {
+                    match eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo) {
+                        NullEval::DefNull => NullEval::DefNull,
+                        NullEval::Untouched => NullEval::Untouched,
+                        _ => NullEval::MayReject,
+                    }
+                }
+                (F::Coalesce, items) => {
+                    let mut all_null = !items.is_empty();
+                    let mut all_untouched = true;
+                    for a in items {
+                        let v =
+                            eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo);
+                        all_null &= v == NullEval::DefNull;
+                        all_untouched &= v == NullEval::Untouched;
+                    }
+                    if all_null {
+                        NullEval::DefNull
+                    } else if all_untouched {
+                        NullEval::Untouched
+                    } else {
+                        NullEval::MayReject
+                    }
+                }
+                _ => {
+                    if args.iter().all(|a| {
+                        eval_with_padded_null(a, padded_cols, slot_exprs, pre_agg_eval, memo)
+                            == NullEval::Untouched
+                    }) {
+                        NullEval::Untouched
+                    } else {
+                        NullEval::MayReject
+                    }
+                }
+            },
+            _ => NullEval::MayReject,
+        }
+    }
+    let post_filter_may_reject_nulls = |cond: &Expr,
+                                        padded_cols: &HashSet<Id>,
+                                        slot_exprs: &HashMap<Id, &Expr>,
+                                        pre_agg_eval: &HashMap<Id, NullEval>,
+                                        memo: &mut HashMap<Id, NullEval>|
+     -> bool {
+        matches!(
+            eval_with_padded_null(cond, padded_cols, slot_exprs, pre_agg_eval, memo),
+            NullEval::DefFalse | NullEval::DefNull | NullEval::MayReject
+        )
+    };
+
+    let mut where_equi_opposite_keys = HashSet::new();
+    let mut post_filter_rejects_l_nulls = false;
+    let mut post_filter_rejects_r_nulls = false;
+    {
+        let mut pre_aliases: HashMap<Id, HashSet<Id>> = HashMap::new();
+        let mut pre_slot_exprs: HashMap<Id, &Expr> = HashMap::new();
+        // Astra P1 #3: Preserve `NullEval` for grouping keys across `Op::Aggregate` so
+        // `GROUP BY f HAVING f IS NOT NULL` still recognizes `f` as derived from the padded
+        // outer-join side (matching Spark `PushDownPredicates` -> `EliminateOuterJoin`).
+        let mut pre_agg_eval_l: HashMap<Id, NullEval> = HashMap::new();
+        let mut pre_agg_eval_r: HashMap<Id, NullEval> = HashMap::new();
+        let add_opposite_siblings = |side_ids: &HashSet<Id>,
+                                     child: &VerifiedOutput,
+                                     offset: usize,
+                                     vis: usize,
+                                     target: &mut HashSet<Id>| {
+            let deps = child.col_deps.as_deref();
+            let mut roots = HashSet::new();
+            for &col_id in side_ids {
+                target.insert(col_id);
+                if let Some(pos) = columns[offset..offset + vis]
+                    .iter()
+                    .position(|c| c.id == col_id)
+                {
+                    if let Some(d) = deps.and_then(|v| v.get(pos)) {
+                        roots.extend(d.iter().copied());
+                    } else if let Some((a, _)) = child.columns.get(pos) {
+                        roots.insert(a.id);
+                    }
+                }
+            }
+            for (pos, (a, _)) in child.columns.iter().take(vis).enumerate() {
+                let intersects = deps
+                    .and_then(|v| v.get(pos))
+                    .map_or_else(|| roots.contains(&a.id), |d| d.iter().any(|root| roots.contains(root)));
+                if intersects {
+                    target.insert(columns[offset + pos].id);
+                }
+            }
+        };
+        for op in ops {
+            match op {
+                Op::Let(Binding::Project(items)) => {
+                    for (id, x) in items {
+                        pre_aliases.insert(*id, expand(x, &pre_aliases));
+                        pre_slot_exprs.insert(*id, x);
+                    }
+                }
+                Op::Let(Binding::Slot { id, expr, .. }) => {
+                    pre_aliases.insert(*id, expand(expr, &pre_aliases));
+                    pre_slot_exprs.insert(*id, expr);
+                }
+                Op::Aggregate { keys, .. } => {
+                    let mut next = HashMap::new();
+                    let mut memo_l = HashMap::new();
+                    let mut memo_r = HashMap::new();
+                    let mut next_eval_l = HashMap::new();
+                    let mut next_eval_r = HashMap::new();
+                    for (id, x) in keys {
+                        next.insert(*id, expand(x, &pre_aliases));
+                        next_eval_l.insert(
+                            *id,
+                            eval_with_padded_null(
+                                x,
+                                &l_side_ids,
+                                &pre_slot_exprs,
+                                &pre_agg_eval_l,
+                                &mut memo_l,
+                            ),
+                        );
+                        next_eval_r.insert(
+                            *id,
+                            eval_with_padded_null(
+                                x,
+                                &r_side_ids,
+                                &pre_slot_exprs,
+                                &pre_agg_eval_r,
+                                &mut memo_r,
+                            ),
+                        );
+                    }
+                    pre_aliases = next;
+                    pre_agg_eval_l = next_eval_l;
+                    pre_agg_eval_r = next_eval_r;
+                    pre_slot_exprs.clear();
+                }
+                Op::Filter(cond) => {
+                    let mut conjuncts = Vec::new();
+                    split_and_conjuncts(cond, &mut conjuncts);
+                    let mut memo_l = HashMap::new();
+                    let mut memo_r = HashMap::new();
+                    for c in conjuncts {
+                        let refs = expand(c, &pre_aliases);
+                        let l_refs: HashSet<Id> =
+                            refs.iter().copied().filter(|id| l_side_ids.contains(id)).collect();
+                        let r_refs: HashSet<Id> =
+                            refs.iter().copied().filter(|id| r_side_ids.contains(id)).collect();
+                        if !l_refs.is_empty() {
+                            post_filter_rejects_l_nulls |= post_filter_may_reject_nulls(
+                                c,
+                                &l_side_ids,
+                                &pre_slot_exprs,
+                                &pre_agg_eval_l,
+                                &mut memo_l,
+                            );
+                        }
+                        if !r_refs.is_empty() {
+                            post_filter_rejects_r_nulls |= post_filter_may_reject_nulls(
+                                c,
+                                &r_side_ids,
+                                &pre_slot_exprs,
+                                &pre_agg_eval_r,
+                                &mut memo_r,
+                            );
+                        }
+                        if !l_refs.is_empty() && !r_refs.is_empty() {
+                            if l.fallible {
+                                // P2-3: A cross-side WHERE equality over a fallible child
+                                // joined with an already-filtered opposite child lets Spark's
+                                // `InferFiltersFromConstraints` propagate the child's filter
+                                // (including `NotEq`) across the equality while GooseDB does not.
+                                if r_has_filter {
+                                    return Err(unsupported(
+                                        "join",
+                                        "fallible child stage under filtered cross-join key",
+                                    ));
+                                }
+                                add_opposite_siblings(
+                                    &r_refs,
+                                    r,
+                                    visible_left,
+                                    visible_right,
+                                    &mut where_equi_opposite_keys,
+                                );
+                            }
+                            if r.fallible {
+                                if l_has_filter {
+                                    return Err(unsupported(
+                                        "join",
+                                        "fallible child stage under filtered cross-join key",
+                                    ));
+                                }
+                                add_opposite_siblings(
+                                    &l_refs,
+                                    l,
+                                    0,
+                                    visible_left,
+                                    &mut where_equi_opposite_keys,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // P2-3b (Astra Round 5, 6 & 7): Spark runs `EliminateOuterJoin` (`canFilterOutNull`)
+    // BEFORE `InferFiltersFromConstraints` (`Optimizer.scala:2216-2220`). Only a post-join
+    // filter that can reject NULLs on the padded side converts the outer join and re-enables
+    // opposite-side filter propagation across `on` keys; anti-join predicates like
+    // `WHERE b.flag IS NULL` do NOT eliminate `LeftOuter`.
+    let effective_kind = match kind {
+        JoinKind::LeftOuter if post_filter_rejects_r_nulls => JoinKind::Inner,
+        JoinKind::RightOuter if post_filter_rejects_l_nulls => JoinKind::Inner,
+        JoinKind::FullOuter if post_filter_rejects_l_nulls && post_filter_rejects_r_nulls => {
+            JoinKind::Inner
+        }
+        JoinKind::FullOuter if post_filter_rejects_r_nulls => JoinKind::RightOuter,
+        JoinKind::FullOuter if post_filter_rejects_l_nulls => JoinKind::LeftOuter,
+        other => other,
+    };
+    let propagates_r_to_l = matches!(
+        effective_kind,
+        JoinKind::Inner | JoinKind::RightOuter | JoinKind::LeftSemi
+    );
+    let propagates_l_to_r = matches!(
+        effective_kind,
+        JoinKind::Inner | JoinKind::LeftOuter | JoinKind::LeftSemi | JoinKind::LeftAnti
+    );
+    if !on.is_empty()
+        && ((l.fallible && propagates_r_to_l && r_has_filter)
+            || (r.fallible && propagates_l_to_r && l_has_filter))
+    {
+        return Err(unsupported("join", "fallible child stage under filtered equi-join"));
+    }
+    let is_pure_cross_equi = |c: &Expr, aliases: &HashMap<Id, HashSet<Id>>| -> bool {
+        let Some([lhs, rhs]) = c.call(F::Eq) else {
+            return false;
+        };
+        let lr = expand(lhs, aliases);
+        let rr = expand(rhs, aliases);
+        if lr.is_empty() || rr.is_empty() {
+            return false;
+        }
+        let l_only_left = lr.iter().all(|id| l_side_ids.contains(id));
+        let l_only_right = lr.iter().all(|id| r_side_ids.contains(id));
+        let r_only_left = rr.iter().all(|id| l_side_ids.contains(id));
+        let r_only_right = rr.iter().all(|id| r_side_ids.contains(id));
+        (l_only_left && r_only_right) || (l_only_right && r_only_left)
+    };
+    let mut aliases: HashMap<Id, HashSet<Id>> = HashMap::new();
+    let mut pushable = base_pushable;
+    let mut seen_non_native_filter = false;
+    let mut seen_fallible_side_filter = false;
     for op in ops {
         match op {
             Op::Let(Binding::Project(items)) => {
                 for (id, x) in items {
                     let deps = expand(x, &aliases);
+                    let ok = is_native_pushable_expr(x, &pushable);
                     aliases.insert(*id, deps);
+                    pushable.insert(*id, ok);
                 }
             }
             Op::Let(Binding::Slot { id, expr, .. }) => {
                 let deps = expand(expr, &aliases);
+                let ok = is_native_pushable_expr(expr, &pushable);
                 aliases.insert(*id, deps);
+                pushable.insert(*id, ok);
             }
-            Op::Aggregate { keys, .. } => {
-                let mut next = HashMap::new();
+            Op::Aggregate { keys, calls } => {
+                let mut next_aliases = HashMap::new();
+                let mut next_pushable = HashMap::new();
                 for (id, x) in keys {
-                    next.insert(*id, expand(x, &aliases));
+                    next_aliases.insert(*id, expand(x, &aliases));
+                    let ok = !types::is_fractional(&x.ty) && is_native_pushable_expr(x, &pushable);
+                    next_pushable.insert(*id, ok);
                 }
-                aliases = next;
+                for (id, _) in calls {
+                    next_pushable.insert(*id, false);
+                }
+                aliases = next_aliases;
+                pushable = next_pushable;
+            }
+            Op::Window { calls, .. } => {
+                for (id, _) in calls {
+                    pushable.insert(*id, false);
+                }
             }
             Op::Filter(cond) => {
-                if expand(cond, &aliases).iter().any(|id| targets.contains(id)) {
+                let mut conjuncts = Vec::new();
+                split_and_conjuncts(cond, &mut conjuncts);
+                let mut touches_fallible = false;
+                let mut all_native_pushable = true;
+                for c in conjuncts {
+                    let refs = expand(c, &aliases);
+                    if refs.iter().any(|id| guarded_opposite_keys.contains(id)) {
+                        return Err(unsupported("join", "fallible child stage under post-join filter"));
+                    }
+                    if !is_pure_cross_equi(c, &aliases)
+                        && refs.iter().any(|id| where_equi_opposite_keys.contains(id))
+                    {
+                        return Err(unsupported("join", "fallible child stage under post-join filter"));
+                    }
+                    // A conjunct is a same-side filter pushable by Spark into `l` (or `r`)
+                    // only when it references exclusively that side's columns and does NOT
+                    // reference a non-key aggregate output of a child with no post-aggregate
+                    // fallibility (cross-side equi-predicates like `s_suppkey = supplier_no`
+                    // and aggregate-output filters like `total_revenue = (SELECT MAX(...))`
+                    // in TPC-H Q15 cannot be pushed below the child's aggregate by Spark).
+                    let has_left = refs.iter().any(|id| l_side_ids.contains(id));
+                    let has_right = refs.iter().any(|id| r_side_ids.contains(id));
+                    let touches_fallible_left = l.fallible
+                        && has_left
+                        && !has_right
+                        && !refs.iter().any(|id| l_non_key_agg_ids.contains(id));
+                    let touches_fallible_right = r.fallible
+                        && has_right
+                        && !has_left
+                        && !refs.iter().any(|id| r_non_key_agg_ids.contains(id));
+                    touches_fallible |= touches_fallible_left || touches_fallible_right;
+                    all_native_pushable &= is_native_pushable_expr(c, &pushable);
+                }
+                // GooseDB `push.rs:249` refuses to push an entire `Filter` if ANY conjunct
+                // inside it calls an `ExternalScalar` (and `push.rs:437` / filter fusion
+                // merges adjacent filters into one predicate). Reject whenever a post-join
+                // filter touching a fallible child is mixed with any non-native conjunct.
+                if (seen_non_native_filter || !all_native_pushable)
+                    && (seen_fallible_side_filter || touches_fallible)
+                {
+                    return Err(unsupported("join", "fallible child stage under post-join filter"));
+                }
+                seen_non_native_filter |= !all_native_pushable;
+                seen_fallible_side_filter |= touches_fallible;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn expr_references_cte(e: &Expr, target: CteId) -> bool {
+    match &e.kind {
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            stage_references_cte(subquery, target)
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            expr_references_cte(expr, target) || stage_references_cte(subquery, target)
+        }
+        Kind::Call(_, args) => args.iter().any(|a| expr_references_cte(a, target)),
+        Kind::With(_, v, b) => expr_references_cte(v, target) || expr_references_cte(b, target),
+        Kind::Guard(_, _, b) => expr_references_cte(b, target),
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
+    }
+}
+
+fn stage_references_cte(stage: &Stage, target: CteId) -> bool {
+    if stage.ops.iter().flat_map(Op::exprs).any(|e| expr_references_cte(e, target)) {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, .. }) => *id == target,
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            rows.iter().flatten().any(|e| expr_references_cte(e, target))
+        }
+        Input::Leaf(_) => false,
+        Input::Set { left, right, .. } => {
+            stage_references_cte(left, target) || stage_references_cte(right, target)
+        }
+        Input::Join { left, right, filter, .. } => {
+            stage_references_cte(left, target)
+                || stage_references_cte(right, target)
+                || filter.as_ref().is_some_and(|f| expr_references_cte(f, target))
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            ctes.iter().any(|c| stage_references_cte(&c.plan, target))
+                || stage_references_cte(body, target)
+        }
+    }
+}
+
+fn count_cte_uses_in_expr(e: &Expr, target: CteId) -> usize {
+    match &e.kind {
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            count_cte_uses_in_stage(subquery, target)
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            count_cte_uses_in_expr(expr, target)
+                .saturating_add(count_cte_uses_in_stage(subquery, target))
+        }
+        Kind::Call(_, args) => args
+            .iter()
+            .fold(0usize, |acc, a| acc.saturating_add(count_cte_uses_in_expr(a, target))),
+        Kind::With(_, v, b) => {
+            count_cte_uses_in_expr(v, target).saturating_add(count_cte_uses_in_expr(b, target))
+        }
+        Kind::Guard(_, _, b) => count_cte_uses_in_expr(b, target),
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => 0,
+    }
+}
+
+fn count_cte_uses_in_stage(stage: &Stage, target: CteId) -> usize {
+    let mut n = stage
+        .ops
+        .iter()
+        .flat_map(Op::exprs)
+        .fold(0usize, |acc, e| acc.saturating_add(count_cte_uses_in_expr(e, target)));
+    n = n.saturating_add(match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, .. }) => usize::from(*id == target),
+        Input::Leaf(Leaf::Values { rows, .. }) => rows
+            .iter()
+            .flatten()
+            .fold(0usize, |acc, e| acc.saturating_add(count_cte_uses_in_expr(e, target))),
+        Input::Leaf(_) => 0,
+        Input::Set { left, right, .. } => {
+            count_cte_uses_in_stage(left, target)
+                .saturating_add(count_cte_uses_in_stage(right, target))
+        }
+        Input::Join { left, right, filter, .. } => count_cte_uses_in_stage(left, target)
+            .saturating_add(count_cte_uses_in_stage(right, target))
+            .saturating_add(filter.as_ref().map_or(0, |f| count_cte_uses_in_expr(f, target))),
+        Input::WithCtes { ctes, body, .. } => ctes
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(count_cte_uses_in_stage(&c.plan, target)))
+            .saturating_add(count_cte_uses_in_stage(body, target)),
+    });
+    n
+}
+
+// Conservative half-caps below GooseDB's `cte.rs` (`MAX_CTE_PREDICATE_NODES = 128`)
+// and `safety.rs` (`MAX_SUBSTITUTED_PREDICATE_NODES = 256`, `MAX_PROJECTED_PREDICATE_BYTES = 2 MiB`)
+// so `cte::restrict_definitions` never silently drops or weakens a disjunctive restriction.
+const MAX_MULTI_CTE_PREDICATE_NODES: usize = 64;
+const MAX_MULTI_CTE_SUBSTITUTED_NODES: usize = 128;
+const MAX_MULTI_CTE_LITERAL_BYTES: usize = 64 * 1024;
+const MAX_MULTI_CTE_UNION_ARMS: usize = 8;
+
+fn lit_payload_bytes(l: &L) -> usize {
+    match l {
+        L::String(s) => s.len(),
+        L::Binary(b) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Conservatively estimates GooseDB AST node count and literal payload bytes for `expr`
+/// after expanding references through `node_map` / `byte_map`.
+fn expr_pushdown_cost(
+    expr: &Expr,
+    node_map: &HashMap<Id, usize>,
+    byte_map: &HashMap<Id, usize>,
+) -> (usize, usize) {
+    match &expr.kind {
+        Kind::Ref(id) => (
+            node_map.get(id).copied().unwrap_or(1),
+            byte_map.get(id).copied().unwrap_or(0),
+        ),
+        Kind::Lit(l) => (1, lit_payload_bytes(l)),
+        Kind::Call(b, args) => {
+            let mut nodes = 1usize;
+            let mut bytes = 0usize;
+            for a in args {
+                let (an, ab) = expr_pushdown_cost(a, node_map, byte_map);
+                nodes = nodes.saturating_add(an);
+                bytes = bytes.saturating_add(ab);
+            }
+            // Account conservatively for GooseDB lowering expansions (e.g. COALESCE/CASE/IF).
+            if matches!(b.def.id, F::Coalesce | F::CaseWhen | F::If) {
+                nodes = nodes.saturating_mul(2).saturating_add(2);
+            }
+            (nodes, bytes)
+        }
+        Kind::Guard(g, _, body) => {
+            let gn = node_map.get(g).copied().unwrap_or(1);
+            let gb = byte_map.get(g).copied().unwrap_or(0);
+            let (bn, bb) = expr_pushdown_cost(body, node_map, byte_map);
+            (gn.saturating_add(bn).saturating_add(1), gb.saturating_add(bb))
+        }
+        Kind::With(id, v, b) => {
+            let (vn, vb) = expr_pushdown_cost(v, node_map, byte_map);
+            let mut inner_nodes = node_map.clone();
+            let mut inner_bytes = byte_map.clone();
+            inner_nodes.insert(*id, vn);
+            inner_bytes.insert(*id, vb);
+            let (bn, bb) = expr_pushdown_cost(b, &inner_nodes, &inner_bytes);
+            (bn.saturating_add(1), bb)
+        }
+        Kind::OuterRef { .. }
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. }
+        | Kind::InSubquery { .. } => (usize::MAX, usize::MAX),
+    }
+}
+
+struct CteDefBudgets {
+    col_nodes: Vec<usize>,
+    col_bytes: Vec<usize>,
+    union_arms: usize,
+    existing_filter_nodes: usize,
+    existing_filter_bytes: usize,
+}
+
+/// Checks whether a CTE definition is a pushdown-friendly projection/filter/set over a leaf
+/// (with no subqueries, which decorrelate into `JoinType::Single` pushdown barriers in GooseDB)
+/// so GooseDB `cte::restrict_definitions` (`cte.rs`) + `push.rs:248` is guaranteed to push
+/// consumer disjunction filters below its fallible `ExternalScalar` projections.
+fn cte_def_pushdown_budgets(stage: &Stage) -> Option<CteDefBudgets> {
+    let mut pushable: HashMap<Id, bool> = HashMap::new();
+    let mut node_cost: HashMap<Id, usize> = HashMap::new();
+    let mut byte_cost: HashMap<Id, usize> = HashMap::new();
+    let mut union_arms = 1usize;
+    let mut existing_filter_nodes = 0usize;
+    let mut existing_filter_bytes = 0usize;
+    match &stage.input {
+        Input::Leaf(Leaf::Range { id, .. }) => {
+            pushable.insert(*id, true);
+            node_cost.insert(*id, 1);
+            byte_cost.insert(*id, 0);
+        }
+        Input::Leaf(Leaf::Values { columns, rows, .. }) => {
+            if rows.iter().flatten().any(Expr::has_subquery) {
+                return None;
+            }
+            for &id in columns {
+                pushable.insert(id, true);
+                node_cost.insert(id, 1);
+                byte_cost.insert(id, 0);
+            }
+        }
+        Input::Leaf(Leaf::Local { columns, .. }) => {
+            for &id in columns {
+                pushable.insert(id, true);
+                node_cost.insert(id, 1);
+                byte_cost.insert(id, 0);
+            }
+        }
+        Input::Leaf(Leaf::Scan(scan)) => {
+            for c in &scan.columns {
+                pushable.insert(c.id, true);
+                node_cost.insert(c.id, 1);
+                byte_cost.insert(c.id, 0);
+            }
+        }
+        Input::Leaf(Leaf::Empty(cols)) => {
+            for &(id, _) in cols {
+                pushable.insert(id, true);
+                node_cost.insert(id, 1);
+                byte_cost.insert(id, 0);
+            }
+        }
+        Input::Leaf(Leaf::One) => {}
+        Input::Set { left, right, columns, .. } => {
+            let lb = cte_def_pushdown_budgets(left)?;
+            let rb = cte_def_pushdown_budgets(right)?;
+            union_arms = lb.union_arms.saturating_add(rb.union_arms);
+            if union_arms > MAX_MULTI_CTE_UNION_ARMS {
+                return None;
+            }
+            existing_filter_nodes =
+                lb.existing_filter_nodes.saturating_add(rb.existing_filter_nodes);
+            existing_filter_bytes =
+                lb.existing_filter_bytes.saturating_add(rb.existing_filter_bytes);
+            for (pos, c) in columns.iter().enumerate() {
+                pushable.insert(c.id, true);
+                let nc = lb
+                    .col_nodes
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(rb.col_nodes.get(pos).copied().unwrap_or(1));
+                let bc = lb
+                    .col_bytes
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(rb.col_bytes.get(pos).copied().unwrap_or(0));
+                node_cost.insert(c.id, nc);
+                byte_cost.insert(c.id, bc);
+            }
+        }
+        Input::Leaf(Leaf::CteRef { .. }) | Input::Join { .. } | Input::WithCtes { .. } => {
+            return None;
+        }
+    }
+    for op in &stage.ops {
+        match op {
+            Op::Let(Binding::Project(items)) => {
+                for (id, x) in items {
+                    if x.has_subquery() {
+                        return None;
+                    }
+                    pushable.insert(*id, is_native_pushable_expr(x, &pushable));
+                    let (nc, bc) = expr_pushdown_cost(x, &node_cost, &byte_cost);
+                    node_cost.insert(*id, nc);
+                    byte_cost.insert(*id, bc);
+                }
+            }
+            Op::Let(Binding::Slot { id, expr, .. }) => {
+                if expr.has_subquery() {
+                    return None;
+                }
+                pushable.insert(*id, is_native_pushable_expr(expr, &pushable));
+                let (nc, bc) = expr_pushdown_cost(expr, &node_cost, &byte_cost);
+                node_cost.insert(*id, nc);
+                byte_cost.insert(*id, bc);
+            }
+            Op::Filter(cond) => {
+                if cond.has_subquery() || !is_native_pushable_expr(cond, &pushable) {
+                    return None;
+                }
+                // P2-4: Count the CTE definition's own `Op::Filter` nodes (plus connecting
+                // `AND` nodes between stacked filters) into GooseDB's
+                // `existing_filter_nodes(plan)` budget (`safety.rs:210-213`, `cte.rs:380-395`).
+                let (fnodes, fbytes) = expr_pushdown_cost(cond, &node_cost, &byte_cost);
+                existing_filter_nodes = existing_filter_nodes
+                    .saturating_add(usize::from(existing_filter_nodes > 0))
+                    .saturating_add(fnodes);
+                existing_filter_bytes = existing_filter_bytes.saturating_add(fbytes);
+            }
+            Op::Sort(_) => {}
+            Op::Aggregate { .. } | Op::Window { .. } | Op::Limit { .. } => return None,
+        }
+    }
+    let col_nodes = stage
+        .output
+        .iter()
+        .map(|a| node_cost.get(&a.id).copied().unwrap_or(1))
+        .collect();
+    let col_bytes = stage
+        .output
+        .iter()
+        .map(|a| byte_cost.get(&a.id).copied().unwrap_or(0))
+        .collect();
+    Some(CteDefBudgets {
+        col_nodes,
+        col_bytes,
+        union_arms,
+        existing_filter_nodes,
+        existing_filter_bytes,
+    })
+}
+
+fn collect_direct_cte_consumers<'a>(
+    stage: &'a Stage,
+    target: CteId,
+    out: &mut Vec<(&'a Stage, &'a [Attr])>,
+) -> bool {
+    if stage.ops.iter().flat_map(Op::exprs).any(|e| expr_references_cte(e, target)) {
+        return false;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { id, columns }) if *id == target => {
+            out.push((stage, columns.as_slice()));
+            true
+        }
+        Input::Set { left, right, .. } => {
+            if stage.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Filter(_) | Op::Limit { .. } | Op::Aggregate { .. } | Op::Window { .. }
+                )
+            }) {
+                return false;
+            }
+            collect_direct_cte_consumers(left, target, out)
+                && collect_direct_cte_consumers(right, target, out)
+        }
+        Input::Join { .. } | Input::WithCtes { .. } => !stage_references_cte(stage, target),
+        Input::Leaf(_) => true,
+    }
+}
+
+fn consumer_demands_columns(consumer: &Stage, required: &[Id]) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    let mut demanded: HashSet<Id> = consumer.output.iter().map(|a| a.id).collect();
+    let mut visit = |id: Id, x: &Expr| {
+        if demanded.contains(&id) {
+            let source = match x.call(F::Cast) {
+                Some([a]) if !x.fallible() => a.id(),
+                _ => x.id(),
+            };
+            demanded.extend(source);
+        }
+    };
+    for op in consumer.ops.iter().rev() {
+        match op {
+            Op::Let(Binding::Project(items)) => {
+                for (id, x) in items.iter().rev() {
+                    visit(*id, x);
+                }
+            }
+            Op::Let(Binding::Slot { id, expr, .. }) => visit(*id, expr),
+            Op::Filter(_) | Op::Sort(_) => {}
+            Op::Aggregate { .. } | Op::Window { .. } | Op::Limit { .. } => return false,
+        }
+    }
+    required.iter().all(|id| demanded.contains(id))
+}
+
+/// Returns true when `subquery` is an unfiltered, un-limited direct consumer of `target`
+/// (`Input::Leaf(Leaf::CteRef { id: target })`) that demands every column in `required_positions`
+/// (either via its output or via an `Op::Aggregate` call argument/key, such as
+/// `SELECT MAX(total_revenue) FROM revenue0` in TPC-H Q15).
+fn scalar_subquery_is_unfiltered_full_demand(
+    subquery: &Stage,
+    target: CteId,
+    required_positions: &[usize],
+) -> bool {
+    let Input::Leaf(Leaf::CteRef { id, columns }) = &subquery.input else {
+        return false;
+    };
+    if *id != target {
+        return false;
+    }
+    let required_ids: Vec<Id> = required_positions
+        .iter()
+        .filter_map(|&pos| columns.get(pos).map(|a| a.id))
+        .collect();
+    let mut demanded: HashSet<Id> = subquery.output.iter().map(|a| a.id).collect();
+    for op in subquery.ops.iter().rev() {
+        match op {
+            // P2-2: Always verify zero `Op::Filter`, `Op::Limit`, and `Op::Window` even
+            // when `required_ids` is empty (e.g. a CTE whose fallibility lives inside its
+            // own `HAVING` clause rather than a fallible output column).
+            Op::Filter(_) | Op::Limit { .. } | Op::Window { .. } => return false,
+            Op::Sort(_) => {}
+            Op::Let(Binding::Project(items)) => {
+                for (col_id, x) in items.iter().rev() {
+                    if demanded.contains(col_id) {
+                        x.refs(&mut demanded);
+                    }
+                }
+            }
+            Op::Let(Binding::Slot { id: col_id, expr, .. }) => {
+                if demanded.contains(col_id) {
+                    expr.refs(&mut demanded);
+                }
+            }
+            Op::Aggregate { keys, calls } => {
+                let mut next = HashSet::new();
+                for (col_id, x) in keys {
+                    if demanded.contains(col_id) {
+                        x.refs(&mut next);
+                    }
+                }
+                for (col_id, call) in calls {
+                    if demanded.contains(col_id) {
+                        if let Some(arg) = &call.arg {
+                            arg.refs(&mut next);
+                        }
+                        if let Some(f) = &call.filter {
+                            f.refs(&mut next);
+                        }
+                    }
+                }
+                demanded = next;
+            }
+        }
+    }
+    required_ids.iter().all(|id| demanded.contains(id))
+}
+
+/// Checks whether `expr` unconditionally evaluates an uncorrelated `ScalarSubquery`
+/// that is an unfiltered full-demand consumer of `target` (never descending into
+/// conditional branches such as `CaseWhen`, `If`, `Or`, `Coalesce`, or `Guard`).
+fn expr_has_unconditional_full_demand_scalar_subquery(
+    expr: &Expr,
+    target: CteId,
+    required_positions: &[usize],
+) -> bool {
+    match &expr.kind {
+        Kind::ScalarSubquery { subquery, outer_refs, .. } => {
+            outer_refs.is_empty()
+                && scalar_subquery_is_unfiltered_full_demand(subquery, target, required_positions)
+        }
+        Kind::Call(b, args) => {
+            if matches!(b.def.id, F::CaseWhen | F::If | F::Or | F::Coalesce) {
+                return false;
+            }
+            args.iter().any(|a| {
+                expr_has_unconditional_full_demand_scalar_subquery(a, target, required_positions)
+            })
+        }
+        Kind::With(_, v, b) => {
+            expr_has_unconditional_full_demand_scalar_subquery(v, target, required_positions)
+                || expr_has_unconditional_full_demand_scalar_subquery(b, target, required_positions)
+        }
+        Kind::Ref(_)
+        | Kind::OuterRef { .. }
+        | Kind::Lit(_)
+        | Kind::Guard(_, _, _)
+        | Kind::Exists { .. }
+        | Kind::InSubquery { .. } => false,
+    }
+}
+
+fn stage_has_static_empty_or_limit(stage: &Stage) -> bool {
+    if stage.ops.iter().any(|op| matches!(op, Op::Limit { .. })) {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::Empty(_)) => true,
+        Input::Leaf(Leaf::Range { start, end, step, .. }) => {
+            (*step > 0 && start >= end) || (*step < 0 && start <= end)
+        }
+        Input::Leaf(Leaf::Values { rows, .. }) => rows.is_empty(),
+        Input::Leaf(_) => false,
+        Input::Set { left, right, .. } => {
+            stage_has_static_empty_or_limit(left) || stage_has_static_empty_or_limit(right)
+        }
+        Input::Join { left, right, .. } => {
+            stage_has_static_empty_or_limit(left) || stage_has_static_empty_or_limit(right)
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            ctes.iter().any(|c| stage_has_static_empty_or_limit(&c.plan))
+                || stage_has_static_empty_or_limit(body)
+        }
+    }
+}
+
+fn stage_has_unconditional_full_demand_scalar_subquery(
+    stage: &Stage,
+    target: CteId,
+    required_positions: &[usize],
+) -> bool {
+    if stage_has_static_empty_or_limit(stage) {
+        return false;
+    }
+    for op in &stage.ops {
+        match op {
+            Op::Filter(cond) => {
+                let mut conjuncts = Vec::new();
+                split_and_conjuncts(cond, &mut conjuncts);
+                if conjuncts.iter().any(|c| {
+                    expr_has_unconditional_full_demand_scalar_subquery(
+                        c,
+                        target,
+                        required_positions,
+                    )
+                }) {
+                    return true;
+                }
+            }
+            Op::Let(Binding::Project(items)) => {
+                if items.iter().any(|(_, x)| {
+                    expr_has_unconditional_full_demand_scalar_subquery(
+                        x,
+                        target,
+                        required_positions,
+                    )
+                }) {
+                    return true;
+                }
+            }
+            Op::Let(Binding::Slot { expr, .. }) => {
+                if expr_has_unconditional_full_demand_scalar_subquery(
+                    expr,
+                    target,
+                    required_positions,
+                ) {
                     return true;
                 }
             }
@@ -424,14 +2191,401 @@ fn outer_filter_references_any(ops: &[Op], targets: &HashSet<Id>) -> bool {
     false
 }
 
+fn expr_has_non_cte_fallible(expr: &Expr, target: CteId) -> bool {
+    match &expr.kind {
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            stage_has_non_cte_fallible(subquery, target)
+        }
+        Kind::InSubquery { expr: e, subquery, .. } => {
+            expr_has_non_cte_fallible(e, target) || stage_has_non_cte_fallible(subquery, target)
+        }
+        Kind::Call(b, args) => {
+            b.fallible || args.iter().any(|a| expr_has_non_cte_fallible(a, target))
+        }
+        Kind::With(_, v, b) => {
+            expr_has_non_cte_fallible(v, target) || expr_has_non_cte_fallible(b, target)
+        }
+        Kind::Guard(_, _, b) => expr_has_non_cte_fallible(b, target),
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
+    }
+}
+
+fn stage_has_non_cte_fallible(stage: &Stage, target: CteId) -> bool {
+    if stage
+        .ops
+        .iter()
+        .flat_map(Op::exprs)
+        .any(|e| expr_has_non_cte_fallible(e, target))
+    {
+        return true;
+    }
+    match &stage.input {
+        Input::Leaf(Leaf::CteRef { .. }) => false,
+        Input::Leaf(Leaf::Values { rows, .. }) => {
+            rows.iter().flatten().any(|e| expr_has_non_cte_fallible(e, target))
+        }
+        Input::Leaf(_) => false,
+        Input::Set { left, right, .. } => {
+            stage_has_non_cte_fallible(left, target) || stage_has_non_cte_fallible(right, target)
+        }
+        Input::Join { left, right, filter, .. } => {
+            stage_has_non_cte_fallible(left, target)
+                || stage_has_non_cte_fallible(right, target)
+                || filter.as_ref().is_some_and(|f| expr_has_non_cte_fallible(f, target))
+        }
+        Input::WithCtes { ctes, body, .. } => {
+            ctes.iter().any(|c| stage_has_non_cte_fallible(&c.plan, target))
+                || stage_has_non_cte_fallible(body, target)
+        }
+    }
+}
+
+/// Post-placement check (P2-2): verifies on the PRUNED, PLACED `body` that a live,
+/// unconditional, unfiltered, full-demand uncorrelated `ScalarSubquery` consumer of `target`
+/// still survives in either a top-level `Op::Filter` conjunct (unwrapping only `Ref` and
+/// `Test::True` filter-chain guards) or a live `stage.output` expression (never unwrapping
+/// conditional branches or pruned slots).
+fn placed_expr_has_unconditional_full_demand_scalar_subquery(
+    expr: &Expr,
+    slots: &HashMap<Id, &Expr>,
+    target: CteId,
+    required_positions: &[usize],
+    allow_true_guard: bool,
+    seen: &mut HashSet<Id>,
+) -> bool {
+    match &expr.kind {
+        Kind::ScalarSubquery { subquery, outer_refs, .. } => {
+            outer_refs.is_empty()
+                && scalar_subquery_is_unfiltered_full_demand(subquery, target, required_positions)
+        }
+        Kind::Ref(id) => {
+            if !seen.insert(*id) {
+                return false;
+            }
+            slots.get(id).is_some_and(|e| {
+                placed_expr_has_unconditional_full_demand_scalar_subquery(
+                    e,
+                    slots,
+                    target,
+                    required_positions,
+                    allow_true_guard,
+                    seen,
+                )
+            })
+        }
+        Kind::Guard(g, Test::True, body) if allow_true_guard => {
+            let g_hit = if seen.insert(*g) {
+                slots.get(g).is_some_and(|e| {
+                    placed_expr_has_unconditional_full_demand_scalar_subquery(
+                        e,
+                        slots,
+                        target,
+                        required_positions,
+                        true,
+                        seen,
+                    )
+                })
+            } else {
+                false
+            };
+            g_hit
+                || placed_expr_has_unconditional_full_demand_scalar_subquery(
+                    body,
+                    slots,
+                    target,
+                    required_positions,
+                    true,
+                    seen,
+                )
+        }
+        Kind::Call(b, args) => {
+            if matches!(b.def.id, F::CaseWhen | F::If | F::Or | F::Coalesce) {
+                return false;
+            }
+            args.iter().any(|a| {
+                placed_expr_has_unconditional_full_demand_scalar_subquery(
+                    a,
+                    slots,
+                    target,
+                    required_positions,
+                    allow_true_guard,
+                    seen,
+                )
+            })
+        }
+        Kind::With(_, v, b) => {
+            placed_expr_has_unconditional_full_demand_scalar_subquery(
+                v,
+                slots,
+                target,
+                required_positions,
+                allow_true_guard,
+                seen,
+            ) || placed_expr_has_unconditional_full_demand_scalar_subquery(
+                b,
+                slots,
+                target,
+                required_positions,
+                allow_true_guard,
+                seen,
+            )
+        }
+        Kind::Guard(_, _, _)
+        | Kind::OuterRef { .. }
+        | Kind::Lit(_)
+        | Kind::Exists { .. }
+        | Kind::InSubquery { .. } => false,
+    }
+}
+
+fn placed_stage_has_unconditional_full_demand_scalar_subquery(
+    stage: &Stage,
+    target: CteId,
+    required_positions: &[usize],
+) -> bool {
+    if stage_has_static_empty_or_limit(stage) {
+        return false;
+    }
+    let mut slots: HashMap<Id, &Expr> = HashMap::new();
+    for op in &stage.ops {
+        match op {
+            Op::Let(Binding::Slot { id, expr, .. }) => {
+                slots.insert(*id, expr);
+            }
+            Op::Let(Binding::Project(items)) => {
+                for (id, expr) in items {
+                    slots.insert(*id, expr);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    for op in &stage.ops {
+        if let Op::Filter(cond) = op {
+            let mut conjuncts = Vec::new();
+            split_and_conjuncts(cond, &mut conjuncts);
+            if conjuncts.iter().any(|c| {
+                placed_expr_has_unconditional_full_demand_scalar_subquery(
+                    c,
+                    &slots,
+                    target,
+                    required_positions,
+                    true,
+                    &mut seen,
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+    let mut out_seen = HashSet::new();
+    for attr in &stage.output {
+        if let Some(expr) = slots.get(&attr.id)
+            && placed_expr_has_unconditional_full_demand_scalar_subquery(
+                expr,
+                &slots,
+                target,
+                required_positions,
+                false,
+                &mut out_seen,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn check_multi_ref_fallible_cte(
+    def: &CteDef,
+    cte_out: &VerifiedOutput,
+    body: &Stage,
+    later_defs: &[CteDef],
+    check_filters: bool,
+    body_out: Option<&VerifiedOutput>,
+) -> Result<()> {
+    if !cte_out.fallible {
+        return Ok(());
+    }
+    let total_refs = count_cte_uses_in_stage(body, def.id).saturating_add(
+        later_defs
+            .iter()
+            .fold(0usize, |acc, d| acc.saturating_add(count_cte_uses_in_stage(&d.plan, def.id))),
+    );
+    if total_refs <= 1 {
+        return Ok(());
+    }
+    let reject = || unsupported("multi", "fallible multi-referenced CTE");
+    if later_defs.iter().any(|d| stage_references_cte(&d.plan, def.id)) {
+        return Err(reject());
+    }
+    let required_positions: Vec<usize> = cte_out
+        .col_fallible
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &is_f)| is_f.then_some(pos))
+        .collect();
+    // If `body` contains an unconditional, unfiltered, full-demand uncorrelated
+    // `ScalarSubquery` consumer of `def` (such as TPC-H Q15's
+    // `SELECT MAX(total_revenue) FROM revenue0`) that survives pruning & placement
+    // and `body` is not statically empty or limited (`SparkPlan.waitForSubqueries`
+    // eagerly evaluates every surviving uncorrelated `ScalarSubquery` before scanning
+    // the outer table, even when the outer table yields 0 runtime rows; static
+    // `WHERE false` / `LIMIT 0` collapses to `static_max_rows == 0` or is caught by
+    // `stage_has_static_empty_or_limit`), Spark always evaluates `def` over all rows
+    // and all fallible columns, matching `SharedCteExec`.
+    if !check_filters {
+        if stage_has_unconditional_full_demand_scalar_subquery(body, def.id, &required_positions) {
+            return Ok(());
+        }
+    } else if let Some(out) = body_out
+        && out.rows.static_max_rows > 0
+        && !stage_has_static_empty_or_limit(body)
+        && !out.own_fallible
+        && out.fallible_ctes.iter().all(|&id| id == def.id)
+        && !stage_has_non_cte_fallible(body, def.id)
+        && placed_stage_has_unconditional_full_demand_scalar_subquery(
+            body,
+            def.id,
+            &required_positions,
+        )
+    {
+        return Ok(());
+    }
+    // Otherwise, only admit multi-ref fallible CTEs when GooseDB `cte::restrict_definitions`
+    // (`cte.rs`, `MAX_CTE_DISJUNCTS = 8`, `MAX_CTE_PREDICATE_NODES = 128`) +
+    // `safety.rs` (`MAX_SUBSTITUTED_PREDICATE_NODES = 256`) + `push.rs:248` is
+    // guaranteed to push the exact disjunctive consumer filter below `def`'s fallible
+    // projection and every consumer demands all non-pushable (fallible) columns of `def`.
+    let Some(def_budgets) = cte_def_pushdown_budgets(&def.plan) else {
+        return Err(reject());
+    };
+    let mut consumers = Vec::new();
+    if !collect_direct_cte_consumers(body, def.id, &mut consumers)
+        || consumers.len() != total_refs
+        || consumers.len() > 8
+    {
+        return Err(reject());
+    }
+    let num_consumers = consumers.len();
+    // P2-4: Account for both the `OR` nodes combining consumers (`num_consumers - 1`) AND
+    // the connecting `AND` node combining the pushed consumer predicate with any existing
+    // filter inside `def` (`safety.rs:210-213`, `cte.rs:384`), and enforce GooseDB
+    // `cte.rs:176`'s post-substitution `existing_filter_nodes(&plan) <= MAX_CTE_PREDICATE_NODES`
+    // (128) bound on `total_subst_nodes` as well as `total_pred_nodes`.
+    let existing_and_overhead = usize::from(def_budgets.existing_filter_nodes > 0);
+    let mut total_pred_nodes = def_budgets
+        .existing_filter_nodes
+        .saturating_add(num_consumers.saturating_sub(1))
+        .saturating_add(existing_and_overhead);
+    let mut total_subst_nodes = def_budgets
+        .existing_filter_nodes
+        .saturating_add(num_consumers.saturating_sub(1))
+        .saturating_add(existing_and_overhead);
+    let mut total_lit_bytes = def_budgets.existing_filter_bytes;
+    let cte_col_nodes = &def_budgets.col_nodes;
+    let cte_col_bytes = &def_budgets.col_bytes;
+    for (consumer, columns) in consumers {
+        let required_ids: Vec<Id> = required_positions
+            .iter()
+            .filter_map(|&pos| columns.get(pos).map(|a| a.id))
+            .collect();
+        if !consumer_demands_columns(consumer, &required_ids) {
+            return Err(reject());
+        }
+        if !check_filters {
+            continue;
+        }
+        let mut pushable: HashMap<Id, bool> = columns
+            .iter()
+            .enumerate()
+            .map(|(pos, col)| (col.id, cte_out.col_pushable.get(pos).copied().unwrap_or(false)))
+            .collect();
+        let mut pred_node_map: HashMap<Id, usize> =
+            columns.iter().map(|col| (col.id, 1)).collect();
+        let mut pred_byte_map: HashMap<Id, usize> =
+            columns.iter().map(|col| (col.id, 0)).collect();
+        let mut subst_node_map: HashMap<Id, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(pos, col)| (col.id, cte_col_nodes.get(pos).copied().unwrap_or(1)))
+            .collect();
+        let mut subst_byte_map: HashMap<Id, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(pos, col)| (col.id, cte_col_bytes.get(pos).copied().unwrap_or(0)))
+            .collect();
+        let mut has_filter = false;
+        let mut consumer_filters = 0usize;
+        for op in &consumer.ops {
+            match op {
+                Op::Let(Binding::Project(items)) => {
+                    for (id, x) in items {
+                        let ok = is_native_pushable_expr(x, &pushable);
+                        pushable.insert(*id, ok);
+                        let (pn, pb) = expr_pushdown_cost(x, &pred_node_map, &pred_byte_map);
+                        pred_node_map.insert(*id, pn);
+                        pred_byte_map.insert(*id, pb);
+                        let (sn, sb) = expr_pushdown_cost(x, &subst_node_map, &subst_byte_map);
+                        subst_node_map.insert(*id, sn);
+                        subst_byte_map.insert(*id, sb);
+                    }
+                }
+                Op::Let(Binding::Slot { id, expr, .. }) => {
+                    let ok = is_native_pushable_expr(expr, &pushable);
+                    pushable.insert(*id, ok);
+                    let (pn, pb) = expr_pushdown_cost(expr, &pred_node_map, &pred_byte_map);
+                    pred_node_map.insert(*id, pn);
+                    pred_byte_map.insert(*id, pb);
+                    let (sn, sb) = expr_pushdown_cost(expr, &subst_node_map, &subst_byte_map);
+                    subst_node_map.insert(*id, sn);
+                    subst_byte_map.insert(*id, sb);
+                }
+                Op::Filter(cond) => {
+                    if !is_native_pushable_expr(cond, &pushable) {
+                        return Err(reject());
+                    }
+                    let (pn, _) = expr_pushdown_cost(cond, &pred_node_map, &pred_byte_map);
+                    let (sn, sb) = expr_pushdown_cost(cond, &subst_node_map, &subst_byte_map);
+                    let and_overhead = usize::from(consumer_filters > 0);
+                    total_pred_nodes = total_pred_nodes.saturating_add(pn).saturating_add(and_overhead);
+                    total_subst_nodes = total_subst_nodes.saturating_add(sn).saturating_add(and_overhead);
+                    total_lit_bytes = total_lit_bytes.saturating_add(sb);
+                    consumer_filters += 1;
+                    has_filter = true;
+                }
+                Op::Sort(_) => {}
+                Op::Aggregate { .. } | Op::Window { .. } | Op::Limit { .. } => {
+                    return Err(reject());
+                }
+            }
+        }
+        if !has_filter {
+            return Err(reject());
+        }
+    }
+    if check_filters
+        && (total_pred_nodes > MAX_MULTI_CTE_PREDICATE_NODES
+            || total_subst_nodes > MAX_MULTI_CTE_PREDICATE_NODES
+            || total_subst_nodes > MAX_MULTI_CTE_SUBSTITUTED_NODES
+            || total_lit_bytes > MAX_MULTI_CTE_LITERAL_BYTES)
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
 fn place_stage_with(
     plan: &mut Stage,
     budget: &mut Budget,
     ctx: &Ctx,
     depth: usize,
     strict: bool,
-    ctes: &HashMap<CteId, VerifiedOutput>,
-) -> Result<VerifiedOutput> {
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+) -> Result<Box<VerifiedOutput>> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
         check_expr_depth(f, 1)?;
@@ -442,7 +2596,7 @@ fn place_stage_with(
     if depth > 1 {
         check_draws(plan)?;
     }
-    let mut input = Boundary::default();
+    let mut input = Box::new(Boundary::default());
     let mut input_deps = Vec::new();
     match &mut plan.input {
         Input::Set { left, right, columns, rows, order, .. } => {
@@ -470,6 +2624,23 @@ fn place_stage_with(
                 )?;
                 child_ctes.insert(def.id, out);
             }
+            // Reject unsupported multi-ref fallible CTEs (such as self-joins or
+            // pruned consumers) with `[U-multi]` before placing `body` so inner
+            // join guards do not mask the CTE refusal tag; re-verify exact consumer
+            // filter pushability (or post-prune unconditional full-demand subquery
+            // soundness) after `body` has been simplified, pruned, and placed.
+            for (idx, def) in defs.iter().enumerate() {
+                if let Some(cte_out) = child_ctes.get(&def.id) {
+                    check_multi_ref_fallible_cte(
+                        def,
+                        cte_out,
+                        body,
+                        &defs[idx + 1..],
+                        false,
+                        None,
+                    )?;
+                }
+            }
             let body_out = place_stage_with(
                 body,
                 budget,
@@ -478,17 +2649,42 @@ fn place_stage_with(
                 strict,
                 &child_ctes,
             )?;
+            for (idx, def) in defs.iter().enumerate() {
+                if let Some(cte_out) = child_ctes.get(&def.id) {
+                    check_multi_ref_fallible_cte(
+                        def,
+                        cte_out,
+                        body,
+                        &defs[idx + 1..],
+                        true,
+                        Some(&body_out),
+                    )?;
+                }
+            }
             *rows = Some(body_out.rows);
-            (input, input_deps) = with_ctes_boundary_and_deps(columns, &body_out, strict);
+            (input, input_deps) = with_ctes_boundary_and_deps(columns, defs, &body_out, strict);
         }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
             let l = place_stage_with(left, budget, ctx, depth + 1, strict, ctes)?;
             let r = place_stage_with(right, budget, ctx, depth + 1, strict, ctes)?;
+            let mut filter_effects = SubqueryEffects::default();
             if let Some(expr) = filter.take() {
-                *filter = Some(place_join_filter(expr, &l, &r, budget, ctx, ctes)?);
+                let (placed_expr, effects) =
+                    place_join_filter(expr, &l, &r, budget, ctx, ctes)?;
+                *filter = Some(placed_expr);
+                filter_effects = effects;
             }
             let has_cond = !on.is_empty() || filter.is_some();
-            check_join_post_filter_guard(&l, &r, on, columns, *split, &plan.ops)?;
+            check_join_post_filter_guard(
+                *kind,
+                &l,
+                &r,
+                on,
+                filter.as_ref(),
+                columns,
+                *split,
+                &plan.ops,
+            )?;
             if strict {
                 input_deps = join_input_deps(columns, *split, on, &l, &r);
             }
@@ -497,6 +2693,7 @@ fn place_stage_with(
                 *kind,
                 on,
                 filter.as_ref(),
+                &filter_effects,
                 columns,
                 *split,
                 &l,
@@ -509,7 +2706,7 @@ fn place_stage_with(
         Input::Leaf(_) => {}
     }
     normalize_with(plan, budget, &input.columns, ctes)?;
-    let mut out = schedule_with(plan, budget, ctx, input, ctes)?;
+    let mut out = schedule_with(plan, budget, ctx, *input, ctes)?;
     if strict {
         out.col_deps = Some(stage_col_deps(input_deps, &plan.ops, &plan.output));
     }
@@ -520,29 +2717,39 @@ fn place_subqueries_in_expr(
     e: &mut Expr,
     budget: &mut Budget,
     ctx: &Ctx,
-    ctes: &HashMap<CteId, VerifiedOutput>,
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+    effects: &mut SubqueryEffects,
 ) -> Result<()> {
     match &mut e.kind {
         Kind::Call(_, args) => {
             for a in args {
-                place_subqueries_in_expr(a, budget, ctx, ctes)?;
+                place_subqueries_in_expr(a, budget, ctx, ctes, effects)?;
             }
         }
         Kind::With(_, v, b) => {
-            place_subqueries_in_expr(v, budget, ctx, ctes)?;
-            place_subqueries_in_expr(b, budget, ctx, ctes)?;
+            place_subqueries_in_expr(v, budget, ctx, ctes, effects)?;
+            place_subqueries_in_expr(b, budget, ctx, ctes, effects)?;
         }
         Kind::Guard(_, _, b) => {
-            place_subqueries_in_expr(b, budget, ctx, ctes)?;
+            place_subqueries_in_expr(b, budget, ctx, ctes, effects)?;
         }
-        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+        Kind::ScalarSubquery { subquery, body_fallible, .. }
+        | Kind::Exists { subquery, body_fallible, .. } => {
             let sub_strict = contains_join(subquery);
-            place_stage_with(subquery, budget, ctx, 1, sub_strict, ctes)?;
+            let sub_out = place_stage_with(subquery, budget, ctx, 1, sub_strict, ctes)?;
+            *body_fallible |= sub_out.own_fallible;
+            effects.fallible |= sub_out.fallible;
+            effects.own_fallible |= sub_out.own_fallible;
+            effects.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
         }
-        Kind::InSubquery { expr, subquery, .. } => {
-            place_subqueries_in_expr(expr, budget, ctx, ctes)?;
+        Kind::InSubquery { expr, subquery, body_fallible, .. } => {
+            place_subqueries_in_expr(expr, budget, ctx, ctes, effects)?;
             let sub_strict = contains_join(subquery);
-            place_stage_with(subquery, budget, ctx, 1, sub_strict, ctes)?;
+            let sub_out = place_stage_with(subquery, budget, ctx, 1, sub_strict, ctes)?;
+            *body_fallible |= sub_out.own_fallible;
+            effects.fallible |= sub_out.fallible;
+            effects.own_fallible |= sub_out.own_fallible;
+            effects.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
         }
         Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => {}
     }
@@ -698,12 +2905,21 @@ fn fails(x: &Expr, cols: &Columns) -> bool {
 #[derive(Default)]
 struct Boundary {
     columns: Columns,
+    col_pushable: HashMap<Id, bool>,
+    col_non_key_agg: HashMap<Id, bool>,
+    col_fallible: HashMap<Id, bool>,
+    col_lower_barrier: HashMap<Id, bool>,
+    col_overflow_agg_key: HashMap<Id, bool>,
     fallible: bool,
+    own_fallible: bool,
+    fallible_ctes: HashSet<CteId>,
     // True only when the direct input is a fallible UNION ALL set stage (where
     // a parent failure could race with the other branch).
     fallible_set: bool,
     // A child slice chose among peers; any later failure depends on that choice.
     peer_rows: bool,
+    // True when this boundary or any nested child stage contains an `Op::Filter`.
+    has_filter: bool,
 }
 
 // Prove unconditional demand backwards through renames and total widening
@@ -735,17 +2951,24 @@ fn full_demand(columns: &[Attr], ops: &[Op], output: &[Attr]) -> bool {
     columns.iter().all(|a| demanded.contains(&a.id))
 }
 
+#[inline(never)]
 fn boundary(
     columns: &[Attr],
     l: &VerifiedOutput,
     r: &VerifiedOutput,
     ops: &[Op],
     output: &[Attr],
-) -> Result<Boundary> {
+) -> Result<Box<Boundary>> {
     if columns.is_empty() || columns.len() != l.columns.len() || columns.len() != r.columns.len() {
         return Err(Status::internal("set arity mismatch"));
     }
-    if l.fallible && r.fallible {
+    // Two arms compete only if they carry distinct failure sites; two arms that
+    // are fallible solely because both read the same single CTE share one site.
+    let same_single_cte = !l.own_fallible
+        && !r.own_fallible
+        && l.fallible_ctes.len() == 1
+        && l.fallible_ctes == r.fallible_ctes;
+    if l.fallible && r.fallible && !same_single_cte {
         return Err(unsupported("multi", "competing failures in UNION ALL"));
     }
     let fallible = l.fallible || r.fallible;
@@ -753,7 +2976,11 @@ fn boundary(
         return Err(unsupported("multi", "partial demand above fallible UNION ALL"));
     }
     let mut facts = Columns::new();
-    for ((out, (a, x)), (b, y)) in columns.iter().zip(&l.columns).zip(&r.columns) {
+    let mut col_pushable = HashMap::new();
+    let mut col_fallible = HashMap::new();
+    let mut col_lower_barrier = HashMap::new();
+    let mut col_overflow_agg_key = HashMap::new();
+    for (pos, ((out, (a, x)), (b, y))) in columns.iter().zip(&l.columns).zip(&r.columns).enumerate() {
         if !super::set_scalar(&out.ty)
             || out.ty != a.ty
             || out.ty != b.ty
@@ -763,13 +2990,44 @@ fn boundary(
             return Err(Status::internal("invalid set column"));
         }
         facts.insert(out.id, facts::union_column(*x, *y, out.nullable));
+        let ok = l.col_pushable.get(pos).copied().unwrap_or(false)
+            && r.col_pushable.get(pos).copied().unwrap_or(false);
+        col_pushable.insert(out.id, ok);
+        let f = l.col_fallible.get(pos).copied().unwrap_or(false)
+            || r.col_fallible.get(pos).copied().unwrap_or(false);
+        col_fallible.insert(out.id, f);
+        let lb = l.col_lower_barrier.get(pos).copied().unwrap_or(false)
+            || r.col_lower_barrier.get(pos).copied().unwrap_or(false);
+        col_lower_barrier.insert(out.id, lb);
+        match (
+            l.col_overflow_agg_key.get(pos).copied().flatten(),
+            r.col_overflow_agg_key.get(pos).copied().flatten(),
+        ) {
+            (Some(lo), Some(ro)) => {
+                col_overflow_agg_key.insert(out.id, lo && ro);
+            }
+            (Some(o), None) | (None, Some(o)) => {
+                col_overflow_agg_key.insert(out.id, o);
+            }
+            (None, None) => {}
+        }
     }
-    Ok(Boundary {
+    let mut fallible_ctes = l.fallible_ctes.clone();
+    fallible_ctes.extend(r.fallible_ctes.iter().copied());
+    Ok(Box::new(Boundary {
         columns: facts,
+        col_pushable,
+        col_non_key_agg: HashMap::new(),
+        col_fallible,
+        col_lower_barrier,
+        col_overflow_agg_key,
         fallible,
+        own_fallible: l.own_fallible || r.own_fallible,
+        fallible_ctes,
         fallible_set: fallible,
         peer_rows: l.peer_rows || r.peer_rows,
-    })
+        has_filter: l.has_filter || r.has_filter,
+    }))
 }
 
 // Columns of a comparable flat scalar type, compared by value in Spark and
@@ -785,16 +3043,18 @@ pub(super) fn join_key_type(ty: &T) -> bool {
 // Equal ids are allowed only for one child definition repeated on one side.
 // Every private suffix column on an exported side is a key; `on` and `filter`
 // read only child outputs.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn join_boundary(
     kind: JoinKind,
     on: &[JoinCond],
     filter: Option<&Expr>,
+    filter_effects: &SubqueryEffects,
     columns: &[Attr],
     split: usize,
     l: &VerifiedOutput,
     r: &VerifiedOutput,
-) -> Result<Boundary> {
+) -> Result<Box<Boundary>> {
     let invalid = |what| Err(Status::internal(what));
     let has_cond = !on.is_empty() || filter.is_some();
     if (kind == JoinKind::Cross && has_cond) || (kind == JoinKind::Inner && !has_cond) {
@@ -814,11 +3074,27 @@ fn join_boundary(
         return invalid("join arity mismatch");
     }
     let mut facts = Columns::new();
+    let mut col_pushable = HashMap::new();
+    let mut col_fallible = HashMap::new();
+    let mut col_lower_barrier = HashMap::new();
+    let mut col_overflow_agg_key = HashMap::new();
     let mut origin = HashMap::new();
     let mut outputs: [HashMap<Id, (&T, bool)>; 2] = Default::default();
     for (side, child) in sides.iter().enumerate() {
         let start = if side == 0 { 0 } else { split };
         let padded = if side == 0 { kind.pads_left() } else { kind.pads_right() };
+        let side_pushable = if side == 0 { &l.col_pushable } else { &r.col_pushable };
+        let side_fallible = if side == 0 { &l.col_fallible } else { &r.col_fallible };
+        let side_lower_barrier = if side == 0 {
+            &l.col_lower_barrier
+        } else {
+            &r.col_lower_barrier
+        };
+        let side_overflow_agg_key = if side == 0 {
+            &l.col_overflow_agg_key
+        } else {
+            &r.col_overflow_agg_key
+        };
         for (pos, (a, fact)) in child.iter().enumerate() {
             if outputs[1 - side].contains_key(&a.id) {
                 return invalid("join sides share a definition");
@@ -835,6 +3111,18 @@ fn join_boundary(
                 return invalid("join column merges distinct definitions");
             }
             facts.insert(out.id, facts::join_column(*fact, padded));
+            col_pushable.insert(
+                out.id,
+                !padded && side_pushable.get(pos).copied().unwrap_or(false),
+            );
+            col_fallible.insert(out.id, side_fallible.get(pos).copied().unwrap_or(false));
+            col_lower_barrier.insert(
+                out.id,
+                side_lower_barrier.get(pos).copied().unwrap_or(false),
+            );
+            if let Some(ok) = side_overflow_agg_key.get(pos).copied().flatten() {
+                col_overflow_agg_key.insert(out.id, ok);
+            }
         }
     }
     for (side, child) in sides.iter().enumerate() {
@@ -862,7 +3150,72 @@ fn join_boundary(
             l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
         verify_join_filter(expr, &outputs, &child_cols)?;
     }
-    Ok(Boundary { columns: facts, fallible: false, fallible_set: false, peer_rows: false })
+    // P2-3: Opposite-side equi-join keys (and their `col_deps` siblings) over a fallible
+    // join side are NOT pushable through nested joins because GooseDB `propagate.rs:641`
+    // does not propagate `NotEq` across equi-join keys.
+    if l.fallible && !on.is_empty() && !kind.drops_right() {
+        let r_deps = r.col_deps.as_deref();
+        let mut key_roots = HashSet::new();
+        for c in on {
+            if let Some(pos) = r.columns.iter().position(|(a, _)| a.id == c.right)
+                && let Some(d) = r_deps.and_then(|v| v.get(pos))
+            {
+                key_roots.extend(d.iter().copied());
+            } else {
+                key_roots.insert(c.right);
+            }
+        }
+        for (pos, (a, _)) in r.columns.iter().take(visible[1]).enumerate() {
+            let intersects = r_deps
+                .and_then(|v| v.get(pos))
+                .map_or_else(|| key_roots.contains(&a.id), |d| d.iter().any(|root| key_roots.contains(root)));
+            if intersects {
+                col_pushable.insert(columns[split + pos].id, false);
+            }
+        }
+    }
+    // `JoinKind` never drops the left side, so all visible left equi-keys are guarded.
+    if r.fallible && !on.is_empty() {
+        let l_deps = l.col_deps.as_deref();
+        let mut key_roots = HashSet::new();
+        for c in on {
+            if let Some(pos) = l.columns.iter().position(|(a, _)| a.id == c.left)
+                && let Some(d) = l_deps.and_then(|v| v.get(pos))
+            {
+                key_roots.extend(d.iter().copied());
+            } else {
+                key_roots.insert(c.left);
+            }
+        }
+        for (pos, (a, _)) in l.columns.iter().take(visible[0]).enumerate() {
+            let intersects = l_deps
+                .and_then(|v| v.get(pos))
+                .map_or_else(|| key_roots.contains(&a.id), |d| d.iter().any(|root| key_roots.contains(root)));
+            if intersects {
+                col_pushable.insert(columns[pos].id, false);
+            }
+        }
+    }
+    let mut fallible_ctes = l.fallible_ctes.clone();
+    fallible_ctes.extend(r.fallible_ctes.iter().copied());
+    fallible_ctes.extend(filter_effects.fallible_ctes.iter().copied());
+    let join_filter_fallible = filter.is_some_and(|f| f.fallible()) || filter_effects.fallible;
+    let join_filter_own_fallible =
+        filter.is_some_and(|f| f.fallible()) || filter_effects.own_fallible;
+    Ok(Box::new(Boundary {
+        columns: facts,
+        col_pushable,
+        col_non_key_agg: HashMap::new(),
+        col_fallible,
+        col_lower_barrier,
+        col_overflow_agg_key,
+        fallible: l.fallible || r.fallible || join_filter_fallible,
+        own_fallible: join_filter_own_fallible,
+        fallible_ctes,
+        fallible_set: false,
+        peer_rows: false,
+        has_filter: l.has_filter || r.has_filter || filter.is_some(),
+    }))
 }
 
 fn verify_join_filter(
@@ -939,7 +3292,7 @@ fn source_facts(
     cols: &mut Columns,
     set: &Columns,
     aggregating: bool,
-    ctes: &HashMap<CteId, VerifiedOutput>,
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
 ) -> Result<facts::SourceProperties> {
     match source {
         Input::Leaf(Leaf::CteRef { id, columns }) => {
@@ -1183,11 +3536,12 @@ fn normalize(plan: &mut Stage, budget: &mut Budget, set: &Columns) -> Result<()>
     normalize_with(plan, budget, set, &HashMap::new())
 }
 
+#[inline(never)]
 fn normalize_with(
     plan: &mut Stage,
     budget: &mut Budget,
     set: &Columns,
-    ctes: &HashMap<CteId, VerifiedOutput>,
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
 ) -> Result<()> {
     let source = &mut plan.input;
     // Inline tables are evaluated during Spark analysis, even under a
@@ -1508,7 +3862,7 @@ type Path = Vec<(Id, Test)>;
 struct Placement<'a> {
     budget: &'a mut Budget,
     ctx: &'a Ctx,
-    ctes: &'a HashMap<CteId, VerifiedOutput>,
+    ctes: &'a HashMap<CteId, Box<VerifiedOutput>>,
     ops: Vec<Op>,
     cols: Columns,
     pending: HashMap<Id, Expr>,
@@ -1521,6 +3875,8 @@ struct Placement<'a> {
     // The set input can fail on rows this stage also evaluates.
     fallible_input: bool,
     fallible: bool,
+    own_fallible: bool,
+    fallible_ctes: HashSet<CteId>,
     filter_barrier: Option<Id>,
     project: bool,
     seed_scope: HashSet<i64>,
@@ -1537,6 +3893,7 @@ impl Placement<'_> {
                 return Err(unsupported("multi", "fallible expression above fallible UNION ALL"));
             }
             self.fallible = true;
+            self.own_fallible = true;
         }
         let f = facts::placed(&x, &self.cols);
         self.cols.insert(id, f);
@@ -1555,7 +3912,7 @@ impl Placement<'_> {
         if x.id().is_some() { Ok(x) } else { self.slot(x) }
     }
 
-    fn update(&mut self, c: &mut AggCall, rows: Rows) -> Result<()> {
+    fn update(&mut self, c: &mut AggCall) -> Result<()> {
         if c.func == AggFunc::Count
             && let Some(pred) = &c.filter
             && infer(pred, &self.cols).risk
@@ -1582,17 +3939,6 @@ impl Placement<'_> {
                 },
             );
         }
-        c.proof = if !c.distinct
-            && matches!(c.func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
-        {
-            match facts::proof(c, rows, &self.cols) {
-                Ok(proof) => proof,
-                Err(status) if crate::reject::is_unsupported(&status) => None,
-                Err(status) => return Err(status),
-            }
-        } else {
-            facts::proof(c, rows, &self.cols)?
-        };
         Ok(())
     }
 
@@ -1676,7 +4022,7 @@ impl Placement<'_> {
                     self.force(*id, path)?;
                 }
                 let sub_strict = contains_join(&subquery);
-                place_stage_with(
+                let sub_out = place_stage_with(
                     &mut subquery,
                     self.budget,
                     self.ctx,
@@ -1684,6 +4030,14 @@ impl Placement<'_> {
                     sub_strict,
                     self.ctes,
                 )?;
+                let body_fallible = body_fallible || sub_out.own_fallible;
+                if sub_out.fallible {
+                    self.fallible = true;
+                }
+                if sub_out.own_fallible {
+                    self.own_fallible = true;
+                }
+                self.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
                 let out = Expr {
                     kind: Kind::ScalarSubquery { subquery, outer_refs, body_fallible },
                     ..e
@@ -1696,7 +4050,7 @@ impl Placement<'_> {
                     self.force(*id, path)?;
                 }
                 let sub_strict = contains_join(&subquery);
-                place_stage_with(
+                let sub_out = place_stage_with(
                     &mut subquery,
                     self.budget,
                     self.ctx,
@@ -1704,6 +4058,14 @@ impl Placement<'_> {
                     sub_strict,
                     self.ctes,
                 )?;
+                let body_fallible = body_fallible || sub_out.own_fallible;
+                if sub_out.fallible {
+                    self.fallible = true;
+                }
+                if sub_out.own_fallible {
+                    self.own_fallible = true;
+                }
+                self.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
                 let out = Expr {
                     kind: Kind::Exists { subquery, negated, outer_refs, body_fallible },
                     ..e
@@ -1717,7 +4079,7 @@ impl Placement<'_> {
                 }
                 let expr = self.lower(*expr, path)?;
                 let sub_strict = contains_join(&subquery);
-                place_stage_with(
+                let sub_out = place_stage_with(
                     &mut subquery,
                     self.budget,
                     self.ctx,
@@ -1725,6 +4087,14 @@ impl Placement<'_> {
                     sub_strict,
                     self.ctes,
                 )?;
+                let body_fallible = body_fallible || sub_out.own_fallible;
+                if sub_out.fallible {
+                    self.fallible = true;
+                }
+                if sub_out.own_fallible {
+                    self.own_fallible = true;
+                }
+                self.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
                 let out = Expr {
                     kind: Kind::InSubquery {
                         expr: Box::new(expr),
@@ -1771,8 +4141,9 @@ impl Placement<'_> {
                 }
             }
             let x = std::mem::replace(&mut args[i], Expr::null(T::Null));
-            let effect = x.fallible() || x.produces_draw();
+            let pre_effect = x.fallible() || x.produces_draw();
             let mut x = self.lower(x, &need)?;
+            let effect = pre_effect || x.fallible() || x.produces_draw();
             if !x.atom() && (effect || controls.contains(&i) || slot.uses > 1) {
                 x = self.guarded(x, &need)?;
                 x = self.slot(x)?;
@@ -2021,13 +4392,14 @@ fn check_updates(
     Ok(())
 }
 
+#[inline(never)]
 fn schedule_with(
     plan: &mut Stage,
     budget: &mut Budget,
     ctx: &Ctx,
     input: Boundary,
-    ctes: &HashMap<CteId, VerifiedOutput>,
-) -> Result<VerifiedOutput> {
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+) -> Result<Box<VerifiedOutput>> {
     let source = &mut plan.input;
     let mut set_order = match source {
         Input::Set { order, .. } => *order,
@@ -2070,6 +4442,8 @@ fn schedule_with(
         prefix_risk: input.fallible,
         fallible_input: input.fallible_set,
         fallible: input.fallible,
+        own_fallible: input.own_fallible,
+        fallible_ctes: input.fallible_ctes,
         filter_barrier: None,
         project: false,
         seed_scope: HashSet::new(),
@@ -2079,6 +4453,7 @@ fn schedule_with(
     let mut ordinal = has_ordinal.then_some(Ordinal);
     let mut unique = has_ordinal || set_order.is_some();
     let mut random_order = false;
+    let mut agg_fallible_ids = HashSet::new();
     let mut stages = plan.aggregates.iter();
     while let Some(op) = ops.next() {
         if ordinal.is_none() && op.exprs().iter().any(|x| seeded(x)) {
@@ -2091,8 +4466,13 @@ fn schedule_with(
                 for (_, x) in &mut keys {
                     *x = p.column(std::mem::replace(x, Expr::null(T::Null)))?;
                 }
-                for (_, call) in &mut calls {
-                    p.update(call, rows)?;
+                for (id, call) in &mut calls {
+                    p.update(call)?;
+                    if facts::agg_call_can_overflow(call, rows, &p.cols) {
+                        p.fallible = true;
+                        p.own_fallible = true;
+                        agg_fallible_ids.insert(*id);
+                    }
                 }
                 let next = facts::aggregate(&keys, &calls, rows, &mut p.cols, &mut p.random_rows);
                 rows = next.rows;
@@ -2312,7 +4692,6 @@ fn schedule_with(
                     ty: T::Long,
                     nullable: false,
                     ansi: false,
-                    proof: None,
                 },
             ));
             stage.private_count = Some(id);
@@ -2321,7 +4700,38 @@ fn schedule_with(
     plan.ops = p.ops;
     plan.order = order;
     let ordered = ordinal.is_some() || set_order.is_some() || unique;
-    export(plan, &p.cols, rows, ordered, p.fallible, p.peer_rows)
+    let has_filter =
+        input.has_filter || plan.ops.iter().any(|op| matches!(op, Op::Filter(_)));
+    let (col_overflow_agg_key, col_lower_barrier) = check_and_export_post_agg_group_key_filters(
+        plan,
+        &input.col_lower_barrier,
+        &input.col_overflow_agg_key,
+        &agg_fallible_ids,
+        true,
+    )?;
+    let (col_pushable, col_non_key_agg, col_fallible) = compute_stage_col_pushable(
+        plan,
+        &input.col_pushable,
+        &input.col_non_key_agg,
+        &input.col_fallible,
+        &agg_fallible_ids,
+    );
+    export(
+        plan,
+        &p.cols,
+        col_pushable,
+        col_non_key_agg,
+        col_fallible,
+        col_lower_barrier,
+        col_overflow_agg_key,
+        rows,
+        ordered,
+        p.fallible,
+        p.own_fallible,
+        p.fallible_ctes,
+        p.peer_rows,
+        has_filter,
+    )
 }
 
 fn covers_group(order: &[SortKey], keys: &HashSet<Id>, cols: &Columns) -> bool {
@@ -2339,20 +4749,38 @@ pub(super) fn seeded(x: &Expr) -> bool {
 struct VerifiedOutput {
     columns: Vec<(Attr, facts::Fact)>,
     col_deps: Option<Box<Vec<HashSet<Id>>>>,
+    col_pushable: Vec<bool>,
+    col_non_key_agg: Vec<bool>,
+    col_fallible: Vec<bool>,
+    col_lower_barrier: Vec<bool>,
+    col_overflow_agg_key: Vec<Option<bool>>,
     rows: Rows,
     ordered: bool,
     fallible: bool,
+    own_fallible: bool,
+    fallible_ctes: HashSet<CteId>,
     peer_rows: bool,
+    has_filter: bool,
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn export(
     plan: &Stage,
     cols: &Columns,
+    col_pushable: Vec<bool>,
+    col_non_key_agg: Vec<bool>,
+    col_fallible: Vec<bool>,
+    col_lower_barrier: Vec<bool>,
+    col_overflow_agg_key: Vec<Option<bool>>,
     rows: Rows,
     ordered: bool,
     fallible: bool,
+    own_fallible: bool,
+    fallible_ctes: HashSet<CteId>,
     peer_rows: bool,
-) -> Result<VerifiedOutput> {
+    has_filter: bool,
+) -> Result<Box<VerifiedOutput>> {
     let columns = plan
         .output
         .iter()
@@ -2362,14 +4790,22 @@ fn export(
             Ok((a.clone(), fact))
         })
         .collect::<Result<_>>()?;
-    Ok(VerifiedOutput {
+    Ok(Box::new(VerifiedOutput {
         columns,
         col_deps: None,
+        col_pushable,
+        col_non_key_agg,
+        col_fallible,
+        col_lower_barrier,
+        col_overflow_agg_key,
         rows,
         ordered: ordered || rows.static_max_rows <= 1,
         fallible,
+        own_fallible,
+        fallible_ctes,
         peer_rows,
-    })
+        has_filter,
+    }))
 }
 
 fn verify_placed_with(r: &Read) -> Result<()> {
@@ -2387,8 +4823,8 @@ fn verify_stage_with(
     depth: usize,
     allocated: &mut HashSet<Id>,
     strict: bool,
-    ctes: &HashMap<CteId, VerifiedOutput>,
-) -> Result<VerifiedOutput> {
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+) -> Result<Box<VerifiedOutput>> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
         check_expr_depth(f, 1)?;
@@ -2403,7 +4839,7 @@ fn verify_stage_with(
         Input::Leaf(Leaf::CteRef { id, columns }) => {
             cte_ref_boundary_and_deps(*id, columns, ctes, false).0
         }
-        Input::Leaf(_) => Boundary::default(),
+        Input::Leaf(_) => Box::new(Boundary::default()),
         Input::Set { op: SetOp::UnionAll, left, right, columns, rows, order } => {
             let l = verify_stage_with(left, imports, depth + 1, allocated, strict, ctes)?;
             let r = verify_stage_with(right, imports, depth + 1, allocated, strict, ctes)?;
@@ -2436,7 +4872,7 @@ fn verify_stage_with(
             if *rows != Some(body_out.rows) || columns.len() != body_out.columns.len() {
                 return Err(Status::internal("invalid WithCtes row bounds or arity"));
             }
-            with_ctes_boundary_and_deps(columns, &body_out, false).0
+            with_ctes_boundary_and_deps(columns, defs, &body_out, false).0
         }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
             let l = verify_stage_with(left, imports, depth + 1, allocated, strict, ctes)?;
@@ -2449,21 +4885,66 @@ fn verify_stage_with(
             if columns.iter().any(|a| allocated.contains(&a.id)) {
                 return Err(Status::internal("join column reuses a child definition"));
             }
-            join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r)?
+            let mut filter_effects = SubqueryEffects::default();
+            if let Some(expr) = filter {
+                verify_subqueries_in_expr(expr, imports, ctes, &mut filter_effects)?;
+            }
+            join_boundary(*kind, on, filter.as_ref(), &filter_effects, columns, *split, &l, &r)?
         }
     };
-    verify_pipeline(plan, imports, input, allocated, strict, ctes)
+    verify_pipeline(plan, imports, *input, allocated, strict, ctes)
 }
 
+fn verify_subqueries_in_expr(
+    e: &Expr,
+    imports: &[Import],
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+    effects: &mut SubqueryEffects,
+) -> Result<()> {
+    match &e.kind {
+        Kind::Call(_, args) => {
+            for a in args {
+                verify_subqueries_in_expr(a, imports, ctes, effects)?;
+            }
+        }
+        Kind::With(_, v, b) => {
+            verify_subqueries_in_expr(v, imports, ctes, effects)?;
+            verify_subqueries_in_expr(b, imports, ctes, effects)?;
+        }
+        Kind::Guard(_, _, b) => verify_subqueries_in_expr(b, imports, ctes, effects)?,
+        Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => {
+            let mut sub_alloc = HashSet::new();
+            let sub_strict = contains_join(subquery);
+            let sub_out = verify_stage_with(subquery, imports, 1, &mut sub_alloc, sub_strict, ctes)?;
+            effects.fallible |= sub_out.fallible;
+            effects.own_fallible |= sub_out.own_fallible;
+            effects.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
+        }
+        Kind::InSubquery { expr, subquery, .. } => {
+            verify_subqueries_in_expr(expr, imports, ctes, effects)?;
+            let mut sub_alloc = HashSet::new();
+            let sub_strict = contains_join(subquery);
+            let sub_out = verify_stage_with(subquery, imports, 1, &mut sub_alloc, sub_strict, ctes)?;
+            effects.fallible |= sub_out.fallible;
+            effects.own_fallible |= sub_out.own_fallible;
+            effects.fallible_ctes.extend(sub_out.fallible_ctes.iter().copied());
+        }
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => {}
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn verify_pipeline(
     plan: &Stage,
     imports: &[Import],
     input: Boundary,
     allocated: &mut HashSet<Id>,
     strict: bool,
-    ctes: &HashMap<CteId, VerifiedOutput>,
-) -> Result<VerifiedOutput> {
+    ctes: &HashMap<CteId, Box<VerifiedOutput>>,
+) -> Result<Box<VerifiedOutput>> {
     let mut stages = plan.aggregates.iter();
+    let mut agg_fallible_ids = HashSet::new();
     let mut group_keys = HashSet::new();
     // Global definitions carry the physical types used by aggregate
     // proofs. Only ids in the current scope are legal references.
@@ -2477,6 +4958,7 @@ fn verify_pipeline(
     let set_key = |set: Option<SetOrder>, id: Id| set.is_some_and(|s| id == s.branch || id == s.position);
     let mut unique = set_order.is_some();
     let mut fallible = input.fallible;
+    let mut own_fallible = input.own_fallible;
     let mut peer_rows = input.peer_rows;
     let mut random_rows = false;
     let mut cols = Columns::new();
@@ -2928,31 +5410,27 @@ fn verify_pipeline(
                     return Err(Status::internal("invalid grouping keys or cardinality"));
                 }
                 check_updates(keys, calls, stage, &cols)?;
-                for (_, c) in calls {
+                for (id, c) in calls {
                     let arg = c.arg.as_ref();
                     if arg.is_some_and(|x| !x.atom())
                         || c.func.signature(arg) != Some((c.ty.clone(), c.nullable))
                         || c.filter.as_ref().is_some_and(|x| x.ty != T::Boolean || x.id().is_none())
                         || c.distinct
-                            && (!matches!(c.func, AggFunc::Count | AggFunc::Sum | AggFunc::Avg)
-                                || arg.is_none_or(|x| !super::aggregate::key_type(&x.ty) && x.ty != T::Null))
+                            && (!matches!(
+                                c.func,
+                                AggFunc::Count
+                                    | AggFunc::Sum
+                                    | AggFunc::Avg
+                                    | AggFunc::TrySum
+                                    | AggFunc::TryAvg
+                            ) || arg.is_none_or(|x| !super::aggregate::key_type(&x.ty) && x.ty != T::Null))
                     {
                         return Err(Status::internal("invalid aggregate signature or operand"));
                     }
-                    let expected = if !c.distinct
-                        && matches!(c.func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
-                    {
-                        match facts::proof(c, rows, &cols) {
-                            Ok(proof) => proof,
-                            Err(status) if crate::reject::is_unsupported(&status) => None,
-                            Err(status) => return Err(status),
-                        }
-                    } else {
-                        facts::proof(c, rows, &cols)
-                            .map_err(|_| Status::internal("unproved aggregate signature or bounds"))?
-                    };
-                    if expected != c.proof {
-                        return Err(Status::internal("invalid aggregate proof"));
+                    if facts::agg_call_can_overflow(c, rows, &cols) {
+                        fallible = true;
+                        own_fallible = true;
+                        agg_fallible_ids.insert(*id);
                     }
                 }
                 ids.clear();
@@ -3011,6 +5489,7 @@ fn verify_pipeline(
                         return Err(Status::internal("fallible expression above fallible set"));
                     }
                     fallible = true;
+                    own_fallible = true;
                 }
                 if peer_rows && infer(expr, &cols).risk {
                     return Err(Status::internal("fallible expression after peer limit"));
@@ -3081,7 +5560,38 @@ fn verify_pipeline(
             return Err(Status::internal("output nullability mismatch"));
         }
     }
-    export(plan, &cols, rows, has_ordinal || set_order.is_some() || unique, fallible, peer_rows)
+    let has_filter =
+        input.has_filter || plan.ops.iter().any(|op| matches!(op, Op::Filter(_)));
+    let (col_overflow_agg_key, col_lower_barrier) = check_and_export_post_agg_group_key_filters(
+        plan,
+        &input.col_lower_barrier,
+        &input.col_overflow_agg_key,
+        &agg_fallible_ids,
+        false,
+    )?;
+    let (col_pushable, col_non_key_agg, col_fallible) = compute_stage_col_pushable(
+        plan,
+        &input.col_pushable,
+        &input.col_non_key_agg,
+        &input.col_fallible,
+        &agg_fallible_ids,
+    );
+    export(
+        plan,
+        &cols,
+        col_pushable,
+        col_non_key_agg,
+        col_fallible,
+        col_lower_barrier,
+        col_overflow_agg_key,
+        rows,
+        has_ordinal || set_order.is_some() || unique,
+        fallible,
+        own_fallible,
+        input.fallible_ctes,
+        peer_rows,
+        has_filter,
+    )
 }
 
 #[cfg(test)]

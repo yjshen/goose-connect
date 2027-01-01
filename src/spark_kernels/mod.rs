@@ -42,7 +42,7 @@ pub use dt_format::{
 };
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
-pub use random::SeedPayload;
+pub use random::{BarrierPayload, SeedPayload};
 pub use regexp::{RegexpTranslateErr, validate_java_regex_pattern};
 pub use string::{
     ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload,

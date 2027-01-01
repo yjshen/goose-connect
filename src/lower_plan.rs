@@ -29,16 +29,16 @@ use crate::errors::SparkError;
 use crate::errors::SparkErrorSite;
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::{
-    self, AggCall, AggFunc, Attr, Binding, Budget, Expr, Id, Import, Input, JoinCond, JoinKind,
-    Kind, Leaf, Mode, Op, Ordinal, RangeBound, RangeOffset, Read, RowBound, SetOp, SetOrder,
-    SortKey, Stage, WindowCall, WindowFrame, WindowFunc, WindowSortKey,
+    self, AggCall, AggFunc, Attr, Binding, Budget, CteId, Expr, Id, Import, Input, JoinCond,
+    JoinKind, Kind, Leaf, Mode, Op, Ordinal, RangeBound, RangeOffset, Read, RowBound, SetOp,
+    SetOrder, SortKey, Stage, WindowCall, WindowFrame, WindowFunc, WindowSortKey,
 };
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    AnsiPayload, BRoundPayload, BitGetPayload, CaseConvertPayload, CastDateTsPayload,
-    CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload, ConvPayload,
-    DateFormatPayload, DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION,
+    AnsiPayload, BRoundPayload, BarrierPayload, BitGetPayload, CaseConvertPayload,
+    CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload,
+    ConvPayload, DateFormatPayload, DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION,
     LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MaskPayload, ParseDtPatternPayload,
     ParseDtReturnKind, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload, SparkAggMode,
     SparkAggPayload, StrLenMode, StrLenPayload, TimestampUnitPayload, TrimMode, TrimPayload,
@@ -163,6 +163,8 @@ pub fn compile(
         guard_aliases: HashMap::new(),
         true_guards_of: HashMap::new(),
         inlined_guards: HashMap::new(),
+        fallible_ids: HashSet::new(),
+        cte_fallible_cols: HashMap::new(),
     };
 
     let (root, _) = builder.lower_stage(&read.plan, 1, StageTarget::Root)?;
@@ -178,6 +180,7 @@ pub fn compile(
             options: PlanOptions {
                 statement_timestamp_micros,
                 session_timezone,
+                variant_wire_format: None,
             },
         },
         transport,
@@ -291,6 +294,11 @@ struct PlanBuilder<'a> {
     true_guards_of: HashMap<Id, HashSet<Id>>,
     /// Single-use infallible `Test::True` guard slots inlined into their immediate consumer.
     inlined_guards: HashMap<Id, Expr>,
+    /// Globally unique column `Id`s whose values come from a non-subquery fallible expression
+    /// or potentially overflowing ANSI aggregate (propagated across CTE/Set/Join boundaries).
+    fallible_ids: HashSet<Id>,
+    /// Per-CTE output fallibility bitmap (`cte_id -> vec![col_is_fallible]`) for inlined CTEs.
+    cte_fallible_cols: HashMap<CteId, Vec<bool>>,
 }
 
 impl PlanBuilder<'_> {
@@ -486,10 +494,18 @@ impl PlanBuilder<'_> {
                             columns,
                             ..
                         } => {
+                            let prev_cte_fallible = self.cte_fallible_cols.clone();
                             let mut lowered_ctes = Vec::with_capacity(ctes.len());
                             for cte in ctes {
                                 let (cte_node, _) =
                                     self.lower_stage(&cte.plan, depth + 1, StageTarget::CteDef)?;
+                                let flags: Vec<bool> = cte
+                                    .plan
+                                    .output
+                                    .iter()
+                                    .map(|a| self.fallible_ids.contains(&a.id))
+                                    .collect();
+                                self.cte_fallible_cols.insert(cte.id, flags);
                                 lowered_ctes.push(PlanCteDef {
                                     id: PlanCteId(cte.id),
                                     plan: cte_node,
@@ -498,6 +514,12 @@ impl PlanBuilder<'_> {
                             }
                             let (body_node, body_env) =
                                 self.lower_stage(body, depth + 1, StageTarget::CteDef)?;
+                            self.cte_fallible_cols = prev_cte_fallible;
+                            for (attr, body_attr) in columns.iter().zip(&body.output) {
+                                if self.fallible_ids.contains(&body_attr.id) {
+                                    self.fallible_ids.insert(attr.id);
+                                }
+                            }
                             let with_node = self.push_node(PlanNode::WithCtes {
                                 ctes: lowered_ctes,
                                 body: body_node,
@@ -552,6 +574,23 @@ impl PlanBuilder<'_> {
                     let (right_node, _) = completed
                         .take()
                         .ok_or_else(|| Status::internal("missing right union stage result"))?;
+                    if let Input::Set {
+                        left,
+                        right,
+                        columns,
+                        ..
+                    } = &stage.input
+                    {
+                        for (col, (la, ra)) in
+                            columns.iter().zip(left.output.iter().zip(&right.output))
+                        {
+                            if self.fallible_ids.contains(&la.id)
+                                || self.fallible_ids.contains(&ra.id)
+                            {
+                                self.fallible_ids.insert(col.id);
+                            }
+                        }
+                    }
                     let union_node = self.push_node(PlanNode::Union {
                         inputs: vec![left_node, right_node],
                     })?;
@@ -595,6 +634,8 @@ impl PlanBuilder<'_> {
                         .ok_or_else(|| Status::internal("missing right join stage result"))?;
                     let Input::Join {
                         kind,
+                        left,
+                        right,
                         on,
                         filter,
                         columns,
@@ -604,6 +645,16 @@ impl PlanBuilder<'_> {
                     else {
                         return Err(Status::internal("expected join stage input"));
                     };
+                    for (col, la) in columns[..*split].iter().zip(&left.output) {
+                        if self.fallible_ids.contains(&la.id) {
+                            self.fallible_ids.insert(col.id);
+                        }
+                    }
+                    for (col, ra) in columns[*split..].iter().zip(&right.output) {
+                        if self.fallible_ids.contains(&ra.id) {
+                            self.fallible_ids.insert(col.id);
+                        }
+                    }
                     let (join_node, join_env) = self.finish_join(
                         *kind,
                         left_node,
@@ -681,6 +732,33 @@ impl PlanBuilder<'_> {
             }
         }
 
+        let mut seen_fallible_slot = false;
+        let mut barrier_filter_col: Option<Id> = None;
+        let mut barrier_seq: u32 = 0;
+        let mut agg_group_key_ids: HashSet<Id> = HashSet::new();
+        let has_later_filter_in_segment = |start: usize| -> bool {
+            for op in &stage.ops[start..] {
+                match op {
+                    Op::Filter(_) => return true,
+                    Op::Aggregate { .. } | Op::Window { .. } | Op::Limit { .. } => return false,
+                    _ => {}
+                }
+            }
+            false
+        };
+        let is_pure_group_key_expr = |expr: &Expr, gk: &HashSet<Id>| -> bool {
+            if gk.is_empty()
+                || expr.fallible()
+                || expr.has_subquery()
+                || expr.produces_draw()
+                || !crate::analyze::place::is_native_pushable_over(expr, gk)
+            {
+                return false;
+            }
+            let mut refs = HashSet::new();
+            expr.refs(&mut refs);
+            !refs.is_empty() && refs.iter().all(|id| gk.contains(id))
+        };
         let mut op_idx = 0usize;
         while op_idx < stage.ops.len() {
             if let Op::Let(Binding::Slot { id, .. }) = &stage.ops[op_idx]
@@ -692,9 +770,17 @@ impl PlanBuilder<'_> {
             // Fuse a contiguous run of pure, infallible single-use filter predicate slots
             // (including `Kind::Guard(prev, Test::True, body)` chains emitted by `place.rs` for
             // multi-conjunct `WHERE` clauses) into batched helper `Project`s + a single
-            // `PlanNode::Filter` with a balanced `AND` tree. This keeps wide `WHERE` chains well
-            // under `MAX_PLAN_DEPTH` and lets GooseDB push predicates down and decorrelate
-            // correlated `WHERE` conjuncts without stranding `OuterColumn`s.
+            // `PlanNode::Filter`. This keeps wide `WHERE` chains well under `MAX_PLAN_DEPTH`.
+            //
+            // Before any fallible slot or fallible input column reference (e.g. an inlined CTE's
+            // fallible output), emit a flat balanced `AND` tree so GooseDB can push leading
+            // predicates down and decorrelate subqueries. Directly after `Op::Aggregate`,
+            // partition pure grouping-key `HAVING` conjuncts first (matching Spark
+            // `PushPredicateThroughAggregate`) so GooseDB `push.rs:607-639` pushes them below
+            // `Aggregate`. Starting at the first conjunct after `seen_fallible_slot` OR the first
+            // conjunct that references a fallible column, preserve left-to-right short-circuit
+            // order via `CASE WHEN head THEN tail ELSE FALSE END` so GooseDB `push.rs:248` /
+            // `inline_cte.rs` can never hoist a later conjunct ahead of an earlier fallible eval.
             if let Some(fused) = try_fuse_infallible_filter_chain(
                 &stage.ops,
                 op_idx,
@@ -702,6 +788,8 @@ impl PlanBuilder<'_> {
                 &self.guard_aliases,
                 &self.inlined_guards,
             ) {
+                let had_helper_batches = !fused.helper_batches.is_empty();
+                let was_seen_fallible = seen_fallible_slot;
                 for batch in fused.helper_batches {
                     let mut items = Vec::with_capacity(env.len() + batch.len());
                     let mut next_env = Vec::with_capacity(env.len() + batch.len());
@@ -714,6 +802,13 @@ impl PlanBuilder<'_> {
                         next_env.push(slot.clone());
                     }
                     for (id, expr) in batch {
+                        if (expr.fallible() && !expr.has_subquery())
+                            || expr_refs_any(expr, &self.fallible_ids)
+                        {
+                            self.fallible_ids.insert(id);
+                        } else if is_pure_group_key_expr(expr, &agg_group_key_ids) {
+                            agg_group_key_ids.insert(id);
+                        }
                         let expr_id = self.lower_expr(expr, &env)?;
                         let alias = format!("_{id}");
                         items.push(ProjectItem {
@@ -729,19 +824,232 @@ impl PlanBuilder<'_> {
                     node = self.push_node(PlanNode::Project { input: node, items })?;
                     env = next_env;
                 }
-                let mut conj_ids = Vec::with_capacity(fused.conjuncts.len());
+                let mut raw_conjs = Vec::with_capacity(fused.conjuncts.len());
                 for conj in fused.conjuncts {
+                    let touches = match &conj {
+                        FusedConjunct::Col(id) => self.fallible_ids.contains(id),
+                        FusedConjunct::Expr(expr) => expr_refs_any(expr, &self.fallible_ids),
+                    };
+                    let is_group_key_only = !touches
+                        && !agg_group_key_ids.is_empty()
+                        && match &conj {
+                            FusedConjunct::Col(id) => agg_group_key_ids.contains(id),
+                            FusedConjunct::Expr(expr) => {
+                                is_pure_group_key_expr(expr, &agg_group_key_ids)
+                            }
+                        };
                     let eid = match conj {
                         FusedConjunct::Col(id) => self.push_col(&env, id)?,
                         FusedConjunct::Expr(expr) => self.lower_expr(expr, &env)?,
                     };
-                    conj_ids.push(eid);
+                    raw_conjs.push((eid, touches, is_group_key_only));
                 }
-                let pred = self.build_balanced_and(&conj_ids)?;
+                // Directly over `Op::Aggregate` (across any number of post-agg filters and
+                // pure infallible projections, until a fallible `Let`, `Sort`, `Limit`, or
+                // `Window` clears `agg_group_key_ids`), keep pure grouping-key predicates
+                // pushable below `Aggregate` just like Spark `CombineFilters` +
+                // `PushPredicateThroughAggregate` (`Optimizer.scala:2338, 2587`).
+                let mut stacked_gk_pred: Option<ExprId> = None;
+                if was_seen_fallible && raw_conjs.iter().any(|&(_, _, gk)| gk) {
+                    let gk_ids: Vec<ExprId> = raw_conjs
+                        .iter()
+                        .filter(|&&(_, _, gk)| gk)
+                        .map(|&(e, _, _)| e)
+                        .collect();
+                    let gk_pred = self.build_balanced_and(&gk_ids)?;
+                    raw_conjs.retain(|&(_, _, gk)| !gk);
+                    if raw_conjs.is_empty() {
+                        node = self.push_node(PlanNode::Filter {
+                            input: node,
+                            predicate: gk_pred,
+                        })?;
+                        op_idx = fused.next_idx;
+                        continue;
+                    }
+                    stacked_gk_pred = Some(gk_pred);
+                } else if !was_seen_fallible && raw_conjs.iter().any(|&(_, _, gk)| gk) {
+                    let mut ordered = Vec::with_capacity(raw_conjs.len());
+                    ordered.extend(raw_conjs.iter().copied().filter(|&(_, _, gk)| gk));
+                    ordered.extend(raw_conjs.iter().copied().filter(|&(_, _, gk)| !gk));
+                    raw_conjs = ordered;
+                }
+                let conj_ids: Vec<ExprId> = raw_conjs.iter().map(|&(e, _, _)| e).collect();
+                let conj_fallible: Vec<bool> = raw_conjs.iter().map(|&(_, f, _)| f).collect();
+                let first_fallible_pos = if was_seen_fallible {
+                    Some(0)
+                } else {
+                    conj_fallible.iter().position(|&f| f)
+                };
+                let (leading_prefix, tail_pred) = if let Some(first_pos) = first_fallible_pos {
+                    // Build right-to-left ordered `CASE` groups starting at `first_pos`
+                    // (splitting at each fallible-referencing conjunct so no later conjunct
+                    // can jump ahead of any earlier fallible conjunct while keeping depth
+                    // bounded on wide non-fallible tails).
+                    let mut group_starts = vec![first_pos];
+                    for (i, &f) in conj_fallible.iter().enumerate().skip(first_pos + 1) {
+                        if f {
+                            group_starts.push(i);
+                        }
+                    }
+                    let mut tail_expr: Option<ExprId> = None;
+                    for g_idx in (0..group_starts.len()).rev() {
+                        let start = group_starts[g_idx];
+                        let end = group_starts.get(g_idx + 1).copied().unwrap_or(conj_ids.len());
+                        let head = conj_ids[start];
+                        let rest_non_fallible = if start + 1 < end {
+                            Some(self.build_balanced_and(&conj_ids[start + 1..end])?)
+                        } else {
+                            None
+                        };
+                        let after_head = match (rest_non_fallible, tail_expr) {
+                            (Some(r), Some(next_g)) => {
+                                let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                                Some(self.push_expr(ExprNode::Case {
+                                    operand: None,
+                                    when_then: vec![(r, next_g)],
+                                    else_expr: Some(false_lit),
+                                })?)
+                            }
+                            (Some(r), None) => Some(r),
+                            (None, Some(next_g)) => Some(next_g),
+                            (None, None) => None,
+                        };
+                        tail_expr = Some(if let Some(then_e) = after_head {
+                            let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                            self.push_expr(ExprNode::Case {
+                                operand: None,
+                                when_then: vec![(head, then_e)],
+                                else_expr: Some(false_lit),
+                            })?
+                        } else {
+                            head
+                        });
+                    }
+                    let tail = tail_expr.expect("non-empty fused conjunct tail");
+                    let prefix = if first_pos > 0 {
+                        Some(self.build_balanced_and(&conj_ids[..first_pos])?)
+                    } else {
+                        None
+                    };
+                    (prefix, tail)
+                } else {
+                    (None, self.build_balanced_and(&conj_ids)?)
+                };
+                let mut pred = if let Some(prefix) = leading_prefix {
+                    self.push_expr(ExprNode::Binary {
+                        left: prefix,
+                        op: PlanBinaryOp::And,
+                        right: tail_pred,
+                    })?
+                } else {
+                    tail_pred
+                };
+                // P1-1: If a prior fallible filter already sits directly below us without a
+                // materialized barrier column, fold this stacked filter directly into
+                // `CASE WHEN prev THEN pred ELSE FALSE END` so GooseDB `push.rs:437` cannot
+                // merge and reorder conjuncts ahead of it. When `barrier_filter_col` is
+                // already set, wrapping `pred` in `CASE WHEN barrier_col THEN pred ELSE FALSE`
+                // below preserves ordering with O(1) expression depth on deep chains.
+                if was_seen_fallible
+                    && !had_helper_batches
+                    && barrier_filter_col.is_none()
+                    && let PlanNode::Filter {
+                        predicate: prev_pred,
+                        ..
+                    } = &self.nodes[node.0 as usize]
+                {
+                    let prev_pred = *prev_pred;
+                    let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                    let guarded = self.push_expr(ExprNode::Case {
+                        operand: None,
+                        when_then: vec![(prev_pred, pred)],
+                        else_expr: Some(false_lit),
+                    })?;
+                    if let PlanNode::Filter { predicate, .. } = &mut self.nodes[node.0 as usize] {
+                        *predicate = guarded;
+                    }
+                    if let Some(gk_pred) = stacked_gk_pred {
+                        node = self.push_node(PlanNode::Filter {
+                            input: node,
+                            predicate: gk_pred,
+                        })?;
+                    }
+                    op_idx = fused.next_idx;
+                    continue;
+                }
+                if was_seen_fallible && let Some(barrier_id) = barrier_filter_col {
+                    let barrier_col = self.push_col(&env, barrier_id)?;
+                    let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                    pred = self.push_expr(ExprNode::Case {
+                        operand: None,
+                        when_then: vec![(barrier_col, pred)],
+                        else_expr: Some(false_lit),
+                    })?;
+                }
+                if first_fallible_pos.is_some() {
+                    seen_fallible_slot = true;
+                    // If another `Op::Filter` follows later in this segment (possibly across
+                    // an intervening `Project`), materialize the fallible tail predicate as
+                    // a barrier column so later stacked filters stay ordered via `CASE`.
+                    if barrier_filter_col.is_none()
+                        && has_later_filter_in_segment(fused.next_idx)
+                    {
+                        if let Some(prefix) = leading_prefix {
+                            node = self.push_node(PlanNode::Filter {
+                                input: node,
+                                predicate: prefix,
+                            })?;
+                        }
+                        barrier_seq = barrier_seq.saturating_add(1);
+                        let barrier_id = DUMMY_ROW_ID.saturating_sub(barrier_seq);
+                        let barrier_alias = format!("_bar_{barrier_seq}");
+                        let mut items = Vec::with_capacity(env.len() + 1);
+                        let mut next_env = Vec::with_capacity(env.len() + 1);
+                        for (idx, slot) in env.iter().enumerate() {
+                            let col_expr = self.push_col_index(idx)?;
+                            items.push(ProjectItem {
+                                expr: col_expr,
+                                alias: slot.name.clone(),
+                            });
+                            next_env.push(slot.clone());
+                        }
+                        items.push(ProjectItem {
+                            expr: tail_pred,
+                            alias: barrier_alias.clone(),
+                        });
+                        next_env.push(SlotEntry {
+                            id: barrier_id,
+                            name: barrier_alias,
+                            ty: T::Boolean,
+                        });
+                        node = self.push_node(PlanNode::Project { input: node, items })?;
+                        env = next_env;
+                        let barrier_col = self.push_col(&env, barrier_id)?;
+                        node = self.push_node(PlanNode::Filter {
+                            input: node,
+                            predicate: barrier_col,
+                        })?;
+                        barrier_filter_col = Some(barrier_id);
+                        if let Some(gk_pred) = stacked_gk_pred {
+                            node = self.push_node(PlanNode::Filter {
+                                input: node,
+                                predicate: gk_pred,
+                            })?;
+                        }
+                        op_idx = fused.next_idx;
+                        continue;
+                    }
+                }
                 node = self.push_node(PlanNode::Filter {
                     input: node,
                     predicate: pred,
                 })?;
+                if let Some(gk_pred) = stacked_gk_pred {
+                    node = self.push_node(PlanNode::Filter {
+                        input: node,
+                        predicate: gk_pred,
+                    })?;
+                }
                 op_idx = fused.next_idx;
                 continue;
             }
@@ -749,18 +1057,69 @@ impl PlanBuilder<'_> {
             let op = &stage.ops[op_idx];
             match op {
                 Op::Filter(cond) => {
-                    let pred = self.lower_expr(cond, &env)?;
+                    let mut pred = self.lower_expr(cond, &env)?;
+                    let cond_touches_fallible = expr_refs_any(cond, &self.fallible_ids)
+                        || (cond.fallible() && !cond.has_subquery());
+                    let is_group_key_only = !cond_touches_fallible
+                        && !agg_group_key_ids.is_empty()
+                        && is_pure_group_key_expr(cond, &agg_group_key_ids);
+                    if seen_fallible_slot && !is_group_key_only {
+                        if let PlanNode::Filter {
+                            predicate: prev_pred,
+                            ..
+                        } = &self.nodes[node.0 as usize]
+                        {
+                            let prev_pred = *prev_pred;
+                            let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                            let guarded = self.push_expr(ExprNode::Case {
+                                operand: None,
+                                when_then: vec![(prev_pred, pred)],
+                                else_expr: Some(false_lit),
+                            })?;
+                            if let PlanNode::Filter { predicate, .. } =
+                                &mut self.nodes[node.0 as usize]
+                            {
+                                *predicate = guarded;
+                            }
+                            op_idx += 1;
+                            continue;
+                        }
+                        if let Some(barrier_id) = barrier_filter_col {
+                            let barrier_col = self.push_col(&env, barrier_id)?;
+                            let false_lit = self.push_lit(PlanLiteral::Boolean(false))?;
+                            pred = self.push_expr(ExprNode::Case {
+                                operand: None,
+                                when_then: vec![(barrier_col, pred)],
+                                else_expr: Some(false_lit),
+                            })?;
+                        } else if let Some(ref_id) = cond.id()
+                            && env.iter().any(|s| s.id == ref_id)
+                        {
+                            barrier_filter_col = Some(ref_id);
+                        }
+                    } else if cond_touches_fallible {
+                        seen_fallible_slot = true;
+                        if let Some(ref_id) = cond.id()
+                            && env.iter().any(|s| s.id == ref_id)
+                        {
+                            barrier_filter_col = Some(ref_id);
+                        }
+                    }
                     node = self.push_node(PlanNode::Filter {
                         input: node,
                         predicate: pred,
                     })?;
                 }
-                Op::Let(Binding::Slot { id, expr, .. }) => {
+                Op::Let(Binding::Slot {
+                    id,
+                    expr,
+                    materialize,
+                }) => {
                     let live = &live_after[op_idx];
                     let mut items = Vec::new();
                     let mut next_env = Vec::new();
                     for (idx, slot) in env.iter().enumerate() {
-                        if live.contains(&slot.id) {
+                        if live.contains(&slot.id) || barrier_filter_col == Some(slot.id) {
                             let col_expr = self.push_col_index(idx)?;
                             items.push(ProjectItem {
                                 expr: col_expr,
@@ -769,7 +1128,29 @@ impl PlanBuilder<'_> {
                             next_env.push(slot.clone());
                         }
                     }
-                    let expr_id = self.lower_expr(expr, &env)?;
+                    let mut expr_id = self.lower_expr(expr, &env)?;
+                    if *materialize {
+                        // Wrap the closing slot of a Spark volatile `Project` in our stateless
+                        // `Volatility::Volatile` identity barrier (`spark.volatile_barrier@1`)
+                        // so GooseDB's `project_exprs_non_volatile` (`push.rs:463`) and
+                        // `must_retain_expr` (`projection_pruning.rs:270`) never push a
+                        // downstream filter past the volatile projection — without moving,
+                        // duplicating, or reordering any RNG draw.
+                        let payload = BarrierPayload {
+                            nullable: expr.nullable,
+                        }
+                        .encode()
+                        .map_err(Status::internal)?;
+                        expr_id = self.push_expr(ExprNode::ExternalScalar {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: "volatile_barrier".into(),
+                                version: KERNEL_VERSION,
+                                payload,
+                            },
+                            args: vec![expr_id],
+                        })?;
+                    }
                     let alias = format!("_{id}");
                     items.push(ProjectItem {
                         expr: expr_id,
@@ -782,13 +1163,27 @@ impl PlanBuilder<'_> {
                     });
                     node = self.push_node(PlanNode::Project { input: node, items })?;
                     env = next_env;
+                    let slot_fallible = (expr.fallible() && !expr.has_subquery())
+                        || expr_refs_any(expr, &self.fallible_ids);
+                    if slot_fallible {
+                        self.fallible_ids.insert(*id);
+                    } else if is_pure_group_key_expr(expr, &agg_group_key_ids) {
+                        agg_group_key_ids.insert(*id);
+                    }
+                    if expr.fallible() && !expr.has_subquery() {
+                        seen_fallible_slot = true;
+                        agg_group_key_ids.clear();
+                    }
+                    if *materialize {
+                        agg_group_key_ids.clear();
+                    }
                 }
                 Op::Let(Binding::Project(proj_items)) => {
                     let live = &live_after[op_idx];
                     let mut items = Vec::new();
                     let mut next_env = Vec::new();
                     for (idx, slot) in env.iter().enumerate() {
-                        if live.contains(&slot.id) {
+                        if live.contains(&slot.id) || barrier_filter_col == Some(slot.id) {
                             let col_expr = self.push_col_index(idx)?;
                             items.push(ProjectItem {
                                 expr: col_expr,
@@ -797,7 +1192,15 @@ impl PlanBuilder<'_> {
                             next_env.push(slot.clone());
                         }
                     }
+                    let mut proj_fallible = false;
                     for (id, expr) in proj_items {
+                        let own_f = expr.fallible() && !expr.has_subquery();
+                        proj_fallible |= own_f;
+                        if own_f || expr_refs_any(expr, &self.fallible_ids) {
+                            self.fallible_ids.insert(*id);
+                        } else if is_pure_group_key_expr(expr, &agg_group_key_ids) {
+                            agg_group_key_ids.insert(*id);
+                        }
                         let expr_id = self.lower_expr(expr, &env)?;
                         let alias = format!("_{id}");
                         items.push(ProjectItem {
@@ -814,8 +1217,16 @@ impl PlanBuilder<'_> {
                         node = self.push_node(PlanNode::Project { input: node, items })?;
                         env = next_env;
                     }
+                    if proj_fallible {
+                        seen_fallible_slot = true;
+                        agg_group_key_ids.clear();
+                    }
                 }
                 Op::Sort(keys) => {
+                    // Intentionally conservative: keep `seen_fallible_slot` across `Op::Sort`
+                    // so post-sort filters still preserve left-to-right CASE ordering, and
+                    // stop treating downstream filters as direct post-agg group-key filters.
+                    agg_group_key_ids.clear();
                     if !keys.is_empty() {
                         let exprs = self.lower_sort_keys(keys, &env)?;
                         node = self.push_node(PlanNode::Sort { input: node, exprs })?;
@@ -835,12 +1246,45 @@ impl PlanBuilder<'_> {
                         skip: *offset,
                         fetch: *count,
                     })?;
+                    seen_fallible_slot = false;
+                    barrier_filter_col = None;
+                    agg_group_key_ids.clear();
                 }
                 Op::Aggregate { keys, calls } => {
+                    for (id, x) in keys {
+                        if expr_refs_any(x, &self.fallible_ids) {
+                            self.fallible_ids.insert(*id);
+                        }
+                    }
+                    for (id, call) in calls {
+                        // Shared type-conservative check (`place::agg_call_type_can_overflow`)
+                        // keeping `lower_plan.rs`'s `self.fallible_ids` barrier closure 1-to-1
+                        // with `place.rs`'s `col_lower_barrier` tracking.
+                        let agg_overflow = crate::analyze::place::agg_call_type_can_overflow(call);
+                        if agg_overflow
+                            || call
+                                .arg
+                                .as_ref()
+                                .is_some_and(|a| expr_refs_any(a, &self.fallible_ids))
+                            || call
+                                .filter
+                                .as_ref()
+                                .is_some_and(|f| expr_refs_any(f, &self.fallible_ids))
+                        {
+                            self.fallible_ids.insert(*id);
+                        }
+                    }
                     let (agg_node, agg_env) = self.lower_aggregate(node, keys, calls, &env)?;
                     node = agg_node;
                     env = agg_env;
                     has_ordinal = false;
+                    seen_fallible_slot = false;
+                    barrier_filter_col = None;
+                    agg_group_key_ids = keys
+                        .iter()
+                        .map(|(id, _)| *id)
+                        .filter(|id| !self.fallible_ids.contains(id))
+                        .collect();
                 }
                 Op::Window {
                     partition,
@@ -852,6 +1296,9 @@ impl PlanBuilder<'_> {
                     node = win_node;
                     env = win_env;
                     has_ordinal = false;
+                    seen_fallible_slot = false;
+                    barrier_filter_col = None;
+                    agg_group_key_ids.clear();
                 }
             }
             op_idx += 1;
@@ -1572,6 +2019,13 @@ impl PlanBuilder<'_> {
             }
             Leaf::Scan(scan) => self.lower_scan(scan),
             Leaf::CteRef { id, columns } => {
+                if let Some(flags) = self.cte_fallible_cols.get(id) {
+                    for (col, &is_f) in columns.iter().zip(flags) {
+                        if is_f {
+                            self.fallible_ids.insert(col.id);
+                        }
+                    }
+                }
                 let node = self.push_node(PlanNode::CteRef {
                     id: PlanCteId(*id),
                 })?;
@@ -2089,29 +2543,9 @@ impl PlanBuilder<'_> {
             filter: Option<ExprId>,
             ty: T,
             ansi: bool,
-            has_proof: bool,
-            needs_output_cast: bool,
         }
         let mut lowered_calls = Vec::with_capacity(calls.len());
         for (id, call) in calls {
-            let mut needs_output_cast = false;
-            if call.distinct
-                && matches!(
-                    call.func,
-                    AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg
-                )
-            {
-                if call.proof.is_none() || matches!(call.func, AggFunc::TrySum | AggFunc::TryAvg) {
-                    return Err(crate::unsupported(
-                        "aggregate-call",
-                        "unproved DISTINCT aggregate",
-                    ));
-                }
-                if call.func == AggFunc::Sum {
-                    needs_output_cast = true;
-                }
-            }
-
             let arg = match &call.arg {
                 Some(a) => {
                     // Canonicalize fractional DISTINCT aggregate args (leaving non-distinct
@@ -2121,14 +2555,12 @@ impl PlanBuilder<'_> {
                     } else {
                         self.lower_expr(a, env)?
                     };
-                    // Match Spark widening for builtin DISTINCT SUM(Float) and AVG(non-Decimal),
-                    // and Spark VOID -> DOUBLE widening for `try_sum(NULL)` / `try_avg(NULL)`.
-                    if (call.distinct
-                        && ((call.func == AggFunc::Avg && !matches!(a.ty, T::Decimal(..)))
-                            || (call.func == AggFunc::Sum && a.ty == T::Float)))
-                        || (!call.distinct
-                            && matches!(call.func, AggFunc::TrySum | AggFunc::TryAvg)
-                            && a.ty == T::Null)
+                    // Match Spark VOID -> DOUBLE widening for `sum(NULL)` / `avg(NULL)` /
+                    // `try_sum(NULL)` / `try_avg(NULL)`.
+                    if matches!(
+                        call.func,
+                        AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg
+                    ) && a.ty == T::Null
                     {
                         expr_id = self.push_expr(ExprNode::Cast {
                             expr: expr_id,
@@ -2153,8 +2585,6 @@ impl PlanBuilder<'_> {
                 filter,
                 ty: call.ty.clone(),
                 ansi: call.ansi,
-                has_proof: call.proof.is_some(),
-                needs_output_cast,
             });
         }
 
@@ -2212,7 +2642,6 @@ impl PlanBuilder<'_> {
         let mut group_exprs = Vec::with_capacity(lowered_keys.len());
         let mut aggr_exprs = Vec::with_capacity(lowered_calls.len());
         let mut out_env = Vec::with_capacity(lowered_keys.len() + lowered_calls.len());
-        let mut post_casts: Vec<Option<T>> = Vec::with_capacity(lowered_keys.len() + lowered_calls.len());
 
         for (id, expr_id, ty) in lowered_keys {
             let alias = format!("_{id}");
@@ -2225,7 +2654,6 @@ impl PlanBuilder<'_> {
                 name: alias,
                 ty,
             });
-            post_casts.push(None);
         }
 
         for call in lowered_calls {
@@ -2269,37 +2697,7 @@ impl PlanBuilder<'_> {
                     ignore_nulls: false,
                     alias: alias.clone(),
                 },
-                AggFunc::Sum | AggFunc::Avg if call.distinct => {
-                    if !call.has_proof {
-                        return Err(crate::unsupported(
-                            "aggregate-call",
-                            "unproved DISTINCT aggregate",
-                        ));
-                    }
-                    let arg_id = call.arg.ok_or_else(|| {
-                        Status::internal("SUM/AVG aggregate missing argument")
-                    })?;
-                    let func = if call.func == AggFunc::Sum {
-                        "SUM"
-                    } else {
-                        "AVG"
-                    };
-                    PlanAggExpr::Builtin {
-                        func: func.into(),
-                        args: vec![arg_id],
-                        distinct: true,
-                        filter: call.filter,
-                        ignore_nulls: false,
-                        alias: alias.clone(),
-                    }
-                }
                 AggFunc::Sum | AggFunc::TrySum | AggFunc::Avg | AggFunc::TryAvg => {
-                    if call.distinct {
-                        return Err(crate::unsupported(
-                            "aggregate-call",
-                            "DISTINCT on TRY aggregate",
-                        ));
-                    }
                     let arg_id = call.arg.ok_or_else(|| {
                         Status::internal("SUM/AVG aggregate missing argument")
                     })?;
@@ -2343,14 +2741,13 @@ impl PlanBuilder<'_> {
                             payload,
                         },
                         args: vec![arg_id],
-                        distinct: false,
+                        distinct: call.distinct,
                         filter: call.filter,
                         alias: alias.clone(),
                     }
                 }
             };
             aggr_exprs.push(plan_agg);
-            post_casts.push(call.needs_output_cast.then(|| call.ty.clone()));
             out_env.push(SlotEntry {
                 id: call.id,
                 name: alias,
@@ -2358,37 +2755,13 @@ impl PlanBuilder<'_> {
             });
         }
 
-        let mut agg_node = self.push_node(PlanNode::Aggregate {
+        let agg_node = self.push_node(PlanNode::Aggregate {
             input,
             group_exprs,
             aggr_exprs,
             grouping_sets: Vec::new(),
             default_groups: Vec::new(),
         })?;
-
-        // Cast builtin `SUM(DISTINCT ...)` outputs to their exact Spark target type
-        // (for example `Decimal(38, s)` -> `Decimal(min(p+10, 38), s)`).
-        if post_casts.iter().any(Option::is_some) {
-            let mut items = Vec::with_capacity(out_env.len());
-            for (idx, (slot, cast_ty)) in out_env.iter().zip(post_casts).enumerate() {
-                let mut expr = self.push_col_index(idx)?;
-                if let Some(ty) = cast_ty {
-                    expr = self.push_expr(ExprNode::Cast {
-                        expr,
-                        data_type: lower_type(&ty)?,
-                        try_cast: false,
-                    })?;
-                }
-                items.push(ProjectItem {
-                    expr,
-                    alias: slot.name.clone(),
-                });
-            }
-            agg_node = self.push_node(PlanNode::Project {
-                input: agg_node,
-                items,
-            })?;
-        }
 
         Ok((agg_node, out_env))
     }
@@ -5200,6 +5573,15 @@ fn compute_redundant_guard_aliases(stage: &Stage) -> StageGuardOpt {
     }
 }
 
+fn expr_refs_any(expr: &Expr, set: &HashSet<Id>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let mut refs = HashSet::new();
+    expr.refs(&mut refs);
+    refs.iter().any(|id| set.contains(id))
+}
+
 fn try_fuse_infallible_filter_chain<'a>(
     ops: &'a [Op],
     start: usize,
@@ -6237,6 +6619,8 @@ mod tests {
             guard_aliases: HashMap::new(),
             true_guards_of: HashMap::new(),
             inlined_guards: HashMap::new(),
+            fallible_ids: HashSet::new(),
+            cte_fallible_cols: HashMap::new(),
         };
         let leaf = builder
             .push_node(PlanNode::Values {
@@ -6335,13 +6719,21 @@ mod tests {
             400
         );
 
-        // Unproved DISTINCT SUM/AVG over unbounded scan must be rejected with U-aggregate-call.
-        let mut read = analyze_with_conf("SELECT SUM(DISTINCT id) FROM range(2)", &[]);
+        // DISTINCT SUM/AVG over unbounded scans now lowers directly to native
+        // PlanAggExpr::External { distinct: true } without static proofs.
+        let mut read = analyze_with_conf(
+            "SELECT SUM(DISTINCT id) FROM VALUES (CAST(NULL AS BIGINT)) t(id)",
+            &[],
+        );
+        let id_col = match &read.plan.input {
+            Input::Leaf(Leaf::Values { columns, .. }) => columns[0],
+            other => panic!("expected Values leaf, got {other:?}"),
+        };
         read.plan.input = Input::Leaf(Leaf::Scan(Scan {
             inputs: vec![ScanInput::NamedRelation(vec!["t".into()])].into(),
             guards: Default::default(),
             columns: vec![ScanColumn {
-                id: 1,
+                id: id_col,
                 ty: T::Long,
                 names: vec![Some("id".into())].into(),
                 indices: vec![Some(0)].into(),
@@ -6349,9 +6741,16 @@ mod tests {
             bounds: None,
             first_fields: vec![Some(("id".into(), T::Long))].into(),
         }));
-        let err = compile_embedded(read, &AtomicBool::new(false)).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
-        assert!(err.message().contains("[U-aggregate-call]"), "{err}");
+        let compiled = compile(read, Transport::Remote, &AtomicBool::new(false)).unwrap();
+        assert!(compiled.envelope.nodes.iter().any(|n| matches!(
+            n,
+            PlanNode::Aggregate { aggr_exprs, .. }
+                if aggr_exprs.iter().any(|a| matches!(
+                    a,
+                    PlanAggExpr::External { func, distinct: true, .. }
+                        if func.namespace == "spark" && func.name == "sum"
+                ))
+        )));
 
         // Float MIN/MAX with -0.0 / +0.0 is now admitted and returns first-seen (-0.0).
         let batches = run_plan_sql("SELECT MIN(x) FROM VALUES (-0.0e0), (0.0e0) t(x)", &[]).unwrap();
@@ -6718,5 +7117,207 @@ mod tests {
         let compiled = compile_embedded(read, &AtomicBool::new(false)).unwrap();
         assert_eq!(compiled.schema, s);
         assert_eq!(compiled.physical, vec![Phys::Int64, Phys::Utf8]);
+    }
+
+    #[test]
+    fn volatile_barrier_preserves_draw_order_multi_use_and_filter_barriers() {
+        // Count draw calls (`XXHASH64` / `spark_rand` / `random` / `randn`) inside an expr subtree.
+        fn count_draws_in_expr(exprs: &[ExprNode], eid: ExprId) -> usize {
+            match &exprs[eid.0 as usize] {
+                ExprNode::ScalarFunction { name, args } => {
+                    let self_draw = usize::from(matches!(
+                        name.as_str(),
+                        "XXHASH64" | "spark_rand" | "random" | "spark_randn"
+                    ));
+                    self_draw
+                        + args
+                            .iter()
+                            .map(|&a| count_draws_in_expr(exprs, a))
+                            .sum::<usize>()
+                }
+                ExprNode::Binary { left, right, .. } => {
+                    count_draws_in_expr(exprs, *left) + count_draws_in_expr(exprs, *right)
+                }
+                ExprNode::Unary { expr, .. } | ExprNode::Cast { expr, .. } => {
+                    count_draws_in_expr(exprs, *expr)
+                }
+                ExprNode::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                } => {
+                    operand.map_or(0, |e| count_draws_in_expr(exprs, e))
+                        + when_then
+                            .iter()
+                            .map(|(w, t)| {
+                                count_draws_in_expr(exprs, *w) + count_draws_in_expr(exprs, *t)
+                            })
+                            .sum::<usize>()
+                        + else_expr.map_or(0, |e| count_draws_in_expr(exprs, e))
+                }
+                ExprNode::ExternalScalar { func, args, .. } => {
+                    let self_draw = usize::from(matches!(
+                        func.name.as_str(),
+                        "spark_rand" | "randn"
+                    ));
+                    self_draw
+                        + args
+                            .iter()
+                            .map(|&a| count_draws_in_expr(exprs, a))
+                            .sum::<usize>()
+                }
+                _ => 0,
+            }
+        }
+        fn count_draws_in_nodes(nodes: &[PlanNode], exprs: &[ExprNode]) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    PlanNode::Project { items, .. } => items
+                        .iter()
+                        .map(|it| count_draws_in_expr(exprs, it.expr))
+                        .sum::<usize>(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        // Neither seeded `rand(1)` nor unseeded `rand()` / `randn(0)` moves across
+        // `Op::Filter` or `Op::Sort`.
+        for (filter_sql, expected_counts) in [
+            (
+                "SELECT r1 + rand(3) AS v FROM \
+                 (SELECT rand(1) AS r1, rand(2) AS r2, y FROM VALUES (1), (-1), (2), (-2) t(y)) \
+                 WHERE y > 0",
+                (1, 1),
+            ),
+            (
+                "SELECT r1 + rand(3) AS v, r2 FROM \
+                 (SELECT rand(1) AS r1, rand(2) AS r2, y FROM VALUES (1), (-1), (2), (-2) t(y)) \
+                 WHERE y > 0",
+                (2, 1),
+            ),
+            (
+                "SELECT r1 + rand() AS v, r2 FROM \
+                 (SELECT rand() AS r1, rand() AS r2, y FROM VALUES (1), (-1), (2), (-2) t(y)) \
+                 WHERE y > 0",
+                (2, 1),
+            ),
+            (
+                "SELECT r1 + randn(3) AS v, r2 FROM \
+                 (SELECT randn(1) AS r1, randn(2) AS r2, y FROM VALUES (1), (-1), (2), (-2) t(y)) \
+                 WHERE y > 0",
+                (2, 1),
+            ),
+        ] {
+            let c = compile_sql(filter_sql, &[]).unwrap();
+            let filter_pos = c
+                .envelope
+                .nodes
+                .iter()
+                .position(|n| matches!(n, PlanNode::Filter { .. }))
+                .expect("expected Filter node");
+            let before = count_draws_in_nodes(&c.envelope.nodes[..filter_pos], &c.envelope.exprs);
+            let after =
+                count_draws_in_nodes(&c.envelope.nodes[filter_pos + 1..], &c.envelope.exprs);
+            assert_eq!(
+                (before, after),
+                expected_counts,
+                "r1 must stay before Filter: {filter_sql}"
+            );
+        }
+
+        for (sort_sql, expected_counts) in [
+            (
+                "SELECT r1 + rand(3) AS v FROM \
+                 (SELECT rand(1) AS r1, rand(2) AS r2, y FROM VALUES (3), (1), (2) t(y) ORDER BY y)",
+                (1, 1),
+            ),
+            (
+                "SELECT r1 + rand(3) AS v, r2 FROM \
+                 (SELECT rand(1) AS r1, rand(2) AS r2, y FROM VALUES (3), (1), (2) t(y) ORDER BY y)",
+                (2, 1),
+            ),
+            (
+                "SELECT r1 + rand() AS v, r2 FROM \
+                 (SELECT rand() AS r1, rand() AS r2, y FROM VALUES (3), (1), (2) t(y) ORDER BY y)",
+                (2, 1),
+            ),
+        ] {
+            let c = compile_sql(sort_sql, &[]).unwrap();
+            let sort_pos = c
+                .envelope
+                .nodes
+                .iter()
+                .position(|n| matches!(n, PlanNode::Sort { .. }))
+                .expect("expected Sort node");
+            let before = count_draws_in_nodes(&c.envelope.nodes[..sort_pos], &c.envelope.exprs);
+            let after = count_draws_in_nodes(&c.envelope.nodes[sort_pos + 1..], &c.envelope.exprs);
+            assert_eq!(
+                (before, after),
+                expected_counts,
+                "r1 must stay before Sort: {sort_sql}"
+            );
+        }
+
+        // P1-1: `pmod(randn(), 2D)` must evaluate `randn()` strictly once per row (all outputs >= 0.0).
+        let pmod_batches = run_plan_sql("SELECT pmod(randn(), 2D) FROM range(1000)", &[]).unwrap();
+        let pmod_vals: Vec<f64> = pmod_batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().iter().copied())
+            .collect();
+        assert_eq!(pmod_vals.len(), 1000);
+        assert!(
+            pmod_vals.iter().all(|&v| (0.0..2.0).contains(&v)),
+            "pmod(randn(), 2D) produced out-of-range value"
+        );
+
+        // P1-2: `CASE WHEN id > 0L THEN r1 ELSE rand() END` must NOT inline `r1 = randn(0)`
+        // into the conditional branch (both `r1` and `r2` advance on all 3 rows, so `v == r2` for `id > 0`).
+        let case_batches = run_plan_sql(
+            "SELECT id, CASE WHEN id > 0L THEN r1 ELSE rand() END AS v, r2 \
+             FROM (SELECT id, randn(0) AS r1, randn(0) AS r2 FROM range(3))",
+            &[],
+        )
+        .unwrap();
+        let mut checked_pos = 0usize;
+        for b in &case_batches {
+            let ids = b.column(0).as_primitive::<Int64Type>();
+            let vs = b.column(1).as_primitive::<Float64Type>();
+            let r2s = b.column(2).as_primitive::<Float64Type>();
+            for i in 0..b.num_rows() {
+                if ids.value(i) > 0 {
+                    assert_eq!(
+                        vs.value(i).to_bits(),
+                        r2s.value(i).to_bits(),
+                        "row {}: r1 drifted from r2",
+                        ids.value(i)
+                    );
+                    checked_pos += 1;
+                }
+            }
+        }
+        assert_eq!(checked_pos, 2);
+
+        // P1-3: Intermediate arithmetic over volatile draws (`(random() + 1D) + CAST(...)`
+        // and `(rand(1) + 1D) + CAST(...)`) must keep the `volatile_barrier` above `CAST`,
+        // preventing `WHERE id > 0L` from masking `CAST_INVALID_INPUT`.
+        for sql in [
+            "SELECT x FROM (SELECT id, (random() + 1D) + CAST(CASE WHEN id = 0 THEN 'bad' ELSE '1' END AS DOUBLE) AS x FROM range(3)) WHERE id > 0L",
+            "SELECT x FROM (SELECT id, (rand(1) + 1D) + CAST(CASE WHEN id = 0 THEN 'bad' ELSE '1' END AS DOUBLE) AS x FROM range(3)) WHERE id > 0L",
+        ] {
+            let err = run_plan_sql(sql, &[]).expect_err(sql);
+            assert_eq!(err.condition, "CAST_INVALID_INPUT", "{sql}: {err:?}");
+        }
+
+        // Volatile slot consumed via `Guard` or correlated subquery executes cleanly.
+        for sql in [
+            "SELECT CASE WHEN r IS NOT NULL THEN 1 ELSE 0 END FROM (SELECT rand(1) AS r FROM range(3))",
+            "SELECT (SELECT COUNT(*) FROM range(2) t WHERE t.id < r) FROM (SELECT rand(1) AS r FROM range(3))",
+        ] {
+            let batches = run_plan_sql(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total_rows, 3, "{sql}");
+        }
     }
 }

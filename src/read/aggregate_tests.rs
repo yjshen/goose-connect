@@ -1084,27 +1084,31 @@ fn widened_decimal_sum_lowers_to_spark_udaf() {
                 ))
         )));
     }
-    // Unproved DISTINCT decimal SUM still fails closed until GooseDB supports External DISTINCT.
-    let mut read_distinct = bind_relation(
+    // DISTINCT decimal SUM now lowers directly to PlanAggExpr::External { distinct: true }.
+    let read_distinct = bind_relation(
         &sess,
         sql_relation("SELECT SUM(DISTINCT CAST(id % 100000000 AS DECIMAL(8,0))) FROM range(200000000000)"),
     )
     .unwrap();
-    let err = crate::analyze::place::place_for_plan(&mut read_distinct).unwrap_err();
-    assert_eq!(err.code(), tonic::Code::Unimplemented);
-    assert!(err.message().contains("[U-aggregate-call]"), "{err}");
+    let compiled_distinct =
+        lower_plan::compile_embedded(read_distinct, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+    assert!(compiled_distinct.envelope.nodes.iter().any(|n| matches!(
+        n,
+        goose_plan::PlanNode::Aggregate { aggr_exprs, .. }
+            if aggr_exprs.iter().any(|a| matches!(
+                a,
+                goose_plan::PlanAggExpr::External { func, distinct: true, .. }
+                    if func.namespace == "spark" && func.name == "sum"
+            ))
+    )));
 }
 
 #[test]
 fn numeric_proofs_never_assume_filter_selectivity_or_final_only_overflow_checks() {
-    // Unproved DISTINCT aggregates still fail closed.
-    for sql in [
-        "SELECT avg(DISTINCT x) FROM VALUES(9007199254740992L),(9007199254740993L) t(x)",
-        "SELECT avg(DISTINCT 1.2)",
-    ] {
-        let e = run(sql, &[]).expect_err(sql);
-        assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
-    }
+    // DISTINCT aggregates now run through native spark.sum@1 / spark.avg@1 with distinct: true.
+    check("SELECT avg(DISTINCT x) FROM VALUES(9007199254740992L),(9007199254740993L) t(x)", &["9007199254740992.0"]);
+    check("SELECT avg(DISTINCT 1.2)", &["1.20000"]);
     // Float MIN/MAX with mixed signed zeros is admitted and matches first-seen semantics.
     check("SELECT max(CAST(x AS FLOAT)) FROM VALUES (-0e0),(0e0) t(x)", &["-0.0"]);
     check("SELECT min(x) FILTER (WHERE x<>0e0) FROM VALUES (-0e0),(0e0) t(x)", &["NULL"]);

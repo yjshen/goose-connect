@@ -1309,7 +1309,8 @@ impl Binder<'_> {
 
         // Count transitive effective references starting from the body (saturated
         // at 2) so unused CTEs (already validated above) are dropped and any
-        // directly or transitively multi-referenced volatile/fallible CTE is rejected.
+        // directly or transitively multi-referenced volatile CTE is rejected here
+        // (multi-referenced fallible CTEs are checked with placed facts in `place.rs`).
         let mut ref_counts: HashMap<CteId, usize> = HashMap::new();
         count_cte_refs(&body_analyzed.stage, &mut ref_counts);
         for (cte_id, cte_stage) in analyzed_defs.iter().rev() {
@@ -1333,9 +1334,9 @@ impl Binder<'_> {
             if refs == 0 {
                 continue;
             }
-            let (has_draw, has_fallible) = self.cte_risk.get(&cte_id).copied().unwrap_or((false, false));
-            if refs > 1 && (has_draw || has_fallible) {
-                return Err(unsupported("multi", "volatile or fallible multi-referenced CTE"));
+            let (has_draw, _) = self.cte_risk.get(&cte_id).copied().unwrap_or((false, false));
+            if refs > 1 && has_draw {
+                return Err(unsupported("multi", "volatile multi-referenced CTE"));
             }
             live_defs.push(CteDef { id: cte_id, plan: cte_stage, materialized: false });
         }

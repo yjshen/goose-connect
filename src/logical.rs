@@ -222,15 +222,6 @@ pub enum AggFunc {
     TryAvg,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AggProof {
-    IntSum { rows: u64, interval: (i128, i128) },
-    IntAvg { rows: u64, interval: (i128, i128) },
-    DoubleSum { rows: u64, integer_origin: Option<(i128, i128)> },
-    DoubleAvg { rows: u64, integer_origin: Option<(i128, i128)> },
-    DecimalSum { rows: u64, magnitude: u128, precision: u8 },
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggCall {
     pub func: AggFunc,
@@ -240,7 +231,6 @@ pub struct AggCall {
     pub ty: T,
     pub nullable: bool,
     pub ansi: bool,
-    pub proof: Option<AggProof>,
 }
 
 // Only an ordered source supplies the private column _0 for seeded
