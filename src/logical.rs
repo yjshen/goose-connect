@@ -234,6 +234,7 @@ pub struct AggCall {
     pub filter: Option<Expr>,
     pub ty: T,
     pub nullable: bool,
+    pub ansi: bool,
     pub proof: Option<AggProof>,
 }
 

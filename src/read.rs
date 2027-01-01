@@ -113,6 +113,7 @@ async fn analyze<T: Send + 'static>(
     finish: impl FnOnce(Read, Option<preview::Preview>) -> Result<T, Status> + Send + 'static,
 ) -> Result<T, Status> {
     let conf = op.conf.clone();
+    let views = op.views.clone();
     let (plan, show, requests) = blocking(move || {
         let format = conf.settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
         let (input, show) = match rel.rel_type {
@@ -124,6 +125,7 @@ async fn analyze<T: Send + 'static>(
             _ => (rel, None),
         };
         let plan = from_proto::plan_with_default(&input, format)?;
+        let plan = resolve_views(plan, &views)?;
         let requests = sources::collect(&plan, &conf.settings);
         Ok((plan, show, requests))
     })
@@ -155,35 +157,730 @@ async fn analyze<T: Send + 'static>(
     .await
 }
 
-// SQL commands return lazy relations. Their Root request binds and executes them.
-fn sql_command(cmd: pb::Command) -> Result<ResponseType, Status> {
-    let Some(pb::command::CommandType::SqlCommand(c)) = cmd.command_type else {
-        return Err(unsupported("command", "non-read command"));
-    };
-    #[allow(deprecated)]
-    let input = c.input.unwrap_or_else(|| pb::Relation {
-        rel_type: Some(pb::relation::RelType::Sql(pb::Sql { query: c.sql, ..Default::default() })),
-        ..Default::default()
-    });
-    let Some(pb::relation::RelType::Sql(sql)) = &input.rel_type else {
-        return Err(unsupported("command", "SQL command input"));
-    };
-    if !matches!(from_sql::parse_statement(&sql.query)?, ir::Statement::Query(_)) {
-        return Err(unsupported("command", "non-query SQL"));
+const MAX_VIEW_EXPANSION_NODES: usize = 65_536;
+const MAX_VIEW_EXPANSION_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct ExpansionBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ExpansionBudget {
+    fn charge_nodes(&mut self, count: usize) -> Result<(), Status> {
+        self.nodes = self.nodes.saturating_add(count);
+        if self.nodes > MAX_VIEW_EXPANSION_NODES {
+            return Err(unsupported("expansion", "view expansion limit"));
+        }
+        Ok(())
     }
-    Ok(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(input) }))
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), Status> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > crate::lower_plan::MAX_IMPORT_BYTES {
+            return Err(unsupported("local", "LocalRelation inputs exceed 64 MiB"));
+        }
+        Ok(())
+    }
+}
+
+fn literal_payload_bytes(lit: &ir::Literal) -> usize {
+    match lit {
+        ir::Literal::String(s) => s.len(),
+        ir::Literal::Binary(b) => b.len(),
+        _ => 0,
+    }
+}
+
+fn plan_stats(plan: &ir::Plan) -> (usize, usize) {
+    fn expr_stats(e: &ir::Expr, nodes: &mut usize, bytes: &mut usize) {
+        use ir::Expr;
+        match e {
+            Expr::Literal(lit) => {
+                *bytes = bytes.saturating_add(literal_payload_bytes(lit));
+            }
+            Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. } => {}
+            Expr::Alias { expr, .. }
+            | Expr::MultiAlias { expr, .. }
+            | Expr::Cast { expr, .. } => expr_stats(expr, nodes, bytes),
+            Expr::Function { args, filter, .. } => {
+                for a in args {
+                    expr_stats(a, nodes, bytes);
+                }
+                if let Some(f) = filter {
+                    expr_stats(f, nodes, bytes);
+                }
+            }
+            Expr::Window { function, spec, .. } => {
+                expr_stats(function, nodes, bytes);
+                for p in &spec.partition {
+                    expr_stats(p, nodes, bytes);
+                }
+                for o in &spec.order {
+                    expr_stats(&o.expr, nodes, bytes);
+                }
+            }
+            Expr::ScalarSubquery(sub) | Expr::Exists { subquery: sub, .. } => {
+                walk_plan(sub, nodes, bytes);
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                expr_stats(expr, nodes, bytes);
+                walk_plan(subquery, nodes, bytes);
+            }
+        }
+    }
+
+    fn walk_plan(plan: &ir::Plan, nodes: &mut usize, bytes: &mut usize) {
+        use ir::Node;
+        *nodes = nodes.saturating_add(1);
+        match &plan.node {
+            Node::LocalRelation { data, .. } => {
+                if let Some(d) = data {
+                    *bytes = bytes.saturating_add(d.len());
+                }
+            }
+            Node::WithCtes { input, ctes } => {
+                for (_, c) in ctes {
+                    walk_plan(c, nodes, bytes);
+                }
+                walk_plan(input, nodes, bytes);
+            }
+            Node::Join { left, right, on, .. } => {
+                walk_plan(left, nodes, bytes);
+                walk_plan(right, nodes, bytes);
+                if let Some(c) = on {
+                    expr_stats(c, nodes, bytes);
+                }
+            }
+            Node::SetOp { left, right, .. } => {
+                walk_plan(left, nodes, bytes);
+                walk_plan(right, nodes, bytes);
+            }
+            Node::Project { input, exprs } => {
+                if let Some(p) = input {
+                    walk_plan(p, nodes, bytes);
+                }
+                for e in exprs {
+                    expr_stats(e, nodes, bytes);
+                }
+            }
+            Node::Filter { input, cond } => {
+                walk_plan(input, nodes, bytes);
+                expr_stats(cond, nodes, bytes);
+            }
+            Node::Sort { input, order, .. } => {
+                walk_plan(input, nodes, bytes);
+                for o in order {
+                    expr_stats(&o.expr, nodes, bytes);
+                }
+            }
+            Node::Aggregate { input, group, aggs, having, .. } => {
+                walk_plan(input, nodes, bytes);
+                for e in group.iter().chain(aggs).chain(having.as_ref()) {
+                    expr_stats(e, nodes, bytes);
+                }
+            }
+            Node::WithColumns { input, exprs } | Node::Drop { input, exprs, .. } => {
+                walk_plan(input, nodes, bytes);
+                for e in exprs {
+                    expr_stats(e, nodes, bytes);
+                }
+            }
+            Node::LateralView { input, generator, .. } => {
+                walk_plan(input, nodes, bytes);
+                expr_stats(generator, nodes, bytes);
+            }
+            Node::RepartitionByColumn { input, columns } => {
+                walk_plan(input, nodes, bytes);
+                for e in columns {
+                    expr_stats(e, nodes, bytes);
+                }
+            }
+            Node::Values(rows) => {
+                for row in rows {
+                    for e in row {
+                        expr_stats(e, nodes, bytes);
+                    }
+                }
+            }
+            Node::TableFunction { args, .. } => {
+                for e in args {
+                    expr_stats(e, nodes, bytes);
+                }
+            }
+            Node::Limit { input, .. }
+            | Node::Distinct { input, .. }
+            | Node::Alias { input, .. }
+            | Node::View { input, .. }
+            | Node::ToDf { input, .. }
+            | Node::Rename { input, .. } => walk_plan(input, nodes, bytes),
+            Node::Range { .. }
+            | Node::Table { .. }
+            | Node::Files(_)
+            | Node::Empty { .. } => {}
+        }
+    }
+
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    walk_plan(plan, &mut nodes, &mut bytes);
+    (nodes, bytes)
+}
+
+fn temp_view_lookup<'a>(
+    parts: &'a [String],
+    ctes: &std::collections::HashSet<String>,
+) -> Option<(String, &'a str)> {
+    match parts {
+        [single] => {
+            let key = single.to_ascii_lowercase();
+            if ctes.contains(&key) { None } else { Some((key, single.as_str())) }
+        }
+        [schema, single] if schema.eq_ignore_ascii_case("session") => {
+            Some((single.to_ascii_lowercase(), single.as_str()))
+        }
+        [cat, schema, single]
+            if cat.eq_ignore_ascii_case("system") && schema.eq_ignore_ascii_case("session") =>
+        {
+            Some((single.to_ascii_lowercase(), single.as_str()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_views(
+    plan: ir::Plan,
+    views: &HashMap<String, TempView>,
+) -> Result<ir::Plan, Status> {
+    resolve_views_with_expanding(plan, views, Vec::new())
+}
+
+fn resolve_views_with_expanding(
+    plan: ir::Plan,
+    views: &HashMap<String, TempView>,
+    mut initial_expanding: Vec<String>,
+) -> Result<ir::Plan, Status> {
+    use std::collections::HashSet;
+
+    if views.is_empty() {
+        return Ok(plan);
+    }
+
+    fn expand_expr(
+        expr: ir::Expr,
+        ctes: &HashSet<String>,
+        views: &HashMap<String, TempView>,
+        expanding: &mut Vec<String>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<ir::Expr, Status> {
+        use ir::Expr;
+        Ok(match expr {
+            e @ (Expr::Literal(_) | Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. }) => e,
+            Expr::Alias { expr, name } => Expr::Alias {
+                expr: Box::new(expand_expr(*expr, ctes, views, expanding, budget)?),
+                name,
+            },
+            Expr::MultiAlias { expr, names } => Expr::MultiAlias {
+                expr: Box::new(expand_expr(*expr, ctes, views, expanding, budget)?),
+                names,
+            },
+            Expr::Cast { expr, to, mode, keep_name } => Expr::Cast {
+                expr: Box::new(expand_expr(*expr, ctes, views, expanding, budget)?),
+                to,
+                mode,
+                keep_name,
+            },
+            Expr::Function { name, args, distinct, filter } => Expr::Function {
+                name,
+                args: args
+                    .into_iter()
+                    .map(|a| expand_expr(a, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+                distinct,
+                filter: filter
+                    .map(|f| expand_expr(*f, ctes, views, expanding, budget).map(Box::new))
+                    .transpose()?,
+            },
+            Expr::Window { function, mut spec, ignore_nulls } => {
+                let function = Box::new(expand_expr(*function, ctes, views, expanding, budget)?);
+                spec.partition = spec
+                    .partition
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for o in &mut spec.order {
+                    let placeholder = Expr::Literal(ir::Literal::Null(ir::DataType::Null));
+                    let inner = std::mem::replace(&mut o.expr, placeholder);
+                    o.expr = expand_expr(inner, ctes, views, expanding, budget)?;
+                }
+                Expr::Window { function, spec, ignore_nulls }
+            }
+            Expr::ScalarSubquery(sub) => {
+                Expr::ScalarSubquery(Box::new(expand_plan(*sub, ctes, views, expanding, budget)?))
+            }
+            Expr::Exists { subquery, negated } => Expr::Exists {
+                subquery: Box::new(expand_plan(*subquery, ctes, views, expanding, budget)?),
+                negated,
+            },
+            Expr::InSubquery { expr, subquery, negated } => Expr::InSubquery {
+                expr: Box::new(expand_expr(*expr, ctes, views, expanding, budget)?),
+                subquery: Box::new(expand_plan(*subquery, ctes, views, expanding, budget)?),
+                negated,
+            },
+        })
+    }
+
+    fn expand_plan(
+        plan: ir::Plan,
+        ctes: &HashSet<String>,
+        views: &HashMap<String, TempView>,
+        expanding: &mut Vec<String>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<ir::Plan, Status> {
+        use ir::Node;
+
+        let plan_id = plan.plan_id;
+        let node = match plan.into_node() {
+            Node::LocalRelation { data, schema } => Node::LocalRelation { data, schema },
+            Node::Table { name } => {
+                if let Some((key, display)) = temp_view_lookup(&name, ctes)
+                    && let Some(view) = views.get(&key)
+                {
+                    if let Some(pos) = expanding.iter().position(|v| v == &key) {
+                        let cycle = expanding[pos..]
+                            .iter()
+                            .chain(std::iter::once(&key))
+                            .map(|v| format!("`{v}`"))
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        return Err(errors::analysis("RECURSIVE_VIEW", [format!("`{key}`"), cycle]));
+                    }
+                    if expanding.len() >= MAX_VIEW_EXPANSION_DEPTH {
+                        return Err(unsupported("expansion", "view expansion depth limit"));
+                    }
+                    let display = display.to_string();
+                    match view {
+                        TempView::DataFrame { plan: df_plan, conf, node_count, payload_bytes } => {
+                            budget.charge_nodes(*node_count)?;
+                            budget.charge_bytes(*payload_bytes)?;
+                            Node::View {
+                                input: Box::new((**df_plan).clone()),
+                                name: display,
+                                schema: None,
+                                conf: Arc::clone(conf),
+                            }
+                        }
+                        TempView::Sql {
+                            plan: view_plan,
+                            schema,
+                            conf,
+                            node_count,
+                            payload_bytes,
+                        } => {
+                            budget.charge_nodes(*node_count)?;
+                            budget.charge_bytes(*payload_bytes)?;
+                            expanding.push(key);
+                            let expanded = expand_plan(
+                                (**view_plan).clone(),
+                                &HashSet::new(),
+                                views,
+                                expanding,
+                                budget,
+                            );
+                            expanding.pop();
+                            Node::View {
+                                input: Box::new(expanded?),
+                                name: display,
+                                schema: Some(schema.to_vec()),
+                                conf: Arc::clone(conf),
+                            }
+                        }
+                    }
+                } else {
+                    Node::Table { name }
+                }
+            }
+            Node::WithCtes { input, ctes: defs } => {
+                let mut next_scope = ctes.clone();
+                let mut new_defs = Vec::with_capacity(defs.len());
+                for (name, child) in defs {
+                    let child = expand_plan(child, &next_scope, views, expanding, budget)?;
+                    next_scope.insert(name.to_ascii_lowercase());
+                    new_defs.push((name, child));
+                }
+                let input = Box::new(expand_plan(*input, &next_scope, views, expanding, budget)?);
+                Node::WithCtes { input, ctes: new_defs }
+            }
+            Node::Join { left, right, kind, on, using, natural } => Node::Join {
+                left: Box::new(expand_plan(*left, ctes, views, expanding, budget)?),
+                right: Box::new(expand_plan(*right, ctes, views, expanding, budget)?),
+                kind,
+                on: on
+                    .map(|c| expand_expr(c, ctes, views, expanding, budget))
+                    .transpose()?,
+                using,
+                natural,
+            },
+            Node::SetOp { left, right, op, all, by_name, allow_missing } => Node::SetOp {
+                left: Box::new(expand_plan(*left, ctes, views, expanding, budget)?),
+                right: Box::new(expand_plan(*right, ctes, views, expanding, budget)?),
+                op,
+                all,
+                by_name,
+                allow_missing,
+            },
+            Node::Project { input, exprs } => Node::Project {
+                input: input
+                    .map(|p| expand_plan(*p, ctes, views, expanding, budget).map(Box::new))
+                    .transpose()?,
+                exprs: exprs
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Node::Filter { input, cond } => Node::Filter {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                cond: expand_expr(cond, ctes, views, expanding, budget)?,
+            },
+            Node::Sort { input, mut order, global, sql_ordinals } => {
+                let input = Box::new(expand_plan(*input, ctes, views, expanding, budget)?);
+                for o in &mut order {
+                    let placeholder = ir::Expr::Literal(ir::Literal::Null(ir::DataType::Null));
+                    let inner = std::mem::replace(&mut o.expr, placeholder);
+                    o.expr = expand_expr(inner, ctes, views, expanding, budget)?;
+                }
+                Node::Sort { input, order, global, sql_ordinals }
+            }
+            Node::Aggregate { input, group, aggs, keep_group, having } => Node::Aggregate {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                group: group
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+                aggs: aggs
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+                keep_group,
+                having: having
+                    .map(|h| expand_expr(h, ctes, views, expanding, budget))
+                    .transpose()?,
+            },
+            Node::WithColumns { input, exprs } => Node::WithColumns {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                exprs: exprs
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Node::Drop { input, exprs, names } => Node::Drop {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                exprs: exprs
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+                names,
+            },
+            Node::LateralView { input, generator, qualifier, aliases, outer } => Node::LateralView {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                generator: expand_expr(generator, ctes, views, expanding, budget)?,
+                qualifier,
+                aliases,
+                outer,
+            },
+            Node::RepartitionByColumn { input, columns } => Node::RepartitionByColumn {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                columns: columns
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Node::Values(rows) => Node::Values(
+                rows.into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Node::TableFunction { name, args } => Node::TableFunction {
+                name,
+                args: args
+                    .into_iter()
+                    .map(|e| expand_expr(e, ctes, views, expanding, budget))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Node::Limit { input, limit, offset } => Node::Limit {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                limit,
+                offset,
+            },
+            Node::Distinct { input, columns } => Node::Distinct {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                columns,
+            },
+            Node::Alias { input, name, columns } => Node::Alias {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                name,
+                columns,
+            },
+            Node::View { input, name, schema, conf } => Node::View {
+                input: Box::new(expand_plan(*input, &HashSet::new(), views, expanding, budget)?),
+                name,
+                schema,
+                conf,
+            },
+            Node::ToDf { input, names } => Node::ToDf {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                names,
+            },
+            Node::Rename { input, pairs } => Node::Rename {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                pairs,
+            },
+            leaf @ (Node::Range { .. } | Node::Files(_) | Node::Empty { .. }) => leaf,
+        };
+        Ok(ir::Plan { plan_id, node })
+    }
+
+    expand_plan(plan, &HashSet::new(), views, &mut initial_expanding, &mut ExpansionBudget::default())
+}
+
+fn normalize_temp_view_parts(parts: &[String]) -> Result<String, Status> {
+    let single = match parts {
+        [s] => s,
+        [sc, s] if sc.eq_ignore_ascii_case("session") => s,
+        [cat, sc, s]
+            if cat.eq_ignore_ascii_case("system") && sc.eq_ignore_ascii_case("session") =>
+        {
+            s
+        }
+        _ => return Err(unsupported("command", "qualified temp view name")),
+    };
+    if single.is_empty() {
+        return Err(Status::invalid_argument("empty view name"));
+    }
+    if !single.is_ascii() {
+        return Err(unsupported("case-collision", "non-ASCII view name"));
+    }
+    Ok(single.clone())
+}
+
+fn empty_sql_command_result() -> Result<ResponseType, Status> {
+    let schema = Arc::new(Schema::empty());
+    let data = ipc(&schema, &[])?;
+    let relation = pb::Relation {
+        rel_type: Some(pb::relation::RelType::LocalRelation(pb::LocalRelation {
+            data: Some(data),
+            schema: None,
+        })),
+        ..Default::default()
+    };
+    Ok(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(relation) }))
+}
+
+async fn validate_resolved_ir_plan(
+    backend: &GooseBackend,
+    op: &Operation,
+    resolved: ir::Plan,
+) -> Result<Vec<ir::Field>, Status> {
+    let conf = op.conf.clone();
+    let (resolved, requests) = blocking(move || {
+        let requests = sources::collect(&resolved, &conf.settings);
+        Ok((resolved, requests))
+    })
+    .await?;
+    let evidence = backend.discover(op, requests).await;
+    let backend = backend.clone();
+    let conf = op.conf.clone();
+    blocking(move || {
+        let read = analyze::analyze(resolved, &conf, &evidence)?;
+        for import in &read.imports {
+            backend::validate_import(&backend, import)?;
+        }
+        Ok(read
+            .plan
+            .output
+            .iter()
+            .map(|a| ir::Field { name: a.name.clone(), ty: a.ty.clone(), nullable: a.nullable })
+            .collect())
+    })
+    .await
+}
+
+async fn execute_command<F: Future<Output = Result<(), Status>>>(
+    sess: Arc<Sess>,
+    backend: GooseBackend,
+    cmd: pb::Command,
+    mut send: impl FnMut(ResponseType) -> F,
+) -> Result<(), Status> {
+    use pb::command::CommandType;
+    match cmd.command_type {
+        Some(CommandType::CreateDataframeView(view_cmd)) => {
+            if view_cmd.is_global {
+                return Err(unsupported("command", "global temp view"));
+            }
+            let parts = ir::split_name(&view_cmd.name)?;
+            let name = normalize_temp_view_parts(&parts)?;
+            let key = name.to_ascii_lowercase();
+            let input = view_cmd.input.ok_or_else(|| Status::invalid_argument("missing view input"))?;
+            let op = Operation::snapshot(&sess)?;
+            if !view_cmd.replace && op.views.contains_key(&key) {
+                return Err(errors::analysis(
+                    "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS",
+                    [format!("`{name}`")],
+                ));
+            }
+            let conf = op.conf.clone();
+            let views = op.views.clone();
+            let resolved = blocking(move || {
+                let format =
+                    conf.settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
+                let plan = from_proto::plan_with_default(&input, format)?;
+                resolve_views(plan, &views)
+            })
+            .await?;
+            // Validate the already-resolved snapshot plan eagerly, just like Spark.
+            validate_resolved_ir_plan(&backend, &op, resolved.clone()).await?;
+            let (node_count, payload_bytes) = plan_stats(&resolved);
+            let captured_conf = Arc::new(op.conf.settings.clone());
+            let mut guard = sess.views.lock().map_err(err)?;
+            if !view_cmd.replace && guard.contains_key(&key) {
+                return Err(errors::analysis(
+                    "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS",
+                    [format!("`{name}`")],
+                ));
+            }
+            guard.insert(
+                key,
+                TempView::DataFrame {
+                    plan: Arc::new(resolved),
+                    conf: captured_conf,
+                    node_count,
+                    payload_bytes,
+                },
+            );
+            Ok(())
+        }
+        Some(CommandType::SqlCommand(c)) => {
+            #[allow(deprecated)]
+            let input = c.input.unwrap_or_else(|| pb::Relation {
+                rel_type: Some(pb::relation::RelType::Sql(pb::Sql {
+                    query: c.sql,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            let Some(pb::relation::RelType::Sql(sql)) = &input.rel_type else {
+                return Err(unsupported("command", "SQL command input"));
+            };
+            let query_text = sql.query.clone();
+            let stmt = blocking(move || from_sql::parse_statement(&query_text)).await?;
+            match stmt {
+                ir::Statement::Query(_) => {
+                    send(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(input) }))
+                        .await
+                }
+                ir::Statement::CreateTempView { name, global, replace, if_not_exists: _, query } => {
+                    if global {
+                        return Err(unsupported("command", "global temp view"));
+                    }
+                    let name = normalize_temp_view_parts(&name)?;
+                    let key = name.to_ascii_lowercase();
+                    let op = Operation::snapshot(&sess)?;
+                    if !replace && op.views.contains_key(&key) {
+                        return Err(errors::analysis(
+                            "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS",
+                            [format!("`{name}`")],
+                        ));
+                    }
+                    // Detect self-reference and indirect cycles at CREATE OR REPLACE time
+                    // (Spark views.scala:581-607) without disturbing the existing view.
+                    let initial_expanding =
+                        if replace && op.views.contains_key(&key) { vec![key.clone()] } else { Vec::new() };
+                    let views = op.views.clone();
+                    let query_for_val = query.clone();
+                    let resolved = blocking(move || {
+                        resolve_views_with_expanding(query_for_val, &views, initial_expanding)
+                    })
+                    .await?;
+                    let schema = validate_resolved_ir_plan(&backend, &op, resolved).await?;
+                    // Reject case-insensitive duplicate output columns at creation time (Spark views.scala:520-522).
+                    let mut seen_cols = std::collections::HashSet::with_capacity(schema.len());
+                    for field in &schema {
+                        let lower = field.name.to_ascii_lowercase();
+                        if !seen_cols.insert(lower.clone()) {
+                            return Err(errors::analysis(
+                                "COLUMN_ALREADY_EXISTS",
+                                [format!("`{lower}`")],
+                            ));
+                        }
+                    }
+                    let (node_count, payload_bytes) = plan_stats(&query);
+                    let captured_conf = Arc::new(op.conf.settings.clone());
+                    {
+                        let mut guard = sess.views.lock().map_err(err)?;
+                        if !replace && guard.contains_key(&key) {
+                            return Err(errors::analysis(
+                                "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS",
+                                [format!("`{name}`")],
+                            ));
+                        }
+                        if replace && guard.contains_key(&key) {
+                            resolve_views_with_expanding(query.clone(), &guard, vec![key.clone()])?;
+                        }
+                        guard.insert(
+                            key,
+                            TempView::Sql {
+                                plan: Arc::new(query),
+                                schema: Arc::from(schema),
+                                conf: captured_conf,
+                                node_count,
+                                payload_bytes,
+                            },
+                        );
+                    }
+                    send(empty_sql_command_result()?).await
+                }
+                ir::Statement::DropView { name, if_exists } => {
+                    let single = match name.as_slice() {
+                        [s] => Some(s.as_str()),
+                        [sc, s] if sc.eq_ignore_ascii_case("session") => Some(s.as_str()),
+                        [cat, sc, s]
+                            if cat.eq_ignore_ascii_case("system")
+                                && sc.eq_ignore_ascii_case("session") =>
+                        {
+                            Some(s.as_str())
+                        }
+                        _ => None,
+                    };
+                    let Some(single) = single else {
+                        return Err(unsupported("command", "qualified DROP VIEW"));
+                    };
+                    let removed = sess.views.lock().map_err(err)?.remove(&single.to_ascii_lowercase());
+                    if removed.is_some() || if_exists {
+                        send(empty_sql_command_result()?).await
+                    } else {
+                        Err(errors::table_not_found(&name))
+                    }
+                }
+                _ => Err(unsupported("command", "non-query SQL")),
+            }
+        }
+        _ => Err(unsupported("command", "non-read command")),
+    }
 }
 
 async fn execute<F: Future<Output = Result<(), Status>>>(
     sess: Arc<Sess>,
     backend: GooseBackend,
     plan: pb::plan::OpType,
-    mut send: impl FnMut(ResponseType) -> F,
+    send: impl FnMut(ResponseType) -> F,
 ) -> Result<(), Status> {
     use pb::plan::OpType;
     let rel = match plan {
         OpType::Root(rel) => rel,
-        OpType::Command(cmd) => return send(blocking(move || sql_command(cmd)).await?).await,
+        OpType::Command(cmd) => return execute_command(sess, backend, cmd, send).await,
         _ => return Err(unsupported("command", "compressed operation")),
     };
     let op = Operation::snapshot(&sess)?;

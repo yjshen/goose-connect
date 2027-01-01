@@ -118,7 +118,7 @@ fn local_import(batches: &[RecordBatch]) -> Import {
 
 fn local_read(batches: &[RecordBatch]) -> logical::Read {
     let schema = batches.first().map(RecordBatch::schema).unwrap_or_else(|| batch(0).schema());
-    let plan = Plan::new(Node::LocalRelation { data: Some(ipc(&schema, batches).unwrap()), schema: None });
+    let plan = Plan::new(Node::LocalRelation { data: Some(ipc(&schema, batches).unwrap().into()), schema: None });
     analyze::analyze(plan, &Default::default(), &Default::default()).unwrap()
 }
 

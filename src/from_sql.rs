@@ -52,7 +52,6 @@ impl Dialect for Spark {
         supports_create_table_using() -> bool;
         supports_long_type_as_bigint() -> bool;
         supports_values_as_table_factor() -> bool;
-        require_interval_qualifier() -> bool;
         supports_bang_not_operator() -> bool;
         supports_select_item_multi_column_alias() -> bool;
         supports_cte_without_as() -> bool;
@@ -72,6 +71,10 @@ impl Dialect for Spark {
     fn supports_cross_join_constraint(&self) -> bool {
         true
     }
+
+    fn require_interval_qualifier(&self) -> bool {
+        false
+    }
 }
 
 fn syntax(e: impl std::fmt::Display) -> Status {
@@ -83,12 +86,14 @@ fn unsup(what: &str) -> Status {
 }
 
 // Catch syntax that SparkSqlDialect rejects or drops before it reaches the AST.
-fn check_tokens(p: &Parser) -> Result<(), Status> {
+// Returns `true` if the token stream contained a SQL `INTERVAL` literal introduction.
+fn check_tokens(p: &Parser) -> Result<bool, Status> {
     let mut previous = None;
     let mut after_call = false;
     let mut depth = 0usize;
     let mut offset_depth = None;
     let mut offset_clause = None;
+    let mut has_interval = false;
     // 1 after a set operator, 2 after its ALL or DISTINCT quantifier.
     let mut set_quantifier = 0u8;
     let mut set_by: Option<(String, usize)> = None;
@@ -202,8 +207,12 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         match (&a.token, &b.token) {
             (
                 Token::Word(w),
-                Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) | Token::Number(..),
-            ) if w.keyword == K::INTERVAL => return Err(crate::unsupported("interval", "sql INTERVAL")),
+                Token::SingleQuotedString(_)
+                | Token::DoubleQuotedString(_)
+                | Token::Number(..)
+                | Token::Minus
+                | Token::Plus,
+            ) if w.keyword == K::INTERVAL => has_interval = true,
             (Token::Word(x), Token::Word(y)) => match (x.keyword, y.keyword) {
                 (K::LIMIT, K::ALL) => return Err(crate::unsupported("limit-all", "sql LIMIT ALL")),
                 (K::IGNORE, K::NULLS) if !after_call => {
@@ -215,7 +224,7 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         }
         after_call = matches!(a.token, Token::RParen);
     }
-    Ok(())
+    Ok(has_interval)
 }
 
 fn keyword<'a>(s: &'a str, word: &str) -> Option<&'a str> {
@@ -303,7 +312,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     let (normalized, lit_prefix) = spark_strings(sql)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
     let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
-    check_tokens(&p)?;
+    let has_interval = check_tokens(&p)?;
     while p.consume_token(&Token::SemiColon) {}
     // sqlparser consumes GLOBAL but does not retain it on CreateView.
     let prefix = p.peek_tokens_ref::<4>().map(|t| match &t.token {
@@ -317,16 +326,23 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     }
     let global = matches!(prefix, [K::CREATE, K::GLOBAL, ..] | [K::CREATE, K::OR, K::REPLACE, K::GLOBAL]);
     // The Spark dialect doesn't accept TEMPORARY here. The IR has one
-    // DropFunction variant for both forms, so parse the usual FUNCTION tail.
+    // DropFunction/DropView variant for both forms, so parse the usual tail.
+    let parse_err = |e: sqlparser::parser::ParserError| {
+        if has_interval {
+            crate::unsupported("interval", "sql INTERVAL")
+        } else {
+            syntax(e)
+        }
+    };
     let stmt = if matches!(prefix, [K::DROP, K::TEMPORARY, K::FUNCTION, _]) {
-        p.expect_keywords(&[K::DROP, K::TEMPORARY]).map_err(syntax)?;
+        p.expect_keywords(&[K::DROP, K::TEMPORARY]).map_err(&parse_err)?;
         p.parse_drop()
     } else {
         p.parse_statement()
     };
-    let stmt = stmt.map_err(syntax)?;
+    let stmt = stmt.map_err(&parse_err)?;
     while p.consume_token(&Token::SemiColon) {}
-    p.expect_token(&Token::EOF).map_err(syntax)?;
+    p.expect_token(&Token::EOF).map_err(&parse_err)?;
     Ok(match &stmt {
         S::Query(q) => Statement::Query(query(q)?),
         S::CreateTable(t) if t.query.is_some() => {
@@ -336,11 +352,21 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
             if !v.columns.is_empty() {
                 return Err(unsup("temporary view column list"));
             }
+            if v.if_not_exists && v.or_replace {
+                return Err(frontend(
+                    Parse,
+                    "CREATE_VIEW_WITH_IF_NOT_EXISTS_AND_REPLACE",
+                    [v.name.to_string()],
+                ));
+            }
+            if v.if_not_exists {
+                return Err(crate::unsupported("sql-syntax", "CREATE TEMPORARY VIEW IF NOT EXISTS"));
+            }
             Statement::CreateTempView {
-                name: single_name(&v.name)?,
+                name: object_name(&v.name)?,
                 global,
                 replace: v.or_replace,
-                if_not_exists: v.if_not_exists,
+                if_not_exists: false,
                 query: query(&v.query)?,
             }
         }
@@ -373,9 +399,16 @@ pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
     let (normalized, lit_prefix) = spark_strings(sql)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
     let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
-    check_tokens(&p)?;
-    let item = p.parse_select_item().map_err(syntax)?;
-    p.expect_token(&Token::EOF).map_err(syntax)?;
+    let has_interval = check_tokens(&p)?;
+    let parse_err = |e: sqlparser::parser::ParserError| {
+        if has_interval {
+            crate::unsupported("interval", "sql INTERVAL")
+        } else {
+            syntax(e)
+        }
+    };
+    let item = p.parse_select_item().map_err(&parse_err)?;
+    p.expect_token(&Token::EOF).map_err(&parse_err)?;
     select_item(&item, &[])
 }
 
@@ -1052,10 +1085,14 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             negate(call("between", vec![expr(x)?, expr(low)?, expr(high)?]), *negated)
         }
         E::Like { expr: x, pattern, negated, any, escape_char } => {
-            if escape_char.is_some() || *any {
-                return Err(unsup("LIKE ESCAPE or ANY"));
+            if *any {
+                return Err(unsup("LIKE ANY"));
             }
-            negate(call("like", vec![expr(x)?, expr(pattern)?]), *negated)
+            let mut args = vec![expr(x)?, expr(pattern)?];
+            if let Some(esc) = escape_char {
+                args.push(parse_sql_like_escape(esc)?);
+            }
+            negate(call("like", args), *negated)
         }
         E::ILike { expr: x, pattern, negated, any, escape_char } => {
             if *any {
@@ -1063,7 +1100,7 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             }
             let mut args = vec![expr(x)?, expr(pattern)?];
             if let Some(esc) = escape_char {
-                args.push(expr(esc)?);
+                args.push(parse_sql_like_escape(esc)?);
             }
             negate(call("ilike", args), *negated)
         }
@@ -1159,7 +1196,7 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::GroupingSets(_) => return Err(unsup("GROUPING SETS")),
         E::Cube(_) => return Err(unsup("CUBE")),
         E::Rollup(_) => return Err(unsup("ROLLUP")),
-        E::Interval(_) => return Err(unsup("INTERVAL")),
+        E::Interval(iv) => Expr::Interval(parse_interval_lit(iv)?),
         _ => return Err(crate::unsupported("sql-expr", "sql expression")),
     })
 }
@@ -1208,6 +1245,174 @@ const MAX_FLOAT_SIG: &str = "34028234663852886";
 const MAX_FLOAT_EXP: i64 = 38;
 const MAX_DOUBLE_SIG: &str = "17976931348623157";
 const MAX_DOUBLE_EXP: i64 = 308;
+
+const MAX_INTERVAL_DAYS: i64 = 106_751_991; // i64::MAX / 86_400_000_000 (Spark DayTimeIntervalType)
+
+fn parse_signed_i64(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match s.as_bytes()[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mag: i128 = rest.parse().ok()?;
+    let val = if neg { -mag } else { mag };
+    i64::try_from(val).ok()
+}
+
+fn parse_year_month_range(s: &str) -> Option<i32> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match s.as_bytes()[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (ys, ms) = rest.split_once('-')?;
+    if ys.is_empty()
+        || ms.is_empty()
+        || !ys.bytes().all(|b| b.is_ascii_digit())
+        || !ms.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let years: i64 = ys.parse().ok()?;
+    let months: i64 = ms.parse().ok()?;
+    if months > 11 {
+        return None;
+    }
+    let total = years.checked_mul(12)?.checked_add(months)?;
+    let signed = if neg { total.checked_neg()? } else { total };
+    i32::try_from(signed).ok()
+}
+
+/// Validates SQL `LIKE ... ESCAPE <stringLit>` per Spark `AstBuilder.scala:3899-3905`:
+/// the escape string must have UTF-16 code-unit length 1 (`String.length == 1`).
+fn parse_sql_like_escape(esc: &sql::Expr) -> Result<Expr, Status> {
+    let e = expr(esc)?;
+    match &e {
+        Expr::Literal(Literal::String(s)) => {
+            if s.encode_utf16().count() != 1 {
+                let mut quoted = String::with_capacity(s.len() + 2);
+                quoted.push('\'');
+                for ch in s.chars() {
+                    if ch == '\\' || ch == '\'' {
+                        quoted.push('\\');
+                    }
+                    quoted.push(ch);
+                }
+                quoted.push('\'');
+                return Err(frontend(Parse, "INVALID_ESC", [quoted]));
+            }
+            Ok(e)
+        }
+        _ => Err(syntax("ESCAPE requires a string literal")),
+    }
+}
+
+fn parse_interval_lit(iv: &sql::Interval) -> Result<ir::IntervalKind, Status> {
+    use ir::{IntervalKind, YearMonthUnit};
+    use sql::DateTimeField as D;
+    use std::borrow::Cow;
+
+    let reject = || crate::unsupported("interval", "sql INTERVAL");
+    if iv.leading_precision.is_some() || iv.fractional_seconds_precision.is_some() {
+        return Err(reject());
+    }
+    enum RawVal<'a> {
+        Str(Cow<'a, str>),
+        Int(i64),
+    }
+    let raw = match iv.value.as_ref() {
+        sql::Expr::Value(v) => match &v.value {
+            sql::Value::SingleQuotedString(s) | sql::Value::DoubleQuotedString(s) => {
+                RawVal::Str(Cow::Borrowed(s))
+            }
+            sql::Value::Number(n, false) => RawVal::Int(parse_signed_i64(n).ok_or_else(reject)?),
+            _ => return Err(reject()),
+        },
+        sql::Expr::UnaryOp { op, expr }
+            if matches!(op, sql::UnaryOperator::Minus | sql::UnaryOperator::Plus) =>
+        {
+            match expr.as_ref() {
+                sql::Expr::Value(v) => match &v.value {
+                    sql::Value::Number(n, false) => {
+                        let signed = if *op == sql::UnaryOperator::Minus {
+                            format!("-{n}")
+                        } else {
+                            n.clone()
+                        };
+                        RawVal::Int(parse_signed_i64(&signed).ok_or_else(reject)?)
+                    }
+                    sql::Value::SingleQuotedString(s) | sql::Value::DoubleQuotedString(s) => {
+                        if *op == sql::UnaryOperator::Minus {
+                            // Spark AstBuilder.scala:5044-5049: negate string interval body.
+                            let trimmed = s.trim();
+                            let flipped = if let Some(rest) = trimmed.strip_prefix('-') {
+                                rest.to_owned()
+                            } else {
+                                format!("-{trimmed}")
+                            };
+                            RawVal::Str(Cow::Owned(flipped))
+                        } else {
+                            RawVal::Str(Cow::Borrowed(s))
+                        }
+                    }
+                    _ => return Err(reject()),
+                },
+                _ => return Err(reject()),
+            }
+        }
+        _ => return Err(reject()),
+    };
+    let as_i64 = || match &raw {
+        RawVal::Int(v) => Some(*v),
+        RawVal::Str(s) => parse_signed_i64(s),
+    };
+    match (iv.leading_field.as_ref(), iv.last_field.as_ref()) {
+        (Some(D::Year | D::Years), None) => {
+            let years = as_i64().ok_or_else(reject)?;
+            let months = years
+                .checked_mul(12)
+                .and_then(|m| i32::try_from(m).ok())
+                .ok_or_else(reject)?;
+            Ok(IntervalKind::YearMonth { months, unit: YearMonthUnit::Year })
+        }
+        (Some(D::Month | D::Months), None) => {
+            let months = as_i64().and_then(|m| i32::try_from(m).ok()).ok_or_else(reject)?;
+            Ok(IntervalKind::YearMonth { months, unit: YearMonthUnit::Month })
+        }
+        (Some(D::Year), Some(D::Month)) => {
+            let RawVal::Str(s) = &raw else { return Err(reject()) };
+            let months = parse_year_month_range(s).ok_or_else(reject)?;
+            Ok(IntervalKind::YearMonth { months, unit: YearMonthUnit::YearToMonth })
+        }
+        (Some(D::Day | D::Days), None) => {
+            let days = as_i64().ok_or_else(reject)?;
+            if days.unsigned_abs() > MAX_INTERVAL_DAYS as u64 {
+                return Err(reject());
+            }
+            Ok(IntervalKind::Days(days as i32))
+        }
+        (Some(D::Week(None) | D::Weeks), None) => {
+            let weeks = as_i64().ok_or_else(reject)?;
+            let days = weeks.checked_mul(7).ok_or_else(reject)?;
+            if days.unsigned_abs() > MAX_INTERVAL_DAYS as u64 {
+                return Err(reject());
+            }
+            Ok(IntervalKind::Days(days as i32))
+        }
+        _ => Err(reject()),
+    }
+}
 
 fn number(s: &str) -> Result<Literal, Status> {
     if s.contains(['e', 'E']) {
@@ -2331,7 +2536,7 @@ mod tests {
         assert_eq!(
             parse_statement("CREATE OR REPLACE TEMP VIEW v AS SELECT 1").unwrap(),
             Statement::CreateTempView {
-                name: "v".into(),
+                name: vec!["v".into()],
                 global: false,
                 replace: true,
                 if_not_exists: false,
@@ -2339,15 +2544,23 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_statement("CREATE TEMPORARY VIEW IF NOT EXISTS global AS SELECT 1").unwrap(),
+            parse_statement("CREATE TEMPORARY VIEW global AS SELECT 1").unwrap(),
             Statement::CreateTempView {
-                name: "global".into(),
+                name: vec!["global".into()],
                 global: false,
                 replace: false,
-                if_not_exists: true,
+                if_not_exists: false,
                 query: project(None, vec![int(1)]),
             }
         );
+        assert!(parse_statement("CREATE TEMPORARY VIEW IF NOT EXISTS global AS SELECT 1").is_err());
+        assert!(
+            parse_statement("CREATE OR REPLACE TEMP VIEW IF NOT EXISTS v AS SELECT 1")
+                .unwrap_err()
+                .message()
+                .contains("CREATE_VIEW_WITH_IF_NOT_EXISTS_AND_REPLACE")
+        );
+        assert!(parse_statement("DROP TEMPORARY VIEW v").is_err());
         assert_eq!(
             parse_statement("DROP TEMPORARY FUNCTION IF EXISTS db.f").unwrap(),
             Statement::DropFunction { name: ir::split_name("db.f").unwrap(), if_exists: true }
@@ -2364,7 +2577,8 @@ mod tests {
             ("CREATE TABLE t USING parquet AS SELECT CAST(1.9 AS INT) a", "ctas"),
             ("CREATE TABLE x (a INT)", "statement"),
             ("CREATE VIEW v AS SELECT 1", "statement"),
-            ("CREATE VIEW v AS SELECT INTERVAL '1' DAY", "interval"),
+            ("CREATE VIEW v AS SELECT INTERVAL '1' HOUR", "statement"),
+            ("SELECT INTERVAL '1' HOUR", "interval"),
             ("CACHE TABLE t AS SELECT 1", "statement"),
             ("DROP INDEX x", "drop"),
             ("SELECT /*+ REPARTITION(2) */ 1", "sql-hint"),
@@ -2454,10 +2668,10 @@ mod tests {
             assert!(err.message().contains("sql "), "{s}: {err}");
         }
         for s in [
-            "INTERVAL '1' DAY",
+            "INTERVAL '1' HOUR",
             "INTERVAL '1 day'",
             "first(a IGNORE NULLS)",
-            "x LIKE 'a' ESCAPE '!'",
+            "x LIKE ANY ('a', 'b')",
             "(a, b) IN (SELECT a, b FROM t)",
             "sum(a) OVER (ORDER BY a GROUPS CURRENT ROW)",
             "max(a) IGNORE NULLS",

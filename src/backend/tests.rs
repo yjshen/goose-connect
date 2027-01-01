@@ -164,7 +164,7 @@ fn embedded_uses_each_live_local_import_once() {
     use crate::ir::{Node, Plan, SetOpKind};
     let local = |values: Vec<i64>| {
         let b = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(values)) as ArrayRef)]).unwrap();
-        Plan::boxed(Node::LocalRelation { data: Some(ipc(&b.schema(), &[b]).unwrap()), schema: None })
+        Plan::boxed(Node::LocalRelation { data: Some(ipc(&b.schema(), &[b]).unwrap().into()), schema: None })
     };
     for left in [vec![8, 1], vec![]] {
         let p = Plan::new(Node::SetOp {

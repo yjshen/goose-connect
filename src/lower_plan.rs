@@ -36,9 +36,10 @@ use crate::logical::{
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    AnsiPayload, BRoundPayload, BitGetPayload, CeilFloorPayload, ConvPayload, ILikePayload,
-    KERNEL_VERSION, MaskPayload, RaiseErrorPayload, SPARK_NAMESPACE, SparkAggMode, SparkAggPayload,
-    StrLenMode, StrLenPayload, TrimMode, TrimPayload, format_raise_param,
+    AnsiPayload, BRoundPayload, BitGetPayload, CeilFloorPayload, ConvPayload, DatePartField,
+    DatePartPayload, ILikePayload, KERNEL_VERSION, LikePayload, MaskPayload, RaiseErrorPayload,
+    SPARK_NAMESPACE, SparkAggMode, SparkAggPayload, StrLenMode, StrLenPayload, TrimMode,
+    TrimPayload, format_raise_param,
 };
 use crate::types::Phys;
 
@@ -136,7 +137,6 @@ pub fn compile(
     }
     let out_physical = read.plan.output.iter().map(|a| physical(&a.ty)).collect();
 
-    let ansi = read.rules.ctx.mode == Mode::Ansi;
     let session_timezone = goose_function::temporal::validate_time_zone(&read.rules.ctx.tz)
         .is_ok()
         .then(|| read.rules.ctx.tz.to_string());
@@ -147,7 +147,6 @@ pub fn compile(
         exprs: Vec::new(),
         scans: Vec::new(),
         imports: read.imports.into_iter().map(Some).collect(),
-        ansi,
         transport,
         cancelled,
         budget: read.budget,
@@ -272,7 +271,6 @@ struct PlanBuilder<'a> {
     exprs: Vec<ExprNode>,
     scans: Vec<ScanBinding>,
     imports: Vec<Option<Import>>,
-    ansi: bool,
     transport: Transport,
     cancelled: &'a AtomicBool,
     budget: Budget,
@@ -2087,6 +2085,7 @@ impl PlanBuilder<'_> {
             distinct: bool,
             filter: Option<ExprId>,
             ty: T,
+            ansi: bool,
             has_proof: bool,
             needs_output_cast: bool,
         }
@@ -2150,6 +2149,7 @@ impl PlanBuilder<'_> {
                 distinct: call.distinct,
                 filter,
                 ty: call.ty.clone(),
+                ansi: call.ansi,
                 has_proof: call.proof.is_some(),
                 needs_output_cast,
             });
@@ -2303,7 +2303,7 @@ impl PlanBuilder<'_> {
                     let (name, mode) = match call.func {
                         AggFunc::Sum => (
                             "sum",
-                            if self.ansi {
+                            if call.ansi {
                                 SparkAggMode::Ansi
                             } else {
                                 SparkAggMode::Legacy
@@ -2312,7 +2312,7 @@ impl PlanBuilder<'_> {
                         AggFunc::TrySum => ("sum", SparkAggMode::Try),
                         AggFunc::Avg => (
                             "avg",
-                            if self.ansi {
+                            if call.ansi {
                                 SparkAggMode::Ansi
                             } else {
                                 SparkAggMode::Legacy
@@ -3469,7 +3469,7 @@ impl PlanBuilder<'_> {
                 };
                 let payload = BRoundPayload {
                     scale,
-                    ansi: self.ansi,
+                    ansi: bound.ctx.mode == Mode::Ansi,
                     out_p,
                     out_s,
                 }
@@ -3497,7 +3497,7 @@ impl PlanBuilder<'_> {
                 };
                 let payload = CeilFloorPayload {
                     scale,
-                    ansi: self.ansi,
+                    ansi: bound.ctx.mode == Mode::Ansi,
                     out_p,
                     out_s,
                 }
@@ -3530,7 +3530,7 @@ impl PlanBuilder<'_> {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
                 let a1 = self.lower_call_arg(bound, args, 1, env)?;
                 let a2 = self.lower_call_arg(bound, args, 2, env)?;
-                let payload = ConvPayload { ansi: self.ansi }
+                let payload = ConvPayload { ansi: bound.ctx.mode == Mode::Ansi }
                     .encode()
                     .map_err(Status::internal)?;
                 self.push_expr(ExprNode::ExternalScalar {
@@ -3630,6 +3630,29 @@ impl PlanBuilder<'_> {
                         payload: Vec::new(),
                     },
                     args: vec![a0, a1, a2],
+                })
+            }
+            Func::Like => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let escape = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "escape")
+                    .and_then(|(_, v)| v.chars().next())
+                    .unwrap_or('\\');
+                let payload = LikePayload { escape }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "like".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1],
                 })
             }
             Func::ILike => {
@@ -3780,11 +3803,55 @@ impl PlanBuilder<'_> {
                     args: vec![child],
                 })
             }
+            Func::DateAddMonths => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "date_add_months".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::Year
+            | Func::Month
+            | Func::DayOfMonth
+            | Func::Quarter
+            | Func::DayOfWeek
+            | Func::DayOfYear
+            | Func::WeekOfYear => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let field = match bound.def.id {
+                    Func::Year => DatePartField::Year,
+                    Func::Month => DatePartField::Month,
+                    Func::DayOfMonth => DatePartField::DayOfMonth,
+                    Func::Quarter => DatePartField::Quarter,
+                    Func::DayOfWeek => DatePartField::DayOfWeek,
+                    Func::DayOfYear => DatePartField::DayOfYear,
+                    Func::WeekOfYear => DatePartField::WeekOfYear,
+                    _ => unreachable!(),
+                };
+                let payload = DatePartPayload { field }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "date_part".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
             Func::MakeDate => {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
                 let a1 = self.lower_call_arg(bound, args, 1, env)?;
                 let a2 = self.lower_call_arg(bound, args, 2, env)?;
-                let payload = AnsiPayload { ansi: self.ansi }
+                let payload = AnsiPayload { ansi: bound.ctx.mode == Mode::Ansi }
                     .encode()
                     .map_err(Status::internal)?;
                 self.push_expr(ExprNode::ExternalScalar {
@@ -3800,7 +3867,7 @@ impl PlanBuilder<'_> {
             Func::NextDay => {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
                 let a1 = self.lower_call_arg(bound, args, 1, env)?;
-                let payload = AnsiPayload { ansi: self.ansi }
+                let payload = AnsiPayload { ansi: bound.ctx.mode == Mode::Ansi }
                     .encode()
                     .map_err(Status::internal)?;
                 self.push_expr(ExprNode::ExternalScalar {
@@ -5556,7 +5623,7 @@ mod tests {
             w.finish().unwrap();
         }
         let local = Plan::new(Node::LocalRelation {
-            data: Some(ipc_bytes),
+            data: Some(ipc_bytes.into()),
             schema: Some(vec![IrField {
                 name: "arr".into(),
                 ty: SparkType::Array(Box::new(SparkType::Int), true),
@@ -5595,7 +5662,6 @@ mod tests {
             exprs: Vec::new(),
             scans: Vec::new(),
             imports: Vec::new(),
-            ansi: true,
             transport: Transport::Embedded,
             cancelled: &cancelled,
             budget: Budget::default(),
@@ -5997,7 +6063,7 @@ mod tests {
         }
         assert!(big_ipc.len() > REMOTE_INLINE_MAX_BYTES);
         let local_plan = Plan::new(Node::LocalRelation {
-            data: Some(big_ipc),
+            data: Some(big_ipc.into()),
             schema: Some(vec![IrField {
                 name: "v".into(),
                 ty: SparkType::Long,

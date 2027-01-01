@@ -72,7 +72,12 @@ pub async fn start_embedded(
         let engine = sess.goose.as_ref().ok_or_else(|| Status::internal("missing embedded session"))?;
         check_cancelled(&cancelled)?;
         let stream = engine.execute_plan(&q.envelope).map_err(|e| runtime(failure(&q, &e)))?;
-        if !stream.schema().fields.iter().map(|f| &f.data_type).eq(&q.physical) {
+        let empty_dummy = q.physical.is_empty()
+            && matches!(
+                stream.schema().fields.as_slice(),
+                [f] if f.name == "_empty" && f.data_type == goose_dataframe::internal::DataType::Int32
+            );
+        if !empty_dummy && !stream.schema().fields.iter().map(|f| &f.data_type).eq(&q.physical) {
             return Err(runtime(runtime_error(
                 &q,
                 format!(

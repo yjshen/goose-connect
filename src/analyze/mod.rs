@@ -64,7 +64,7 @@ impl Rules {
 
 pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<Read> {
     let mut b = Binder {
-        conf: &conf.settings,
+        conf: Arc::new(conf.settings.clone()),
         evidence,
         input: None,
         ops: vec![],
@@ -126,7 +126,7 @@ struct SavedStage {
 }
 
 struct Binder<'a> {
-    conf: &'a HashMap<String, String>,
+    conf: Arc<HashMap<String, String>>,
     evidence: &'a EvidenceMap,
     input: Option<Input>,
     ops: Vec<Op>,
@@ -1076,6 +1076,9 @@ impl Binder<'_> {
                 Node::WithCtes { input, ctes } => {
                     self.with_ctes(*input, ctes, depth, plan_id, spine.sort.take())?;
                 }
+                Node::View { input, name, schema, conf } => {
+                    self.view(*input, name, schema, conf, depth, plan_id, spine.sort.take())?;
+                }
                 node => self.source(node, plan_id, spine.sort.take())?,
             }
             self.finish_stage(spine)
@@ -1120,6 +1123,124 @@ impl Binder<'_> {
         self.allow_window = saved.allow_window;
         self.pending_windows = saved.pending_windows;
         self.forbid_subquery = saved.forbid_subquery;
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view(
+        &mut self,
+        input: ir::Plan,
+        name: String,
+        schema: Option<Vec<ir::Field>>,
+        conf: Arc<HashMap<String, String>>,
+        depth: usize,
+        plan_id: Option<i64>,
+        sort: Option<Sort>,
+    ) -> Result<()> {
+        check_names([&name])?;
+        let view_rules = Rules::new(&conf, self.rules.ctx.now)?;
+        let outer_plan_ids = std::mem::take(&mut self.plan_ids);
+        let outer_ctes = std::mem::take(&mut self.ctes);
+        let outer_scopes = std::mem::take(&mut self.outer_scopes);
+        let outer_cte_boundary = std::mem::replace(&mut self.cte_outer_boundary, 0);
+        let outer_conf = std::mem::replace(&mut self.conf, conf);
+        let outer_rules = std::mem::replace(&mut self.rules, view_rules);
+
+        let body_res: Result<()> = (|| {
+            let mut child = *self.analyze_stage(input, depth + 1)?;
+            self.input = Some(std::mem::replace(&mut child.stage.input, Input::Leaf(Leaf::One)));
+            self.ops = std::mem::take(&mut child.stage.ops);
+            self.output = std::mem::take(&mut child.stage.output);
+            self.aggregates = std::mem::take(&mut child.stage.aggregates);
+            self.plans.clear();
+            self.order_input.clear();
+            self.using_hidden.clear();
+            if let Some(expected_fields) = schema {
+                let mut project_items: Vec<(Id, Expr)> = Vec::new();
+                let mut new_output: Vec<Attr> = Vec::with_capacity(expected_fields.len());
+                for exp in expected_fields {
+                    let matches: Vec<&Attr> = self
+                        .output
+                        .iter()
+                        .filter(|a| a.name.eq_ignore_ascii_case(&exp.name))
+                        .collect();
+                    if matches.len() != 1 {
+                        let actual_cols = format!(
+                            "[{}]",
+                            matches.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+                        );
+                        return Err(analysis(
+                            "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
+                            [
+                                format!("`{name}`"),
+                                exp.name,
+                                "1".into(),
+                                actual_cols,
+                                "CREATE OR REPLACE TEMPORARY VIEW".into(),
+                            ],
+                        ));
+                    }
+                    let act = matches[0];
+                    if act.ty == exp.ty {
+                        new_output.push(Attr {
+                            id: act.id,
+                            name: exp.name,
+                            ty: act.ty.clone(),
+                            nullable: act.nullable,
+                            qualifier: Some(name.clone()),
+                        });
+                    } else if types::can_upcast(&act.ty, &exp.ty) {
+                        let cast_expr = Func::Cast.definition().bind_with(
+                            vec![Expr { kind: Kind::Ref(act.id), ty: act.ty.clone(), nullable: act.nullable }],
+                            Params::target(exp.ty.clone()),
+                            &self.rules.ctx,
+                        )?;
+                        let id = self.budget.id()?;
+                        let nullable = cast_expr.nullable;
+                        project_items.push((id, cast_expr));
+                        new_output.push(Attr {
+                            id,
+                            name: exp.name,
+                            ty: exp.ty,
+                            nullable,
+                            qualifier: Some(name.clone()),
+                        });
+                    } else {
+                        let expr_name = match &act.qualifier {
+                            Some(q) => format!("{q}.{}", act.name),
+                            None => act.name.clone(),
+                        };
+                        return Err(analysis(
+                            "CANNOT_UP_CAST_DATATYPE",
+                            [
+                                expr_name,
+                                format!("\"{}\"", types::spark_sql_type(&act.ty)),
+                                format!("\"{}\"", types::spark_sql_type(&exp.ty)),
+                                "The type path of the target object is:\n\nYou can either add an explicit cast to the input data or choose a higher precision type of the field in the target object".into(),
+                            ],
+                        ));
+                    }
+                }
+                if !project_items.is_empty() {
+                    self.ops.push(Op::Let(Binding::Project(project_items)));
+                }
+                self.output = new_output;
+            } else {
+                for a in &mut self.output {
+                    a.qualifier = Some(name.clone());
+                }
+            }
+            Ok(())
+        })();
+
+        self.plan_ids = outer_plan_ids;
+        self.ctes = outer_ctes;
+        self.outer_scopes = outer_scopes;
+        self.cte_outer_boundary = outer_cte_boundary;
+        self.conf = outer_conf;
+        self.rules = outer_rules;
+        body_res?;
+        self.finish_node(plan_id, sort, false)
     }
 
     #[inline(never)]
@@ -2087,7 +2208,7 @@ impl Binder<'_> {
         let id = self.attr("id".into(), T::Long, false)?;
         self.leaf(Leaf::Range { id: id.id, start, end, step, partitions }, vec![id])
     }
-    fn local(&mut self, data: Option<Vec<u8>>, schema: Option<Vec<ir::Field>>) -> Result<()> {
+    fn local(&mut self, data: Option<bytes::Bytes>, schema: Option<Vec<ir::Field>>) -> Result<()> {
         let mut rows = 0;
         let mut ranges = Vec::new();
         let physical = data
@@ -2137,6 +2258,10 @@ impl Binder<'_> {
             }
         }
         if fields.is_empty() {
+            if rows == 0 {
+                // Empty 0-column LocalRelation returned by SQL DDL commands (CREATE TEMP VIEW / DROP VIEW).
+                return self.leaf(Leaf::Empty(vec![]), vec![]);
+            }
             return Err(unsupported("local", "empty local schema"));
         }
         let mut attrs = vec![];
@@ -2175,7 +2300,7 @@ impl Binder<'_> {
             Leaf::Local { import, rows, ranges, columns: attrs.iter().map(|a| a.id).collect(), ord },
             attrs,
         )?;
-        self.imports.push(Import { data, fields });
+        self.imports.push(Import { data: data.map(|b| b.to_vec()), fields });
         Ok(())
     }
     fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
@@ -2518,7 +2643,7 @@ impl Binder<'_> {
         Ok(())
     }
     fn scan(&mut self, key: ScanKey) -> Result<()> {
-        let bound = key.bind(self.conf, self.evidence, &mut self.budget)?;
+        let bound = key.bind(self.conf.as_ref(), self.evidence, &mut self.budget)?;
         let (leaf, attrs) = bound.into_leaf();
         self.leaf(leaf, attrs)
     }
@@ -2822,6 +2947,7 @@ impl Binder<'_> {
                 };
                 Ok((name, Expr::lit(l.clone())?))
             }
+            E::Interval(_) => Err(unsupported("interval", "standalone interval")),
             E::Cast { expr, to, mode, .. } => {
                 let (label, x) = self.scoped_expr(expr, group)?;
                 let ctx = &self.rules.ctx;
@@ -2847,6 +2973,78 @@ impl Binder<'_> {
             }
             E::Function { name, args, distinct: false, filter: None } => {
                 let name = name.to_ascii_lowercase();
+                if matches!(name.as_str(), "+" | "-")
+                    && args.len() == 2
+                    && (matches!(args[0], E::Interval(_)) || matches!(args[1], E::Interval(_)))
+                {
+                    let fmt_ym = |months: i32, unit: ir::YearMonthUnit| match unit {
+                        ir::YearMonthUnit::Year => format!("INTERVAL '{}' YEAR", months / 12),
+                        ir::YearMonthUnit::Month => format!("INTERVAL '{months}' MONTH"),
+                        ir::YearMonthUnit::YearToMonth => {
+                            let sign = if months < 0 { "-" } else { "" };
+                            let abs = months.unsigned_abs();
+                            format!("INTERVAL '{sign}{}-{}' YEAR TO MONTH", abs / 12, abs % 12)
+                        }
+                    };
+                    let (is_sub, date_ir, iv) = match (name.as_str(), &args[0], &args[1]) {
+                        ("+", date_ir, E::Interval(iv)) | ("+", E::Interval(iv), date_ir)
+                            if !matches!(date_ir, E::Interval(_)) =>
+                        {
+                            (false, date_ir, *iv)
+                        }
+                        ("-", date_ir, E::Interval(iv)) if !matches!(date_ir, E::Interval(_)) => {
+                            (true, date_ir, *iv)
+                        }
+                        _ => return Err(unsupported("interval", "unsupported interval arithmetic")),
+                    };
+                    let (date_name, date_expr) = self.scoped_expr(date_ir, group)?;
+                    if date_expr.ty != T::Date {
+                        return Err(unsupported("interval", "non-DATE interval arithmetic"));
+                    }
+                    let ctx = &self.rules.ctx;
+                    return match iv {
+                        ir::IntervalKind::Days(d) => {
+                            let (label, func) = if is_sub {
+                                (
+                                    format!(
+                                        "date_add({date_name}, (- extractansiintervaldays(INTERVAL '{d}' DAY)))"
+                                    ),
+                                    Func::DateSub,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "date_add({date_name}, extractansiintervaldays(INTERVAL '{d}' DAY))"
+                                    ),
+                                    Func::DateAdd,
+                                )
+                            };
+                            let expr = func.definition().bind_with(
+                                vec![date_expr, Expr::lit(L::Int(d))?],
+                                Params::default(),
+                                ctx,
+                            )?;
+                            Ok((label, expr))
+                        }
+                        ir::IntervalKind::YearMonth { months, unit } => {
+                            let eff = if is_sub {
+                                months
+                                    .checked_neg()
+                                    .ok_or_else(|| unsupported("interval", "interval negation overflow"))?
+                            } else {
+                                months
+                            };
+                            let op_ch = if is_sub { "-" } else { "+" };
+                            let label = format!("{date_name} {op_ch} {}", fmt_ym(months, unit));
+                            let expr = Func::DateAddMonths.definition().bind_with(
+                                vec![date_expr, Expr::lit(L::Int(eff))?],
+                                Params::default(),
+                                ctx,
+                            )?;
+                            Ok((label, expr))
+                        }
+                    };
+                }
                 // UUID has no scalar implementation yet, but its projection
                 // would require the same materialization as an unseeded draw.
                 if name == "uuid" && args.is_empty() && matches!(self.input, Some(Input::Leaf(Leaf::Scan(_))))
@@ -2923,6 +3121,14 @@ impl Binder<'_> {
                         }
                     }
                     ("replace", [s, search]) => format!("replace({s}, {search}, )"),
+                    ("like", [s, p]) => format!("{s} LIKE {p}"),
+                    ("like", [s, p, e]) => {
+                        if e == "\\" {
+                            format!("{s} LIKE {p}")
+                        } else {
+                            format!("{s} LIKE {p} ESCAPE '{e}'")
+                        }
+                    }
                     ("ilike", [s, p, ..]) => format!("ilike({s}, {p})"),
                     ("assert_true", [c]) => format!("assert_true({c}, '{c}' is not true!)"),
                     (
@@ -3201,20 +3407,24 @@ fn expand(
         let input = a.remove(0);
         return Func::Mask.definition().bind_with(vec![input], params, ctx);
     }
-    if name == "ilike" && a.len() == 3 {
+    if (name == "like" || name == "ilike") && a.len() == 3 {
         let esc = a.pop().unwrap();
+        let esc_name = arg_names.get(2).cloned().unwrap_or_default();
         let folded = if esc.atom() {
             esc
         } else {
             simplify::simplify(esc, false, &HashMap::new(), &mut facts::Columns::new(), budget)?
         };
         let esc_ch = match &folded.kind {
-            Kind::Lit(L::String(s)) if s.chars().count() == 1 => s.clone(),
-            _ => return Err(unsupported("sql-expr", "ilike escape must be single-char literal")),
+            Kind::Lit(L::String(s)) if s.encode_utf16().count() == 1 => s.clone(),
+            _ => {
+                return Err(analysis("INVALID_ESCAPE_CHAR", [format!("\"{esc_name}\"")]));
+            }
         };
         let mut params = Params::default();
         params.options.push(("escape".into(), esc_ch));
-        return Func::ILike.definition().bind_with(a, params, ctx);
+        let func = if name == "like" { Func::Like } else { Func::ILike };
+        return func.definition().bind_with(a, params, ctx);
     }
     if let Some(target) = type_ctor_target(name) {
         if a.len() != 1 {

@@ -3,6 +3,7 @@
 //! - `spark.unhex@1` (`unhex`)
 //! - `spark.hex@1` (`hex`)
 //! - `spark.lpad@1`, `spark.rpad@1` (`lpad`/`rpad` for String and Binary)
+//! - `spark.like@1` (`like`)
 //! - `spark.ilike@1` (`ilike`)
 //! - `spark.split_part@1` (`split_part`)
 //! - `spark.left@1`, `spark.right@1` (`left`, `right`)
@@ -36,6 +37,7 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkHexUdf))?;
     builder.register_scalar(Arc::new(SparkPadUdf { is_left: true }))?;
     builder.register_scalar(Arc::new(SparkPadUdf { is_left: false }))?;
+    builder.register_scalar(Arc::new(SparkLikeUdf))?;
     builder.register_scalar(Arc::new(SparkILikeUdf))?;
     builder.register_scalar(Arc::new(SparkSplitPartUdf))?;
     builder.register_scalar(Arc::new(SparkLeftRightUdf { is_left: true }))?;
@@ -661,8 +663,27 @@ impl UdfState for SparkPadState {
 }
 
 // ---------------------------------------------------------------------------
-// spark.ilike@1 (Unicode case-insensitive SQL LIKE with custom escape char)
+// spark.like@1 (case-sensitive SQL LIKE with Spark escape validation)
+// & spark.ilike@1 (Unicode case-insensitive SQL LIKE with custom escape char)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LikePayload {
+    pub escape: char,
+}
+
+impl LikePayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize like payload: {e}"))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Ok(Self { escape: '\\' });
+        }
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid like payload: {e}"))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ILikePayload {
@@ -687,6 +708,23 @@ enum LikeTok {
     AnySeq,
     AnyOne,
     Literal(char),
+}
+
+/// Validates a Spark LIKE pattern per `StringUtils.escapeLikeRegex`:
+/// `escape` may only precede `'%'`, `'_'`, or `escape`, and may not end the pattern.
+pub fn validate_like_pattern(pat: &str, escape: char) -> Result<(), (bool, Option<char>)> {
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        if c == escape {
+            match chars.next() {
+                Some('%' | '_') => {}
+                Some(next) if next == escape => {}
+                Some(next) => return Err((false, Some(next))),
+                None => return Err((true, None)),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn to_sql_string_value(s: &str) -> String {
@@ -750,20 +788,20 @@ fn invalid_format_esc_in_middle_error(pattern: &str, ch: char) -> UdfValueError 
     }
 }
 
-/// Validates and compiles an already-lowercased LIKE pattern matching Spark
+/// Validates and compiles a LIKE/ILIKE pattern matching Spark
 /// `StringUtils.escapeLikeRegex` (`StringUtils.scala:48-65`).
-fn compile_like_pattern(lower_pat: &str, escape: char) -> Result<Vec<LikeTok>, UdfValueError> {
+fn compile_like_pattern(pat: &str, escape: char) -> Result<Vec<LikeTok>, UdfValueError> {
     let mut toks = Vec::new();
-    let mut chars = lower_pat.chars();
+    let mut chars = pat.chars();
     while let Some(c) = chars.next() {
         if c == escape {
             let Some(next) = chars.next() else {
-                return Err(invalid_format_esc_at_end_error(lower_pat));
+                return Err(invalid_format_esc_at_end_error(pat));
             };
             if next == '_' || next == '%' || next == escape {
                 toks.push(LikeTok::Literal(next));
             } else {
-                return Err(invalid_format_esc_in_middle_error(lower_pat, next));
+                return Err(invalid_format_esc_in_middle_error(pat, next));
             }
         } else if c == '%' {
             if !matches!(toks.last(), Some(LikeTok::AnySeq)) {
@@ -817,6 +855,108 @@ fn match_like_tokens(text: &[char], toks: &[LikeTok]) -> bool {
         pi += 1;
     }
     pi == toks.len()
+}
+
+struct SparkLikeUdf;
+
+impl ScalarUdf for SparkLikeUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "like", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument("spark.like expects 2 arguments".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Utf8, DataType::Utf8],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = LikePayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Boolean,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Fallible,
+            nullable: false,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkLikeBound { escape: cfg.escape })))
+    }
+}
+
+struct SparkLikeBound {
+    escape: char,
+}
+
+impl BoundUdf for SparkLikeBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkLikeState { escape: self.escape }))
+    }
+}
+
+struct SparkLikeState {
+    escape: char,
+}
+
+impl UdfState for SparkLikeState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Utf8 {
+            views: s_views,
+            buffers: s_bufs,
+            ..
+        }) = &batch.args()[0]
+        else {
+            return Err(UdfFatalError::ContractViolation("spark.like expected Utf8".into()).into());
+        };
+        let Vector::Flat(FlatVector::Utf8 {
+            views: p_views,
+            buffers: p_bufs,
+            ..
+        }) = &batch.args()[1]
+        else {
+            return Err(UdfFatalError::ContractViolation("spark.like expected Utf8 pattern".into()).into());
+        };
+        let mut bm = MutableBitmap::new_all_unset(n);
+        let mut text_chars = Vec::new();
+        let mut last_pat: Option<(&str, Vec<LikeTok>)> = None;
+        for i in 0..n {
+            let s = s_views[i].as_str(s_bufs);
+            let p = p_views[i].as_str(p_bufs);
+            let toks = match &last_pat {
+                Some((prev, cached)) if *prev == p => cached.as_slice(),
+                _ => {
+                    let compiled = compile_like_pattern(p, self.escape)?;
+                    last_pat = Some((p, compiled));
+                    last_pat.as_ref().unwrap().1.as_slice()
+                }
+            };
+            text_chars.clear();
+            text_chars.extend(s.chars());
+            if match_like_tokens(&text_chars, toks) {
+                bm.set(i);
+            }
+        }
+        Ok(Vector::Flat(FlatVector::Boolean {
+            values: bm.freeze(),
+            nulls: None,
+        }))
+    }
 }
 
 struct SparkILikeUdf;

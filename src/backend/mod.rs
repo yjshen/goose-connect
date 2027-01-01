@@ -66,6 +66,7 @@ pub(crate) fn validate_import(backend: &GooseBackend, import: &Import) -> Result
 
 pub struct Operation {
     pub conf: Arc<Snapshot>,
+    pub views: Arc<HashMap<String, TempView>>,
     // File discovery and normalization poll the flag. The token also wakes
     // async requests when no bytes or status updates are arriving.
     pub(crate) cancelled: Arc<AtomicBool>,
@@ -80,13 +81,18 @@ impl Operation {
             .as_micros() as i64;
         Ok(Self {
             conf: Arc::new(Snapshot { settings, now }),
+            views: Arc::default(),
             cancelled: Arc::default(),
             remote_cancel: CancellationToken::new(),
         })
     }
 
     pub fn snapshot(sess: &Sess) -> Result<Self, Status> {
-        Self::new(sess.conf.lock().map_err(err)?.clone())
+        let settings = sess.conf.lock().map_err(err)?.clone();
+        let views = sess.views.lock().map_err(err)?.clone();
+        let mut op = Self::new(settings)?;
+        op.views = Arc::new(views);
+        Ok(op)
     }
 }
 

@@ -66,7 +66,33 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
         let i = integer(x)?;
         return number(if op == F::Abs { i.abs() } else { -i }, t);
     }
+    if let L::Date(days) = x {
+        use crate::spark_kernels::DatePartField;
+        let field = match op {
+            F::Year => Some(DatePartField::Year),
+            F::Month => Some(DatePartField::Month),
+            F::DayOfMonth => Some(DatePartField::DayOfMonth),
+            F::Quarter => Some(DatePartField::Quarter),
+            F::DayOfWeek => Some(DatePartField::DayOfWeek),
+            F::DayOfYear => Some(DatePartField::DayOfYear),
+            F::WeekOfYear => Some(DatePartField::WeekOfYear),
+            _ => None,
+        };
+        if let Some(f) = field {
+            return Some(L::Int(crate::spark_kernels::extract_date_part(*days, f)));
+        }
+    }
     let y = lit(a.get(1)?)?;
+    if let (L::Date(days), Some(n)) = (x, integer(y).and_then(|v| i32::try_from(v).ok())) {
+        match op {
+            F::DateAdd => return Some(L::Date(days.wrapping_add(n))),
+            F::DateSub => return Some(L::Date(days.wrapping_sub(n))),
+            F::DateAddMonths => {
+                return crate::spark_kernels::date_add_months(*days, n).map(L::Date);
+            }
+            _ => {}
+        }
+    }
     if op.comparison() {
         let order = match (x, y) {
             (L::Double(l), L::Double(r)) => l.partial_cmp(r)?,

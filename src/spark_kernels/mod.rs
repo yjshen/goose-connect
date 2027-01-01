@@ -21,10 +21,13 @@ pub(crate) mod vec_util;
 
 pub use agg::{SparkAggMode, SparkAggPayload};
 pub use bitwise::BitGetPayload;
-pub use datetime::AnsiPayload;
+pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
-pub use string::{ILikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload};
+pub use string::{
+    ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload,
+    validate_like_pattern,
+};
 
 /// Namespace shared by all Spark scalar kernels and UDAFs.
 pub const SPARK_NAMESPACE: &str = "spark";

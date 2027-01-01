@@ -50,9 +50,27 @@ const SPARK_VERSION: &str = "4.3.0";
 type ResponseStream =
     Pin<Box<dyn tokio_stream::Stream<Item = Result<pb::ExecutePlanResponse, Status>> + Send>>;
 
+#[derive(Clone, Debug)]
+pub(crate) enum TempView {
+    DataFrame {
+        plan: Arc<ir::Plan>,
+        conf: Arc<HashMap<String, String>>,
+        node_count: usize,
+        payload_bytes: usize,
+    },
+    Sql {
+        plan: Arc<ir::Plan>,
+        schema: Arc<[ir::Field]>,
+        conf: Arc<HashMap<String, String>>,
+        node_count: usize,
+        payload_bytes: usize,
+    },
+}
+
 struct Sess {
     goose: Option<goose_dataframe::Session>,
     conf: Mutex<HashMap<String, String>>,
+    views: Mutex<HashMap<String, TempView>>,
     server_id: String,
 }
 
@@ -151,6 +169,7 @@ impl Server {
         let s = Arc::new(Sess {
             goose,
             conf: Mutex::new(default_conf()),
+            views: Mutex::default(),
             server_id: self.new_id(),
         });
         sessions.insert(id.to_string(), s.clone());
@@ -198,6 +217,9 @@ fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> 
 }
 
 fn spark_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, Status> {
+    if schema.fields().is_empty() && batch.num_rows() == 0 {
+        return Ok(RecordBatch::new_empty(schema.clone()));
+    }
     let columns = batch.columns().iter().zip(schema.fields())
         .map(|(col, field)| spark_column(col, field))
         .collect::<Result<Vec<_>, _>>()?;

@@ -19,6 +19,7 @@ pub(super) fn contains(e: &E) -> bool {
         | E::InSubquery { expr, .. } => contains(expr),
         // Do not descend across subquery boundaries.
         E::Literal(_)
+        | E::Interval(_)
         | E::Column { .. }
         | E::Star { .. }
         | E::ScalarSubquery(_)

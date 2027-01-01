@@ -24,7 +24,8 @@ fn projection_reuse_and_lazy_consumer() {
     assert_eq!(count("SELECT x FROM (SELECT random() x FROM range(1000) r(id)) q WHERE x<>x"), 0);
     let q = "(SELECT id,CAST(CASE WHEN id=0 THEN 'bad' ELSE '1' END AS INT) x FROM range(2) r(id)) q";
     fails(&format!("SELECT CASE WHEN id=0 THEN 0 ELSE x END FROM {q}"));
-    fails(&format!("SELECT count(*) FROM {q}"));
+    // GooseDB 7d3897d8 (#1434/#1583) prunes unused projection columns under COUNT(*), matching Spark.
+    assert_eq!(count(&format!("SELECT count(*) FROM {q}")), 1);
 }
 
 #[test]
@@ -32,8 +33,9 @@ fn project_pushdown_and_materialized_boundary() {
     let q = "SELECT id,CAST(CASE WHEN id=0 THEN 'bad' ELSE '1' END AS INT) x FROM range(3) r(id)";
     assert_eq!(count(&format!("SELECT x FROM ({q}) q WHERE id>0")), 2);
     assert_eq!(count("SELECT * FROM (SELECT id,random() r FROM range(3) r(id)) q WHERE id>0"), 2);
+    // GooseDB 7d3897d8 (#1434) narrows single-consumer MATERIALIZED CTEs with outer predicates.
     for body in ["SELECT * FROM e WHERE id>0", "SELECT * FROM (SELECT * FROM e) q WHERE id>0"] {
-        fails(&format!("WITH e AS MATERIALIZED ({q}) {body}"));
+        assert_eq!(count(&format!("WITH e AS MATERIALIZED ({q}) {body}")), 2);
     }
 }
 

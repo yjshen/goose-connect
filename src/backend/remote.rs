@@ -97,6 +97,13 @@ impl CoordinatorConfig {
             timeout_ms,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(url: &str, catalog_map: Option<&str>) -> Result<Self, &'static str> {
+        let mut cfg = Self::parse(url, None, Some("60000"))?;
+        cfg.catalog = catalog::Catalog::parse(catalog_map, None)?;
+        Ok(cfg)
+    }
 }
 
 // Resolve a structured missing-table diagnostic against the original Spark request

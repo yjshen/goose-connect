@@ -75,6 +75,7 @@ pub enum Func {
     Hex,
     LPad,
     RPad,
+    Like,
     ILike,
     SplitPart,
     Left,
@@ -89,8 +90,16 @@ pub enum Func {
     OctetLength,
     CharLength,
     DateSub,
+    DateAddMonths,
     MakeDate,
     NextDay,
+    Year,
+    Month,
+    DayOfMonth,
+    Quarter,
+    DayOfWeek,
+    DayOfYear,
+    WeekOfYear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +319,7 @@ const fn scalar(
             Func::ShiftRightUnsigned => &[">>>"],
             Func::Ceil => &["ceiling"],
             Func::CharLength => &["character_length", "length"],
+            Func::DayOfMonth => &["day"],
             _ => &[],
         },
         constants: match id {
@@ -392,6 +402,7 @@ const fn scalar(
                 | Func::Hex
                 | Func::LPad
                 | Func::RPad
+                | Func::Like
                 | Func::ILike
                 | Func::SplitPart
                 | Func::Left
@@ -406,8 +417,16 @@ const fn scalar(
                 | Func::OctetLength
                 | Func::CharLength
                 | Func::DateSub
+                | Func::DateAddMonths
                 | Func::MakeDate
                 | Func::NextDay
+                | Func::Year
+                | Func::Month
+                | Func::DayOfMonth
+                | Func::Quarter
+                | Func::DayOfWeek
+                | Func::DayOfYear
+                | Func::WeekOfYear
         ),
         rejections: match id {
             Func::Cast => &["U-hex-float"],
@@ -518,6 +537,23 @@ const TABLE: &[FuncDef] = {
         scalar(bind_date_add, F::DateAdd, "date_add", 2, true, StrictRight, Never, &[]),
         scalar(bind_date_add, F::DateSub, "date_sub", 2, true, StrictRight, Never, &[]),
         scalar(
+            bind_date_add_months,
+            F::DateAddMonths,
+            "date_add_months",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)],
+        ),
+        scalar(bind_date_part, F::Year, "year", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::Month, "month", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::DayOfMonth, "dayofmonth", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::Quarter, "quarter", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::DayOfWeek, "dayofweek", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::DayOfYear, "dayofyear", 1, true, Always, Never, &[]),
+        scalar(bind_date_part, F::WeekOfYear, "weekofyear", 1, true, Always, Never, &[]),
+        scalar(
             bind_make_date,
             F::MakeDate,
             "make_date",
@@ -614,6 +650,19 @@ const TABLE: &[FuncDef] = {
         scalar(bind_hex, F::Hex, "hex", 1, true, Always, Never, &[]),
         scalar(bind_pad, F::LPad, "lpad", 2, true, StrictRight, Never, &[]),
         scalar(bind_pad, F::RPad, "rpad", 2, true, StrictRight, Never, &[]),
+        scalar(
+            bind_like,
+            F::Like,
+            "like",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_FORMAT.ESC_AT_THE_END", Ex::PlainAnalysis),
+                ("INVALID_FORMAT.ESC_IN_THE_MIDDLE", Ex::PlainAnalysis),
+            ],
+        ),
         scalar(
             bind_ilike,
             F::ILike,
@@ -990,7 +1039,10 @@ impl FuncDef {
                 mode == Mode::Ansi
                     && (is_integral(&ty)
                         || (matches!(self.id, Func::Add | Func::Sub | Func::Mul)
-                            && matches!(ty, T::Decimal(38, _))))
+                            && matches!(ty, T::Decimal(38, _))
+                            && !(self.id == Func::Mul
+                                && args.len() == 2
+                                && matches!(ty, T::Decimal(38, s) if proven_decimal_mul(&args[0], &args[1], 38, s)))))
             }
             Fallibility::AnsiDivision => {
                 mode == Mode::Ansi
@@ -1028,6 +1080,72 @@ fn proven_divisor(id: Func, rhs: &Expr) -> bool {
             Kind::Lit(Literal::Long(v)) => v != 0,
             _ => false,
         }
+}
+
+/// Proves that multiplying a `Decimal(p1, s1)` expression by a constant `Decimal` literal
+/// cannot overflow `Decimal(p_out, s_out)` (even after HALF_UP rounding).
+fn proven_decimal_mul(lhs: &Expr, rhs: &Expr, p_out: u8, s_out: i8) -> bool {
+    if s_out < 0 || s_out > p_out as i8 {
+        return false;
+    }
+    let out_int_digits = i32::from(p_out) - i32::from(s_out);
+    for (var, lit) in [(lhs, rhs), (rhs, lhs)] {
+        let T::Decimal(p1, s1) = var.ty else { continue };
+        if s1 < 0 || s1 > p1 as i8 {
+            continue;
+        }
+        let Kind::Lit(Literal::Decimal { value, scale: s2, .. }) = lit.kind else { continue };
+        if s2 < 0 {
+            continue;
+        }
+        let mag = value.unsigned_abs();
+        if mag == 0 {
+            return true;
+        }
+        let mut e = 0i32;
+        let mut pow10 = 1u128;
+        let mut ok = true;
+        while pow10 < mag {
+            match pow10.checked_mul(10) {
+                Some(next) => {
+                    pow10 = next;
+                    e += 1;
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && (i32::from(p1) - i32::from(s1)) + (e - i32::from(s2)) < out_int_digits {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `x` is a constant numeric literal whose exact value fits
+/// strictly inside `Decimal(p, s)` without overflow or lossy rounding.
+fn literal_fits_decimal(x: &Expr, p: u8, s: i8) -> bool {
+    if !(1..=38).contains(&p) || s < 0 || s > p as i8 {
+        return false;
+    }
+    let int_digits = (p as i8 - s) as u32;
+    let int_limit = 10u128.pow(int_digits);
+    match x.kind {
+        Kind::Lit(Literal::Byte(v)) => i128::from(v).unsigned_abs() < int_limit,
+        Kind::Lit(Literal::Short(v)) => i128::from(v).unsigned_abs() < int_limit,
+        Kind::Lit(Literal::Int(v)) => i128::from(v).unsigned_abs() < int_limit,
+        Kind::Lit(Literal::Long(v)) => i128::from(v).unsigned_abs() < int_limit,
+        Kind::Lit(Literal::Decimal { value, scale, .. }) if scale >= 0 && scale <= s => {
+            let shift = (s - scale) as u32;
+            10u128
+                .checked_pow(shift)
+                .and_then(|mul| value.unsigned_abs().checked_mul(mul))
+                .is_some_and(|v| v < 10u128.pow(p as u32))
+        }
+        _ => false,
+    }
 }
 
 // Spark DecimalPrecisionTypeCoercion rewrites ordered comparisons before
@@ -1160,7 +1278,11 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             arg = local_timestamp(ctx);
             false
         }
-        (T::TimestampNtz, T::Date) => false,
+        (T::TimestampNtz, T::Date) => {
+            // Spark Cast.scala:560-563: TimestampNTZType falls through to `case (_, DateType) => true`.
+            nullable = true;
+            false
+        }
         (T::Timestamp, T::Long) => {
             // Negative microseconds round toward negative infinity, not zero.
             arg = Fn(
@@ -1191,13 +1313,22 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 let spare = i16::from(*p) - i16::from(*s) - (i16::from(digits) - i16::from(scale));
                 let unsafe_cast = spare < 0 || (spare == 0 && scale > *s);
                 nullable |= unsafe_cast;
-                unsafe_cast
+                unsafe_cast && !literal_fits_decimal(&x, *p, *s)
             } else {
                 return Err(unsupported("floating-to-decimal", "floating to decimal"));
             }
         }
         (n, f) if is_numeric(n) && is_fractional(f) => false,
         (n, T::String) if is_integral(n) => false,
+        (T::Date, T::String) => {
+            // GooseDB write_date32 matches Spark ISO formatting for years <= 9999
+            // (including 0000 and negative years); Spark prefixes '+' for year > 9999.
+            let raw = arg.clone().cast(&T::String);
+            arg = arg
+                .op(">", Lit(Literal::Date(2_932_896)))
+                .branch(Fn("concat", vec![text("+"), raw.clone()]), raw);
+            false
+        }
         (T::Binary, T::String) => false,
         (n, T::Boolean) if is_numeric(n) => {
             arg = Arg(0).op("<>", int(0).cast(n));
@@ -1276,7 +1407,8 @@ pub fn is_generator(name: &str) -> bool {
 
 pub fn lookup(name: &str) -> Result<FuncDef> {
     if let Some(def) = TABLE.iter().find(|d| {
-        (d.name == name || d.aliases.contains(&name)) && !matches!(d.id, Func::Cast | Func::InvalidArrayIndex)
+        (d.name == name || d.aliases.contains(&name))
+            && !matches!(d.id, Func::Cast | Func::InvalidArrayIndex | Func::DateAddMonths)
     }) {
         return Ok(*def);
     }
@@ -1401,7 +1533,7 @@ impl FuncDef {
         if seed != params.seed.is_some()
             || literals.next().is_some()
             || params.target.is_some() != (self.constants.role(n) == Some(ConstRole::TargetType))
-            || (!params.options.is_empty() && !matches!(self.id, Func::BitGet | Func::Mask | Func::ILike))
+            || (!params.options.is_empty() && !matches!(self.id, Func::BitGet | Func::Mask | Func::Like | Func::ILike))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
         {
@@ -2033,6 +2165,48 @@ fn is_null_lit(e: &Expr) -> bool {
     matches!(e.kind, Kind::Lit(Literal::Null(_)))
 }
 
+fn bind_date_add_months(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::Date {
+        if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
+            return Err(mismatch(d.name, &a[0], 0, "DATE"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    }
+    if a[1].ty != T::Int {
+        if matches!(a[1].ty, T::Short | T::Byte | T::Null) {
+            a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+        } else {
+            return Err(mismatch(d.name, &a[1], 1, "INT"));
+        }
+    }
+    let proven_safe = matches!(
+        (&a[0].kind, &a[1].kind),
+        (Kind::Lit(Literal::Date(days)), Kind::Lit(Literal::Int(months)))
+            if crate::spark_kernels::date_add_months(*days, *months).is_some()
+    );
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(
+        a,
+        params,
+        T::Date,
+        nullable,
+        ctx,
+        Fn("spark_date_add_months", vec![Arg(0), Arg(1)]),
+        !proven_safe,
+    )
+}
+
+fn bind_date_part(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::Date {
+        if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
+            return Err(mismatch(d.name, &a[0], 0, "DATE"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+}
+
 fn bind_make_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     for x in &mut a {
         if matches!(x.ty, T::Null | T::Byte | T::Short | T::Int | T::String) {
@@ -2226,6 +2400,32 @@ fn bind_pad(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
     }
     let nullable = a.iter().any(|x| x.nullable);
     d.finish(a, params, str_target, nullable, ctx, Fn(d.name, vec![Arg(0), Arg(1), Arg(2)]), false)
+}
+
+fn bind_like(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    let escape = params
+        .options
+        .iter()
+        .find(|(k, _)| k == "escape")
+        .and_then(|(_, v)| v.chars().next())
+        .unwrap_or('\\');
+    // Valid literal patterns and NULL patterns are statically infallible (so subqueries
+    // like TPC-H Q16/Q20 remain provably infallible). Invalid literal patterns stay
+    // runtime-fallible so NULL LIKE '!' ESCAPE '!' and dead branches match Spark.
+    let fallible = match &a[1].kind {
+        Kind::Lit(Literal::Null(_)) => false,
+        Kind::Lit(Literal::String(pat)) => {
+            crate::spark_kernels::validate_like_pattern(pat, escape).is_err()
+        }
+        _ => true,
+    };
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Boolean, nullable, ctx, Fn("spark_like", vec![Arg(0), Arg(1)]), fallible)
 }
 
 fn bind_ilike(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {

@@ -132,7 +132,7 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
     ) {
         use crate::ir::Expr;
         match e {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::Star { .. } => {}
+            Expr::Literal(_) | Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. } => {}
             Expr::Alias { expr, .. } | Expr::MultiAlias { expr, .. } | Expr::Cast { expr, .. } => {
                 collect_expr(expr, ctes, conf, requests);
             }
@@ -169,8 +169,9 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
         conf: &HashMap<String, String>,
         requests: &mut Requests,
     ) {
-        let mut stack: Vec<(&Plan, HashSet<String>)> = vec![(plan, ctes.clone())];
-        while let Some((cur, scope)) = stack.pop() {
+        let mut stack: Vec<(&Plan, HashSet<String>, &HashMap<String, String>)> =
+            vec![(plan, ctes.clone(), conf)];
+        while let Some((cur, scope, cur_conf)) = stack.pop() {
             let key = match &cur.node {
                 Node::Files(raw) => ScanKey::Files(raw.clone()),
                 Node::Table { name } => {
@@ -181,86 +182,91 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
                 }
                 Node::Join { left, right, on, .. } => {
                     if let Some(cond) = on {
-                        collect_expr(cond, &scope, conf, requests);
+                        collect_expr(cond, &scope, cur_conf, requests);
                     }
-                    stack.push((right.as_ref(), scope.clone()));
-                    stack.push((left.as_ref(), scope));
+                    stack.push((right.as_ref(), scope.clone(), cur_conf));
+                    stack.push((left.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::SetOp { left, right, .. } => {
-                    stack.push((right.as_ref(), scope.clone()));
-                    stack.push((left.as_ref(), scope));
+                    stack.push((right.as_ref(), scope.clone(), cur_conf));
+                    stack.push((left.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::WithCtes { input, ctes: defs } => {
                     let mut next_scope = scope;
                     for (name, child) in defs {
                         // A CTE definition sees outer CTEs and earlier sibling CTEs, not itself.
-                        collect_plan(child, &next_scope, conf, requests);
+                        collect_plan(child, &next_scope, cur_conf, requests);
                         next_scope.insert(name.to_ascii_lowercase());
                     }
-                    stack.push((input.as_ref(), next_scope));
+                    stack.push((input.as_ref(), next_scope, cur_conf));
                     continue;
                 }
                 Node::Project { input, exprs } => {
                     for e in exprs {
-                        collect_expr(e, &scope, conf, requests);
+                        collect_expr(e, &scope, cur_conf, requests);
                     }
                     if let Some(input) = input {
-                        stack.push((input.as_ref(), scope));
+                        stack.push((input.as_ref(), scope, cur_conf));
                     }
                     continue;
                 }
                 Node::WithColumns { input, exprs } | Node::Drop { input, exprs, .. } => {
                     for e in exprs {
-                        collect_expr(e, &scope, conf, requests);
+                        collect_expr(e, &scope, cur_conf, requests);
                     }
-                    stack.push((input.as_ref(), scope));
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::Filter { input, cond } => {
-                    collect_expr(cond, &scope, conf, requests);
-                    stack.push((input.as_ref(), scope));
+                    collect_expr(cond, &scope, cur_conf, requests);
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::Sort { input, order, .. } => {
                     for o in order {
-                        collect_expr(&o.expr, &scope, conf, requests);
+                        collect_expr(&o.expr, &scope, cur_conf, requests);
                     }
-                    stack.push((input.as_ref(), scope));
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::Aggregate { input, group, aggs, having, .. } => {
                     for e in group.iter().chain(aggs).chain(having.as_ref()) {
-                        collect_expr(e, &scope, conf, requests);
+                        collect_expr(e, &scope, cur_conf, requests);
                     }
-                    stack.push((input.as_ref(), scope));
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::LateralView { input, generator, .. } => {
-                    collect_expr(generator, &scope, conf, requests);
-                    stack.push((input.as_ref(), scope));
+                    collect_expr(generator, &scope, cur_conf, requests);
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::RepartitionByColumn { input, columns } => {
                     for e in columns {
-                        collect_expr(e, &scope, conf, requests);
+                        collect_expr(e, &scope, cur_conf, requests);
                     }
-                    stack.push((input.as_ref(), scope));
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::Values(rows) => {
                     for row in rows {
                         for e in row {
-                            collect_expr(e, &scope, conf, requests);
+                            collect_expr(e, &scope, cur_conf, requests);
                         }
                     }
                     continue;
                 }
                 Node::TableFunction { args, .. } => {
                     for e in args {
-                        collect_expr(e, &scope, conf, requests);
+                        collect_expr(e, &scope, cur_conf, requests);
                     }
+                    continue;
+                }
+                Node::View { input, conf: view_conf, .. } => {
+                    // View bodies cannot see caller CTEs and use their captured creation config.
+                    stack.push((input.as_ref(), HashSet::new(), view_conf.as_ref()));
                     continue;
                 }
                 Node::Limit { input, .. }
@@ -268,13 +274,13 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
                 | Node::ToDf { input, .. }
                 | Node::Rename { input, .. }
                 | Node::Distinct { input, .. } => {
-                    stack.push((input.as_ref(), scope));
+                    stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
                 Node::LocalRelation { .. } | Node::Range { .. } | Node::Empty { .. } => continue,
             };
             let request = requests.entry(key).or_insert_with_key(|key| ScanRequest {
-                discovery: key.prepare(conf).map(|scan| scan.discovery()),
+                discovery: key.prepare(cur_conf).map(|scan| scan.discovery()),
                 leaf_count: 0,
             });
             request.leaf_count += 1;

@@ -440,7 +440,10 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                 if let Some(data) = &l.data {
                     self.budget.charge_local_bytes(data.len())?;
                 }
-                Node::LocalRelation { schema: l.schema.as_deref().map(schema).transpose()?, data: l.data.clone() }
+                Node::LocalRelation {
+                    schema: l.schema.as_deref().map(schema).transpose()?,
+                    data: l.data.clone().map(bytes::Bytes::from),
+                }
             }
             R::UnresolvedTableValuedFunction(f) => {
                 Node::TableFunction { name: f.function_name.clone(), args: self.exprs(&f.arguments)? }

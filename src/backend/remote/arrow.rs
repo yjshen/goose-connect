@@ -84,6 +84,13 @@ fn frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 
 pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status> {
     let mismatch = || Status::data_loss("unexpected Coordinator Arrow schema");
+    if expected.is_empty()
+        && schema.fields().len() == 1
+        && schema.field(0).name() == "_empty"
+        && schema.field(0).data_type() == &ArrowType::Int32
+    {
+        return Ok(());
+    }
     if schema.fields().len() != expected.len() {
         return Err(mismatch());
     }

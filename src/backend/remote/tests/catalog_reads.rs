@@ -670,7 +670,7 @@ fn union_all(left: Box<Plan>, right: Box<Plan>) -> Plan {
 
 fn local_plan(batch: &RecordBatch) -> Box<Plan> {
     Plan::boxed(Node::LocalRelation {
-        data: Some(ipc(&batch.schema(), &[batch.clone()]).unwrap()),
+        data: Some(ipc(&batch.schema(), &[batch.clone()]).unwrap().into()),
         schema: None,
     })
 }

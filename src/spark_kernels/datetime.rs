@@ -1,6 +1,8 @@
 //! Vectorized Spark datetime scalar kernels:
 //! - `spark.make_date@1` (`make_date(year, month, day)`)
 //! - `spark.next_day@1` (`next_day(start_date, day_of_week)`)
+//! - `spark.date_part@1` (`year`, `month`, `day`/`dayofmonth`, `quarter`, `dayofweek`, `dayofyear`, `weekofyear`)
+//! - `spark.date_add_months@1` (`DATE ± INTERVAL ... YEAR|MONTH|YEAR TO MONTH`)
 
 use std::sync::Arc;
 
@@ -22,7 +24,87 @@ use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
     builder.register_scalar(Arc::new(SparkMakeDateUdf))?;
     builder.register_scalar(Arc::new(SparkNextDayUdf))?;
+    builder.register_scalar(Arc::new(SparkDatePartUdf))?;
+    builder.register_scalar(Arc::new(SparkDateAddMonthsUdf))?;
     Ok(())
+}
+
+/// Howard Hinnant's proleptic Gregorian algorithm: days since 1970-01-01 -> (year, month 1..=12, day 1..=31).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+/// Howard Hinnant's proleptic Gregorian algorithm: (year, month 1..=12, day 1..=31) -> days since 1970-01-01.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+#[inline]
+fn is_leap_year(y: i64) -> bool {
+    (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0) || y.rem_euclid(400) == 0
+}
+
+#[inline]
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => unreachable!(),
+    }
+}
+
+/// Exact Spark `DateTimeUtils.dateAddMonths(days, months)` (`LocalDate.ofEpochDay(days).plusMonths(months)`).
+/// Returns `None` only if the resulting epoch day overflows `i32`.
+pub fn date_add_months(days: i32, months: i32) -> Option<i32> {
+    let (y, m, d) = civil_from_days(i64::from(days));
+    let total_months = y.checked_mul(12)?.checked_add(i64::from(m - 1))?.checked_add(i64::from(months))?;
+    let new_y = total_months.div_euclid(12);
+    let new_m = (total_months.rem_euclid(12) + 1) as u32;
+    let new_d = d.min(days_in_month(new_y, new_m));
+    let out_days = days_from_civil(new_y, new_m, new_d);
+    i32::try_from(out_days).ok()
+}
+
+/// Extracts a Spark `GetDateField` integer part from epoch days (`Date32`).
+pub fn extract_date_part(days: i32, field: DatePartField) -> i32 {
+    let d64 = i64::from(days);
+    match field {
+        DatePartField::Year => civil_from_days(d64).0 as i32,
+        DatePartField::Month => civil_from_days(d64).1 as i32,
+        DatePartField::DayOfMonth => civil_from_days(d64).2 as i32,
+        DatePartField::Quarter => ((civil_from_days(d64).1 - 1) / 3 + 1) as i32,
+        DatePartField::DayOfWeek => ((d64 + 4).rem_euclid(7) + 1) as i32,
+        DatePartField::DayOfYear => {
+            let (y, _, _) = civil_from_days(d64);
+            (d64 - days_from_civil(y, 1, 1) + 1) as i32
+        }
+        DatePartField::WeekOfYear => {
+            // ISO-8601 week number (Monday = 1 .. Sunday = 7; week 1 contains first Thursday).
+            let dow_mon1 = (d64 + 3).rem_euclid(7) + 1;
+            let thu_days = d64 + (4 - dow_mon1);
+            let (thu_y, _, _) = civil_from_days(thu_days);
+            let thu_doy0 = thu_days - days_from_civil(thu_y, 1, 1);
+            (thu_doy0 / 7 + 1) as i32
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,13 +132,9 @@ impl AnsiPayload {
 const MIN_JAVA_YEAR: i32 = -999_999_999;
 const MAX_JAVA_YEAR: i32 = 999_999_999;
 
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
-}
-
 fn month_length(year: i32, month: i32) -> i32 {
     match month {
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => if is_leap_year(i64::from(year)) { 29 } else { 28 },
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     }
@@ -78,17 +156,6 @@ fn month_upper_name(month: i32) -> &'static str {
         12 => "DECEMBER",
         _ => "",
     }
-}
-
-/// Proleptic Gregorian civil date to days since 1970-01-01 (Howard Hinnant's algorithm),
-/// supporting Java `LocalDate`'s full `[-999_999_999, 999_999_999]` year range in `i64`.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// Validates `(year, month, day)` matching Java `LocalDate.of(year, month, day)` field checks
@@ -117,7 +184,7 @@ fn validate_make_date(year: i32, month: i32, day: i32) -> Result<i64, String> {
         }
         return Err(format!("Invalid date '{} {day}'", month_upper_name(month)));
     }
-    Ok(days_from_civil(i64::from(year), i64::from(month), i64::from(day)))
+    Ok(days_from_civil(i64::from(year), month as u32, day as u32))
 }
 
 fn date_out_of_bounds_error(range_msg: String) -> UdfValueError {
@@ -400,6 +467,190 @@ impl UdfState for SparkNextDayState {
         Ok(Vector::Flat(FlatVector::Date32 {
             values: out.freeze(),
             nulls: nulls.map(MutableBitmap::freeze),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.date_part@1 (year, month, day/dayofmonth, quarter, dayofweek, dayofyear, weekofyear)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DatePartField {
+    Year,
+    Month,
+    DayOfMonth,
+    Quarter,
+    DayOfWeek,
+    DayOfYear,
+    WeekOfYear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatePartPayload {
+    pub field: DatePartField,
+}
+
+impl DatePartPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize date_part payload: {e}"))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid date_part payload: {e}"))
+    }
+}
+
+struct SparkDatePartUdf;
+
+impl ScalarUdf for SparkDatePartUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "date_part", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument(
+                "spark.date_part expects 1 argument".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Date32],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = DatePartPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Int32,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: false,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkDatePartBound { field: cfg.field })))
+    }
+}
+
+struct SparkDatePartBound {
+    field: DatePartField,
+}
+
+impl BoundUdf for SparkDatePartBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkDatePartState { field: self.field }))
+    }
+}
+
+struct SparkDatePartState {
+    field: DatePartField,
+}
+
+impl UdfState for SparkDatePartState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Date32 { values: dates, .. }) = &batch.args()[0] else {
+            return Err(UdfFatalError::ContractViolation("spark.date_part expected Date32".into()).into());
+        };
+        let mut out = MutableBuffer::<i32>::with_capacity(n);
+        for &d in dates.iter().take(n) {
+            out.push(extract_date_part(d, self.field));
+        }
+        Ok(Vector::Flat(FlatVector::Int32 {
+            values: out.freeze(),
+            nulls: None,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.date_add_months@1 (Spark DateAddYMInterval / AddMonths)
+// ---------------------------------------------------------------------------
+
+struct SparkDateAddMonthsUdf;
+
+impl ScalarUdf for SparkDateAddMonthsUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "date_add_months", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument(
+                "spark.date_add_months expects 2 arguments".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Date32, DataType::Int32],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Date32,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Fallible,
+            nullable: false,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkDateAddMonthsBound)))
+    }
+}
+
+struct SparkDateAddMonthsBound;
+
+impl BoundUdf for SparkDateAddMonthsBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkDateAddMonthsState))
+    }
+}
+
+struct SparkDateAddMonthsState;
+
+impl UdfState for SparkDateAddMonthsState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Date32 { values: dates, .. }) = &batch.args()[0] else {
+            return Err(UdfFatalError::ContractViolation("spark.date_add_months expected Date32".into()).into());
+        };
+        let Vector::Flat(FlatVector::Int32 { values: months, .. }) = &batch.args()[1] else {
+            return Err(UdfFatalError::ContractViolation("spark.date_add_months expected Int32 months".into()).into());
+        };
+        let mut out = MutableBuffer::<i32>::with_capacity(n);
+        for i in 0..n {
+            let res = date_add_months(dates[i], months[i]).ok_or_else(epoch_days_overflow_error)?;
+            out.push(res);
+        }
+        Ok(Vector::Flat(FlatVector::Date32 {
+            values: out.freeze(),
+            nulls: None,
         }))
     }
 }

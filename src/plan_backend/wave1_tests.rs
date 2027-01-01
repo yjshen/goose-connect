@@ -15,7 +15,8 @@ use arrow_schema::{DataType as ArrowType, Field as ArrowField, Schema as ArrowSc
 use asyncband::shutdown as async_shutdown;
 use goose_control::{ControlPlane, ControlPlaneConfig, HttpControlServer};
 use goose_dataframe::{Database, DatabaseOptions, SessionOptions};
-use goose_exec::{ExecutionConfig, WorkerNode};
+use goose_distributed::WorkerNode;
+use goose_exec::ExecutionConfig;
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
 
@@ -121,7 +122,7 @@ impl DistributedCluster {
             let worker = WorkerNode::start_with_storage(
                 "127.0.0.1:0",
                 wcfg,
-                goose_io::io_storage_provider(),
+                goose_lakehouse::io_storage_provider(),
             )
             .expect("start WorkerNode");
             let addr = worker.addr().to_string();

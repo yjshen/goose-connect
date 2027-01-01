@@ -88,7 +88,7 @@ impl Catalog {
                     .clone();
                 // Match stock's fallback for a missing table, including file extensions.
                 let joined = format!("{mount}.{}", parts[1..].join("."));
-                if goose_io::looks_like_data_location_with_registry(&joined, &Default::default()) {
+                if goose_lakehouse::looks_like_data_location_with_registry(&joined, &Default::default()) {
                     return Err(unsupported("source", "remote table name resembles a data location"));
                 }
                 let namespace = namespace.to_vec();

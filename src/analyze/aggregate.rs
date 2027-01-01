@@ -125,12 +125,18 @@ impl AggFunc {
 }
 
 impl AggCall {
-    fn new(func: AggFunc, arg: Option<Expr>, distinct: bool, filter: Option<Expr>) -> Result<Self> {
+    fn new(
+        func: AggFunc,
+        arg: Option<Expr>,
+        distinct: bool,
+        filter: Option<Expr>,
+        ansi: bool,
+    ) -> Result<Self> {
         let (ty, nullable) = func
             .signature(arg.as_ref())
             .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;
         let distinct = distinct && !matches!(func, AggFunc::Min | AggFunc::Max);
-        Ok(Self { func, arg, distinct, filter, ty, nullable, proof: None })
+        Ok(Self { func, arg, distinct, filter, ty, nullable, ansi, proof: None })
     }
 
     fn result(&self, id: Id) -> Expr {
@@ -222,7 +228,8 @@ impl Binder<'_> {
                 AggFunc::Count if c.distinct => {
                     c.arg = Some(from_keys(c.arg.as_ref().unwrap(), &inner, false)?);
                     if let Some(pred) = c.filter.take() {
-                        c.filter = Some(partial(AggCall::new(AggFunc::Max, Some(pred), false, None)?)?);
+                        c.filter =
+                            Some(partial(AggCall::new(AggFunc::Max, Some(pred), false, None, false)?)?);
                     }
                 }
                 AggFunc::Min | AggFunc::Max => {
@@ -242,10 +249,10 @@ impl Binder<'_> {
         for (id, pred) in tuple.counts {
             let mut test = present(&refs, &self.rules.ctx)?;
             if let Some(pred) = pred {
-                let hit = partial(AggCall::new(AggFunc::Max, Some(pred), false, None)?)?;
+                let hit = partial(AggCall::new(AggFunc::Max, Some(pred), false, None, false)?)?;
                 test = Func::And.bind(vec![test, hit], &self.rules.ctx)?;
             }
-            calls.push((id, AggCall::new(AggFunc::CountStar, None, false, Some(test))?));
+            calls.push((id, AggCall::new(AggFunc::CountStar, None, false, Some(test), false)?));
         }
         self.push_aggregate(
             inner,
@@ -419,7 +426,13 @@ impl Binder<'_> {
             };
             return Ok((label, Expr { kind: Kind::Ref(id), ty: T::Long, nullable: false }));
         }
-        let call = AggCall::new(func, inputs.pop(), *distinct, filter)?;
+        let call = AggCall::new(
+            func,
+            inputs.pop(),
+            *distinct,
+            filter,
+            self.rules.ctx.mode == crate::analyze::Mode::Ansi,
+        )?;
         let (id, result) = if let Some((id, _)) = g.calls.iter().find(|(_, c)| *c == call) {
             (*id, call.result(*id))
         } else {

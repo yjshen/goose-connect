@@ -98,9 +98,23 @@ pub enum EvalMode {
     Try,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YearMonthUnit {
+    Year,
+    Month,
+    YearToMonth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntervalKind {
+    YearMonth { months: i32, unit: YearMonthUnit },
+    Days(i32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Literal),
+    Interval(IntervalKind),
     /// Multi-part name (`t.a`, `a`), optionally pinned to a plan by `df["a"]`.
     Column {
         name: Vec<String>,
@@ -264,7 +278,7 @@ pub enum Node {
     },
     /// Arrow IPC stream and/or declared schema (schema alone: an empty relation).
     LocalRelation {
-        data: Option<Vec<u8>>,
+        data: Option<bytes::Bytes>,
         schema: Option<Vec<Field>>,
     },
     /// CTE, temporary view or GooseDB table, looked up in that order.
@@ -351,6 +365,15 @@ pub enum Node {
         name: String,
         columns: Vec<String>,
     },
+    /// Expanded session temporary view. Isolates inner `plan_id`s, CTEs, outer scopes,
+    /// and captured creation-time config from the outer query.
+    /// `schema: Some(fields)` enforces SQL view column binding (name lookup + upcast).
+    View {
+        input: Box<Plan>,
+        name: String,
+        schema: Option<Vec<Field>>,
+        conf: std::sync::Arc<std::collections::HashMap<String, String>>,
+    },
     WithCtes {
         input: Box<Plan>,
         ctes: Vec<(String, Plan)>,
@@ -395,7 +418,7 @@ impl Plan {
 pub enum Statement {
     Query(Plan),
     CreateTempView {
-        name: String,
+        name: Vec<String>,
         global: bool,
         replace: bool,
         if_not_exists: bool,
@@ -851,6 +874,7 @@ impl Drop for Plan {
                 | Node::Aggregate { input, .. }
                 | Node::Distinct { input, .. }
                 | Node::Alias { input, .. }
+                | Node::View { input, .. }
                 | Node::ToDf { input, .. }
                 | Node::Rename { input, .. }
                 | Node::Drop { input, .. }

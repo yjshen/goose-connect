@@ -19,16 +19,17 @@ name = "goose-spark-node"
 path = "src/bin/goose_spark_node.rs"
 
 [dependencies]
-goose-cli = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-common = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-dataframe = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-function = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-io = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-ir = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-plan = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-types = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-value = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-vector = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
+goose-cli = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-common = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-dataframe = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-function = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-io = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-ir = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-lakehouse = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-plan = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-types = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-value = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-vector = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
 chrono-tz = "0.10"
@@ -59,8 +60,9 @@ e1 = []
 
 [dev-dependencies]
 asyncband = { version = "0.8", features = ["shutdown"] }
-goose-control = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
-goose-exec = { git = "https://github.com/yjshen/goosedb.git", rev = "8ef84ec05f1874fe8409ef53bff023172b5d80f5" }
+goose-control = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-distributed = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
+goose-exec = { git = "https://github.com/yjshen/goosedb.git", rev = "e05bdb216f7d4a7f12accb8de05696758dafbd28" }
 http = "1"
 
 [build-dependencies]
