@@ -148,6 +148,36 @@ pub fn goose_type(t: &T) -> Result<String, Status> {
     })
 }
 
+/// Spark's lowercase catalog string for a type (`DataType.catalogString`), used by `typeof()`.
+pub fn spark_simple_type(t: &T) -> String {
+    match t {
+        T::Null => "void".into(),
+        T::Boolean => "boolean".into(),
+        T::Byte => "tinyint".into(),
+        T::Short => "smallint".into(),
+        T::Int => "int".into(),
+        T::Long => "bigint".into(),
+        T::Float => "float".into(),
+        T::Double => "double".into(),
+        T::Decimal(p, s) => format!("decimal({p},{s})"),
+        T::String => "string".into(),
+        T::Binary => "binary".into(),
+        T::Date => "date".into(),
+        T::Timestamp => "timestamp".into(),
+        T::TimestampNtz => "timestamp_ntz".into(),
+        T::Array(e, _) => format!("array<{}>", spark_simple_type(e)),
+        T::Map(k, v, _) => format!("map<{},{}>", spark_simple_type(k), spark_simple_type(v)),
+        T::Struct(fields) => format!(
+            "struct<{}>",
+            fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name, spark_simple_type(&f.ty)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
 /// Spark's SQL name for a type, as it appears in generated column names.
 pub fn spark_sql_type(t: &T) -> String {
     match t {
@@ -301,7 +331,16 @@ pub(crate) fn literal(l: &Literal) -> Result<RExpr, Status> {
             typed(T::Decimal(*precision, *scale), s)
         }
         L::String(s) => typed(T::String, s.clone()),
-        L::Binary(_) => Err(crate::unsupported("binary-literal", "binary literal")),
+        L::Binary(bytes) => {
+            use std::fmt::Write;
+            let mut s = String::with_capacity(bytes.len() * 2 + 3);
+            s.push_str("X'");
+            for b in bytes {
+                let _ = write!(&mut s, "{b:02X}");
+            }
+            s.push('\'');
+            typed(T::Binary, s)
+        }
         L::Date(d) => {
             let s = civil_date(*d as i64);
             typed(T::Date, format!("DATE '{s}'"))

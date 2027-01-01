@@ -56,6 +56,41 @@ pub enum Func {
     Size,
     CurrentTimestamp,
     CurrentDate,
+    BitCount,
+    BitGet,
+    ShiftLeft,
+    ShiftRight,
+    ShiftRightUnsigned,
+    BRound,
+    Ceil,
+    Floor,
+    Bin,
+    Conv,
+    WidthBucket,
+    Sec,
+    Csc,
+    Cot,
+    Mask,
+    Unhex,
+    Hex,
+    LPad,
+    RPad,
+    ILike,
+    SplitPart,
+    Left,
+    Right,
+    Replace,
+    Concat,
+    Trim,
+    BTrim,
+    LTrim,
+    RTrim,
+    BitLength,
+    OctetLength,
+    CharLength,
+    DateSub,
+    MakeDate,
+    NextDay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,8 +277,21 @@ const fn scalar(
         kind: FuncKind::Scalar,
         bind,
         arity: match id {
-            Func::CaseWhen | Func::Coalesce | Func::ConcatWs => (arity, usize::MAX),
-            Func::Round | Func::Log | Func::Substring | Func::ToDate => (arity, arity + 1),
+            Func::CaseWhen | Func::Coalesce | Func::ConcatWs | Func::Concat => (arity, usize::MAX),
+            Func::Round
+            | Func::BRound
+            | Func::Ceil
+            | Func::Floor
+            | Func::Log
+            | Func::Substring
+            | Func::ToDate
+            | Func::LPad
+            | Func::RPad
+            | Func::Replace
+            | Func::Trim
+            | Func::BTrim
+            | Func::LTrim
+            | Func::RTrim => (arity, arity + 1),
             Func::Rand => (0, 1),
             _ => (arity, arity),
         },
@@ -253,12 +301,21 @@ const fn scalar(
             Func::Rem => &["mod"],
             Func::Rand => &["random"],
             Func::Negative => &["unary_minus"],
+            Func::Positive => &["positive"],
             Func::Substring => &["substr"],
             Func::CurrentTimestamp => &["now"],
+            Func::BitGet => &["getbit"],
+            Func::ShiftLeft => &["<<"],
+            Func::ShiftRight => &[">>"],
+            Func::ShiftRightUnsigned => &[">>>"],
+            Func::Ceil => &["ceiling"],
+            Func::CharLength => &["character_length", "length"],
             _ => &[],
         },
         constants: match id {
-            Func::Round => ConstSpec::Positions(&[(1, ConstRole::Literal(Need::SparkFoldable))]),
+            Func::Round | Func::BRound | Func::Ceil | Func::Floor => {
+                ConstSpec::Positions(&[(1, ConstRole::Literal(Need::SparkFoldable))])
+            }
             Func::ToDate => ConstSpec::TailFrom(1, ConstRole::Literal(Need::LoweringRequired)),
             Func::Rand => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
             Func::Cast => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
@@ -266,7 +323,7 @@ const fn scalar(
         },
         input: match id {
             Func::And | Func::Or | Func::Not => InputSpec::Boolean,
-            Func::Ln | Func::Log => InputSpec::Double,
+            Func::Ln | Func::Log | Func::Sec | Func::Csc | Func::Cot => InputSpec::Double,
             Func::ConcatWs => InputSpec::String,
             _ => InputSpec::Custom,
         },
@@ -316,6 +373,41 @@ const fn scalar(
                 | Func::DateAdd
                 | Func::ElementAt
                 | Func::Size
+                | Func::BitCount
+                | Func::BitGet
+                | Func::ShiftLeft
+                | Func::ShiftRight
+                | Func::ShiftRightUnsigned
+                | Func::BRound
+                | Func::Ceil
+                | Func::Floor
+                | Func::Bin
+                | Func::Conv
+                | Func::WidthBucket
+                | Func::Sec
+                | Func::Csc
+                | Func::Cot
+                | Func::Mask
+                | Func::Unhex
+                | Func::Hex
+                | Func::LPad
+                | Func::RPad
+                | Func::ILike
+                | Func::SplitPart
+                | Func::Left
+                | Func::Right
+                | Func::Replace
+                | Func::Concat
+                | Func::Trim
+                | Func::BTrim
+                | Func::LTrim
+                | Func::RTrim
+                | Func::BitLength
+                | Func::OctetLength
+                | Func::CharLength
+                | Func::DateSub
+                | Func::MakeDate
+                | Func::NextDay
         ),
         rejections: match id {
             Func::Cast => &["U-hex-float"],
@@ -424,6 +516,30 @@ const TABLE: &[FuncDef] = {
         scalar(bind_to_date, F::ToDate, "to_date", 1, true, Always, Bound, &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)]),
         scalar(bind_hour, F::Hour, "hour", 1, true, Always, Never, &[]),
         scalar(bind_date_add, F::DateAdd, "date_add", 2, true, StrictRight, Never, &[]),
+        scalar(bind_date_add, F::DateSub, "date_sub", 2, true, StrictRight, Never, &[]),
+        scalar(
+            bind_make_date,
+            F::MakeDate,
+            "make_date",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime),
+                ("ARITHMETIC_OVERFLOW", Ex::Arithmetic),
+            ],
+        ),
+        scalar(
+            bind_next_day,
+            F::NextDay,
+            "next_day",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("ILLEGAL_DAY_OF_WEEK", Ex::SparkIllegalArgument)],
+        ),
         scalar(bind_element_at, F::ElementAt, "element_at", 2, true, StrictRight, Bound, INDEX_ERRORS),
         scalar(bind_index_error, F::InvalidArrayIndex, "invalid_array_index", 2, true, StrictRight, Bound,
             &[("INVALID_ARRAY_INDEX", Ex::ArrayIndexOutOfBounds)]),
@@ -432,6 +548,106 @@ const TABLE: &[FuncDef] = {
         scalar(bind_size, F::Size, "size", 1, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentTimestamp, "current_timestamp", 0, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentDate, "current_date", 0, false, Always, Never, &[]),
+        scalar(bind_bit_count, F::BitCount, "bit_count", 1, true, Always, Never, &[]),
+        scalar(
+            bind_bit_get,
+            F::BitGet,
+            "bit_get",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE", Ex::SparkIllegalArgument)],
+        ),
+        scalar(bind_shift, F::ShiftLeft, "shiftleft", 2, true, StrictRight, Never, &[]),
+        scalar(bind_shift, F::ShiftRight, "shiftright", 2, true, StrictRight, Never, &[]),
+        scalar(bind_shift, F::ShiftRightUnsigned, "shiftrightunsigned", 2, true, StrictRight, Never, &[]),
+        scalar(
+            bind_bround,
+            F::BRound,
+            "bround",
+            1,
+            true,
+            Always,
+            Bound,
+            &[
+                ("ARITHMETIC_OVERFLOW", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION", Ex::Arithmetic),
+            ],
+        ),
+        scalar(
+            bind_ceil_floor,
+            F::Ceil,
+            "ceil",
+            1,
+            true,
+            Always,
+            Bound,
+            &[
+                ("ARITHMETIC_OVERFLOW", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION", Ex::Arithmetic),
+            ],
+        ),
+        scalar(
+            bind_ceil_floor,
+            F::Floor,
+            "floor",
+            1,
+            true,
+            Always,
+            Bound,
+            &[
+                ("ARITHMETIC_OVERFLOW", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION", Ex::Arithmetic),
+                ("NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION", Ex::Arithmetic),
+            ],
+        ),
+        scalar(bind_bin, F::Bin, "bin", 1, true, Always, Never, &[]),
+        scalar(bind_conv, F::Conv, "conv", 3, true, StrictRight, Bound, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
+        scalar(bind_width_bucket, F::WidthBucket, "width_bucket", 4, true, StrictRight, Never, &[]),
+        scalar(bind_trig_recip, F::Sec, "sec", 1, true, Always, Never, &[]),
+        scalar(bind_trig_recip, F::Csc, "csc", 1, true, Always, Never, &[]),
+        scalar(bind_trig_recip, F::Cot, "cot", 1, true, Always, Never, &[]),
+        scalar(bind_mask, F::Mask, "mask", 1, true, Always, Never, &[]),
+        scalar(bind_unhex, F::Unhex, "unhex", 1, true, Always, Never, &[]),
+        scalar(bind_hex, F::Hex, "hex", 1, true, Always, Never, &[]),
+        scalar(bind_pad, F::LPad, "lpad", 2, true, StrictRight, Never, &[]),
+        scalar(bind_pad, F::RPad, "rpad", 2, true, StrictRight, Never, &[]),
+        scalar(
+            bind_ilike,
+            F::ILike,
+            "ilike",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_FORMAT.ESC_AT_THE_END", Ex::PlainAnalysis),
+                ("INVALID_FORMAT.ESC_IN_THE_MIDDLE", Ex::PlainAnalysis),
+            ],
+        ),
+        scalar(
+            bind_split_part,
+            F::SplitPart,
+            "split_part",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_INDEX_OF_ZERO", Ex::Runtime)],
+        ),
+        scalar(bind_left_right, F::Left, "left", 2, true, StrictRight, Never, &[]),
+        scalar(bind_left_right, F::Right, "right", 2, true, StrictRight, Never, &[]),
+        scalar(bind_replace, F::Replace, "replace", 2, true, StrictRight, Never, &[]),
+        scalar(bind_concat, F::Concat, "concat", 0, true, StrictRight, Never, &[]),
+        scalar(bind_trim, F::Trim, "trim", 1, true, StrictRight, Never, &[]),
+        scalar(bind_trim, F::BTrim, "btrim", 1, true, StrictRight, Never, &[]),
+        scalar(bind_trim, F::LTrim, "ltrim", 1, true, StrictRight, Never, &[]),
+        scalar(bind_trim, F::RTrim, "rtrim", 1, true, StrictRight, Never, &[]),
+        scalar(bind_str_len, F::BitLength, "bit_length", 1, true, Always, Never, &[]),
+        scalar(bind_str_len, F::OctetLength, "octet_length", 1, true, Always, Never, &[]),
+        scalar(bind_str_len, F::CharLength, "char_length", 1, true, Always, Never, &[]),
         operator("first", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("last", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("first_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
@@ -944,6 +1160,7 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             arg = local_timestamp(ctx);
             false
         }
+        (T::TimestampNtz, T::Date) => false,
         (T::Timestamp, T::Long) => {
             // Negative microseconds round toward negative infinity, not zero.
             arg = Fn(
@@ -981,6 +1198,7 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         }
         (n, f) if is_numeric(n) && is_fractional(f) => false,
         (n, T::String) if is_integral(n) => false,
+        (T::Binary, T::String) => false,
         (n, T::Boolean) if is_numeric(n) => {
             arg = Arg(0).op("<>", int(0).cast(n));
             false
@@ -1183,7 +1401,7 @@ impl FuncDef {
         if seed != params.seed.is_some()
             || literals.next().is_some()
             || params.target.is_some() != (self.constants.role(n) == Some(ConstRole::TargetType))
-            || !params.options.is_empty()
+            || (!params.options.is_empty() && !matches!(self.id, Func::BitGet | Func::Mask | Func::ILike))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
         {
@@ -1310,9 +1528,15 @@ fn bind_unary(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
     {
         return Expr::lit(Literal::Long(v));
     }
+    if a[0].ty == T::String {
+        a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+    }
     let ty = a[0].ty.clone();
-    if !is_numeric(&ty) {
+    if ty == T::Null {
         return Err(unsupported("unary-minus", "unary minus"));
+    }
+    if !is_numeric(&ty) {
+        return Err(mismatch("unary minus", &a[0], 0, "NUMERIC"));
     }
     let nullable = a[0].nullable;
     let body = if is_integral(&ty) {
@@ -1330,7 +1554,10 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     let t = types::compare_type(&a[0].ty, &a[1].ty, ansi)
         .ok_or_else(|| unsupported("comparison", "comparison"))?;
     if !is_numeric(&t)
-        && !matches!(t, T::Null | T::String | T::Boolean | T::Date | T::Timestamp | T::TimestampNtz)
+        && !matches!(
+            t,
+            T::Null | T::String | T::Binary | T::Boolean | T::Date | T::Timestamp | T::TimestampNtz
+        )
     {
         return Err(unsupported("comparison-type", "comparison type"));
     }
@@ -1764,10 +1991,10 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 }
 
 fn bind_date_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    // DateAdd: date plus INT/SMALLINT/TINYINT days; a string date is cast.
+    // DateAdd / DateSub: date +/- INT/SMALLINT/TINYINT days; a string date is cast.
     if a[0].ty != T::Date {
         if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
-            return Err(mismatch("date_add start date", &a[0], 0, "DATE"));
+            return Err(mismatch(d.name, &a[0], 0, "DATE"));
         }
         a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
     }
@@ -1781,21 +2008,71 @@ fn bind_date_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
             Kind::Lit(Literal::String(v)) => match v.trim().parse::<i32>() {
                 Ok(n) => a[1] = Expr::lit(Literal::Int(n))?,
                 Err(_) => {
-                    return Err(plain_analysis("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER", ["date_add".into()]));
+                    return Err(plain_analysis(
+                        "SECOND_FUNCTION_ARGUMENT_NOT_INTEGER",
+                        [d.name.into()],
+                    ));
                 }
             },
             _ => {
                 return Err(unsupported("date-add-string-days", "legacy non-literal string day count"));
             }
         },
-        _ => return Err(mismatch("date_add days", &a[1], 1, "INT")),
+        _ => return Err(mismatch(d.name, &a[1], 1, "(\"INT\" or \"SMALLINT\" or \"TINYINT\")")),
     }
-    // Date32 casts expose epoch days. Add in i64, then keep the low 32
-    // bits as in Spark DateAdd, including intermediate out-of-calendar dates.
-    let days = Arg(0).cast(&T::Long).op("+", Arg(1).cast(&T::Long));
+    // Date32 casts expose epoch days. Add/Sub in i64, then keep the low 32
+    // bits as in Spark DateAdd/DateSub, including intermediate out-of-calendar dates.
+    let op = if d.id == Func::DateSub { "-" } else { "+" };
+    let days = Arg(0).cast(&T::Long).op(op, Arg(1).cast(&T::Long));
     let body = wrap(days, &T::Int).cast(&T::Int).cast(&T::Date);
     let nullable = a.iter().any(|x| x.nullable);
     d.finish(a, params, T::Date, nullable, ctx, body, false)
+}
+
+fn is_null_lit(e: &Expr) -> bool {
+    matches!(e.kind, Kind::Lit(Literal::Null(_)))
+}
+
+fn bind_make_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if matches!(x.ty, T::Null | T::Byte | T::Short | T::Int | T::String) {
+            if x.ty != T::Int {
+                *x = cast(take(x), &T::Int, ctx)?;
+            }
+        } else {
+            return Err(mismatch("make_date", x, 0, "INT"));
+        }
+    }
+    // PySpark's Connect `collect()` decodes Arrow Date32 via Python `datetime.date`
+    // (years 1..=9999 only), raising client-side `OverflowError` on extended-year
+    // dates (see `g_datetime_special_2`). Guard valid extended-year literal dates
+    // consistently with `from_sql.rs` and `bind_cast` (`U-literal`), while letting
+    // out-of-range years (`|y| > 5_881_580`) and column inputs run the full
+    // proleptic Gregorian kernel (`±999_999_999`).
+    if let Kind::Lit(Literal::Int(y)) = a[0].kind
+        && !(1..=9999).contains(&y)
+        && (-5_877_641..=5_881_580).contains(&y)
+    {
+        return Err(unsupported("literal", "extended-year date"));
+    }
+    let ansi = ctx.mode == Mode::Ansi;
+    let nullable = !ansi || a.iter().any(|x| x.nullable);
+    // Date32 i32 epoch-day overflow throws ARITHMETIC_OVERFLOW in both ANSI and legacy.
+    d.finish(a, params, T::Date, nullable, ctx, Fn("spark_make_date", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+fn bind_next_day(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::Date {
+        if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
+            return Err(mismatch("next_day", &a[0], 0, "DATE"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    }
+    if a[1].ty != T::String {
+        a[1] = cast(take(&mut a[1]), &T::String, ctx)?;
+    }
+    let ansi = ctx.mode == Mode::Ansi;
+    d.finish(a, params, T::Date, true, ctx, Fn("spark_next_day", vec![Arg(0), Arg(1)]), ansi)
 }
 
 // Analyzer-only ELSE arm of a checked, one-based string selection.
@@ -1883,6 +2160,417 @@ fn bind_size(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr
         (length, a[0].nullable)
     };
     d.finish(a, params, T::Int, nullable, ctx, body, false)
+}
+
+fn bind_mask(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Spark `Mask` extends `ExpectsInputTypes` (not `ImplicitCastInputTypes`):
+    // `TypeCoercionHelper.scala:652-662` replaces NullType (including `raise_error`)
+    // with `Literal(null, StringType)` during analysis.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::String));
+    }
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_mask", vec![Arg(0)]), false)
+}
+
+fn bind_unhex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::Binary));
+    }
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    d.finish(a, params, T::Binary, true, ctx, Fn("spark_unhex", vec![Arg(0)]), false)
+}
+
+fn bind_hex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::String));
+    }
+    match a[0].ty {
+        T::Null => {
+            a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+        }
+        T::Byte | T::Short | T::Int => {
+            a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+        }
+        T::Long | T::String | T::Binary => {}
+        _ => return Err(mismatch("hex", &a[0], 0, "(\"BIGINT\" or \"BINARY\" or \"STRING\")")),
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_hex", vec![Arg(0)]), false)
+}
+
+fn bind_pad(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        let default_pad = if a[0].ty == T::Binary {
+            Expr::lit(Literal::Binary(vec![0]))?
+        } else {
+            Expr::lit(Literal::String(" ".into()))?
+        };
+        a.push(default_pad);
+    }
+    let is_binary = (a[0].ty == T::Binary && matches!(a[2].ty, T::Binary | T::Null))
+        || (matches!(a[0].ty, T::Binary | T::Null) && a[2].ty == T::Binary);
+    let str_target = if is_binary { T::Binary } else { T::String };
+    for idx in [0, 2] {
+        if a[idx].ty != str_target {
+            a[idx] = cast(take(&mut a[idx]), &str_target, ctx)?;
+        }
+    }
+    if a[1].ty != T::Int {
+        a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, str_target, nullable, ctx, Fn(d.name, vec![Arg(0), Arg(1), Arg(2)]), false)
+}
+
+fn bind_ilike(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Boolean, nullable, ctx, Fn("spark_ilike", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_split_part(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for idx in [0, 1] {
+        if a[idx].ty != T::String {
+            a[idx] = cast(take(&mut a[idx]), &T::String, ctx)?;
+        }
+    }
+    if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_split_part", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+fn bind_left_right(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Spark `Left` accepts `StringType | BinaryType` and preserves Binary;
+    // `Right` only accepts `StringType`.
+    let out_ty = if d.id == Func::Left && a[0].ty == T::Binary {
+        T::Binary
+    } else {
+        if a[0].ty != T::String {
+            a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+        }
+        T::String
+    };
+    if a[1].ty != T::Int {
+        a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+    }
+    let nullable = a[0].nullable || a[1].nullable;
+    d.finish(a, params, out_ty, nullable, ctx, Fn(d.name, vec![Arg(0), Arg(1)]), false)
+}
+
+fn bind_replace(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::String(String::new()))?);
+    }
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_replace", vec![Arg(0), Arg(1), Arg(2)]), false)
+}
+
+fn bind_concat(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.is_empty() {
+        return Expr::lit(Literal::String(String::new()));
+    }
+    let all_binary = a.iter().any(|x| x.ty == T::Binary)
+        && a.iter().all(|x| matches!(x.ty, T::Binary | T::Null));
+    let target = if all_binary { T::Binary } else { T::String };
+    for x in &mut a {
+        if x.ty != target {
+            *x = cast(take(x), &target, ctx)?;
+        }
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    let tpl_args = (0..a.len()).map(Arg).collect();
+    d.finish(a, params, target, nullable, ctx, Fn("spark_concat", tpl_args), false)
+}
+
+fn bind_trim(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    let tpl_args = (0..a.len()).map(Arg).collect();
+    d.finish(a, params, T::String, nullable, ctx, Fn(d.name, tpl_args), false)
+}
+
+fn bind_str_len(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::Int));
+    }
+    match a[0].ty {
+        T::String | T::Binary => {}
+        _ => a[0] = cast(take(&mut a[0]), &T::String, ctx)?,
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+}
+
+fn bind_bround(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let scale = match constant(&params)? {
+        None => Some(0),
+        Some(Literal::Null(_)) => None,
+        Some(Literal::Byte(n)) => Some(i32::from(*n)),
+        Some(Literal::Short(n)) => Some(i32::from(*n)),
+        Some(Literal::Int(n)) => Some(*n),
+        Some(Literal::Long(n)) => {
+            Some(i32::try_from(*n).map_err(|_| unsupported("round-scale", "scale outside int range"))?)
+        }
+        Some(_) => return Err(unsupported("round-scale", "non-integral scale")),
+    };
+    if matches!(a[0].ty, T::String | T::Null) {
+        a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+    }
+    let t = a[0].ty.clone();
+    if !is_numeric(&t) {
+        return Err(mismatch("bround", &a[0], 0, "NUMERIC"));
+    }
+    let n = scale.unwrap_or(0);
+    let ty = match t {
+        T::Decimal(p, s) => {
+            let (n, least) = (i64::from(n), i64::from(p) - i64::from(s) + 1);
+            let (p, s) = if n < 0 {
+                (least.max(1 - n), 0)
+            } else {
+                (least + n.min(i64::from(s)), n.min(i64::from(s)))
+            };
+            T::Decimal(p.min(38) as u8, s as i8)
+        }
+        _ => t.clone(),
+    };
+    let Some(n) = scale else {
+        return Ok(Expr::null(ty));
+    };
+    // Spark `RoundBase`: negative-scale Decimal throws NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION
+    // in BOTH ANSI and legacy; ANSI negative-scale Integral throws ARITHMETIC_OVERFLOW.
+    let fallible = (matches!(t, T::Decimal(..)) && n < 0)
+        || (ctx.mode == Mode::Ansi && is_integral(&t) && n < 0);
+    // Spark `RoundBase.nullable` is always `true`.
+    d.finish(a, params, ty, true, ctx, Fn("spark_bround", vec![Arg(0)]), fallible)
+}
+
+fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let scale = match constant(&params)? {
+        None => None,
+        Some(Literal::Int(n)) => Some(*n),
+        Some(_) => {
+            return Err(plain_analysis(
+                "NON_FOLDABLE_ARGUMENT",
+                [format!("`{}`", d.name), "`scale`".into(), r#""INT""#.into()],
+            ));
+        }
+    };
+    if let Some(n) = scale {
+        // 2-arg RoundCeil / RoundFloor: input coerces to DecimalType.forType.
+        let (p, s, is_float) = if is_null_lit(&a[0]) {
+            let least = 38i64 - 18 + 1;
+            let (out_p, out_s) = if n < 0 {
+                (least.max(1 - i64::from(n)).min(38) as u8, 0i8)
+            } else {
+                let ns = 18i64.min(i64::from(n));
+                ((least + ns).min(38) as u8, ns as i8)
+            };
+            return Ok(Expr::null(T::Decimal(out_p, out_s)));
+        } else if a[0].ty == T::Null {
+            a[0] = cast(take(&mut a[0]), &T::Decimal(38, 18), ctx)?;
+            (38u8, 18i8, false)
+        } else if let T::Decimal(p, s) = a[0].ty {
+            (p, s, false)
+        } else if let Some((p, s)) = types::integral_decimal(&a[0].ty) {
+            a[0] = cast(take(&mut a[0]), &T::Decimal(p, s), ctx)?;
+            (p, s, false)
+        } else if a[0].ty == T::Float {
+            // Spark `DecimalType.forType(FloatType) = Decimal(14, 7)`; coerced inside kernel.
+            (14u8, 7i8, true)
+        } else if a[0].ty == T::Double {
+            // Spark `DecimalType.forType(DoubleType) = Decimal(30, 15)`; coerced inside kernel.
+            (30u8, 15i8, true)
+        } else {
+            return Err(unsupported("cast-pair", "2-arg ceil/floor requires numeric input"));
+        };
+        let least = i64::from(p) - i64::from(s) + 1;
+        let (out_p, out_s) = if n < 0 {
+            (least.max(1 - i64::from(n)).min(38) as u8, 0i8)
+        } else {
+            let ns = i64::from(s).min(i64::from(n));
+            ((least + ns).min(38) as u8, ns as i8)
+        };
+        // Spark `RoundBase.nullable` is always `true`; negative-scale Decimal overflow
+        // always throws, and ANSI float/double->Decimal overflow throws.
+        let fallible = n < 0 || (is_float && ctx.mode == Mode::Ansi);
+        return d.finish(
+            a,
+            params,
+            T::Decimal(out_p, out_s),
+            true,
+            ctx,
+            Fn(d.name, vec![Arg(0)]),
+            fallible,
+        );
+    }
+    // 1-arg Ceil / Floor
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::Long));
+    }
+    match &a[0].ty {
+        T::Null => {
+            a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+            let fallible = ctx.mode == Mode::Ansi;
+            d.finish(a, params, T::Long, true, ctx, Fn(d.name, vec![Arg(0)]), fallible)
+        }
+        T::Decimal(p, 0) => {
+            let ty = T::Decimal(*p, 0);
+            let nullable = a[0].nullable;
+            d.finish(a, params, ty, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+        }
+        T::Decimal(p, s) => {
+            let out_p = (i32::from(*p) - i32::from(*s) + 1).clamp(1, 38) as u8;
+            let ty = T::Decimal(out_p, 0);
+            let nullable = a[0].nullable;
+            d.finish(a, params, ty, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+        }
+        i if is_integral(i) => {
+            a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+            let nullable = a[0].nullable;
+            d.finish(a, params, T::Long, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+        }
+        T::Float | T::Double | T::String => {
+            a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+            let nullable = a[0].nullable;
+            let fallible = ctx.mode == Mode::Ansi;
+            d.finish(a, params, T::Long, nullable, ctx, Fn(d.name, vec![Arg(0)]), fallible)
+        }
+        _ => Err(mismatch(d.name, &a[0], 0, "NUMERIC")),
+    }
+}
+
+fn bind_bin(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::String));
+    }
+    if a[0].ty != T::Null && a[0].ty != T::String && !is_numeric(&a[0].ty) {
+        return Err(mismatch("bin", &a[0], 0, "BIGINT"));
+    }
+    // Always use Spark's standard `bind_cast` to `BIGINT` in ANSI mode (preserving
+    // `CAST_OVERFLOW` 22003 for `bin(1e30D)` and `bin(18446744073709551616BD)`) and
+    // for integral/string/null inputs. In legacy mode, Float/Double/Decimal pass
+    // directly to `spark.bin@1` for Spark's legacy JVM narrowing semantics.
+    let legacy_narrow = ctx.mode == Mode::Legacy
+        && matches!(a[0].ty, T::Float | T::Double | T::Decimal(..));
+    if !legacy_narrow && a[0].ty != T::Long {
+        a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_bin", vec![Arg(0)]), false)
+}
+
+fn bind_conv(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    for idx in [1, 2] {
+        if a[idx].ty != T::Int {
+            a[idx] = cast(take(&mut a[idx]), &T::Int, ctx)?;
+        }
+    }
+    let fallible = ctx.mode == Mode::Ansi;
+    d.finish(a, params, T::String, true, ctx, Fn("spark_conv", vec![Arg(0), Arg(1), Arg(2)]), fallible)
+}
+
+fn bind_width_bucket(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for idx in 0..3 {
+        if a[idx].ty != T::Double {
+            a[idx] = cast(take(&mut a[idx]), &T::Double, ctx)?;
+        }
+    }
+    if matches!(a[3].ty, T::Decimal(..)) {
+        // Spark casts Decimal numBucket via Cast(..., LongType).
+        a[3] = cast(take(&mut a[3]), &T::Long, ctx)?;
+    } else if a[3].ty != T::Long {
+        a[3] = cast(take(&mut a[3]), &T::Long, ctx)?;
+    }
+    d.finish(
+        a,
+        params,
+        T::Long,
+        true,
+        ctx,
+        Fn("spark_width_bucket", vec![Arg(0), Arg(1), Arg(2), Arg(3)]),
+        false,
+    )
+}
+
+fn bind_trig_recip(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Double, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
+}
+
+fn bind_bit_count(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Spark `BitwiseCount` extends `ExpectsInputTypes` (not `ImplicitCastInputTypes`):
+    // `TypeCoercionHelper.scala:652-662` replaces NullType (including `raise_error`)
+    // with `Literal(null, IntegralType)` during analysis.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Int));
+    }
+    if !is_integral(&a[0].ty) && a[0].ty != T::Boolean {
+        return Err(mismatch("bit_count", &a[0], 0, "(\"INTEGRAL\" or \"BOOLEAN\")"));
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_bit_count", vec![Arg(0)]), false)
+}
+
+fn bind_bit_get(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+    } else if !is_integral(&a[0].ty) {
+        return Err(mismatch("bit_get", &a[0], 0, "INTEGRAL"));
+    }
+    if matches!(a[1].ty, T::Null | T::Byte | T::Short | T::Int) {
+        if a[1].ty != T::Int {
+            a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+        }
+    } else {
+        return Err(mismatch("bit_get", &a[1], 1, "INT"));
+    }
+    let nullable = a[0].nullable || a[1].nullable;
+    d.finish(a, params, T::Byte, nullable, ctx, Fn("spark_bit_get", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_shift(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let target_lhs = match a[0].ty {
+        T::Null | T::Byte | T::Short | T::Int => T::Int,
+        T::Long => T::Long,
+        _ => return Err(mismatch(d.name, &a[0], 0, "(\"INT\" or \"BIGINT\")")),
+    };
+    if a[0].ty != target_lhs {
+        a[0] = cast(take(&mut a[0]), &target_lhs, ctx)?;
+    }
+    if matches!(a[1].ty, T::Null | T::Byte | T::Short | T::Int) {
+        if a[1].ty != T::Int {
+            a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+        }
+    } else {
+        return Err(mismatch(d.name, &a[1], 1, "INT"));
+    }
+    let nullable = a[0].nullable || a[1].nullable;
+    let body = Fn(d.name, vec![Arg(0), Arg(1)]);
+    d.finish(a, params, target_lhs, nullable, ctx, body, false)
 }
 
 fn bind_now(d: FuncDef, _: Vec<Expr>, _: Params, ctx: &Ctx) -> Result<Expr> {

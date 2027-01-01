@@ -1852,7 +1852,7 @@ fn schedule_with(
                         *arg = p.atom(x)?;
                     }
                     if matches!(call.func, WindowFunc::Sum | WindowFunc::Avg)
-                        && !facts::window_agg_safe(call, rows, &p.cols)
+                        && !facts::window_agg_safe(call, &win_order, rows, &p.cols)
                     {
                         return Err(unsupported(
                             "window-call",

@@ -184,6 +184,9 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "WRONG_NUM_ARGS.WITHOUT_SUGGESTION" => (Some("42605"), "The <functionName> requires <expectedNum> parameters but the actual number is <actualNum>. Please, refer to '<docroot>' for a fix.", &["functionName", "expectedNum", "actualNum", "docroot"]),
         "WRONG_NUM_ARGS.WITH_SUGGESTION" => (Some("42605"), "The <functionName> requires <expectedNum> parameters but the actual number is <actualNum>. If you have to call this function with <legacyNum> parameters, set the legacy configuration <legacyConfKey> to <legacyConfValue>.", &["functionName", "expectedNum", "actualNum", "legacyNum", "legacyConfKey", "legacyConfValue"]),
         "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION" => (Some("22003"), "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead.", &["value", "precision", "scale", "config"]),
+        "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION" => (Some("22003"), " The <roundedValue> rounded half up from <originalValue> cannot be represented as Decimal(<precision>, <scale>).", &["roundedValue", "originalValue", "precision", "scale"]),
+        "INVALID_FORMAT.ESC_AT_THE_END" => (Some("42601"), "The format is invalid: <format>. The escape character is not allowed to end with.", &["format"]),
+        "INVALID_FORMAT.ESC_IN_THE_MIDDLE" => (Some("42601"), "The format is invalid: <format>. The escape character is not allowed to precede <char>.", &["format", "char"]),
         "INVALID_INDEX_OF_ZERO" => (Some("22003"), "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).", &[]),
         "INVALID_ARRAY_INDEX" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
         "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
@@ -248,6 +251,11 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE" => (Some("42601"), "Window function <funcName> requires an OVER clause.", &["funcName"]),
         "WINDOW_FUNCTION_NOT_ALLOWED_IN_CLAUSE" => (Some("42601"), "It is not allowed to use window functions inside <clauseName> clause.", &["clauseName"]),
         "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY" => (Some("0A000"), "Unsupported subquery expression: Correlated scalar subqueries can only be used in filters, aggregations, projections, and UPDATE/MERGE/DELETE commands:\n<treeNode>", &["treeNode"]),
+        "INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE" => (Some("22023"), "The value of parameter(s) <parameter> in <functionName> is invalid: expects an integer value in [0, <upper>), but got <invalidValue>.", &["parameter", "functionName", "upper", "invalidValue"]),
+        "NON_FOLDABLE_ARGUMENT" => (Some("42K08"), "The function <funcName> requires the parameter <paramName> to be a foldable expression of the type <paramType>, but the actual argument is a non-foldable.", &["funcName", "paramName", "paramType"]),
+        "DATATYPE_MISMATCH.INPUT_SIZE_NOT_ONE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Length of <exprName> should be 1.", &["sqlExpr", "exprName"]),
+        "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION" => (Some("22023"), "<rangeMessage>.", &["rangeMessage"]),
+        "ILLEGAL_DAY_OF_WEEK" => (Some("22009"), "Illegal input for day of week: <string>.", &["string"]),
         _ => {
             debug_assert!(false, "unregistered Spark condition: {condition}");
             return None;

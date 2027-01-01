@@ -66,11 +66,6 @@ pub fn numbered(s: Status) -> Status {
     if !s.details().is_empty() {
         return s;
     }
-    // The SQL parser reads the unsigned magnitude of a suffixed long
-    // before unary minus. Its range diagnostic cannot be a Spark parse error.
-    if s.message() == "[PARSE_SYNTAX_ERROR] number too large to fit in target type" {
-        return unsupported("suffix", "integer literal outside the SQL parser range");
-    }
     // The SQL parser accepts a different language. Only diagnostics
     // proved by Spark's grammar may escape as PARSE_SYNTAX_ERROR.
     if let Some(reason) = s.message().strip_prefix("[PARSE_SYNTAX_ERROR] ")

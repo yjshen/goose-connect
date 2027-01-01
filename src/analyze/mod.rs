@@ -2797,6 +2797,10 @@ impl Binder<'_> {
                         let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
                         format!("TIMESTAMP '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
                     }
+                    L::TimestampNtz(us) => {
+                        let wall = types::civil_ts(*us);
+                        format!("TIMESTAMP_NTZ '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
+                    }
                     L::Decimal { value, scale, .. } if *scale > 6 => {
                         let digits = value.unsigned_abs().to_string();
                         let exponent = digits.len() as i32 - i32::from(*scale) - 1;
@@ -2895,10 +2899,37 @@ impl Binder<'_> {
                     ("random", _) => format!("rand({})", names.join(", ")),
                     ("div", [l, r]) => format!("({l} div {r})"),
                     ("==" | "=", [l, r]) => format!("({l} = {r})"),
-                    ("+" | "-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>", [l, r]) => {
+                    ("+" | "-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>" | "<<" | ">>" | ">>>", [l, r]) => {
                         format!("({l} {name} {r})")
                     }
-                    ("unary_plus", [a]) => format!("(+ {a})"),
+                    ("unary_plus" | "positive", [a]) => format!("(+ {a})"),
+                    ("ceil", [a]) => format!("CEIL({a})"),
+                    ("floor", [a]) => format!("FLOOR({a})"),
+                    ("sec" | "csc" | "cot", [a]) => format!("{}({a})", name.to_uppercase()),
+                    ("bround", [a]) => format!("bround({a}, 0)"),
+                    ("mask", [a, rest @ ..]) => {
+                        let defs = ["X", "x", "n", "NULL"];
+                        let mut parts = vec![a.clone()];
+                        for i in 0..4 {
+                            parts.push(rest.get(i).cloned().unwrap_or_else(|| defs[i].into()));
+                        }
+                        format!("mask({})", parts.join(", "))
+                    }
+                    ("lpad" | "rpad", [s, len]) => {
+                        if args.first().is_some_and(|x| x.ty == T::Binary) {
+                            format!("{name}({s}, {len}, X'00')")
+                        } else {
+                            format!("{name}({s}, {len},  )")
+                        }
+                    }
+                    ("replace", [s, search]) => format!("replace({s}, {search}, )"),
+                    ("ilike", [s, p, ..]) => format!("ilike({s}, {p})"),
+                    ("assert_true", [c]) => format!("assert_true({c}, '{c}' is not true!)"),
+                    (
+                        "boolean" | "tinyint" | "smallint" | "int" | "bigint" | "float" | "double"
+                        | "decimal" | "string" | "date" | "timestamp" | "binary",
+                        [a],
+                    ) => a.clone(),
                     ("log", [x]) => format!("LOG(E(), {x})"),
                     ("log", [b, x]) => format!("LOG({b}, {x})"),
                     ("round", [x]) => format!("round({x}, 0)"),
@@ -2906,7 +2937,7 @@ impl Binder<'_> {
                     ("unary_minus", [a]) => format!("(- {a})"),
                     _ => format!("{name}({})", names.join(", ")),
                 };
-                let x = expand(&name, args, ctx, &mut self.budget)?;
+                let x = expand(&name, args, &names, &label, ctx, &mut self.budget)?;
                 Ok((label, x))
             }
             E::Window { function, spec, ignore_nulls } => {
@@ -3052,14 +3083,183 @@ fn canonical_name(name: &str) -> &str {
     }
 }
 
-fn expanded(name: &str) -> bool {
-    matches!(name, "between" | "nullif" | "nvl" | "ifnull" | "in" | "elt")
+fn type_ctor_target(name: &str) -> Option<T> {
+    Some(match name {
+        "boolean" => T::Boolean,
+        "tinyint" => T::Byte,
+        "smallint" => T::Short,
+        "int" => T::Int,
+        "bigint" => T::Long,
+        "float" => T::Float,
+        "double" => T::Double,
+        "decimal" => T::Decimal(10, 0),
+        "string" => T::String,
+        "date" => T::Date,
+        "timestamp" => T::Timestamp,
+        "binary" => T::Binary,
+        _ => return None,
+    })
 }
 
-fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Result<Expr> {
+fn expanded(name: &str) -> bool {
+    matches!(
+        name,
+        "between"
+            | "nullif"
+            | "nvl"
+            | "ifnull"
+            | "nvl2"
+            | "nullifzero"
+            | "zeroifnull"
+            | "typeof"
+            | "assert_true"
+            | "in"
+            | "elt"
+    ) || type_ctor_target(name).is_some()
+}
+
+fn expand(
+    name: &str,
+    mut a: Vec<Expr>,
+    arg_names: &[String],
+    call_label: &str,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    if name == "mask" {
+        if a.is_empty() || a.len() > 5 {
+            return Err(unsupported("argument-count", "mask"));
+        }
+        let param_names = ["upperChar", "lowerChar", "digitChar", "otherChar"];
+        let ordinals = ["second", "third", "fourth", "fifth"];
+        let defaults: [Option<char>; 4] = [Some('X'), Some('x'), Some('n'), None];
+        let mut chosen = defaults;
+        for i in 1..a.len() {
+            let p = &a[i];
+            let pname = param_names[i - 1];
+            if !matches!(p.ty, T::String | T::Null) {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        format!(r#""{call_label}""#),
+                        ordinals[i - 1].into(),
+                        r#""STRING""#.into(),
+                        format!(r#""{}""#, arg_names[i]),
+                        format!(r#""{}""#, types::spark_sql_type(&p.ty)),
+                    ],
+                ));
+            }
+            if !p.foldable() {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                    [
+                        format!(r#""{call_label}""#),
+                        format!("`{pname}`"),
+                        r#""STRING""#.into(),
+                        format!(r#""{}""#, arg_names[i]),
+                    ],
+                ));
+            }
+            let folded = if p.atom() {
+                p.clone()
+            } else {
+                simplify::simplify(p.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+            };
+            match &folded.kind {
+                Kind::Lit(L::Null(_)) => chosen[i - 1] = None,
+                Kind::Lit(L::String(s)) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => chosen[i - 1] = Some(ch),
+                        _ => {
+                            return Err(analysis(
+                                "DATATYPE_MISMATCH.INPUT_SIZE_NOT_ONE",
+                                [format!(r#""{call_label}""#), pname.into()],
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                        [
+                            format!(r#""{call_label}""#),
+                            format!("`{pname}`"),
+                            r#""STRING""#.into(),
+                            format!(r#""{}""#, arg_names[i]),
+                        ],
+                    ));
+                }
+            }
+        }
+        let mut params = Params::default();
+        for (k, v) in ["upper", "lower", "digit", "other"].into_iter().zip(chosen) {
+            if let Some(ch) = v {
+                params.options.push((k.into(), ch.to_string()));
+            }
+        }
+        let input = a.remove(0);
+        return Func::Mask.definition().bind_with(vec![input], params, ctx);
+    }
+    if name == "ilike" && a.len() == 3 {
+        let esc = a.pop().unwrap();
+        let folded = if esc.atom() {
+            esc
+        } else {
+            simplify::simplify(esc, false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+        };
+        let esc_ch = match &folded.kind {
+            Kind::Lit(L::String(s)) if s.chars().count() == 1 => s.clone(),
+            _ => return Err(unsupported("sql-expr", "ilike escape must be single-char literal")),
+        };
+        let mut params = Params::default();
+        params.options.push(("escape".into(), esc_ch));
+        return Func::ILike.definition().bind_with(a, params, ctx);
+    }
+    if let Some(target) = type_ctor_target(name) {
+        if a.len() != 1 {
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    format!("`{name}`"),
+                    "1".into(),
+                    a.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
+        }
+        return Func::Cast.definition().bind_with(a, Params::target(target), ctx);
+    }
+    if matches!(name, "ceil" | "ceiling" | "floor") {
+        if a.is_empty() || a.len() > 2 {
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    format!("`{name}`"),
+                    "2".into(),
+                    a.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
+        }
+        if a.len() == 2 {
+            let scale = &a[1];
+            if !scale.foldable()
+                || scale.ty != T::Int
+                || matches!(scale.kind, Kind::Lit(L::Null(_)))
+            {
+                return Err(plain_analysis(
+                    "NON_FOLDABLE_ARGUMENT",
+                    [format!("`{name}`"), "`scale`".into(), r#""INT""#.into()],
+                ));
+            }
+        }
+    }
     if expanded(name) {
         let valid = match name {
-            "between" => a.len() == 3,
+            "between" | "nvl2" => a.len() == 3,
+            "nullifzero" | "zeroifnull" | "typeof" => a.len() == 1,
+            "assert_true" => matches!(a.len(), 1 | 2),
             "in" | "elt" => a.len() >= 2,
             _ => a.len() == 2,
         };
@@ -3068,6 +3268,40 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
         }
         if matches!(name, "nvl" | "ifnull") {
             return Func::Coalesce.bind(a, ctx);
+        }
+        if name == "nvl2" {
+            let cond = Func::IsNotNull.bind(vec![a.remove(0)], ctx)?;
+            let yes = a.remove(0);
+            let no = a.remove(0);
+            return Func::If.bind(vec![cond, yes, no], ctx);
+        }
+        if name == "zeroifnull" {
+            let x = a.remove(0);
+            if x.ty == T::String {
+                if ctx.mode == Mode::Ansi {
+                    let casted = types::implicit_cast(x, &T::Long, ctx)?;
+                    return Func::Coalesce.bind(vec![casted, Expr::lit(L::Long(0))?], ctx);
+                } else {
+                    return Func::Coalesce.bind(vec![x, Expr::lit(L::String("0".into()))?], ctx);
+                }
+            }
+            return Func::Coalesce.bind(vec![x, Expr::lit(L::Int(0))?], ctx);
+        }
+        if name == "typeof" {
+            return Expr::lit(L::String(types::spark_simple_type(&a[0].ty)));
+        }
+        if name == "assert_true" {
+            let mut cond = a.remove(0);
+            if cond.ty == T::Null {
+                cond = types::implicit_cast(cond, &T::Boolean, ctx)?;
+            }
+            let msg = if let Some(m) = a.pop() {
+                m
+            } else {
+                Expr::lit(L::String(format!("'{}' is not true!", arg_names[0])))?
+            };
+            let err = Func::RaiseError.bind(vec![msg], ctx)?;
+            return Func::If.bind(vec![cond, Expr::null(T::Null), err], ctx);
         }
         budget.charge(a.len())?;
         if name == "in" {
@@ -3104,6 +3338,9 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
             let lo = compare(Func::Ge, a.remove(0))?;
             let hi = compare(Func::Le, a.remove(0))?;
             Func::And.bind(vec![lo, hi], ctx)?
+        } else if name == "nullifzero" {
+            let eq = Func::Eq.bind(vec![atom.clone(), Expr::lit(L::Int(0))?], ctx)?;
+            Func::If.bind(vec![eq, Expr::null(atom.ty.clone()), atom], ctx)?
         } else {
             let eq = Func::Eq.bind(vec![atom.clone(), a.remove(0)], ctx)?;
             Func::If.bind(vec![eq, Expr::null(atom.ty.clone()), atom], ctx)?
@@ -3128,6 +3365,13 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
         }
     }
     let def = scalar::lookup(canonical)?;
+    // Spark's public 2-arg `trim(trimStr, str)`, `ltrim(trimStr, str)`, and
+    // `rtrim(trimStr, str)` take `trimStr` first, whereas `btrim(str, trimStr)`
+    // takes `str` first. Normalize once to `[srcStr, trimStr]` here so
+    // `bind_trim` stays idempotent during `simplify` re-binding.
+    if a.len() == 2 && matches!(canonical, "trim" | "ltrim" | "rtrim") {
+        a.swap(0, 1);
+    }
     for (i, x) in a.iter_mut().enumerate() {
         if def.folds_argument(i) && x.foldable() && !x.atom() {
             *x = simplify::simplify(
@@ -3140,6 +3384,9 @@ fn expand(name: &str, mut a: Vec<Expr>, ctx: &Ctx, budget: &mut Budget) -> Resul
         }
     }
     let (args, mut params) = def.extract(a)?;
+    if name == "getbit" {
+        params.options.push(("alias".into(), "getbit".into()));
+    }
     if canonical != name {
         if args.iter().any(|x| !types::is_numeric(&x.ty)) {
             return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));

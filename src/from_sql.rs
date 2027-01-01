@@ -1,5 +1,7 @@
 //! Spark SQL text -> IR, via sqlparser-rs's SparkSqlDialect.
 
+use std::cell::RefCell;
+
 use sqlparser::ast as sql;
 use sqlparser::dialect::{Dialect, SparkSqlDialect};
 use sqlparser::keywords::Keyword as K;
@@ -198,17 +200,6 @@ fn check_tokens(p: &Parser) -> Result<(), Status> {
         }
         let Some(a) = prior else { continue };
         match (&a.token, &b.token) {
-            // A suffix can look like an alias. "10 Y" is still a named expression.
-            (Token::Number(..), Token::Word(w))
-                if a.span.end == b.span.start
-                    && w.quote_style.is_none()
-                    && matches!(
-                        w.value.to_ascii_uppercase().as_str(),
-                        "Y" | "S" | "L" | "F" | "D" | "BD"
-                    ) =>
-            {
-                return Err(crate::unsupported("suffix", "sql numeric suffix"));
-            }
             (
                 Token::Word(w),
                 Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) | Token::Number(..),
@@ -280,6 +271,28 @@ fn command(s: &str) -> Result<Option<Statement>, Status> {
     Ok(None)
 }
 
+thread_local! {
+    static LIT_PREFIX: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+struct LitPrefixGuard {
+    prev: String,
+}
+
+impl LitPrefixGuard {
+    fn set(prefix: String) -> Self {
+        let prev = LIT_PREFIX.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prefix));
+        Self { prev }
+    }
+}
+
+impl Drop for LitPrefixGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        LIT_PREFIX.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
 pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     use sql::{ObjectType as O, Statement as S};
 
@@ -287,7 +300,8 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     if let Some(stmt) = command(sql)? {
         return Ok(stmt);
     }
-    let normalized = spark_strings(sql)?;
+    let (normalized, lit_prefix) = spark_strings(sql)?;
+    let _lit_guard = LitPrefixGuard::set(lit_prefix);
     let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
     check_tokens(&p)?;
     while p.consume_token(&Token::SemiColon) {}
@@ -356,7 +370,8 @@ pub fn parse_query(sql: &str) -> Result<Plan, Status> {
 
 #[allow(dead_code, reason = "Connect expression parsing is not wired up yet")]
 pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
-    let normalized = spark_strings(sql)?;
+    let (normalized, lit_prefix) = spark_strings(sql)?;
+    let _lit_guard = LitPrefixGuard::set(lit_prefix);
     let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
     check_tokens(&p)?;
     let item = p.parse_select_item().map_err(syntax)?;
@@ -447,10 +462,10 @@ fn query(q: &sql::Query) -> Result<Plan, Status> {
 fn limit_value(e: &sql::Expr, name: &str) -> Result<i64, Status> {
     match expr(e)? {
         Expr::Literal(Literal::Int(n)) => Ok(n.into()),
-        Expr::Literal(Literal::Long(_)) => Err(frontend(
+        Expr::Literal(Literal::Long(v)) => Err(frontend(
             Analysis,
             "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE",
-            [e.to_string(), name.into(), r#""BIGINT""#.into()],
+            [format!("{v}L"), name.into(), r#""BIGINT""#.into()],
         )),
         _ => Err(crate::unsupported("limit-expr", "sql non-integer LIMIT or OFFSET")),
     }
@@ -910,6 +925,8 @@ fn binary(op: &sql::BinaryOperator) -> Result<&'static str, Status> {
         B::And => "and",
         B::Or => "or",
         B::StringConcat => "concat",
+        B::PGBitwiseShiftLeft => "<<",
+        B::PGBitwiseShiftRight => ">>",
         _ => return Err(crate::unsupported("binary-operator", format!("sql binary operator {op}"))),
     })
 }
@@ -978,15 +995,18 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::UnaryOp { op, expr: child } => match op {
             U::Plus => call("unary_plus", vec![expr(child)?]),
             U::Minus => {
-                // Fold the sign before choosing a width, including i32::MIN and i64::MIN.
-                if let E::Value(v) = child.as_ref()
+                // Fold the sign before choosing a width, including signed minimums
+                // (-128Y, -32768S, -2147483648, -9223372036854775808L) and float/BD ranges.
+                if let Some((tag, raw)) = extract_suffixed_lit(child) {
+                    Expr::Literal(parse_suffixed_literal(tag, &format!("-{raw}"))?)
+                } else if let E::Value(v) = child.as_ref()
                     && let sql::Value::Number(n, false) = &v.value
                 {
                     Expr::Literal(number(&format!("-{n}"))?)
                 } else if let E::Value(v) = child.as_ref()
                     && let sql::Value::Number(n, true) = &v.value
                 {
-                    Expr::Literal(Literal::Long(format!("-{n}").parse().map_err(syntax)?))
+                    Expr::Literal(parse_suffixed_literal("l", &format!("-{n}"))?)
                 } else {
                     call("unary_minus", vec![expr(child)?])
                 }
@@ -1031,13 +1051,21 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::Between { expr: x, low, high, negated } => {
             negate(call("between", vec![expr(x)?, expr(low)?, expr(high)?]), *negated)
         }
-        E::Like { expr: x, pattern, negated, any, escape_char }
-        | E::ILike { expr: x, pattern, negated, any, escape_char } => {
+        E::Like { expr: x, pattern, negated, any, escape_char } => {
             if escape_char.is_some() || *any {
                 return Err(unsup("LIKE ESCAPE or ANY"));
             }
-            let op = if matches!(e, E::Like { .. }) { "like" } else { "ilike" };
-            negate(call(op, vec![expr(x)?, expr(pattern)?]), *negated)
+            negate(call("like", vec![expr(x)?, expr(pattern)?]), *negated)
+        }
+        E::ILike { expr: x, pattern, negated, any, escape_char } => {
+            if *any {
+                return Err(unsup("ILIKE ANY"));
+            }
+            let mut args = vec![expr(x)?, expr(pattern)?];
+            if let Some(esc) = escape_char {
+                args.push(expr(esc)?);
+            }
+            negate(call("ilike", args), *negated)
         }
         E::RLike { expr: x, pattern, negated, .. } => {
             negate(call("rlike", vec![expr(x)?, expr(pattern)?]), *negated)
@@ -1082,7 +1110,13 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 keep_name: false,
             }
         }
-        E::Function(f) => function(f, depth + 1, windows)?,
+        E::Function(f) => {
+            if let Some((tag, raw)) = extract_suffixed_lit(e) {
+                Expr::Literal(parse_suffixed_literal(tag, raw)?)
+            } else {
+                function(f, depth + 1, windows)?
+            }
+        }
         // sqlparser gives these ordinary Spark calls their own AST nodes.
         E::Ceil { expr: x, field } | E::Floor { expr: x, field } => {
             let mut args = vec![expr(x)?];
@@ -1102,8 +1136,17 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             // then prints as substring even when spelled SUBSTR.
             call(if *shorthand && *special { "substr" } else { "substring" }, args)
         }
-        E::Trim { expr: x, trim_where: None, trim_what: None, trim_characters: None } => {
-            call("trim", vec![expr(x)?])
+        E::Trim { expr: x, trim_where, trim_what, trim_characters: None } => {
+            let func = match trim_where {
+                Some(sql::TrimWhereField::Leading) => "ltrim",
+                Some(sql::TrimWhereField::Trailing) => "rtrim",
+                Some(sql::TrimWhereField::Both) | None => "trim",
+            };
+            let args = match trim_what {
+                Some(what) => vec![expr(what)?, expr(x)?],
+                None => vec![expr(x)?],
+            };
+            call(func, args)
         }
         E::Struct { values, fields } if fields.is_empty() => {
             call("struct", values.iter().map(expr).collect::<Result<_, _>>()?)
@@ -1123,14 +1166,74 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
 
 // --- literals ------------------------------------------------------------------------
 
+/// Exact decimal magnitude check against `max_sig * 10^(max_exp - (max_sig.len() - 1))`,
+/// matching Spark's `BigDecimal(raw)` comparison against `Float.MaxValue` / `Double.MaxValue`
+/// without IEEE-754 rounding before the range check.
+fn decimal_abs_within_max(raw: &str, max_sig: &str, max_exp: i64) -> Result<bool, Status> {
+    let unsigned = raw
+        .strip_prefix('-')
+        .or_else(|| raw.strip_prefix('+'))
+        .unwrap_or(raw);
+    let (mantissa, exp_opt) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = String::with_capacity(whole.len() + frac.len());
+    digits.push_str(whole);
+    digits.push_str(frac);
+    let Some(first_nz) = digits.bytes().position(|b| b != b'0') else {
+        return Ok(true); // Exact zero is always in range.
+    };
+    let exp: i128 = match exp_opt {
+        None => 0,
+        Some(es) => match es.parse::<i64>() {
+            Ok(v) => i128::from(v),
+            Err(_) => {
+                // Huge exponent: negative underflows to 0 (in range), positive overflows.
+                return Ok(es.starts_with('-'));
+            }
+        },
+    };
+    let norm_exp = exp + (whole.len() as i128) - 1 - (first_nz as i128);
+    let norm_sig = digits[first_nz..].trim_end_matches('0');
+    Ok(match norm_exp.cmp(&i128::from(max_exp)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => norm_sig <= max_sig,
+    })
+}
+
+const MAX_FLOAT_SIG: &str = "34028234663852886";
+const MAX_FLOAT_EXP: i64 = 38;
+const MAX_DOUBLE_SIG: &str = "17976931348623157";
+const MAX_DOUBLE_EXP: i64 = 308;
+
 fn number(s: &str) -> Result<Literal, Status> {
     if s.contains(['e', 'E']) {
+        if !decimal_abs_within_max(s, MAX_DOUBLE_SIG, MAX_DOUBLE_EXP)? {
+            return Err(frontend(
+                Parse,
+                "INVALID_NUMERIC_LITERAL_RANGE",
+                [
+                    s.into(),
+                    "double".into(),
+                    "-1.7976931348623157E+308".into(),
+                    "1.7976931348623157E+308".into(),
+                ],
+            ));
+        }
         let value: f64 = s.parse().map_err(syntax)?;
         if !value.is_finite() {
             return Err(frontend(
                 Parse,
                 "INVALID_NUMERIC_LITERAL_RANGE",
-                [s.into(), "DOUBLE".into(), f64::MIN.to_string(), f64::MAX.to_string()],
+                [
+                    s.into(),
+                    "double".into(),
+                    "-1.7976931348623157E+308".into(),
+                    "1.7976931348623157E+308".into(),
+                ],
             ));
         }
         return Ok(Literal::Double(value));
@@ -1158,10 +1261,204 @@ fn number(s: &str) -> Result<Literal, Status> {
     Ok(Literal::Decimal { value, precision: precision as u8, scale: scale as i8 })
 }
 
+fn extract_suffixed_lit(e: &sql::Expr) -> Option<(&'static str, &str)> {
+    let sql::Expr::Function(f) = e else { return None };
+    if f.over.is_some() || f.filter.is_some() || f.null_treatment.is_some() || !f.within_group.is_empty() {
+        return None;
+    }
+    let [ident] = f.name.0.as_slice() else { return None };
+    let ident = ident.as_ident()?;
+    if ident.quote_style != Some('`') {
+        return None;
+    }
+    let tag = LIT_PREFIX.with(|cell| {
+        let prefix = cell.borrow();
+        if prefix.is_empty() {
+            return None;
+        }
+        let suffix = ident.value.strip_prefix(prefix.as_str())?;
+        Some(match suffix {
+            "y$" => "y",
+            "s$" => "s",
+            "l$" => "l",
+            "f$" => "f",
+            "d$" => "d",
+            "bd$" => "bd",
+            _ => return None,
+        })
+    })?;
+    let sql::FunctionArguments::List(list) = &f.args else { return None };
+    let [sql::FunctionArg::Unnamed(sql::FunctionArgExpr::Expr(sql::Expr::Value(v)))] =
+        list.args.as_slice()
+    else {
+        return None;
+    };
+    let sql::Value::SingleQuotedString(raw) = &v.value else { return None };
+    Some((tag, raw.as_str()))
+}
+
+fn parse_suffixed_literal(tag: &str, raw: &str) -> Result<Literal, Status> {
+    match tag {
+        "y" => raw.parse::<i8>().map(Literal::Byte).map_err(|_| {
+            frontend(
+                Parse,
+                "INVALID_NUMERIC_LITERAL_RANGE",
+                [raw.into(), "tinyint".into(), i8::MIN.to_string(), i8::MAX.to_string()],
+            )
+        }),
+        "s" => raw.parse::<i16>().map(Literal::Short).map_err(|_| {
+            frontend(
+                Parse,
+                "INVALID_NUMERIC_LITERAL_RANGE",
+                [raw.into(), "smallint".into(), i16::MIN.to_string(), i16::MAX.to_string()],
+            )
+        }),
+        "l" => raw.parse::<i64>().map(Literal::Long).map_err(|_| {
+            frontend(
+                Parse,
+                "INVALID_NUMERIC_LITERAL_RANGE",
+                [raw.into(), "bigint".into(), i64::MIN.to_string(), i64::MAX.to_string()],
+            )
+        }),
+        "f" => {
+            if !decimal_abs_within_max(raw, MAX_FLOAT_SIG, MAX_FLOAT_EXP)? {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_NUMERIC_LITERAL_RANGE",
+                    [
+                        raw.into(),
+                        "float".into(),
+                        "-3.4028234663852886E+38".into(),
+                        "3.4028234663852886E+38".into(),
+                    ],
+                ));
+            }
+            let v32: f32 = raw.parse().map_err(syntax)?;
+            if !v32.is_finite() {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_NUMERIC_LITERAL_RANGE",
+                    [
+                        raw.into(),
+                        "float".into(),
+                        "-3.4028234663852886E+38".into(),
+                        "3.4028234663852886E+38".into(),
+                    ],
+                ));
+            }
+            Ok(Literal::Float(v32))
+        }
+        "d" => {
+            if !decimal_abs_within_max(raw, MAX_DOUBLE_SIG, MAX_DOUBLE_EXP)? {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_NUMERIC_LITERAL_RANGE",
+                    [
+                        raw.into(),
+                        "double".into(),
+                        "-1.7976931348623157E+308".into(),
+                        "1.7976931348623157E+308".into(),
+                    ],
+                ));
+            }
+            let v64: f64 = raw.parse().map_err(syntax)?;
+            if !v64.is_finite() {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_NUMERIC_LITERAL_RANGE",
+                    [
+                        raw.into(),
+                        "double".into(),
+                        "-1.7976931348623157E+308".into(),
+                        "1.7976931348623157E+308".into(),
+                    ],
+                ));
+            }
+            Ok(Literal::Double(v64))
+        }
+        "bd" => parse_bigdecimal_literal(raw),
+        _ => Err(syntax("unknown numeric suffix")),
+    }
+}
+
+/// Parses a Spark `BIGDECIMAL_LITERAL` (`...BD`), matching Java `BigDecimal` +
+/// Spark `Decimal.apply(java.math.BigDecimal)` precision, scale, and `ParseException`.
+fn parse_bigdecimal_literal(raw: &str) -> Result<Literal, Status> {
+    let (mantissa, exp) = match raw.find(['e', 'E']) {
+        Some(idx) => {
+            let exp: i64 = raw[idx + 1..].parse().map_err(|_| {
+                frontend(
+                    Parse,
+                    "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+                    [raw.into(), "38".into()],
+                )
+            })?;
+            (&raw[..idx], exp)
+        }
+        None => (raw, 0i64),
+    };
+    let (neg, unsigned_m) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let (whole, frac) = unsigned_m.split_once('.').unwrap_or((unsigned_m, ""));
+    let mut digits = String::with_capacity(whole.len() + frac.len());
+    digits.push_str(whole);
+    digits.push_str(frac);
+    let trimmed = digits.trim_start_matches('0');
+    let is_zero = trimmed.is_empty();
+    let bd_precision: i64 = if is_zero { 1 } else { trimmed.len() as i64 };
+    let bd_scale: i64 = (frac.len() as i64).saturating_sub(exp);
+
+    let (precision, scale, trail_zeros): (i64, i64, u32) = if bd_scale < 0 {
+        let tz = bd_scale.unsigned_abs();
+        let p = bd_precision.saturating_add(i64::try_from(tz).unwrap_or(i64::MAX));
+        (p, 0, u32::try_from(tz).unwrap_or(u32::MAX))
+    } else {
+        (bd_precision.max(bd_scale), bd_scale, 0)
+    };
+    if precision > 38 || scale > 38 {
+        return Err(frontend(
+            Parse,
+            "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+            [precision.to_string(), "38".into()],
+        ));
+    }
+    let mut value: i128 = if is_zero {
+        0
+    } else {
+        trimmed.parse::<i128>().map_err(syntax)?
+    };
+    if trail_zeros > 0 && value != 0 {
+        let mul = 10i128.checked_pow(trail_zeros).ok_or_else(|| {
+            frontend(
+                Parse,
+                "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+                [precision.to_string(), "38".into()],
+            )
+        })?;
+        value = value.checked_mul(mul).ok_or_else(|| {
+            frontend(
+                Parse,
+                "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+                [precision.to_string(), "38".into()],
+            )
+        })?;
+    }
+    if neg && value != 0 {
+        value = -value;
+    }
+    Ok(Literal::Decimal { value, precision: precision as u8, scale: scale as i8 })
+}
+
 // SqlBaseLexer.g4:631-697. IDENTIFIER can start with a digit. An
 // equal-length number wins, but a longer identifier wins over any suffix.
 // A dotted decimal is legal only at an isValidDecimal boundary.
-fn numeric_token(first: char, it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String, Status> {
+fn numeric_token(
+    first: char,
+    it: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    lit_prefix: &str,
+) -> Result<String, Status> {
     let mut token = first.to_string();
     while let Some(c) = it.next_if(char::is_ascii_digit) {
         token.push(c);
@@ -1197,10 +1494,13 @@ fn numeric_token(first: char, it: &mut std::iter::Peekable<std::str::Chars<'_>>)
             Err(frontend(Analysis, "INVALID_EXTRACT_BASE_FIELD_TYPE", [token, "DECIMAL".into()]))
         }
         "" => Ok(token),
-        "L" if integer => Ok(token + "L"),
+        "Y" if integer => Ok(format!("`{lit_prefix}y$`('{token}')")),
+        "S" if integer => Ok(format!("`{lit_prefix}s$`('{token}')")),
+        "L" if integer => Ok(format!("`{lit_prefix}l$`('{token}')")),
         "L" if token.contains('.') => Err(syntax("fractional long suffix")),
-        "Y" | "S" if integer => Err(crate::unsupported("suffix", "sql numeric suffix")),
-        "F" | "D" | "BD" => Err(crate::unsupported("suffix", "sql numeric suffix")),
+        "F" => Ok(format!("`{lit_prefix}f$`('{token}')")),
+        "D" => Ok(format!("`{lit_prefix}d$`('{token}')")),
+        "BD" => Ok(format!("`{lit_prefix}bd$`('{token}')")),
         _ if !tail.is_ascii() || token.contains(['+', '-']) => {
             Err(crate::unsupported("sql-token", "ambiguous numeric token boundary"))
         }
@@ -1214,7 +1514,7 @@ fn numeric_token(first: char, it: &mut std::iter::Peekable<std::str::Chars<'_>>)
 
 // SparkParserUtils builds Java UTF-16 strings. Delay UTF-8 encoding until
 // all adjacent string tokens have been joined, including across comments.
-fn spark_strings(sql: &str) -> Result<String, Status> {
+fn spark_strings(sql: &str) -> Result<(String, String), Status> {
     fn flush(out: &mut String, pending: &mut Option<Vec<u16>>) {
         if let Some(units) = pending.take() {
             out.push('\'');
@@ -1229,6 +1529,17 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
             out.push('\'');
         }
     }
+
+    // Choose a sentinel prefix guaranteed absent from the raw user SQL so no
+    // user-written backtick identifier can collide with rewritten numeric suffixes.
+    let mut nonce = 0u32;
+    let lit_prefix = loop {
+        let cand = format!("__spark_lit{nonce}_");
+        if !sql.contains(&cand) {
+            break cand;
+        }
+        nonce += 1;
+    };
 
     let mut out = String::with_capacity(sql.len());
     let mut it = sql.chars().peekable();
@@ -1315,7 +1626,7 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
                 }
             }
         } else if c.is_ascii_digit() || c == '.' && it.peek().is_some_and(char::is_ascii_digit) {
-            out.push_str(&numeric_token(c, &mut it)?);
+            out.push_str(&numeric_token(c, &mut it, &lit_prefix)?);
         } else if c.is_alphabetic() || c == '_' {
             let mut word = c.to_string();
             while let Some(ch) = it.next_if(|x| x.is_alphanumeric() || *x == '_') {
@@ -1363,7 +1674,7 @@ fn spark_strings(sql: &str) -> Result<String, Status> {
         }
     }
     flush(&mut out, &mut pending);
-    Ok(out)
+    Ok((out, lit_prefix))
 }
 
 fn string_literal(text: &str, out: &mut Vec<u16>) -> Result<(), Status> {
@@ -1844,11 +2155,41 @@ mod tests {
             ("DATE '1969-12-31'", L::Date(-1)),
             ("TIMESTAMP '1970-01-01 00:00:01.123456'", L::LocalTimestamp(1_123_456)),
             ("TIMESTAMP_NTZ '1969-12-31 23:59:59.999999'", L::TimestampNtz(-1)),
+            ("X''", L::Binary(vec![])),
+            ("X'1'", L::Binary(vec![1])),
             ("X'0A'", L::Binary(vec![10])),
             ("1L", L::Long(1)),
+            ("-9223372036854775808L", L::Long(i64::MIN)),
+            ("127Y", L::Byte(127)),
+            ("-128Y", L::Byte(-128)),
+            ("32767S", L::Short(32767)),
+            ("-32768S", L::Short(-32768)),
+            ("1.5F", L::Float(1.5)),
+            ("-.10f", L::Float(-0.1)),
+            ("1.5D", L::Double(1.5)),
+            ("5e36BD", L::Decimal { value: 5 * 10i128.pow(36), precision: 37, scale: 0 }),
+            ("123.0E-28BD", L::Decimal { value: 1230, precision: 29, scale: 29 }),
         ] {
             assert_eq!(parse_expr(s).unwrap(), Expr::Literal(expected), "{s}");
         }
+        for bad in ["128Y", "32768S", "9223372036854775808L", "-3.4028235E39f", "1E309D"] {
+            assert!(
+                parse_expr(bad).unwrap_err().message().contains("INVALID_NUMERIC_LITERAL_RANGE"),
+                "{bad}"
+            );
+        }
+        assert!(
+            parse_expr("1.20E-38BD")
+                .unwrap_err()
+                .message()
+                .contains("DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION")
+        );
+        assert!(
+            parse_expr("X'XuZ'")
+                .unwrap_err()
+                .message()
+                .contains("INVALID_TYPED_LITERAL")
+        );
     }
 
     #[test]
@@ -1868,11 +2209,11 @@ mod tests {
             assert_eq!(parse_expr(text).unwrap(), Expr::Literal(Literal::String(expected.into())));
         }
         for id in ["1a", "1_000", "1e5x", "1id", "1L2", "2d2"] {
-            assert_eq!(spark_strings(id).unwrap(), format!("`{id}`"));
+            assert_eq!(spark_strings(id).unwrap().0, format!("`{id}`"));
         }
         assert!(parse_query("SELECT CASE END").is_ok());
         assert!(parse_query("SELECT offset FROM range(3) LIMIT 1").is_ok());
-        assert_eq!(spark_strings("1e-4").unwrap(), "1e-4");
+        assert_eq!(spark_strings("1e-4").unwrap().0, "1e-4");
         assert!(parse_expr("1.5a").unwrap_err().message().contains("INVALID_EXTRACT_BASE_FIELD_TYPE"));
         assert!(parse_expr(".1e").unwrap_err().message().contains("PARSE_SYNTAX_ERROR"));
         assert!(parse_expr("1$abc").unwrap_err().message().contains("U-sql-token"));
@@ -2113,8 +2454,6 @@ mod tests {
             assert!(err.message().contains("sql "), "{s}: {err}");
         }
         for s in [
-            "10Y",
-            "1.5BD",
             "INTERVAL '1' DAY",
             "INTERVAL '1 day'",
             "first(a IGNORE NULLS)",

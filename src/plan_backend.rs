@@ -13,6 +13,8 @@ mod gate_p2_tests;
 mod gate_p3_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave1_tests;
 
 use std::sync::Arc;
 use std::time::Duration;

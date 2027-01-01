@@ -1,0 +1,57 @@
+//! Startup-loaded native Rust Spark scalar kernels and aggregate UDAFs
+//! registered with GooseDB's [`UdfRegistryBuilder`].
+//!
+//! All kernels are vectorized over dense flat batches, carry zero SQL template
+//! or `DECIMAL(38,0)` widening overhead, and surface exact Spark error metadata
+//! through GooseDB's structured [`goose_common::UserErrorDetail`] channel.
+
+use std::sync::Arc;
+
+use goose_function::{FunctionError, UdfRegistry, UdfRegistryBuilder};
+
+mod agg;
+mod arith;
+mod bitwise;
+mod datetime;
+mod decimal;
+mod math;
+mod raise_error;
+mod string;
+pub(crate) mod vec_util;
+
+pub use agg::{SparkAggMode, SparkAggPayload};
+pub use bitwise::BitGetPayload;
+pub use datetime::AnsiPayload;
+pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
+pub use raise_error::{RaiseErrorPayload, format_raise_param};
+pub use string::{ILikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload};
+
+/// Namespace shared by all Spark scalar kernels and UDAFs.
+pub const SPARK_NAMESPACE: &str = "spark";
+
+/// Wire version of all Spark kernels.
+pub const KERNEL_VERSION: u32 = 1;
+
+/// Registers all Spark scalar kernels and UDAFs on `builder`.
+pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
+    raise_error::register(builder)?;
+    arith::register(builder)?;
+    bitwise::register(builder)?;
+    datetime::register(builder)?;
+    math::register(builder)?;
+    string::register(builder)?;
+    agg::register(builder)?;
+    Ok(())
+}
+
+/// Alias matching `register_spark_kernels` for callers expecting `register_spark_udfs`.
+pub fn register_spark_udfs(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
+    register_spark_kernels(builder)
+}
+
+/// Builds an immutable startup [`UdfRegistry`] preloaded with all Spark kernels and UDAFs.
+pub fn spark_udf_registry() -> Arc<UdfRegistry> {
+    let mut builder = UdfRegistry::builder();
+    register_spark_kernels(&mut builder).expect("Spark kernel registration must succeed");
+    Arc::new(builder.build())
+}

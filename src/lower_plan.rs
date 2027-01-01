@@ -36,8 +36,9 @@ use crate::logical::{
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    KERNEL_VERSION, RaiseErrorPayload, SPARK_NAMESPACE, SparkAggMode, SparkAggPayload,
-    format_raise_param,
+    AnsiPayload, BRoundPayload, BitGetPayload, CeilFloorPayload, ConvPayload, ILikePayload,
+    KERNEL_VERSION, MaskPayload, RaiseErrorPayload, SPARK_NAMESPACE, SparkAggMode, SparkAggPayload,
+    StrLenMode, StrLenPayload, TrimMode, TrimPayload, format_raise_param,
 };
 use crate::types::Phys;
 
@@ -3397,6 +3398,419 @@ impl PlanBuilder<'_> {
                     operand: None,
                     when_then,
                     else_expr: Some(else_expr),
+                })
+            }
+            Func::BitCount => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "bit_count".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::BitGet => {
+                let target = self.lower_call_arg(bound, args, 0, env)?;
+                let pos = self.lower_call_arg(bound, args, 1, env)?;
+                let func_name = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "alias")
+                    .map_or("bit_get", |(_, v)| v.as_str())
+                    .to_owned();
+                let payload = BitGetPayload { func_name }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "bit_get".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![target, pos],
+                })
+            }
+            Func::ShiftLeft | Func::ShiftRight | Func::ShiftRightUnsigned => {
+                let lhs = self.lower_call_arg(bound, args, 0, env)?;
+                let rhs = self.lower_call_arg(bound, args, 1, env)?;
+                let name = match bound.def.id {
+                    Func::ShiftLeft => "shift_left",
+                    Func::ShiftRight => "shift_right",
+                    Func::ShiftRightUnsigned => "shift_right_unsigned",
+                    _ => unreachable!(),
+                };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![lhs, rhs],
+                })
+            }
+            Func::BRound => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let scale = match bound.params.literals.first().map(|(_, l)| l) {
+                    Some(L::Byte(n)) => i32::from(*n),
+                    Some(L::Short(n)) => i32::from(*n),
+                    Some(L::Int(n)) => *n,
+                    Some(L::Long(n)) => *n as i32,
+                    _ => 0,
+                };
+                let (out_p, out_s) = match ret_ty {
+                    T::Decimal(p, s) => (Some(*p), Some(*s)),
+                    _ => (None, None),
+                };
+                let payload = BRoundPayload {
+                    scale,
+                    ansi: self.ansi,
+                    out_p,
+                    out_s,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "bround".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::Ceil | Func::Floor => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let scale = bound.params.literals.first().and_then(|(_, l)| match l {
+                    L::Int(n) => Some(*n),
+                    _ => None,
+                });
+                let (out_p, out_s) = match ret_ty {
+                    T::Decimal(p, s) => (Some(*p), Some(*s)),
+                    _ => (None, None),
+                };
+                let payload = CeilFloorPayload {
+                    scale,
+                    ansi: self.ansi,
+                    out_p,
+                    out_s,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                let name = if bound.def.id == Func::Ceil { "ceil" } else { "floor" };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::Bin => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "bin".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::Conv => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                let payload = ConvPayload { ansi: self.ansi }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "conv".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::WidthBucket => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                let a3 = self.lower_call_arg(bound, args, 3, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "width_bucket".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1, a2, a3],
+                })
+            }
+            Func::Sec | Func::Csc | Func::Cot => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let name = match bound.def.id {
+                    Func::Sec => "sec",
+                    Func::Csc => "csc",
+                    Func::Cot => "cot",
+                    _ => unreachable!(),
+                };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::Mask => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let opt_char = |key: &str| {
+                    bound
+                        .params
+                        .options
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .and_then(|(_, v)| v.chars().next())
+                };
+                let payload = MaskPayload {
+                    upper: opt_char("upper"),
+                    lower: opt_char("lower"),
+                    digit: opt_char("digit"),
+                    other: opt_char("other"),
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "mask".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::Unhex | Func::Hex => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let name = if bound.def.id == Func::Unhex { "unhex" } else { "hex" };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::LPad | Func::RPad => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                let name = if bound.def.id == Func::LPad { "lpad" } else { "rpad" };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::ILike => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let escape = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "escape")
+                    .and_then(|(_, v)| v.chars().next())
+                    .unwrap_or('\\');
+                let payload = ILikePayload { escape }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "ilike".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::SplitPart => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "split_part".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::Left | Func::Right => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let name = if bound.def.id == Func::Left { "left" } else { "right" };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: name.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::Replace => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "replace".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::Concat => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // GooseDB's ExternalScalar ABI caps arguments at 16; chunk left-to-right
+                // while preserving strict NULL propagation and evaluation order.
+                if lowered.len() <= 16 {
+                    self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "concat".into(),
+                            version: KERNEL_VERSION,
+                            payload: Vec::new(),
+                        },
+                        args: lowered,
+                    })
+                } else {
+                    let mut acc = self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "concat".into(),
+                            version: KERNEL_VERSION,
+                            payload: Vec::new(),
+                        },
+                        args: lowered[..16].to_vec(),
+                    })?;
+                    for chunk in lowered[16..].chunks(15) {
+                        let mut step = Vec::with_capacity(1 + chunk.len());
+                        step.push(acc);
+                        step.extend_from_slice(chunk);
+                        acc = self.push_expr(ExprNode::ExternalScalar {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: "concat".into(),
+                                version: KERNEL_VERSION,
+                                payload: Vec::new(),
+                            },
+                            args: step,
+                        })?;
+                    }
+                    Ok(acc)
+                }
+            }
+            Func::Trim | Func::BTrim | Func::LTrim | Func::RTrim => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mode = match bound.def.id {
+                    Func::Trim | Func::BTrim => TrimMode::Both,
+                    Func::LTrim => TrimMode::Left,
+                    Func::RTrim => TrimMode::Right,
+                    _ => unreachable!(),
+                };
+                let payload = TrimPayload { mode }.encode().map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "trim".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: lowered,
+                })
+            }
+            Func::BitLength | Func::OctetLength | Func::CharLength => {
+                let child = self.lower_call_arg(bound, args, 0, env)?;
+                let mode = match bound.def.id {
+                    Func::BitLength => StrLenMode::Bits,
+                    Func::OctetLength => StrLenMode::Bytes,
+                    Func::CharLength => StrLenMode::Chars,
+                    _ => unreachable!(),
+                };
+                let payload = StrLenPayload { mode }.encode().map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "str_len".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![child],
+                })
+            }
+            Func::MakeDate => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                let payload = AnsiPayload { ansi: self.ansi }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "make_date".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::NextDay => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let payload = AnsiPayload { ansi: self.ansi }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "next_day".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1],
                 })
             }
             Func::Coalesce => {

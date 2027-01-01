@@ -256,12 +256,56 @@ pub(super) fn window_column(nullable: bool) -> Fact {
     Fact { nonnull: !nullable, ..Fact::default() }
 }
 
-pub(super) fn window_agg_safe(call: &WindowCall, rows: Rows, cols: &Columns) -> bool {
+fn is_unbounded_preceding(frame: &Option<WindowFrame>) -> bool {
+    match frame {
+        None => true,
+        Some(WindowFrame::Rows { start, .. }) => matches!(start, RowBound::UnboundedPreceding),
+        Some(WindowFrame::Range { start, .. }) => matches!(start, RangeBound::UnboundedPreceding),
+    }
+}
+
+/// Upper bound on the number of rows inside a statically bounded `ROWS` frame.
+fn bounded_rows_frame_width(frame: &Option<WindowFrame>) -> Option<u64> {
+    let Some(WindowFrame::Rows { start, end }) = frame else {
+        return None;
+    };
+    let pos = |b: RowBound| -> Option<i128> {
+        match b {
+            RowBound::Preceding(k) => Some(-i128::from(k)),
+            RowBound::CurrentRow => Some(0),
+            RowBound::Following(k) => Some(i128::from(k)),
+            RowBound::UnboundedPreceding | RowBound::UnboundedFollowing => None,
+        }
+    };
+    let lo = pos(*start)?;
+    let hi = pos(*end)?;
+    if hi < lo {
+        return Some(0);
+    }
+    u64::try_from(hi - lo + 1).ok()
+}
+
+pub(super) fn window_agg_safe(
+    call: &WindowCall,
+    order: &[WindowSortKey],
+    rows: Rows,
+    cols: &Columns,
+) -> bool {
     let Some(arg) = call.args.first() else {
         return true;
     };
-    let n = rows.static_max_rows;
+    let frame_max = bounded_rows_frame_width(&call.frame);
+    let n = frame_max.map_or(rows.static_max_rows, |w| rows.static_max_rows.min(w));
     let input = infer(arg, cols);
+    // For non-sliding (`UNBOUNDED PRECEDING`) frames, GooseDB's `FloatWindow` never
+    // calls `pop()` and accumulates strictly left-to-right from `0.0`, matching
+    // Spark's `Sum`/`Average` bit-for-bit (including `0.0 + (-0.0) = +0.0`),
+    // provided row order within each partition is uniquely determined (no ties).
+    // Sliding frames keep exactness guards intact because `FloatWindow::pop()`
+    // re-associates into suffix sums.
+    let deterministic_left_to_right = is_unbounded_preceding(&call.frame)
+        && order.iter().any(|k| infer(&k.expr, cols).unique);
+
     match call.func {
         WindowFunc::Sum if types::is_integral(&arg.ty) => {
             if n == u64::MAX {
@@ -283,9 +327,14 @@ pub(super) fn window_agg_safe(call: &WindowCall, rows: Rows, cols: &Columns) -> 
             fits(&T::Long, (count * l.min(0), count * h.max(0)))
         }
         WindowFunc::Sum | WindowFunc::Avg if types::is_fractional(&arg.ty) => {
-            n <= 2 || input.integer_origin.is_some_and(|r| exact_double(n, r))
+            deterministic_left_to_right
+                || n <= 2
+                || input.integer_origin.is_some_and(|r| exact_double(n, r))
         }
         WindowFunc::Avg if types::is_integral(&arg.ty) => {
+            if deterministic_left_to_right {
+                return true;
+            }
             if n == u64::MAX {
                 return false;
             }
