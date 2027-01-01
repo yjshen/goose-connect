@@ -36,13 +36,15 @@ use crate::logical::{
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    AnsiPayload, BRoundPayload, BarrierPayload, BitGetPayload, CaseConvertPayload,
-    CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload,
-    ConvPayload, DateFormatPayload, DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION,
-    LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MaskPayload, ParseDtPatternPayload,
-    ParseDtReturnKind, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload, SparkAggMode,
-    SparkAggPayload, StrLenMode, StrLenPayload, TimestampUnitPayload, TrimMode, TrimPayload,
-    TryPayload, UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
+    AnsiPayload, ArrayExtractMode, ArrayExtractPayload, ArrayStructExtractPayload, BRoundPayload,
+    BarrierPayload, BitGetPayload, CaseConvertPayload, CastDateTsPayload, CastStrDecPayload,
+    CastStrTsPayload, CastTsTzPayload, CeilFloorPayload, CollectionSizePayload, ConvPayload,
+    CreateMapPayload, DateFormatPayload, DatePartField, DatePartPayload, ILikePayload,
+    KERNEL_VERSION, LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MapExtractPayload,
+    MaskPayload, ParseDtPatternPayload, ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload,
+    SPARK_NAMESPACE, SeedPayload, SparkAggMode, SparkAggPayload, StrLenMode, StrLenPayload,
+    StructExtractPayload, TimestampUnitPayload, TrimMode, TrimPayload, TryPayload,
+    UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
 };
 use crate::types::Phys;
 
@@ -75,7 +77,10 @@ pub struct RemoteScanRef {
 pub struct CompiledPlan {
     pub envelope: PlanEnvelope,
     pub transport: Transport,
+    /// Deduplicated Arrow physical output schema (nested duplicate struct field names suffixed `_0, _1`).
     pub schema: SchemaRef,
+    /// Spark Connect logical output schema (preserving original duplicate struct field names).
+    pub logical_schema: SchemaRef,
     pub physical: Vec<Phys>,
     pub guards: Vec<ExecutionGuard>,
     pub remote_scans: Vec<RemoteScanRef>,
@@ -86,7 +91,7 @@ pub struct CompiledPlan {
     pub pending_uploads: Vec<(u32, Import)>,
 }
 
-/// Derives the Spark Arrow output schema for a resolved [`Read`].
+/// Derives the Spark Connect logical output schema for a resolved [`Read`].
 pub fn schema(read: &Read) -> Result<SchemaRef, Status> {
     let fields = read
         .plan
@@ -101,6 +106,42 @@ pub fn schema(read: &Read) -> Result<SchemaRef, Status> {
         })
         .collect::<Result<Vec<_>, Status>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
+}
+
+/// Derives the deduplicated Arrow physical output schema for a resolved [`Read`].
+pub fn physical_schema(read: &Read) -> Result<SchemaRef, Status> {
+    let fields = read
+        .plan
+        .output
+        .iter()
+        .map(|a| {
+            Ok(ArrowField::new(
+                &a.name,
+                crate::types::to_arrow_physical(&a.ty, &read.rules.ctx.tz)?,
+                a.nullable,
+            ))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    Ok(Arc::new(ArrowSchema::new(fields)))
+}
+
+fn phys_type_tag(ty: &T) -> PhysTypeTag {
+    match ty {
+        T::Null => PhysTypeTag::Null,
+        T::Boolean => PhysTypeTag::Boolean,
+        T::Byte => PhysTypeTag::Int8,
+        T::Short => PhysTypeTag::Int16,
+        T::Int => PhysTypeTag::Int32,
+        T::Long => PhysTypeTag::Int64,
+        T::Float => PhysTypeTag::Float32,
+        T::Double => PhysTypeTag::Float64,
+        T::Decimal(p, s) => PhysTypeTag::Decimal(*p, *s),
+        T::String => PhysTypeTag::Utf8,
+        T::Binary => PhysTypeTag::Binary,
+        T::Date => PhysTypeTag::Date32,
+        T::Timestamp | T::TimestampNtz => PhysTypeTag::TimestampMicros,
+        T::Array(..) | T::Map(..) | T::Struct(_) => PhysTypeTag::Variant,
+    }
 }
 
 /// Maps a Spark logical type [`T`] to its GooseDB physical column type [`Phys`].
@@ -132,13 +173,12 @@ pub fn compile(
     crate::analyze::place::place_for_plan(&mut read)?;
     check_cancelled(cancelled)?;
 
-    let out_schema = schema(&read)?;
-    for attr in &read.plan.output {
-        if matches!(attr.ty, T::Map(..) | T::Struct(_)) {
-            return Err(crate::unsupported("output-type", "unproved output type"));
-        }
-    }
-    let out_physical = read.plan.output.iter().map(|a| physical(&a.ty)).collect();
+    let logical_schema = schema(&read)?;
+    let out_schema = physical_schema(&read)?;
+    let out_physical: Vec<Phys> = read.plan.output.iter().map(|a| physical(&a.ty)).collect();
+    let variant_wire_format = out_physical
+        .contains(&Phys::Variant)
+        .then_some(goose_plan::PlanVariantWireFormat::Binary);
 
     let session_timezone = goose_function::temporal::validate_time_zone(&read.rules.ctx.tz)
         .is_ok()
@@ -180,11 +220,12 @@ pub fn compile(
             options: PlanOptions {
                 statement_timestamp_micros,
                 session_timezone,
-                variant_wire_format: None,
+                variant_wire_format,
             },
         },
         transport,
         schema: out_schema,
+        logical_schema,
         physical: out_physical,
         guards: builder.guards,
         remote_scans: builder.remote_scans,
@@ -4736,6 +4777,193 @@ impl PlanBuilder<'_> {
                     args: vec![a0],
                 })
             }
+            Func::Array | Func::Struct => {
+                let mut lowered = Vec::with_capacity(args.len());
+                for i in 0..args.len() {
+                    let arg_id = self.lower_call_arg(bound, args, i, env)?;
+                    lowered.push(self.guard_signed_zero_if_float(&args[i], arg_id)?);
+                }
+                self.push_expr(ExprNode::ScalarFunction {
+                    name: "make_array".into(),
+                    args: lowered,
+                })
+            }
+            Func::Map => {
+                if args.is_empty() {
+                    return self.push_expr(ExprNode::ScalarFunction {
+                        name: "make_array".into(),
+                        args: Vec::new(),
+                    });
+                }
+                let mut key_ids = Vec::with_capacity(args.len() / 2);
+                let mut val_ids = Vec::with_capacity(args.len() / 2);
+                for i in (0..args.len()).step_by(2) {
+                    let k_id = self.lower_call_arg(bound, args, i, env)?;
+                    let k_id = self.guard_signed_zero_if_float(&args[i], k_id)?;
+                    let v_id = self.lower_call_arg(bound, args, i + 1, env)?;
+                    let v_id = self.guard_signed_zero_if_float(&args[i + 1], v_id)?;
+                    key_ids.push(k_id);
+                    val_ids.push(v_id);
+                }
+                let keys_arr = self.push_expr(ExprNode::ScalarFunction {
+                    name: "make_array".into(),
+                    args: key_ids,
+                })?;
+                let vals_arr = self.push_expr(ExprNode::ScalarFunction {
+                    name: "make_array".into(),
+                    args: val_ids,
+                })?;
+                let key_is_float32 = matches!(ret_ty, T::Map(k, ..) if **k == T::Float);
+                let payload = CreateMapPayload {
+                    last_win: bound.ctx.map_key_dedup_last_win,
+                    key_is_float32,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "create_map".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![keys_arr, vals_arr],
+                })
+            }
+            Func::Subscript | Func::Get | Func::ElementAt | Func::TryElementAt => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let ret_tag = phys_type_tag(ret_ty);
+                if matches!(args[0].ty, T::Map(..)) {
+                    let payload = MapExtractPayload { ret_type: ret_tag }
+                        .encode()
+                        .map_err(Status::internal)?;
+                    return self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "map_extract".into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
+                        args: vec![a0, a1],
+                    });
+                }
+                let mode = match bound.def.id {
+                    Func::Subscript => ArrayExtractMode::Subscript,
+                    Func::Get => ArrayExtractMode::Get,
+                    Func::ElementAt => ArrayExtractMode::ElementAt,
+                    Func::TryElementAt => ArrayExtractMode::TryElementAt,
+                    _ => unreachable!(),
+                };
+                let ansi = bound.ctx.mode == Mode::Ansi;
+                let payload = ArrayExtractPayload { mode, ansi, ret_type: ret_tag }
+                    .encode()
+                    .map_err(Status::internal)?;
+                let extract = self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "array_extract".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1],
+                })?;
+                // Match Spark 4.3.0 bug guard (`U-element-at-null-index`) when ANSI non-nullable
+                // array extraction receives a nullable index.
+                let needs_null_idx_guard = matches!(bound.def.id, Func::ElementAt | Func::Subscript)
+                    && ansi
+                    && args[1].nullable
+                    && matches!(args[0].ty, T::Array(_, false))
+                    && !args[0].nullable;
+                if needs_null_idx_guard {
+                    let a0_check = self.lower_call_arg(bound, args, 0, env)?;
+                    let a1_check = self.lower_call_arg(bound, args, 1, env)?;
+                    let a0_is_null = self.push_expr(ExprNode::IsNull { expr: a0_check })?;
+                    let a1_is_null = self.push_expr(ExprNode::IsNull { expr: a1_check })?;
+                    let null_val = self.push_lit(PlanLiteral::Null(lower_type(ret_ty)?))?;
+                    let refuse = self.emit_raise_udf(
+                        RaiseErrorPayload {
+                            error_class: "U-element-at-null-index".into(),
+                            sqlstate: None,
+                            exception_kind: None,
+                            message: "UNIMPLEMENTED [U-element-at-null-index]: nullable index on non-null array".into(),
+                            parameters: Vec::new(),
+                            dynamic_param_names: Vec::new(),
+                            return_type: None,
+                        },
+                        Vec::new(),
+                        ret_ty,
+                    )?;
+                    self.push_expr(ExprNode::Case {
+                        operand: None,
+                        when_then: vec![(a0_is_null, null_val), (a1_is_null, refuse)],
+                        else_expr: Some(extract),
+                    })
+                } else {
+                    Ok(extract)
+                }
+            }
+            Func::Size | Func::ArraySize => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let null_as_minus_one =
+                    bound.def.id == Func::Size && bound.ctx.legacy_size_of_null;
+                let payload = CollectionSizePayload { null_as_minus_one }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "collection_size".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::StructExtract => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let ordinal = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "ord")
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                    .ok_or_else(|| Status::internal("struct_extract missing ordinal"))?;
+                let payload = StructExtractPayload { ordinal, ret_type: phys_type_tag(ret_ty) }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "struct_extract".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::ArrayStructExtract => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let ordinal = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "ord")
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                    .ok_or_else(|| Status::internal("array_struct_extract missing ordinal"))?;
+                let payload = ArrayStructExtractPayload { ordinal }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "array_struct_extract".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
             Func::MakeTimestamp | Func::TryMakeTimestamp => {
                 let lowered = (0..args.len())
                     .map(|i| self.lower_call_arg(bound, args, i, env))
@@ -4826,6 +5054,34 @@ impl PlanBuilder<'_> {
             }
             _ => self.lower_tpl_as(bound, &bound.body, args, ret_ty, env),
         }
+    }
+
+    fn guard_signed_zero_if_float(
+        &mut self,
+        expr: &Expr,
+        expr_id: ExprId,
+    ) -> Result<ExprId, Status> {
+        if !matches!(expr.ty, T::Float | T::Double) {
+            return Ok(expr_id);
+        }
+        let known_safe = match expr.kind {
+            Kind::Lit(L::Float(v)) => !(v == 0.0 && v.is_sign_negative()),
+            Kind::Lit(L::Double(v)) => !(v == 0.0 && v.is_sign_negative()),
+            Kind::Lit(L::Null(_)) => true,
+            _ => false,
+        };
+        if known_safe {
+            return Ok(expr_id);
+        }
+        self.push_expr(ExprNode::ExternalScalar {
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: "guard_signed_zero".into(),
+                version: KERNEL_VERSION,
+                payload: Vec::new(),
+            },
+            args: vec![expr_id],
+        })
     }
 
     fn emit_raise_udf(

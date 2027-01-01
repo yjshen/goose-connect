@@ -321,6 +321,12 @@ impl Binder<'_> {
         let mut keys = vec![];
         let mut output = self.output.clone();
         for a in &mut output {
+            if types::contains_map(&a.ty) {
+                return Err(analysis(
+                    "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE",
+                    [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
+                ));
+            }
             if !key_type(&a.ty) {
                 return Err(unsupported("aggregate-call", "DISTINCT key type"));
             }
@@ -431,6 +437,16 @@ impl Binder<'_> {
                     && x.ty == T::String
                 {
                     x = types::implicit_cast(x, &T::Double, &self.rules.ctx)?;
+                }
+                if matches!(func, AggFunc::Min | AggFunc::Max) && types::contains_map(&x.ty) {
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+                        [
+                            format!("\"{name}({})\"", labels.last().cloned().unwrap_or_default()),
+                            format!("`{name}`"),
+                            format!("\"{}\"", types::spark_sql_type(&x.ty)),
+                        ],
+                    ));
                 }
                 if *distinct && !key_type(&x.ty) && x.ty != T::Null {
                     return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
@@ -684,6 +700,9 @@ impl Binder<'_> {
         plan_id: Option<i64>,
     ) -> Result<()> {
         let mut expanded_group_by_all = false;
+        if select.iter().any(expr_contains_generator) {
+            return Err(scalar::FuncKind::Generator.reject("generator"));
+        }
         if group_by_all {
             let all_name = vec!["all".to_string()];
             let has_select_alias_all = select.iter().any(|item| match item {

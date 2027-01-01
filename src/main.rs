@@ -20,6 +20,7 @@ mod reject;
 mod scalar;
 mod sources;
 mod types;
+mod variant_arrow;
 
 use goose_connect::spark_kernels;
 
@@ -187,33 +188,25 @@ impl Sess {
     }
 }
 
-/// Variant travels over the C stream as JSON. Decode using the resolved Spark
-/// field, so even an empty list has the right element type and nullability.
+/// Variant travels over Embedded C Stream and Remote HTTP IPC as lossless binary
+/// (`goose.variant_bin` v1). Decode using the resolved Spark Arrow physical field,
+/// preserving NaN/±Inf, 38-digit Decimals, Date/Timestamp/TimestampNtz, Binary,
+/// positional Structs (with disambiguated duplicate names), and insertion-order Maps.
 fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> {
     if field.data_type() == &ArrowType::Null && col.null_count() == col.len() {
         return Ok(Arc::new(arrow_array::NullArray::new(col.len())));
     }
-    if !col.data_type().is_string() || !matches!(field.data_type(), ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..)) {
-        return arrow_cast::cast(col, field.data_type()).map_err(err);
-    }
-    if col.is_empty() {
-        return Ok(arrow_array::new_empty_array(field.data_type()));
-    }
-    let strings = arrow_cast::cast(col, &ArrowType::Utf8).map_err(err)?;
-    let mut decoder = arrow_json::ReaderBuilder::new_with_field(field.clone())
-        .with_batch_size(col.len())
-        .build_decoder().map_err(err)?;
-    for json in strings.as_string::<i32>().iter() {
-        let bytes = json.unwrap_or("null").as_bytes();
-        if decoder.decode(bytes).map_err(err)? != bytes.len() {
-            return Err(Status::internal("extra JSON values in Variant column"));
+    if matches!(field.data_type(), ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..)) {
+        if matches!(col.data_type(), ArrowType::Binary | ArrowType::LargeBinary) {
+            return variant_arrow::decode_variant_bin_column(col, field);
         }
+        return Err(Status::internal(format!(
+            "expected goose.variant_bin Binary column for {}, got {}",
+            field.name(),
+            col.data_type()
+        )));
     }
-    let batch = decoder.flush().map_err(err)?.ok_or_else(|| Status::internal("missing Variant rows"))?;
-    if batch.num_rows() != col.len() {
-        return Err(Status::internal("wrong number of decoded Variant rows"));
-    }
-    Ok(batch.column(0).clone())
+    arrow_cast::cast(col, field.data_type()).map_err(err)
 }
 
 fn spark_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, Status> {
@@ -290,7 +283,7 @@ fn spark_type(t: &ArrowType) -> Result<pb::DataType, Status> {
             })),
             other => return Err(Status::internal(format!("malformed map entries {other}"))),
         },
-        other => return Err(unsupported("output-type", format!("Arrow type {other} in schema"))),
+        other => return Err(Status::internal(format!("unmapped Arrow type {other} in schema"))),
     };
     Ok(pb::DataType { kind: Some(kind) })
 }

@@ -885,12 +885,14 @@ async fn execute<F: Future<Output = Result<(), Status>>>(
     sess: Arc<Sess>,
     backend: GooseBackend,
     plan: pb::plan::OpType,
-    send: impl FnMut(ResponseType) -> F,
+    mut send: impl FnMut(ResponseType, Option<pb::DataType>) -> F,
 ) -> Result<(), Status> {
     use pb::plan::OpType;
     let rel = match plan {
         OpType::Root(rel) => rel,
-        OpType::Command(cmd) => return execute_command(sess, backend, cmd, send).await,
+        OpType::Command(cmd) => {
+            return execute_command(sess, backend, cmd, |r| send(r, None)).await;
+        }
         _ => return Err(unsupported("command", "compressed operation")),
     };
     let op = Operation::snapshot(&sess)?;
@@ -912,9 +914,14 @@ fn arrow_batch(b: RecordBatch) -> Result<ResponseType, Status> {
 pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
     mut running: RunningRead,
     mut preview: Option<preview::Preview>,
-    mut send: impl FnMut(ResponseType) -> F,
+    mut send: impl FnMut(ResponseType, Option<pb::DataType>) -> F,
 ) -> Result<(), Status> {
     let mut sent = false;
+    let mut pending_schema = if preview.is_none() && running.logical_schema() != running.schema() {
+        Some(spark_struct(running.logical_schema().fields())?)
+    } else {
+        None
+    };
     while let Some(batch) = running.batches.recv().await {
         // A producer blocked on this bounded channel may own the last blocking
         // thread. Never queue work on that pool while draining its batches.
@@ -923,7 +930,7 @@ pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
         if let Some(table) = &mut preview {
             table.push(batch).map_err(reject::runtime)?;
         } else {
-            send(arrow_batch(batch)?).await?;
+            send(arrow_batch(batch)?, pending_schema.take()).await?;
         }
         sent = true;
     }
@@ -932,9 +939,9 @@ pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
     // Preserve the backend's phase even when it arrives after submission.
     running.finish().await?;
     if let Some(table) = preview {
-        send(arrow_batch(table.finish().map_err(reject::runtime)?)?).await?;
+        send(arrow_batch(table.finish().map_err(reject::runtime)?)?, None).await?;
     } else if !sent {
-        send(arrow_batch(RecordBatch::new_empty(schema))?).await?;
+        send(arrow_batch(RecordBatch::new_empty(schema))?, pending_schema.take()).await?;
     }
     Ok(())
 }
@@ -960,7 +967,7 @@ pub fn stream(
     let job = tokio::spawn(async move {
         let mut seq = 0;
         let server_id = sess.server_id.clone();
-        let mut send = |r| {
+        let mut send = |r, schema: Option<pb::DataType>| {
             seq += 1;
             let count = match &r {
                 ResponseType::ArrowBatch(batch) => batch.row_count as u64,
@@ -971,6 +978,7 @@ pub fn stream(
                 server_side_session_id: server_id.clone(),
                 operation_id: op.clone(),
                 response_id: format!("{op}-{seq}"),
+                schema,
                 response_type: Some(r),
                 ..Default::default()
             };
@@ -990,7 +998,7 @@ pub fn stream(
             }
             result = execute(sess, backend, plan, &mut send) => result?,
         }
-        send(ResponseType::ResultComplete(Default::default())).await.map(|()| tonic::Code::Ok)
+        send(ResponseType::ResultComplete(Default::default()), None).await.map(|()| tonic::Code::Ok)
     });
     tokio::spawn(async move {
         let result = job.await.map_err(err).and_then(|r| r).map_err(numbered);
@@ -1039,7 +1047,7 @@ pub(crate) mod tests {
                 let running = server.backend.start(&op, sess.clone(), q).await.unwrap();
                 assert_eq!(running.batches.max_capacity(), 2);
                 let mut batches = vec![];
-                let drain = stream_batches(running, preview, |response| {
+                let drain = stream_batches(running, preview, |response, _| {
                     std::future::ready(collect_batch(response, &mut batches))
                 });
                 tokio::time::timeout(Duration::from_secs(5), drain)
@@ -1201,7 +1209,7 @@ pub(crate) mod tests {
             sess,
             server.backend.clone(),
             pb::plan::OpType::Root(sql_relation(sql)),
-            |response| std::future::ready(collect_batch(response, &mut batches)),
+            |response, _schema| std::future::ready(collect_batch(response, &mut batches)),
         ))?;
         Ok(batches)
     }
@@ -1224,7 +1232,7 @@ pub(crate) mod tests {
         block_on(async {
             let running = server.backend.start(&op, sess, q).await?;
             let mut batches = vec![];
-            stream_batches(running, None, |response| {
+            stream_batches(running, None, |response, _schema| {
                 std::future::ready(collect_batch(response, &mut batches))
             })
             .await?;

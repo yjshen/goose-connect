@@ -222,6 +222,10 @@ impl RunningRead {
         &self.query.schema
     }
 
+    pub fn logical_schema(&self) -> &SchemaRef {
+        &self.query.logical_schema
+    }
+
     pub fn conversion_error(&self, status: Status) -> Status {
         if status.code() == tonic::Code::Internal {
             match self.handle {

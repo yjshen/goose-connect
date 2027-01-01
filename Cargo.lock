@@ -1470,6 +1470,7 @@ name = "goose-connect"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-ipc",
  "arrow-json",
@@ -1491,6 +1492,7 @@ dependencies = [
  "goose-plan",
  "goose-types",
  "goose-value",
+ "goose-variant",
  "goose-vector",
  "http",
  "log",

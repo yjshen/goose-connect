@@ -82,7 +82,16 @@ fn frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(test)]
 pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status> {
+    validate_with_variant_format(schema, expected, false)
+}
+
+pub(super) fn validate_with_variant_format(
+    schema: &Schema,
+    expected: &[Phys],
+    variant_bin: bool,
+) -> Result<(), Status> {
     let mismatch = || Status::data_loss("unexpected Coordinator Arrow schema");
     if expected.is_empty()
         && schema.fields().len() == 1
@@ -95,6 +104,21 @@ pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status>
         return Err(mismatch());
     }
     for (field, ty) in schema.fields().iter().zip(expected) {
+        if matches!(ty, Phys::Variant) {
+            let ext_name = field.metadata().get("ARROW:extension:name").map(String::as_str);
+            let ext_meta = field.metadata().get("ARROW:extension:metadata").map(String::as_str);
+            let ok = if variant_bin {
+                matches!(field.data_type(), ArrowType::Binary | ArrowType::LargeBinary)
+                    && ext_name == Some("goose.variant_bin")
+                    && ext_meta == Some("{\"version\":1}")
+            } else {
+                field.data_type() == &ArrowType::Utf8 && ext_name == Some("goose.variant_json")
+            };
+            if !ok {
+                return Err(mismatch());
+            }
+            continue;
+        }
         let exact = match ty {
             Phys::Boolean => ArrowType::Boolean,
             Phys::Int8 => ArrowType::Int8,
@@ -104,17 +128,13 @@ pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status>
             Phys::Float32 => ArrowType::Float32,
             Phys::Float64 => ArrowType::Float64,
             Phys::Decimal(p, s) => ArrowType::Decimal128(*p, *s),
-            Phys::Utf8 | Phys::Variant => ArrowType::Utf8,
+            Phys::Utf8 => ArrowType::Utf8,
             Phys::Binary => ArrowType::Binary,
             Phys::Date32 => ArrowType::Date32,
             Phys::TimestampMicros => ArrowType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             _ => return Err(mismatch()),
         };
-        let valid_extension = if matches!(ty, Phys::Variant) {
-            field.metadata().get("ARROW:extension:name").is_some_and(|v| v == "goose.variant_json")
-        } else {
-            !field.metadata().keys().any(|k| k.starts_with("ARROW:extension:"))
-        };
+        let valid_extension = !field.metadata().keys().any(|k| k.starts_with("ARROW:extension:"));
         if field.data_type() != &exact || !valid_extension {
             return Err(mismatch());
         }
@@ -147,7 +167,9 @@ pub(super) async fn stream(
             };
             let Some(batch) = decoder.decode(&mut bytes.into()).map_err(|_| invalid())? else {
                 let schema = decoder.schema().ok_or_else(invalid)?;
-                validate(&schema, &query.physical)?;
+                let variant_bin = query.envelope.options.variant_wire_format
+                    == Some(goose_plan::PlanVariantWireFormat::Binary);
+                validate_with_variant_format(&schema, &query.physical, variant_bin)?;
                 continue;
             };
             decoded_rows = decoded_rows.checked_add(batch.num_rows() as u64).ok_or_else(invalid)?;

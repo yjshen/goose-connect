@@ -30,6 +30,7 @@ pub(super) struct Fact {
     // producer could fail even after a sort or filter has forced its slot.
     pub partial: bool,
     pub constant: bool,
+    pub nullable_index_rejection: bool,
 }
 
 pub(super) fn integer(l: &L) -> Option<i128> {
@@ -61,6 +62,7 @@ pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
         decimal_magnitude: a.decimal_magnitude.zip(b.decimal_magnitude).map(|(a, b)| a.max(b)),
         nonzero: a.nonzero && b.nonzero,
         nonnull: !nullable,
+        nullable_index_rejection: a.nullable_index_rejection || b.nullable_index_rejection,
         ..Fact::default()
     }
 }
@@ -77,6 +79,7 @@ pub(super) fn join_column(f: Fact, padded: bool) -> Fact {
         integral_text: f.integral_text,
         nonzero: f.nonzero,
         nonnull: f.nonnull && !padded,
+        nullable_index_rejection: f.nullable_index_rejection,
         ..Fact::default()
     }
 }
@@ -176,6 +179,8 @@ pub(super) fn input(leaf: &Leaf, cols: &mut Columns, aggregating: bool) -> Sourc
                 }
                 f.unique = unique;
                 f.nonzero = f.range.is_some_and(|(l, h)| l > 0 || h < 0);
+                f.nullable_index_rejection =
+                    rows.iter().any(|r| infer(&r[i], &Columns::new()).nullable_index_rejection);
                 cols.insert(*id, f);
             }
             rows.len() as u64
@@ -697,6 +702,7 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f.volatile = inner.volatile;
             f.risk = inner.risk || *body_fallible;
             f.partial = inner.partial || *body_fallible;
+            f.nullable_index_rejection = inner.nullable_index_rejection;
             for id in outer_refs {
                 if let Some(c) = cols.get(id) {
                     f.volatile |= c.volatile;
@@ -720,9 +726,11 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                 || matches!(l,L::Decimal{value,..} if *value!=0);
         }
         Kind::With(id, x, body) => {
+            let x_fact = infer(x, cols);
             let mut scoped = cols.clone();
-            scoped.insert(*id, infer(x, cols));
+            scoped.insert(*id, x_fact);
             f = infer(body, &scoped);
+            f.nullable_index_rejection |= x_fact.nullable_index_rejection;
         }
         Kind::Guard(c, _, x) => {
             f = infer(x, cols);
@@ -732,6 +740,10 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
         Kind::Call(b, args) => {
             let op = b.def.id;
             let a: Vec<_> = args.iter().map(|x| infer(x, cols)).collect();
+            f.nullable_index_rejection = (matches!(op, F::ElementAt | F::Subscript)
+                && !e.nullable
+                && args.get(1).is_some_and(|i| i.nullable))
+                || a.iter().any(|c| c.nullable_index_rejection);
             f.volatile = b.def.stability == Stability::Volatile || a.iter().any(|c| c.volatile);
             f.constant = b.foldable;
             // Intermediates fit i128 because child domains always fit i64.

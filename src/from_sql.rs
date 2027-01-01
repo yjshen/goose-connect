@@ -1223,10 +1223,15 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::CompoundFieldAccess { root, access_chain } => {
             let mut value = expr(root)?;
             for access in access_chain {
-                let sql::AccessExpr::Subscript(sql::Subscript::Index { index }) = access else {
-                    return Err(unsup("field access or slice"));
-                };
-                value = call("[]", vec![value, expr(index)?]);
+                match access {
+                    sql::AccessExpr::Subscript(sql::Subscript::Index { index }) => {
+                        value = call("[]", vec![value, expr(index)?]);
+                    }
+                    sql::AccessExpr::Dot(sql::Expr::Identifier(ident)) => {
+                        value = call("$dot", vec![value, Expr::Literal(Literal::String(ident.value.clone()))]);
+                    }
+                    _ => return Err(unsup("field access or slice")),
+                }
             }
             value
         }
@@ -1429,7 +1434,19 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             call(func, args)
         }
         E::Struct { values, fields } if fields.is_empty() => {
-            call("struct", values.iter().map(expr).collect::<Result<_, _>>()?)
+            let mut args = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    sql::Expr::Named { expr: inner, name } => {
+                        args.push(Expr::Alias {
+                            expr: Box::new(expr(inner)?),
+                            name: name.value.clone(),
+                        });
+                    }
+                    other => args.push(expr(other)?),
+                }
+            }
+            call("struct", args)
         }
         E::Exists { subquery, negated } => Expr::Exists {
             subquery: Box::new(query(subquery)?),

@@ -40,6 +40,8 @@ pub struct Ctx {
     pub now: i64,
     // spark.sql.legacy.sizeOfNull, effective only with ANSI off.
     pub legacy_size_of_null: bool,
+    // spark.sql.mapKeyDedupPolicy == "LAST_WIN" (default: false -> "EXCEPTION").
+    pub map_key_dedup_last_win: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

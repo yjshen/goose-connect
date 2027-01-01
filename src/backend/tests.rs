@@ -111,7 +111,7 @@ async fn consumer_preserves_refusals_and_classifies_internal_conversion_errors()
         let running = server.backend.start(&op, sess.clone(), q).await.unwrap();
         let refusal = unsupported("signed-zero", "negative zero");
         crate::errors::tests::assert_same_error(running.conversion_error(refusal.clone()), refusal);
-        let status = read::stream_batches(running, None, |_| async {
+        let status = read::stream_batches(running, None, |_, _| async {
             panic!("conversion failure must precede the first response")
         })
         .await
@@ -135,7 +135,7 @@ async fn closed_batches_do_not_imply_a_successful_terminal_outcome() {
         handle: None,
         terminal: tokio::spawn(async { Err(Status::aborted("failed after EOF")) }),
     };
-    let status = read::stream_batches(running, None, |_| async {
+    let status = read::stream_batches(running, None, |_, _| async {
         panic!("no empty batch may precede a failed terminal outcome")
     })
     .await

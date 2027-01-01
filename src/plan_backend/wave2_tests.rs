@@ -1133,7 +1133,15 @@ fn wave2_review_round1_regressions() {
     );
     let b = eval_embedded(&db, "SELECT date.e3 FROM VALUES (1) date(e3)", true);
     assert_eq!(col_str(&b, 0), vec![Some("1".into())]);
-    assert_rejection(&db, "SELECT CAST(NULL AS ARRAY<ARRAY<INT> >)", true, "U-nested");
+    // Space inside nested DDL closing brackets `ARRAY<ARRAY<INT> >` now parses and executes cleanly
+    // (Track C Complex Types Batch 1A unlocked CAST(NULL AS ARRAY<...>)).
+    let (r_nested, b_nested) =
+        eval_embedded_result(&db, "SELECT CAST(NULL AS ARRAY<ARRAY<INT> >)", true)
+            .expect("CAST(NULL AS ARRAY<ARRAY<INT> >) should succeed");
+    assert_eq!(b_nested.len(), 1);
+    assert_eq!(b_nested[0].num_rows(), 1);
+    assert!(b_nested[0].column(0).is_null(0));
+    assert_eq!(r_nested.plan.output.len(), 1);
     assert_spark_error(
         &db,
         "SELECT 1 IS UNKNOWN",

@@ -257,8 +257,28 @@ pub fn from_arrow(t: &A) -> Result<T, Status> {
     })
 }
 
-/// Arrow type PySpark expects for a Spark type.
+/// Returns true if `t` is a `MAP` or recursively contains a `MAP` type.
+pub fn contains_map(t: &T) -> bool {
+    match t {
+        T::Map(..) => true,
+        T::Array(e, _) => contains_map(e),
+        T::Struct(fields) => fields.iter().any(|f| contains_map(&f.ty)),
+        _ => false,
+    }
+}
+
+/// Arrow type PySpark expects for a Spark type (preserving logical struct field names).
 pub fn to_arrow(t: &T, session_tz: &str) -> Result<A, Status> {
+    to_arrow_inner(t, session_tz, false)
+}
+
+/// Physical Arrow type matching Spark `ArrowUtils.toArrowSchema(..., errorOnDuplicatedFieldNames = false)`:
+/// disambiguates duplicate field names inside nested `STRUCT`s as `{name}_0, {name}_1, ...`.
+pub fn to_arrow_physical(t: &T, session_tz: &str) -> Result<A, Status> {
+    to_arrow_inner(t, session_tz, true)
+}
+
+fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<A, Status> {
     use arrow_schema::Field as F;
     Ok(match t {
         T::Null => A::Null,
@@ -275,21 +295,58 @@ pub fn to_arrow(t: &T, session_tz: &str) -> Result<A, Status> {
         T::Date => A::Date32,
         T::Timestamp => A::Timestamp(ATU::Microsecond, Some(session_tz.into())),
         T::TimestampNtz => A::Timestamp(ATU::Microsecond, None),
-        T::Array(e, null) => A::List(std::sync::Arc::new(F::new("element", to_arrow(e, session_tz)?, *null))),
-        T::Struct(fields) => A::Struct(
-            fields
-                .iter()
-                .map(|f| Ok(F::new(&f.name, to_arrow(&f.ty, session_tz)?, f.nullable)))
-                .collect::<Result<Vec<_>, Status>>()?
-                .into(),
-        ),
+        T::Array(e, null) => A::List(std::sync::Arc::new(F::new(
+            "element",
+            to_arrow_inner(e, session_tz, dedup_struct_fields)?,
+            *null,
+        ))),
+        T::Struct(fields) => {
+            let names: Vec<String> = if dedup_struct_fields {
+                let mut counts: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(fields.len());
+                for f in fields {
+                    *counts.entry(f.name.as_str()).or_insert(0) += 1;
+                }
+                let mut next_idx: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                fields
+                    .iter()
+                    .map(|f| {
+                        if counts[f.name.as_str()] > 1 {
+                            let idx = next_idx.entry(f.name.as_str()).or_insert(0);
+                            let out = format!("{}_{}", f.name, *idx);
+                            *idx += 1;
+                            out
+                        } else {
+                            f.name.clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                fields.iter().map(|f| f.name.clone()).collect()
+            };
+            A::Struct(
+                fields
+                    .iter()
+                    .zip(names)
+                    .map(|(f, name)| {
+                        Ok(F::new(
+                            name,
+                            to_arrow_inner(&f.ty, session_tz, dedup_struct_fields)?,
+                            f.nullable,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Status>>()?
+                    .into(),
+            )
+        }
         T::Map(k, v, null) => {
             let entries = F::new(
                 "entries",
                 A::Struct(
                     vec![
-                        F::new("key", to_arrow(k, session_tz)?, false),
-                        F::new("value", to_arrow(v, session_tz)?, *null),
+                        F::new("key", to_arrow_inner(k, session_tz, dedup_struct_fields)?, false),
+                        F::new("value", to_arrow_inner(v, session_tz, dedup_struct_fields)?, *null),
                     ]
                     .into(),
                 ),

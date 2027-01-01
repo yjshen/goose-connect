@@ -712,26 +712,81 @@ fn sort_order(o: &expression::SortOrder) -> Result<SortOrder, Status> {
 }
 
 fn literal_expr(l: &expression::Literal, budget: &mut DecodeBudget) -> Result<Expr, Status> {
-    let Some(expression::literal::LiteralType::Array(a)) = &l.literal_type else {
-        return Ok(Expr::Literal(literal(l)?));
-    };
-    let mut args = Vec::with_capacity(a.elements.len().min(1024));
-    for elem in &a.elements {
-        budget.enter_expr()?;
-        let res = literal_expr(elem, budget);
-        budget.leave_expr();
-        args.push(res?);
+    use expression::literal::LiteralType as LT;
+    match l.literal_type.as_ref() {
+        Some(LT::Array(a)) => {
+            let mut args = Vec::with_capacity(a.elements.len().min(1024));
+            for elem in &a.elements {
+                budget.enter_expr()?;
+                let res = literal_expr(elem, budget);
+                budget.leave_expr();
+                args.push(res?);
+            }
+            let expr =
+                Box::new(Expr::Function { name: "array".into(), args, distinct: false, filter: None });
+            #[allow(deprecated)]
+            let to = match &l.data_type {
+                Some(t) => data_type(t)?,
+                None => DataType::Array(
+                    Box::new(data_type(required(a.element_type.as_ref(), "array element type")?)?),
+                    true,
+                ),
+            };
+            Ok(Expr::Cast { expr, to, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
+        }
+        Some(LT::Map(m)) => {
+            if m.keys.len() != m.values.len() {
+                return Err(Status::invalid_argument("map literal keys/values length mismatch"));
+            }
+            let mut args = Vec::with_capacity((m.keys.len() * 2).min(1024));
+            for (k, v) in m.keys.iter().zip(&m.values) {
+                budget.enter_expr()?;
+                let rk = literal_expr(k, budget);
+                budget.leave_expr();
+                args.push(rk?);
+                budget.enter_expr()?;
+                let rv = literal_expr(v, budget);
+                budget.leave_expr();
+                args.push(rv?);
+            }
+            let expr =
+                Box::new(Expr::Function { name: "map".into(), args, distinct: false, filter: None });
+            #[allow(deprecated)]
+            let to = match &l.data_type {
+                Some(t) => data_type(t)?,
+                None => DataType::Map(
+                    Box::new(data_type(required(m.key_type.as_ref(), "map key type")?)?),
+                    Box::new(data_type(required(m.value_type.as_ref(), "map value type")?)?),
+                    true,
+                ),
+            };
+            Ok(Expr::Cast { expr, to, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
+        }
+        Some(LT::Struct(s)) => {
+            #[allow(deprecated)]
+            let st = match &l.data_type {
+                Some(t) => data_type(t)?,
+                None => data_type(required(s.struct_type.as_ref(), "struct literal type")?)?,
+            };
+            let DataType::Struct(fields) = &st else {
+                return Err(Status::invalid_argument("struct literal requires StructType"));
+            };
+            if fields.len() != s.elements.len() {
+                return Err(Status::invalid_argument("struct literal field/element count mismatch"));
+            }
+            let mut args = Vec::with_capacity(s.elements.len().min(1024));
+            for (f, elem) in fields.iter().zip(&s.elements) {
+                budget.enter_expr()?;
+                let res = literal_expr(elem, budget);
+                budget.leave_expr();
+                args.push(Expr::Alias { expr: Box::new(res?), name: f.name.clone() });
+            }
+            let expr =
+                Box::new(Expr::Function { name: "struct".into(), args, distinct: false, filter: None });
+            Ok(Expr::Cast { expr, to: st, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
+        }
+        _ => Ok(Expr::Literal(literal(l)?)),
     }
-    let expr = Box::new(Expr::Function { name: "array".into(), args, distinct: false, filter: None });
-    #[allow(deprecated)]
-    let to = match &l.data_type {
-        Some(t) => data_type(t)?,
-        None => DataType::Array(
-            Box::new(data_type(required(a.element_type.as_ref(), "array element type")?)?),
-            true,
-        ),
-    };
-    Ok(Expr::Cast { expr, to, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
 }
 
 fn literal(l: &expression::Literal) -> Result<Literal, Status> {

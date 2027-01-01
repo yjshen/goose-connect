@@ -25,16 +25,16 @@ evaluation rules.
 | **Sources** | `Range`, single-row (`One`), literal `VALUES`, `LocalRelation`, [local Parquet](file-reading-design.md) | JSON, CSV, text, catalog tables, Iceberg/Delta |
 | **Operators** | `Project`, `Filter`, `Sort`, `Limit`, `Offset` | `Join`, `Aggregate` / `GROUP BY`, `Window`, `Generate` (`explode`), scalar and predicate subqueries, CTEs, set ops (`UNION`) |
 | **Actions** | `collect()`, `toLocalIterator()`, `take()`, `show()` on local Parquet | `show()` on other sources, writes, artifact upload |
-| **Data types** | `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `STRING` (default binary collation), `DATE`, `TIMESTAMP`, `NULL`, Parquet `BINARY` columns | Some `BINARY` operations, `ARRAY` (partial), `MAP`, `STRUCT`, `INTERVAL`, `VARIANT`, non-default collations |
-| **Expressions** | Arithmetic (`+ - * / div % pmod`), unary `+/-`, comparisons (`= != < <= > >= <=>`), logic (`AND OR NOT`), `IS [NOT] NULL`, `IF`, `CASE`, `COALESCE`, `BETWEEN`, `CAST`, `rand`, plus bound scalars (`abs`, `round`, `ln`/`log` with E1, `substring`, `concat_ws`, `to_date` subset, `date_add`, `element_at` array subset, `size`, `current_timestamp`, `current_date`) | Remaining Spark built-ins, Python/Scala UDFs, higher-order lambdas (`transform`, `filter`, `aggregate`) |
+| **Data types** | `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)`, `STRING` (default binary collation), `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `NULL`, `BINARY`, `ARRAY`, `STRUCT`, `MAP` (constructors, accessors, sizing, null/empty casts, lossless `goose.variant_bin` output) | Complex-type comparisons/sorting/grouping, complex element casts, Parquet/LocalRelation nested scans, `INTERVAL`, `VARIANT`, non-default collations |
+| **Expressions** | Arithmetic (`+ - * / div % pmod`), unary `+/-`, comparisons (`= != < <= > >= <=>`), logic (`AND OR NOT`), `IS [NOT] NULL`, `IF`, `CASE`, `COALESCE`, `BETWEEN`, `CAST`, `rand`, complex constructors/accessors/sizing (`array`, `struct`, `named_struct`, `map`, `[]`, `.field`, `c.*`, `element_at`, `try_element_at`, `get`, `size`, `cardinality`, `array_size`), plus bound scalars (`abs`, `round`, `ln`/`log` with E1, `substring`, `concat_ws`, `to_date` subset, `date_add`, `current_timestamp`, `current_date`, etc.) | Remaining Spark built-ins, Python/Scala UDFs, higher-order lambdas (`transform`, `filter`, `aggregate`) |
 
 The following limits apply within the implemented scalar families.
 
 | Input or operation | Rejection IDs |
 |---|---|
-| Datetime unit keywords, extended years, generator aliases and field access on NULL or complex values | `U-timestamp-unit`, `U-literal`, `U-generator`, `U-field-extract` |
+| Datetime unit keywords, extended years, generator aliases and field access on untyped NULL | `U-timestamp-unit`, `U-literal`, `U-generator`, `U-field-extract` |
 | Unsupported DDL types, named arguments and TRY over implicit nonnumeric conversions | `U-type`, `U-named-arg`, `U-try-eval` |
-| Binary substring, array arguments to concat_ws, map lookup and map size | `U-binary-substring`, `U-concat-ws-array`, `U-element-at-map`, `U-size-map` |
+| Binary substring and array arguments to concat_ws | `U-binary-substring`, `U-concat-ws-array` |
 | Dynamic date formats, unsupported patterns, formatted date inputs and legacy string day counts | `U-constant-argument`, `U-datetime-pattern`, `U-to-date-input`, `U-date-add-string-days` |
 | Out-of-range rounding scale, decimal precision or floating magnitude | `U-round-scale`, `U-round-precision`, `U-round-double-range` |
 | Shared Boolean factors with unproved failure order | `U-boolean-factor` |

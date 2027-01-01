@@ -3,8 +3,8 @@
 use super::facts::{Columns, infer, integer};
 use crate::ir::{DataType as T, Literal as L};
 use crate::logical::*;
-use crate::scalar::Func as F;
-use crate::types;
+use crate::scalar::{self, Func as F};
+use crate::{types, unsupported};
 use std::collections::{HashMap, HashSet};
 
 fn lit(e: &Expr) -> Option<&L> {
@@ -242,6 +242,9 @@ fn refs_known(e: &Expr, cols: &Columns) -> bool {
 // - For non-Boolean binary ops: both cannot fail simultaneously, and neither
 //   nullable side can short-circuit a potentially failing sibling.
 fn safe_commute(op: F, l: &Expr, r: &Expr, cols: &Columns) -> bool {
+    if matches!(l.kind, Kind::Ref(_)) && l == r {
+        return true;
+    }
     if !refs_known(l, cols) || !refs_known(r, cols) {
         return false;
     }
@@ -367,6 +370,54 @@ fn opposite(x: &Expr, y: &Expr, and: bool, cols: &Columns) -> bool {
     )
 }
 
+pub(super) fn contains_nullable_index_rejection(
+    e: &Expr,
+    aliases: &HashMap<Id, Expr>,
+    cols: &Columns,
+) -> bool {
+    fn walk(
+        e: &Expr,
+        aliases: &HashMap<Id, Expr>,
+        cols: &Columns,
+        seen: &mut Vec<Id>,
+    ) -> bool {
+        match &e.kind {
+            Kind::Ref(id) => {
+                if cols.get(id).is_some_and(|f| f.nullable_index_rejection) {
+                    return true;
+                }
+                if seen.contains(id) {
+                    return false;
+                }
+                if let Some(target) = aliases.get(id) {
+                    seen.push(*id);
+                    let hit = walk(target, aliases, cols, seen);
+                    seen.pop();
+                    hit
+                } else {
+                    false
+                }
+            }
+            Kind::Call(bc, args) => {
+                (matches!(bc.def.id, F::ElementAt | F::Subscript)
+                    && !e.nullable
+                    && args.get(1).is_some_and(|i| i.nullable))
+                    || args.iter().any(|a| walk(a, aliases, cols, seen))
+            }
+            Kind::With(_, value, body) => {
+                walk(value, aliases, cols, seen) || walk(body, aliases, cols, seen)
+            }
+            Kind::Guard(_, _, body) => walk(body, aliases, cols, seen),
+            Kind::InSubquery { expr, .. } => walk(expr, aliases, cols, seen),
+            Kind::OuterRef { .. }
+            | Kind::Lit(_)
+            | Kind::ScalarSubquery { .. }
+            | Kind::Exists { .. } => false,
+        }
+    }
+    walk(e, aliases, cols, &mut Vec::new())
+}
+
 pub(super) fn simplify(
     e: Expr,
     predicate: bool,
@@ -443,6 +494,7 @@ fn rewrite(
                     tz: std::sync::Arc::from("UTC"),
                     now: 0,
                     legacy_size_of_null: false,
+                    map_key_dedup_last_win: false,
                 };
                 return F::If.bind(
                     vec![exists, Expr::null(T::Boolean), Expr::lit(L::Boolean(negated))?],
@@ -472,16 +524,122 @@ fn rewrite(
         *x = simplify(std::mem::replace(x, Expr::null(T::Null)), pred, aliases, cols, budget)?;
     }
     let truth = |v| Expr::lit(L::Boolean(v));
-    // A non-nullable ANSI element_at with a NULL index must retain its
+    // A non-nullable ANSI element_at / subscript with a NULL index must retain its
     // explicit runtime rejection. Its analyzed schema cannot carry a NULL.
-    let ambiguous_index = op == F::ElementAt && !e.nullable && null(&a[1]);
+    let ambiguous_index = matches!(op, F::ElementAt | F::Subscript) && !e.nullable && null(&a[1]);
     if b.null_intolerant && !ambiguous_index && a.iter().any(null) && !a.iter().any(Expr::produces_draw) {
         return Ok(Expr::null(e.ty));
     }
     match op {
         F::Positive => return Ok(a.remove(0)),
+        F::StructExtract => {
+            // Spark SimplifyExtractValueOps: `GetStructField(CreateStruct(..), ord) -> args[ord]`.
+            if let Kind::Call(inner_b, inner_a) = &mut a[0].kind
+                && inner_b.def.id == F::Struct
+                && let Some(ord) = b
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "ord")
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                && ord < inner_a.len()
+                && !inner_a.iter().enumerate().any(|(i, x)| i != ord && x.produces_draw())
+            {
+                return Ok(inner_a.swap_remove(ord));
+            }
+        }
+        F::ArrayStructExtract => {
+            // Spark SimplifyExtractValueOps: `GetArrayStructFields(CreateArray(elems), f, ord)`
+            // -> `CreateArray(elems.map(GetStructField(_, ord)))`.
+            if let Kind::Call(inner_b, inner_a) = &a[0].kind
+                && inner_b.def.id == F::Array
+                && inner_a.iter().any(|el| {
+                    matches!(&el.kind, Kind::Call(eb, _) if eb.def.id == F::Struct)
+                })
+                && !inner_a.iter().any(Expr::produces_draw)
+            {
+                let mut mapped = Vec::with_capacity(inner_a.len());
+                for elem in inner_a {
+                    let ex = F::StructExtract.definition().bind_with(
+                        vec![elem.clone()],
+                        b.params.clone(),
+                        &b.ctx,
+                    )?;
+                    mapped.push(ex);
+                }
+                let mut arr_params = scalar::Params::default();
+                if matches!(&e.ty, T::Array(_, true)) {
+                    arr_params.options.push(("cn".into(), "1".into()));
+                }
+                let rebuilt = F::Array.definition().bind_with(mapped, arr_params, &b.ctx)?;
+                return simplify(rebuilt, predicate, aliases, cols, budget);
+            }
+        }
+        F::Subscript | F::Get => {
+            // Spark SimplifyExtractValueOps:
+            // - `GetArrayItem / Get(CreateArray(elems), const_idx)` -> `elems[idx]` when the
+            //   constant index evaluates without overflow and is in bounds (matching Spark,
+            //   unreferenced siblings are dropped unless they produce a random draw); for `Get`
+            //   or Legacy `Subscript`, an out-of-bounds / negative constant index folds to NULL.
+            // - `GetMapValue(CreateMap(..), k)` with fallible value sibling -> `CaseWhen` when
+            //   keys are statically safe, or fail closed if keys are dynamic/unsafe.
+            // Spark `SimplifyExtractValueOps` (`ComplexTypes.scala:56`) matches `IntegerLiteral`
+            // on `GetArrayItem` (`[]`, so `Byte`/`Short`/`Long` ordinals never fold), whereas
+            // `Get` implicitly casts its index to `IntegerType` first so `get(arr, 2S)` folds.
+            let can_fold_array_item = op == F::Get
+                || (a[1].ty == T::Int
+                    && !b.params.options.iter().any(|(k, _)| k == "non_int_idx"));
+            if can_fold_array_item
+                && let Some(ord) = scalar::eval_const_int_ordinal(&a[1])
+                && let Kind::Call(inner_b, inner_a) = &mut a[0].kind
+                && inner_b.def.id == F::Array
+            {
+                if ord >= 0 && (ord as usize) < inner_a.len() {
+                    if !inner_a
+                        .iter()
+                        .enumerate()
+                        .any(|(i, x)| i != ord as usize && x.produces_draw())
+                    {
+                        return Ok(inner_a.swap_remove(ord as usize));
+                    }
+                } else if (op == F::Get || b.ctx.mode != Mode::Ansi)
+                    && !inner_a.iter().any(Expr::produces_draw)
+                {
+                    return Ok(Expr::null(e.ty));
+                }
+            }
+            if op == F::Subscript
+                && let Kind::Call(inner_b, inner_a) = &a[0].kind
+                && inner_b.def.id == F::Map
+                && (1..inner_a.len()).step_by(2).any(|i| inner_a[i].fallible())
+            {
+                if scalar::map_keys_statically_safe(inner_a)
+                    && !inner_a.iter().any(Expr::produces_draw)
+                    && !a[1].produces_draw()
+                    && !a[1].fallible()
+                {
+                    let key = a[1].clone();
+                    let mut case_args = Vec::with_capacity(inner_a.len() + 1);
+                    for i in (0..inner_a.len()).step_by(2) {
+                        let cond = F::Eq.bind(vec![key.clone(), inner_a[i].clone()], &b.ctx)?;
+                        case_args.push(cond);
+                        case_args.push(inner_a[i + 1].clone());
+                    }
+                    case_args.push(Expr::null(e.ty.clone()));
+                    let rewritten = F::CaseWhen.bind(case_args, &b.ctx)?;
+                    return simplify(rewritten, predicate, aliases, cols, budget);
+                }
+                return Err(unsupported(
+                    "collection-call",
+                    "subscript on map with fallible value and unproved keys",
+                ));
+            }
+        }
         F::Cast if a[0].ty == e.ty => return Ok(a.remove(0)),
-        F::IsNull | F::IsNotNull if !a[0].nullable || null(&a[0]) => {
+        F::IsNull | F::IsNotNull
+            if (!a[0].nullable && !contains_nullable_index_rejection(&a[0], aliases, cols))
+                || null(&a[0]) =>
+        {
             return truth(null(&a[0]) == (op == F::IsNull));
         }
         F::NullSafe if a.iter().any(null) => {
@@ -490,7 +648,10 @@ fn rewrite(
         }
         F::Coalesce => {
             a.retain(|x| !null(x));
-            if let Some(i) = a.iter().position(|x| !x.nullable) {
+            if let Some(i) = a
+                .iter()
+                .position(|x| !x.nullable && !contains_nullable_index_rejection(x, aliases, cols))
+            {
                 a.truncate(i + 1);
             }
             if a.is_empty() {
@@ -571,7 +732,11 @@ fn rewrite(
                     }
                 }
             }
-            if ((!a[0].nullable && !a[1].nullable) || predicate && !stop) && opposite(&a[0], &a[1], !stop, cols) {
+            if ((!a[0].nullable && !a[1].nullable) || predicate && !stop)
+                && !contains_nullable_index_rejection(&a[0], aliases, cols)
+                && !contains_nullable_index_rejection(&a[1], aliases, cols)
+                && opposite(&a[0], &a[1], !stop, cols)
+            {
                 return truth(stop);
             }
             for i in 0..2 {
@@ -633,7 +798,11 @@ fn rewrite(
         F::Mul
             if !e.nullable
                 && types::is_integral(&e.ty)
-                && a.iter().all(|x| !x.nullable && !x.produces_draw())
+                && a.iter().all(|x| {
+                    !x.nullable
+                        && !x.produces_draw()
+                        && !contains_nullable_index_rejection(x, aliases, cols)
+                })
                 && a.iter().any(|x| lit(x).and_then(integer) == Some(0)) =>
         {
             return Expr::lit(number(0, &e.ty).expect("integral zero"));
@@ -641,6 +810,8 @@ fn rewrite(
         _ if op.comparison()
             && same(&a[0], &a[1], aliases, cols)
             && !a[0].produces_draw()
+            && !contains_nullable_index_rejection(&a[0], aliases, cols)
+            && !contains_nullable_index_rejection(&a[1], aliases, cols)
             && (!a[0].nullable || op == F::NullSafe) =>
         {
             return truth(matches!(op, F::Eq | F::Le | F::Ge | F::NullSafe));

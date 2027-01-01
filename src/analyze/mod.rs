@@ -31,7 +31,10 @@ impl Rules {
                 continue;
             }
             match k.as_str() {
-                "spark.sql.ansi.enabled" | "spark.sql.legacy.sizeOfNull" | "spark.sql.session.timeZone" => {}
+                "spark.sql.ansi.enabled"
+                | "spark.sql.legacy.sizeOfNull"
+                | "spark.sql.session.timeZone"
+                | "spark.sql.mapKeyDedupPolicy" => {}
                 // Accepted for Spark clients. None change logical demand.
                 "spark.sql.optimizer.collapseProjectAlwaysInline"
                 | "spark.sql.optimizer.avoidDoubleFilterEval"
@@ -51,12 +54,19 @@ impl Rules {
             }
         }
         let mode = if flag("spark.sql.ansi.enabled", true)? { Mode::Ansi } else { Mode::Legacy };
+        let map_key_dedup_last_win = match get("spark.sql.mapKeyDedupPolicy") {
+            None => false,
+            Some(v) if v.eq_ignore_ascii_case("EXCEPTION") => false,
+            Some(v) if v.eq_ignore_ascii_case("LAST_WIN") => true,
+            _ => return Err(unsupported("configuration", "spark.sql.mapKeyDedupPolicy")),
+        };
         Ok(Self {
             ctx: Ctx {
                 mode,
                 tz: Arc::from(get("spark.sql.session.timeZone").unwrap_or("UTC")),
                 now,
                 legacy_size_of_null: flag("spark.sql.legacy.sizeOfNull", true)? && mode != Mode::Ansi,
+                map_key_dedup_last_win,
             },
         })
     }
@@ -178,141 +188,7 @@ struct Analyzed {
     using_hidden: Vec<Attr>,
 }
 
-fn integer_scientific(value: f64, power: i32, precision: i32) -> String {
-    let unit = 10u64.pow((1u64 << (power - precision - 1).max(0)).ilog10());
-    let digits = (((value.abs() as u64 + unit / 2) / unit) * unit).to_string();
-    let rest = digits[1..].trim_end_matches('0');
-    format!(
-        "{}{}.{}E{}",
-        if value < 0.0 { "-" } else { "" },
-        &digits[..1],
-        if rest.is_empty() { "0" } else { rest },
-        digits.len() - 1
-    )
-}
-
-// Spark 4.3 on JDK 17 uses FloatingDecimal. Its integer shortcut and open
-// rounding interval can require more digits than a shortest round trip.
-pub(crate) fn float32_name(v: f32) -> String {
-    if v.is_infinite() {
-        return if v.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
-    }
-    if v.is_nan() || v == 0.0 {
-        return format!("{v:?}");
-    }
-    let bits = v.abs().to_bits();
-    let power = (bits >> 23) as i32 - 127;
-    let plain = (1e-3..1e7).contains(&v.abs());
-    if !plain && (23..=62).contains(&power) {
-        return integer_scientific(v.into(), power, 24);
-    }
-
-    // |v| = significand * 2^binary. Subnormals have no implicit leading 1.
-    let significand = (bits & 0x7fffff) | (u32::from(power >= -126) << 23);
-    let binary = power.max(-126) - 23;
-    let mut exp = if plain {
-        0
-    } else {
-        // Start at the JVM's decimal digit estimate. The starting position
-        // matters when the interval straddles a power of ten (e.g. bits 71).
-        let leading = significand.ilog2();
-        let fraction = f64::from(significand) / f64::from(1u32 << leading);
-        let log = (fraction - 1.5) * 0.289529654 + 0.176091259;
-        (log + f64::from(binary + leading as i32) * std::f64::consts::LOG10_2).floor() as i32
-    };
-
-    // Scale both value and half-ULP by 10^-exp with a common denominator.
-    // JDK 17 halves the margin again at powers of two. For binary32 the
-    // scaled integers and ten times the denominator all fit in u128.
-    let shift = 1 + i32::from(significand.is_power_of_two());
-    let scale = binary - shift - exp;
-    let mut margin = 5u128.pow((-exp).max(0) as u32) << scale.max(0);
-    let den = 5u128.pow(exp.max(0) as u32) << (-scale).max(0);
-    let mut num = (u128::from(significand) << shift) * margin;
-    if !plain && num + margin <= den {
-        num *= 10;
-        margin *= 10;
-        exp -= 1;
-    }
-
-    // Emit at least one fractional digit. Stop at the first acceptable
-    // decimal, choosing the nearer neighbor and breaking exact ties to even.
-    let mut digits = num / den;
-    let mut precision = 0;
-    loop {
-        precision += 1;
-        num = (num % den) * 10;
-        margin *= 10;
-        digits = digits * 10 + num / den;
-        let rest = num % den;
-        // FloatingDecimal tests 10 * (rest + margin) in signed long
-        // arithmetic when 10 * den fits. Overflow suppresses rounding up.
-        let max = i64::MAX as u128 / 10;
-        let overflow = den <= max && margin <= max && rest + margin > max;
-        let high = den - rest < margin && !overflow;
-        if rest < margin || high {
-            if high && (rest * 2 > den || (rest * 2 == den && digits % 2 != 0)) {
-                digits += 1;
-            }
-            break;
-        }
-    }
-    let unit = 10u128.pow(precision);
-    if !plain && digits == 10 * unit {
-        digits /= 10;
-        exp += 1;
-    }
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    let mut text = format!("{sign}{}.{:0width$}", digits / unit, digits % unit, width = precision as usize);
-    if !plain {
-        text.push('E');
-        text.push_str(&exp.to_string());
-    }
-    text
-}
-
-pub(crate) fn float_name(value: f64, plain: String, scientific: String) -> String {
-    if value.is_infinite() {
-        return if value.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
-    }
-    if value != 0.0
-        && !(1e-3..1e7).contains(&value.abs())
-        && let Some((mantissa, exponent)) = scientific.split_once('e')
-    {
-        // Java 17 prints at least two significant digits and excludes
-        // decimal strings exactly halfway to either neighboring double.
-        if !mantissa.contains('.') && value.abs() == f64::from_bits(1) {
-            return format!("{value:.1E}");
-        }
-        // FloatingDecimal's exact-integer fast path drops insignificant
-        // low decimal digits before formatting the significand.
-        let power = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-        if (52..=62).contains(&power) {
-            return integer_scientific(value, power, 53);
-        }
-        if let Ok(n @ 16..=37) = exponent.parse::<u32>()
-            && let Ok(m) = mantissa.replace('.', "").parse::<i128>()
-            && let Some(shift) = n.checked_sub(mantissa.split_once('.').map_or(0, |(_, d)| d.len() as u32))
-            && let Some(decimal) = m.checked_mul(10i128.pow(shift))
-        {
-            let distance = decimal.abs_diff(value as i128);
-            let half_ulp = (value.abs().next_up() - value.abs()) / 2.0;
-            if distance > 0 && distance as f64 == half_ulp {
-                let short = format!("{value:.15E}");
-                let (digits, _) = short.split_once('E').unwrap();
-                if digits.trim_end_matches('0').trim_end_matches('.') != mantissa
-                    && short.parse::<f64>() == Ok(value)
-                {
-                    return short;
-                }
-                return format!("{value:.16E}");
-            }
-        }
-        let suffix = if mantissa.contains('.') { "" } else { ".0" };
-        return format!("{mantissa}{suffix}E{exponent}");
-    }
-    plain
-}
+pub(crate) use crate::spark_kernels::{float32_name, float_name};
 
 fn unresolved_frame(name: &[String]) -> Status {
     analysis("CANNOT_RESOLVE_DATAFRAME_COLUMN", [format!("\"{}\"", name.join("."))])
@@ -980,6 +856,47 @@ fn integral_text(stage: &Stage, id: Id) -> bool {
     })
 }
 
+fn extract_field(base: Expr, field_name: &str, ctx: &Ctx) -> Result<Expr> {
+    match &base.ty {
+        T::Struct(fields) => {
+            let ord = scalar::resolve_struct_field(fields, field_name)?;
+            Func::StructExtract.definition().bind_with(
+                vec![base],
+                Params {
+                    options: vec![
+                        ("ord".into(), ord.to_string()),
+                        ("name".into(), field_name.to_string()),
+                    ],
+                    ..Params::default()
+                },
+                ctx,
+            )
+        }
+        T::Array(elem, _) if matches!(elem.as_ref(), T::Struct(_)) => {
+            let T::Struct(fields) = elem.as_ref() else { unreachable!() };
+            let ord = scalar::resolve_struct_field(fields, field_name)?;
+            Func::ArrayStructExtract.definition().bind_with(
+                vec![base],
+                Params {
+                    options: vec![
+                        ("ord".into(), ord.to_string()),
+                        ("name".into(), field_name.to_string()),
+                    ],
+                    ..Params::default()
+                },
+                ctx,
+            )
+        }
+        T::Map(..) => Func::Subscript
+            .definition()
+            .bind(vec![base, Expr::lit(L::String(field_name.to_string()))?], ctx),
+        other => Err(analysis(
+            "INVALID_EXTRACT_BASE_FIELD_TYPE",
+            ["\"\"".into(), format!("\"{}\"", types::spark_sql_type(other))],
+        )),
+    }
+}
+
 fn set_scalar(ty: &T) -> bool {
     aggregate::key_type(ty) || matches!(ty, T::Null | T::Binary)
 }
@@ -1077,6 +994,11 @@ impl Binder<'_> {
                 {
                     let children = self.children(left, right, depth, false)?;
                     self.set_node(children, all, by_name, allow_missing, plan_id, spine.sort.take())?;
+                }
+                Node::SetOp { op: op @ (ir::SetOpKind::Intersect | ir::SetOpKind::Except), left, right, .. } => {
+                    let op_name = if op == ir::SetOpKind::Intersect { "INTERSECT" } else { "EXCEPT" };
+                    let children = self.children(left, right, depth, false)?;
+                    self.reject_intersect_except(op_name, children)?;
                 }
                 Node::Join { left, right, kind, on, using, natural } => {
                     let children = self.children(left, right, depth, true)?;
@@ -1455,63 +1377,68 @@ impl Binder<'_> {
         Ok((sub, outer_refs, outer_names))
     }
 
+    fn resolve_outer_in_scope(
+        scope: &OuterScope,
+        name: &[String],
+        plan_id: Option<i64>,
+    ) -> Result<Option<Attr>> {
+        if let Some(pid) = plan_id {
+            if let Some(occs) = scope.plans.get(&pid) {
+                let mut found_vis: Vec<(&Attr, bool)> = vec![];
+                let mut found_hid: Vec<(&Attr, bool)> = vec![];
+                let mut pruned = false;
+                for occ in occs {
+                    let (attr, from_meta) = match lookup(&occ.attrs, name)? {
+                        Some(a) => (a, false),
+                        None if name.len() > 1 => match lookup(&occ.metadata, name)? {
+                            Some(a) => (a, true),
+                            None => continue,
+                        },
+                        None => continue,
+                    };
+                    let in_output = scope.output.iter().any(|a| a.id == attr.id);
+                    let in_hidden = scope.using_hidden.iter().any(|a| a.id == attr.id);
+                    if !in_output && !in_hidden {
+                        if !occ.dropped_by_join {
+                            pruned = true;
+                        }
+                    } else if in_output && !from_meta && !occ.was_hidden.contains(&attr.id) {
+                        if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
+                            found_vis.push((attr, occ.direct));
+                        }
+                    } else if !found_hid.iter().any(|(f, _)| f.id == attr.id) {
+                        found_hid.push((attr, occ.direct));
+                    }
+                }
+                let found_slice = if !found_vis.is_empty() { &found_vis } else { &found_hid };
+                let mut direct = found_slice.iter().filter(|(_, d)| *d);
+                match (found_slice.as_slice(), direct.next(), direct.next()) {
+                    ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Ok(Some((*attr).clone())),
+                    ([], ..) if pruned => {
+                        Err(unsupported("missing-reference", "pruned DataFrame column"))
+                    }
+                    ([], ..) => Ok(None),
+                    _ => Err(ambiguous_frame(name)),
+                }
+            } else {
+                Ok(None)
+            }
+        } else if let Some(a) = lookup(&scope.output, name)? {
+            Ok(Some(a.clone()))
+        } else if name.len() > 1 {
+            Ok(lookup(&scope.using_hidden, name)?.cloned())
+        } else {
+            Ok(None)
+        }
+    }
+
     fn resolve_outer_column(&mut self, name: &[String], plan_id: Option<i64>) -> Result<Option<(String, Expr)>> {
         check_names(name)?;
         let len = self.outer_scopes.len();
         for rev_idx in 0..len {
             let scope_idx = len - 1 - rev_idx;
-            let found = {
-                let scope = &self.outer_scopes[scope_idx];
-                if let Some(pid) = plan_id {
-                    if let Some(occs) = scope.plans.get(&pid) {
-                        let mut found_vis: Vec<(&Attr, bool)> = vec![];
-                        let mut found_hid: Vec<(&Attr, bool)> = vec![];
-                        let mut pruned = false;
-                        for occ in occs {
-                            let (attr, from_meta) = match lookup(&occ.attrs, name)? {
-                                Some(a) => (a, false),
-                                None if name.len() > 1 => match lookup(&occ.metadata, name)? {
-                                    Some(a) => (a, true),
-                                    None => continue,
-                                },
-                                None => continue,
-                            };
-                            let in_output = scope.output.iter().any(|a| a.id == attr.id);
-                            let in_hidden = scope.using_hidden.iter().any(|a| a.id == attr.id);
-                            if !in_output && !in_hidden {
-                                if !occ.dropped_by_join {
-                                    pruned = true;
-                                }
-                            } else if in_output && !from_meta && !occ.was_hidden.contains(&attr.id) {
-                                if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
-                                    found_vis.push((attr, occ.direct));
-                                }
-                            } else if !found_hid.iter().any(|(f, _)| f.id == attr.id) {
-                                found_hid.push((attr, occ.direct));
-                            }
-                        }
-                        let found_slice = if !found_vis.is_empty() { &found_vis } else { &found_hid };
-                        let mut direct = found_slice.iter().filter(|(_, d)| *d);
-                        match (found_slice.as_slice(), direct.next(), direct.next()) {
-                            ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Some((*attr).clone()),
-                            ([], ..) if pruned => {
-                                return Err(unsupported("missing-reference", "pruned DataFrame column"));
-                            }
-                            ([], ..) => None,
-                            _ => return Err(ambiguous_frame(name)),
-                        }
-                    } else {
-                        None
-                    }
-                } else if let Some(a) = lookup(&scope.output, name)? {
-                    Some(a.clone())
-                } else if name.len() > 1 {
-                    lookup(&scope.using_hidden, name)?.cloned()
-                } else {
-                    None
-                }
-            };
-            if let Some(attr) = found {
+            let direct = Self::resolve_outer_in_scope(&self.outer_scopes[scope_idx], name, plan_id)?;
+            if let Some(attr) = direct {
                 if scope_idx < self.cte_outer_boundary {
                     return Err(unsupported("multi", "correlated CTE inside subquery"));
                 }
@@ -1526,6 +1453,52 @@ impl Binder<'_> {
                         nullable: attr.nullable,
                     },
                 )));
+            }
+            if name.len() >= 2 {
+                let prefix_split = if name.len() >= 3
+                    && let Some(a) =
+                        Self::resolve_outer_in_scope(&self.outer_scopes[scope_idx], &name[..2], plan_id)?
+                {
+                    Some((a, &name[2..]))
+                } else if let Some(a) =
+                    Self::resolve_outer_in_scope(&self.outer_scopes[scope_idx], &name[..1], plan_id)?
+                {
+                    Some((a, &name[1..]))
+                } else {
+                    None
+                };
+                if let Some((attr, fields)) = prefix_split {
+                    if attr.ty == T::Null {
+                        return Err(unsupported("field-extract", "nested field access"));
+                    }
+                    if scope_idx < self.cte_outer_boundary {
+                        return Err(unsupported("multi", "correlated CTE inside subquery"));
+                    }
+                    let base_name = attr.name.clone();
+                    let base_ty = attr.ty.clone();
+                    if !matches!(base_ty, T::Struct(_) | T::Map(..) | T::Array(..)) {
+                        return Err(analysis(
+                            "INVALID_EXTRACT_BASE_FIELD_TYPE",
+                            [
+                                format!("\"{base_name}\""),
+                                format!("\"{}\"", types::spark_sql_type(&base_ty)),
+                            ],
+                        ));
+                    }
+                    self.outer_scopes[scope_idx].captured.push((attr.id, attr.name.clone()));
+                    let depth = (rev_idx + 1) as u32;
+                    let mut expr = Expr {
+                        kind: Kind::OuterRef { depth, id: attr.id },
+                        ty: attr.ty,
+                        nullable: attr.nullable,
+                    };
+                    let mut label = String::new();
+                    for f in fields {
+                        expr = extract_field(expr, f, &self.rules.ctx)?;
+                        label = f.clone();
+                    }
+                    return Ok(Some((label, expr)));
+                }
             }
         }
         Ok(None)
@@ -1575,7 +1548,58 @@ impl Binder<'_> {
         Ok(pair)
     }
 
+    fn check_set_map_compat(&self, op: &str, left: &[Attr], right: &[Attr]) -> Result<()> {
+        if left.len() != right.len() {
+            return Err(analysis(
+                "NUM_COLUMNS_MISMATCH",
+                [op.into(), left.len().to_string(), "second".into(), right.len().to_string()],
+            ));
+        }
+        let ansi = self.rules.ctx.mode == Mode::Ansi;
+        for (idx, (l, r)) in left.iter().zip(right).enumerate() {
+            if (types::contains_map(&l.ty) || types::contains_map(&r.ty))
+                && scalar::collection_common_type(&l.ty, &r.ty, ansi).is_none()
+            {
+                let ord = match idx + 1 {
+                    1 => "first".into(),
+                    2 => "second".into(),
+                    3 => "third".into(),
+                    n => format!("{n}th"),
+                };
+                return Err(analysis(
+                    "INCOMPATIBLE_COLUMN_TYPE",
+                    [
+                        op.into(),
+                        ord,
+                        "second".into(),
+                        format!("\"{}\"", types::spark_sql_type(&r.ty)),
+                        format!("\"{}\"", types::spark_sql_type(&l.ty)),
+                        String::new(),
+                    ],
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[inline(never)]
+    fn reject_intersect_except(&self, op: &str, children: Box<[Analyzed; 2]>) -> Result<()> {
+        let [l, r] = *children;
+        let has_map = l.stage.output.iter().chain(&r.stage.output).any(|a| types::contains_map(&a.ty));
+        if has_map {
+            self.check_set_map_compat(op, &l.stage.output, &r.stage.output)?;
+            for a in l.stage.output.iter().chain(&r.stage.output) {
+                if types::contains_map(&a.ty) {
+                    return Err(analysis(
+                        "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE",
+                        [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
+                    ));
+                }
+            }
+        }
+        Err(unsupported("multi", "set or CTE"))
+    }
+
     fn set_node(
         &mut self,
         children: Box<[Analyzed; 2]>,
@@ -1589,6 +1613,17 @@ impl Binder<'_> {
         let (mut left, mut right) = (Box::new(left.stage), Box::new(right.stage));
         if by_name {
             self.align_by_name(&mut left, &mut right, allow_missing)?;
+        }
+        self.check_set_map_compat("UNION", &left.output, &right.output)?;
+        if !all {
+            for a in left.output.iter().chain(&right.output) {
+                if types::contains_map(&a.ty) {
+                    return Err(analysis(
+                        "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE",
+                        [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
+                    ));
+                }
+            }
         }
         self.union(left, right)?;
         // UNION DISTINCT is Distinct(Union), with the same output attributes.
@@ -2121,6 +2156,136 @@ impl Binder<'_> {
         Ok(())
     }
 
+    /// Like `column(name, Some(id))`, but returns `Ok(None)` instead of `unresolved_frame` when
+    /// no attribute matches, so callers can try nested field prefix fallback on `df["s.f"]`.
+    fn column_in_plan_opt(&self, name: &[String], id: i64) -> Result<Option<&Attr>> {
+        check_names(name)?;
+        let occurrences = self.occurrences(id, name)?;
+        let mut found_vis: Vec<(&Attr, bool)> = vec![];
+        let mut found_hid: Vec<(&Attr, bool)> = vec![];
+        let mut pruned = false;
+        for occurrence in occurrences {
+            let (attr, from_meta) = match lookup(&occurrence.attrs, name)? {
+                Some(a) => (a, false),
+                None if name.len() > 1 => match lookup(&occurrence.metadata, name)? {
+                    Some(a) => (a, true),
+                    None => continue,
+                },
+                None => continue,
+            };
+            let in_output = self.output.iter().any(|a| a.id == attr.id);
+            let in_hidden = self.using_hidden.iter().any(|a| a.id == attr.id);
+            if !in_output && !in_hidden {
+                if !occurrence.dropped_by_join {
+                    pruned = true;
+                }
+            } else if in_output && !from_meta && !occurrence.was_hidden.contains(&attr.id) {
+                if !found_vis.iter().any(|(f, _)| f.id == attr.id) {
+                    found_vis.push((attr, occurrence.direct));
+                }
+            } else if !found_hid.iter().any(|(f, _)| f.id == attr.id) {
+                found_hid.push((attr, occurrence.direct));
+            }
+        }
+        let found = if !found_vis.is_empty() { &found_vis } else { &found_hid };
+        let mut direct = found.iter().filter(|(_, d)| *d);
+        match (found.as_slice(), direct.next(), direct.next()) {
+            ([(attr, _)], ..) | ([_, _, ..], Some((attr, _)), None) => Ok(Some(attr)),
+            ([], ..) if pruned => Err(unsupported("missing-reference", "pruned DataFrame column")),
+            ([], ..) => Ok(None),
+            _ => Err(ambiguous_frame(name)),
+        }
+    }
+
+    /// Outcome of searching a single scope for a direct column or nested field prefix.
+    /// `AmbiguousStop` stops ORDER BY fallback (matching original `order_input` behavior).
+    fn resolve_in_slice_or_field(
+        &self,
+        scope: &[Attr],
+        name: &[String],
+        order_scope: bool,
+        stop_on_ambiguous: bool,
+        allow_scalar_fallback: bool,
+    ) -> Result<(Option<(String, Expr)>, bool)> {
+        enum Found<'a> {
+            One(&'a Attr),
+            None,
+            Ambiguous,
+        }
+        let find = |target: &[String]| -> Result<Found<'_>> {
+            if order_scope {
+                check_names(scope.iter().map(|a| &a.name))?;
+                let mut matches = scope.iter().filter(|a| matches_column(a, target));
+                if let Some(first) = matches.next() {
+                    if matches.all(|a| a.id == first.id) {
+                        return Ok(Found::One(first));
+                    }
+                    return Ok(Found::Ambiguous);
+                }
+                Ok(Found::None)
+            } else {
+                Ok(match lookup(scope, target)? {
+                    Some(a) => Found::One(a),
+                    None => Found::None,
+                })
+            }
+        };
+        match find(name)? {
+            Found::One(a) => {
+                return Ok((
+                    Some((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference())),
+                    false,
+                ));
+            }
+            Found::Ambiguous if stop_on_ambiguous => return Ok((None, true)),
+            Found::Ambiguous | Found::None => {}
+        }
+        if name.len() >= 2 {
+            let split = if name.len() >= 3 {
+                match find(&name[..2])? {
+                    Found::One(a) => Some((a, &name[2..])),
+                    Found::Ambiguous if stop_on_ambiguous => return Ok((None, true)),
+                    _ => match find(&name[..1])? {
+                        Found::One(a) => Some((a, &name[1..])),
+                        Found::Ambiguous if stop_on_ambiguous => return Ok((None, true)),
+                        _ => None,
+                    },
+                }
+            } else {
+                match find(&name[..1])? {
+                    Found::One(a) => Some((a, &name[1..])),
+                    Found::Ambiguous if stop_on_ambiguous => return Ok((None, true)),
+                    _ => None,
+                }
+            };
+            if let Some((base, fields)) = split {
+                if base.ty == T::Null {
+                    return Err(unsupported("field-extract", "nested field access"));
+                }
+                if !matches!(base.ty, T::Struct(_) | T::Map(..) | T::Array(..)) {
+                    if allow_scalar_fallback {
+                        return Ok((None, false));
+                    }
+                    return Err(analysis(
+                        "INVALID_EXTRACT_BASE_FIELD_TYPE",
+                        [
+                            format!("\"{}\"", base.name),
+                            format!("\"{}\"", types::spark_sql_type(&base.ty)),
+                        ],
+                    ));
+                }
+                let mut expr = base.reference();
+                let mut label = String::new();
+                for f in fields {
+                    expr = extract_field(expr, f, &self.rules.ctx)?;
+                    label = f.clone();
+                }
+                return Ok((Some((label, expr)), false));
+            }
+        }
+        Ok((None, false))
+    }
+
     // Resolve names against the node named by Connect. Unary ancestors can
     // remove an id but cannot recreate it, even with the same alias.
     fn column(&self, name: &[String], plan: Option<i64>) -> Result<Option<&Attr>> {
@@ -2360,7 +2525,8 @@ impl Binder<'_> {
         let mut attrs = vec![];
         for i in 0..width {
             let t = rows.iter().try_fold(T::Null, |t, r| {
-                types::common_type(&t, &r[i].ty, false).ok_or_else(|| unsupported("local", "VALUES types"))
+                scalar::collection_common_type(&t, &r[i].ty, false)
+                    .ok_or_else(|| unsupported("local", "VALUES types"))
             })?;
             for row in &mut rows {
                 if row[i].ty == T::Null {
@@ -2368,7 +2534,14 @@ impl Binder<'_> {
                 }
                 if row[i].ty != t {
                     let decimal = matches!(t, T::Decimal(..)) && types::can_upcast(&row[i].ty, &t);
+                    let complex_compat = matches!(
+                        (&row[i].ty, &t),
+                        (T::Array(..), T::Array(..))
+                            | (T::Map(..), T::Map(..))
+                            | (T::Struct(_), T::Struct(_))
+                    );
                     if !decimal
+                        && !complex_compat
                         && !(types::is_integral(&row[i].ty) && matches!(t, T::Long | T::Float | T::Double))
                     {
                         return Err(unsupported("local", "mixed VALUES types"));
@@ -2680,44 +2853,67 @@ impl Binder<'_> {
                 ),
                 _ => None,
             };
-            let id = if let Some(i) = ordinal {
-                self.output.get(i).ok_or_else(|| ordinal_error(i as i64 + 1, self.output.len()))?.id
+            let (id, key_ty, key_label) = if let Some(i) = ordinal {
+                let a = self.output.get(i).ok_or_else(|| ordinal_error(i as i64 + 1, self.output.len()))?;
+                (a.id, a.ty.clone(), a.name.clone())
             } else {
                 if let E::Column { name, plan_id: None } = &k.expr {
                     if name.iter().any(|part| !part.is_ascii()) {
                         return Err(unsupported("case-collision", "non-ASCII column name"));
                     }
-                    if !self.output
-                        .iter()
-                        .chain(&self.order_input)
-                        .chain(self.using_hidden.iter().filter(|_| name.len() > 1))
-                        .any(|a| matches_column(a, name))
-                        && !self.hidden.iter().any(|a| matches_column(a, name))
-                    {
+                    let has_match = |parts: &[String]| {
+                        self.output
+                            .iter()
+                            .chain(&self.order_input)
+                            .chain(self.using_hidden.iter().filter(|_| parts.len() > 1))
+                            .any(|a| matches_column(a, parts))
+                            || self.hidden.iter().any(|a| matches_column(a, parts))
+                    };
+                    let resolved = has_match(name)
+                        || (name.len() >= 2 && has_match(&name[..1]))
+                        || (name.len() >= 3 && has_match(&name[..2]));
+                    if !resolved {
                         return Err(unsupported("sort-key", "unresolved sort key"));
                     }
                 }
                 // Connect can also order by an unselected input of
                 // the immediately preceding Project.
-                let x = if !sql_ordinals
+                let (label, x) = if !sql_ordinals
                     && direct
                     && let E::Column { name, plan_id: None } = &k.expr
                     && self.column(name, None)?.is_none()
                     && let Some(attr) = lookup(&self.order_input, name)?
                 {
-                    attr.reference()
+                    (attr.name.clone(), attr.reference())
                 } else {
-                    self.expr(&k.expr)?.1
+                    self.expr(&k.expr)?
                 };
+                let x_ty = x.ty.clone();
                 x.refs(&mut needed);
-                if let Some(id) = x.id() {
+                let id = if let Some(id) = x.id() {
                     id
                 } else {
                     let id = self.budget.id()?;
                     lets.push(Op::slot(id, x));
                     id
-                }
+                };
+                (id, x_ty, label)
             };
+            if types::contains_map(&key_ty) {
+                let dir = if k.desc { "DESC" } else { "ASC" };
+                let nulls = if k.nulls_first.unwrap_or(!k.desc) { "NULLS FIRST" } else { "NULLS LAST" };
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+                    [
+                        format!("\"{key_label} {dir} {nulls}\""),
+                        "`sortorder`".into(),
+                        format!("\"{}\"", types::spark_sql_type(&key_ty)),
+                    ],
+                ));
+            }
+            if matches!(key_ty, T::Array(..) | T::Struct(_)) {
+                return Err(unsupported("sort-key", "ORDER BY on complex type"));
+            }
             keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
         }
         Ok(())
@@ -2818,6 +3014,26 @@ impl Binder<'_> {
                             out.push(c.clone());
                         }
                     }
+                    // Struct star expansion (`struct_col.*`): expand fields in declaration order.
+                    if !found
+                        && let Some(col_attr) = self.column(t, plan_id)?.cloned()
+                        && let T::Struct(fields) = col_attr.ty.clone()
+                    {
+                        found = true;
+                        for (ord, f) in fields.iter().enumerate() {
+                            let extracted = Func::StructExtract.definition().bind_with(
+                                vec![col_attr.reference()],
+                                Params {
+                                    options: vec![("ord".into(), ord.to_string())],
+                                    ..Params::default()
+                                },
+                                &self.rules.ctx,
+                            )?;
+                            let a = self.attr(f.name.clone(), extracted.ty.clone(), extracted.nullable)?;
+                            items.push((a.id, extracted));
+                            out.push(a);
+                        }
+                    }
                 } else {
                     for c in &self.output {
                         found = true;
@@ -2840,25 +3056,29 @@ impl Binder<'_> {
             }
             let (label, x) = self.expr(&e)?;
             let name = project_name(&e, label);
-            if matches!(e, E::Alias { .. }) {
+            let direct_col = if let E::Column { name: parts, plan_id } = &e
+                && matches!(x.kind, Kind::Ref(_))
+            {
+                match plan_id {
+                    Some(pid) if self.plans.contains_key(pid) => {
+                        self.column_in_plan_opt(parts, *pid)?.cloned()
+                    }
+                    Some(_) => None,
+                    None => self.column(parts, None)?.cloned(),
+                }
+            } else {
+                None
+            };
+            let is_field_extract = matches!(&e, E::Column { name: parts, .. } if parts.len() >= 2)
+                && direct_col.is_none()
+                && !matches!(x.kind, Kind::OuterRef { .. });
+            if matches!(e, E::Alias { .. }) || is_field_extract {
                 self.lateral.push(name.clone());
             }
-            let attr = if let E::Column { name: parts, plan_id } = &e {
-                if matches!(x.kind, Kind::OuterRef { .. }) {
-                    // Outer column reference inside a correlated subquery SELECT list
-                    // (including proto columns carrying an outer plan_id).
-                    let a = self.attr(name, x.ty.clone(), x.nullable)?;
-                    items.push((a.id, x));
-                    a
-                } else if let Some(mut attr) = self.column(parts, *plan_id)?.cloned() {
-                    // A plan-qualified reference carries the original node's qualifier.
-                    attr.name = name;
-                    attr
-                } else {
-                    let a = self.attr(name, x.ty.clone(), x.nullable)?;
-                    items.push((a.id, x));
-                    a
-                }
+            let attr = if let Some(mut attr) = direct_col {
+                // A plan-qualified reference carries the original node's qualifier.
+                attr.name = name;
+                attr
             } else {
                 let a = self.attr(name, x.ty.clone(), x.nullable)?;
                 items.push((a.id, x));
@@ -2928,6 +3148,193 @@ impl Binder<'_> {
         self.bind_expr(e, group)
     }
 
+    #[inline(never)]
+    fn bind_struct_call(
+        &mut self,
+        args: &[E],
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        let mut bound_args = Vec::with_capacity(args.len());
+        let mut field_specs = Vec::with_capacity(args.len());
+        let mut arg_labels = Vec::with_capacity(args.len());
+        for (i, arg_ir) in args.iter().enumerate() {
+            match arg_ir {
+                E::Alias { name: alias_name, expr: inner } => {
+                    let (inner_label, x) = self.scoped_expr(inner, group.as_deref_mut())?;
+                    field_specs.push(crate::ir::Field {
+                        name: alias_name.clone(),
+                        ty: x.ty.clone(),
+                        nullable: x.nullable,
+                    });
+                    arg_labels.push(format!("{inner_label} AS {alias_name}"));
+                    bound_args.push(x);
+                }
+                E::Column { name: parts, .. } => {
+                    let (col_label, x) = self.scoped_expr(arg_ir, group.as_deref_mut())?;
+                    let fname = parts
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("col{}", i + 1));
+                    field_specs.push(crate::ir::Field {
+                        name: fname,
+                        ty: x.ty.clone(),
+                        nullable: x.nullable,
+                    });
+                    arg_labels.push(col_label);
+                    bound_args.push(x);
+                }
+                other => {
+                    let (expr_label, x) = self.scoped_expr(other, group.as_deref_mut())?;
+                    // Spark `CreateStruct` derives field name from ExtractValue:
+                    // - `GetStructField` / `GetArrayStructFields` -> requested field name (case-preserving)
+                    // - `GetMapValue` with literal string key -> key string
+                    let derived_name = match &x.kind {
+                        Kind::Call(bc, inner_args)
+                            if matches!(
+                                bc.def.id,
+                                Func::StructExtract | Func::ArrayStructExtract
+                            ) =>
+                        {
+                            bc.params
+                                .options
+                                .iter()
+                                .find(|(k, _)| k == "name")
+                                .map(|(_, v)| v.clone())
+                                .or_else(|| {
+                                    let base = inner_args.first()?;
+                                    let ord = bc
+                                        .params
+                                        .options
+                                        .iter()
+                                        .find(|(k, _)| k == "ord")
+                                        .and_then(|(_, v)| v.parse::<usize>().ok())?;
+                                    match &base.ty {
+                                        T::Struct(fields) => fields.get(ord).map(|f| f.name.clone()),
+                                        T::Array(elem, _) => match elem.as_ref() {
+                                            T::Struct(fields) => {
+                                                fields.get(ord).map(|f| f.name.clone())
+                                            }
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                })
+                                .unwrap_or_else(|| format!("col{}", i + 1))
+                        }
+                        Kind::Call(bc, inner_args)
+                            if bc.def.id == Func::Subscript
+                                && inner_args.len() == 2
+                                && matches!(inner_args[0].ty, T::Map(..)) =>
+                        {
+                            if let Some((_, raw_k)) =
+                                bc.params.options.iter().find(|(k, _)| k == "key_name")
+                            {
+                                raw_k.clone()
+                            } else if let Kind::Lit(L::String(k)) = &inner_args[1].kind {
+                                k.clone()
+                            } else {
+                                format!("col{}", i + 1)
+                            }
+                        }
+                        _ => format!("col{}", i + 1),
+                    };
+                    field_specs.push(crate::ir::Field {
+                        name: derived_name,
+                        ty: x.ty.clone(),
+                        nullable: x.nullable,
+                    });
+                    arg_labels.push(expr_label);
+                    bound_args.push(x);
+                }
+            }
+        }
+        let label = format!("struct({})", arg_labels.join(", "));
+        let options = field_specs.into_iter().map(|f| ("field".into(), f.name)).collect();
+        let expr = Func::Struct.definition().bind_with(
+            bound_args,
+            Params { options, ..Params::default() },
+            &self.rules.ctx,
+        )?;
+        Ok((label, expr))
+    }
+
+    #[inline(never)]
+    fn bind_named_struct_call(
+        &mut self,
+        args: &[E],
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        if args.len() % 2 != 0 {
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    "`named_struct`".into(),
+                    "2n (n > 0)".into(),
+                    args.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
+        }
+        let mut all_labels = Vec::with_capacity(args.len());
+        let mut all_exprs = Vec::with_capacity(args.len());
+        for arg_ir in args {
+            let (l, x) = self.scoped_expr(arg_ir, group.as_deref_mut())?;
+            all_labels.push(l);
+            all_exprs.push(x);
+        }
+        let label = format!("named_struct({})", all_labels.join(", "));
+        let mut bad = Vec::new();
+        let mut null_key: Option<String> = None;
+        let mut field_specs = Vec::with_capacity(args.len() / 2);
+        let mut val_exprs = Vec::with_capacity(args.len() / 2);
+        for i in (0..all_exprs.len()).step_by(2) {
+            let k = &all_exprs[i];
+            if !k.foldable() || k.ty != T::String {
+                bad.push(format!("\"{}\"", all_labels[i]));
+            } else if matches!(k.kind, Kind::Lit(L::Null(_))) && null_key.is_none() {
+                null_key = Some(all_labels[i].clone());
+            }
+        }
+        if !bad.is_empty() {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING",
+                [format!("\"{label}\""), format!("[{}]", bad.join(", "))],
+            ));
+        }
+        if let Some(null_lbl) = null_key {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+                [format!("\"{label}\""), format!("\"{null_lbl}\"")],
+            ));
+        }
+        for i in (0..all_exprs.len()).step_by(2) {
+            let k = &all_exprs[i];
+            let v = &all_exprs[i + 1];
+            let fname = match &k.kind {
+                Kind::Lit(L::String(s)) => s.clone(),
+                _ => {
+                    return Err(unsupported(
+                        "constant-argument",
+                        "non-literal foldable named_struct field name",
+                    ));
+                }
+            };
+            field_specs.push(crate::ir::Field {
+                name: fname,
+                ty: v.ty.clone(),
+                nullable: v.nullable,
+            });
+            val_exprs.push(v.clone());
+        }
+        let options = field_specs.into_iter().map(|f| ("field".into(), f.name)).collect();
+        let expr = Func::Struct.definition().bind_with(
+            val_exprs,
+            Params { options, ..Params::default() },
+            &self.rules.ctx,
+        )?;
+        Ok((label, expr))
+    }
+
     fn bind_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
@@ -2937,16 +3344,104 @@ impl Binder<'_> {
         }
         match e {
             E::Column { name, plan_id } => {
-                let local_found = if let Some(pid) = plan_id
-                    && !self.plans.contains_key(pid)
-                    && !self.outer_scopes.is_empty()
-                {
-                    None
+                check_names(name)?;
+                // Scope-first resolution: within each scope (innermost to outermost), try direct
+                // column resolution AND nested struct/map/array field extraction before moving to
+                // outer scopes (`ORDER BY` output before input; local subquery before outer).
+                if let Some(pid) = *plan_id {
+                    if self.plans.contains_key(&pid) || self.outer_scopes.is_empty() {
+                        if let Some(a) = self.column_in_plan_opt(name, pid)?.cloned() {
+                            return Ok((
+                                name.last().cloned().unwrap_or_else(|| a.name.clone()),
+                                a.reference(),
+                            ));
+                        }
+                        if name.len() >= 2 {
+                            let split = if name.len() >= 3
+                                && let Some(a) = self.column_in_plan_opt(&name[..2], pid)?.cloned()
+                            {
+                                Some((a, &name[2..]))
+                            } else if let Some(a) =
+                                self.column_in_plan_opt(&name[..1], pid)?.cloned()
+                            {
+                                Some((a, &name[1..]))
+                            } else {
+                                None
+                            };
+                            if let Some((base, fields)) = split {
+                                if base.ty == T::Null {
+                                    return Err(unsupported("field-extract", "nested field access"));
+                                }
+                                if !matches!(base.ty, T::Struct(_) | T::Map(..) | T::Array(..)) {
+                                    return Err(analysis(
+                                        "INVALID_EXTRACT_BASE_FIELD_TYPE",
+                                        [
+                                            format!("\"{}\"", base.name),
+                                            format!("\"{}\"", types::spark_sql_type(&base.ty)),
+                                        ],
+                                    ));
+                                }
+                                let mut expr = base.reference();
+                                let mut label = String::new();
+                                for f in fields {
+                                    expr = extract_field(expr, f, &self.rules.ctx)?;
+                                    label = f.clone();
+                                }
+                                return Ok((label, expr));
+                            }
+                        }
+                    }
+                } else if self.sql_order {
+                    if let (Some(res), _) =
+                        self.resolve_in_slice_or_field(&self.output, name, true, false, true)?
+                    {
+                        return Ok(res);
+                    }
+                    let (res, stop) =
+                        self.resolve_in_slice_or_field(&self.order_input, name, true, true, false)?;
+                    if let Some(res) = res {
+                        return Ok(res);
+                    }
+                    if !stop
+                        && name.len() > 1
+                        && let (Some(res), _) = self.resolve_in_slice_or_field(
+                            &self.using_hidden,
+                            name,
+                            true,
+                            true,
+                            false,
+                        )?
+                    {
+                        return Ok(res);
+                    }
                 } else {
-                    self.column(name, *plan_id)?.cloned()
-                };
-                if let Some(a) = local_found {
-                    return Ok((name.last().cloned().unwrap_or_else(|| a.name.clone()), a.reference()));
+                    if let (Some(res), _) =
+                        self.resolve_in_slice_or_field(&self.output, name, false, false, false)?
+                    {
+                        return Ok(res);
+                    }
+                    if !self.qualify_fallback.is_empty()
+                        && let (Some(res), _) = self.resolve_in_slice_or_field(
+                            &self.qualify_fallback,
+                            name,
+                            false,
+                            false,
+                            false,
+                        )?
+                    {
+                        return Ok(res);
+                    }
+                    if name.len() > 1
+                        && let (Some(res), _) = self.resolve_in_slice_or_field(
+                            &self.using_hidden,
+                            name,
+                            false,
+                            false,
+                            false,
+                        )?
+                    {
+                        return Ok(res);
+                    }
                 }
                 if !self.outer_scopes.is_empty()
                     && let Some(outer) = self.resolve_outer_column(name, *plan_id)?
@@ -2956,12 +3451,6 @@ impl Binder<'_> {
                 if plan_id.is_some() {
                     // Re-run self.column to emit the exact Spark DataFrame error.
                     let _ = self.column(name, *plan_id)?;
-                }
-                if let [base, .., _] = name.as_slice()
-                    && let Some(attr) = self.column(std::slice::from_ref(base), *plan_id)?
-                    && matches!(attr.ty, T::Null | T::Struct(_) | T::Map(..) | T::Array(..))
-                {
-                    return Err(unsupported("field-extract", "nested field access"));
                 }
                 if !self.sql_order && self.hidden.iter().any(|a| matches_column(a, name)) {
                     return Err(unsupported(
@@ -3053,7 +3542,11 @@ impl Binder<'_> {
                     ir::EvalMode::Unspecified => None,
                 };
                 let op = if params.mode(ctx) == Mode::Try { "TRY_CAST" } else { "CAST" };
-                let name = format!("{op}({label} AS {})", types::spark_sql_type(to));
+                let name = if matches!(to, T::Array(..) | T::Map(..) | T::Struct(_)) {
+                    label
+                } else {
+                    format!("{op}({label} AS {})", types::spark_sql_type(to))
+                };
                 Ok((name, Func::Cast.definition().bind_with(vec![x], params, ctx)?))
             }
             E::Function { name, args, distinct: false, filter: None } => {
@@ -3139,6 +3632,20 @@ impl Binder<'_> {
                 } else {
                     args
                 };
+                if name == "$dot" && args.len() == 2 {
+                    let (base_label, base_expr) = self.scoped_expr(&args[0], group.as_deref_mut())?;
+                    let E::Literal(L::String(field_name)) = &args[1] else {
+                        return Err(Status::internal("$dot expects string literal field name"));
+                    };
+                    let out = extract_field(base_expr, field_name, &self.rules.ctx)?;
+                    return Ok((format!("{base_label}.{field_name}"), out));
+                }
+                if name == "struct" {
+                    return self.bind_struct_call(args, group);
+                }
+                if name == "named_struct" {
+                    return self.bind_named_struct_call(args, group);
+                }
                 if name == "format_string" && args.is_empty() {
                     return Err(plain_analysis(
                         "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -3318,9 +3825,22 @@ impl Binder<'_> {
                     ("round", [x]) => format!("round({x}, 0)"),
                     ("substring" | "substr", [s, p]) => format!("{name}({s}, {p}, 2147483647)"),
                     ("unary_minus", [a]) => format!("(- {a})"),
+                    ("[]", [base, key]) => format!("{base}[{key}]"),
                     _ => format!("{name}({})", names.join(", ")),
                 };
                 let x = expand(&name, args, &names, &label, ctx, &mut self.budget)?;
+                let label = if name == "[]"
+                    && names.len() == 2
+                    && matches!(
+                        &x.kind,
+                        Kind::Call(bc, _)
+                            if matches!(bc.def.id, Func::StructExtract | Func::ArrayStructExtract)
+                    )
+                {
+                    format!("{}.{}", names[0], names[1])
+                } else {
+                    label
+                };
                 Ok((label, x))
             }
             E::Window { function, spec, ignore_nulls } => {
@@ -4101,6 +4621,13 @@ fn expand(
     let (args, mut params) = def.extract(a)?;
     if name == "getbit" {
         params.options.push(("alias".into(), "getbit".into()));
+    }
+    if canonical == "[]"
+        && args.len() == 2
+        && matches!(args[0].ty, T::Struct(_))
+        && let Some(key_lbl) = arg_names.get(1)
+    {
+        params.options.push(("key_label".into(), key_lbl.clone()));
     }
     if canonical != name {
         let supported = args

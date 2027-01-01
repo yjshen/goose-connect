@@ -6,6 +6,8 @@
 //! [`SparkError`] with zero SQL marker parsing.
 
 #[cfg(test)]
+mod complex_1a_tests;
+#[cfg(test)]
 mod gate_p1_tests;
 #[cfg(test)]
 mod gate_p2_tests;
@@ -144,9 +146,10 @@ impl EmbeddedPlanStream {
             if row_batch.active_rows() == 0 {
                 continue;
             }
-            let ipc = goose_dataframe::internal::encode_batches_to_arrow_ipc(
+            let ipc = goose_io::arrow_ipc::encode_batches_to_arrow_ipc_with_options(
                 self.stream.schema(),
                 &[row_batch],
+                self.stream.variant_wire_format(),
             )
             .map_err(|e| SparkError::internal_error(format!("encode batch to Arrow IPC: {e}")))?;
             let mut reader = StreamReader::try_new(std::io::Cursor::new(ipc), None)

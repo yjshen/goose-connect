@@ -206,6 +206,22 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_INDEX_OF_ZERO" => (Some("22003"), "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).", &[]),
         "INVALID_ARRAY_INDEX" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
         "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use `try_element_at` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
+        "NULL_MAP_KEY" => (Some("2200E"), "Cannot use null as map key.", &[]),
+        "DUPLICATED_MAP_KEY" => (Some("23505"), "Duplicate map key <key> was found, please check the input data. If you want to remove the duplicated keys, you can set <mapKeyDedupPolicy> to \"LAST_WIN\" so that the key inserted at last takes precedence.", &["key", "mapKeyDedupPolicy"]),
+        "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The key of map cannot be/contain <keyType>.", &["sqlExpr", "keyType"]),
+        "DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Only foldable `STRING` expressions are allowed to appear at odd position, but they are <inputExprs>.", &["sqlExpr", "inputExprs"]),
+        "DATATYPE_MISMATCH.DATA_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input to <functionName> should all be the same type, but it's <dataType>.", &["sqlExpr", "functionName", "dataType"]),
+        "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <functionName> does not support ordering on type <dataType>.", &["sqlExpr", "functionName", "dataType"]),
+        "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input to <functionName> should have been <dataType> followed by a value with same key type, but it's [<leftType>, <rightType>].", &["sqlExpr", "functionName", "dataType", "leftType", "rightType"]),
+        "DATATYPE_MISMATCH.CREATE_MAP_KEY_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The given keys of function <functionName> should all be the same type, but they are <dataType>.", &["sqlExpr", "functionName", "dataType"]),
+        "DATATYPE_MISMATCH.CREATE_MAP_VALUE_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The given values of function <functionName> should all be the same type, but they are <dataType>.", &["sqlExpr", "functionName", "dataType"]),
+        "DATATYPE_MISMATCH.UNEXPECTED_NULL" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <exprName> must not be null.", &["sqlExpr", "exprName"]),
+        "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: cannot cast <srcType> to <targetType>.", &["sqlExpr", "srcType", "targetType"]),
+        "INVALID_EXTRACT_FIELD_TYPE" => (Some("42000"), "Field name should be a non-null string literal, but it's <extraction>.", &["extraction"]),
+        "INCOMPATIBLE_COLUMN_TYPE" => (Some("42825"), "<operator> can only be performed on tables with compatible column types. The <columnOrdinalNumber> column of the <tableOrdinalNumber> table is <dataType1> type which is not compatible with <dataType2> at the same column of the first table.<hint>.", &["operator", "columnOrdinalNumber", "tableOrdinalNumber", "dataType1", "dataType2", "hint"]),
+        "FIELD_NOT_FOUND" => (Some("42704"), "No such struct field <fieldName> in <fields>.", &["fieldName", "fields"]),
+        "AMBIGUOUS_REFERENCE_TO_FIELDS" => (Some("42000"), "Ambiguous reference to the field <field>. It appears <count> times in the schema.", &["field", "count"]),
+        "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE" => (Some("0A000"), "The feature is not supported: Cannot have MAP type columns in a set operation (INTERSECT, EXCEPT, etc.), but the type of column <colName> is <dataType>.", &["colName", "dataType"]),
         "CANNOT_PARSE_TIMESTAMP" => (Some("22007"), "<message>. Use <func> to tolerate invalid input string and return NULL instead.", &["message", "func"]),
         "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Filter expression <filter> of type <type> is not a boolean.", &["sqlExpr", "filter", "type"]),
         "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <paramIndex> parameter requires the <requiredType> type, however <inputSql> has the type <inputType>.", &["sqlExpr", "paramIndex", "requiredType", "inputSql", "inputType"]),
@@ -514,6 +530,7 @@ impl SparkError {
                     crate::reject::unsupported("element-at-null-index", "runtime rejection")
                 }
                 "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
+                "signed-zero" => crate::reject::unsupported("signed-zero", "runtime rejection"),
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);
@@ -997,6 +1014,7 @@ pub(crate) mod tests {
                             | "BINARY_OP_WRONG_TYPE"
                             | "DENSE_RANK"
                             | "PERCENT_RANK"
+                            | "LAST_WIN"
                     ) || word.starts_with("GOOSE_CONNECT_")
                     {
                         continue;

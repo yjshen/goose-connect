@@ -13,6 +13,8 @@ mod agg;
 mod arith;
 mod bitwise;
 mod cast;
+mod complex;
+pub use complex::{float32_name, float_name, is_valid_decimal_precision};
 mod datetime;
 mod decimal;
 mod dt_format;
@@ -31,6 +33,10 @@ pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
     SparkZone, parse_spark_date_str, parse_spark_decimal_str, parse_spark_int_str,
     parse_spark_timestamp_ntz_str, parse_spark_timestamp_str, resolve_spark_zone,
+};
+pub use complex::{
+    ArrayExtractMode, ArrayExtractPayload, ArrayStructExtractPayload, CollectionSizePayload,
+    CreateMapPayload, MapExtractPayload, PhysTypeTag, StructExtractPayload,
 };
 pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
 #[doc(hidden)]
@@ -65,6 +71,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     arith::register(builder)?;
     bitwise::register(builder)?;
     cast::register(builder)?;
+    complex::register(builder)?;
     datetime::register(builder)?;
     dt_format::register(builder)?;
     math::register(builder)?;

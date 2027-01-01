@@ -29,6 +29,7 @@ goose-lakehouse = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39
 goose-plan = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39596dcf462cf42a8e72062ed031581b0b66" }
 goose-types = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39596dcf462cf42a8e72062ed031581b0b66" }
 goose-value = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39596dcf462cf42a8e72062ed031581b0b66" }
+goose-variant = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39596dcf462cf42a8e72062ed031581b0b66" }
 goose-vector = { git = "https://github.com/yjshen/goosedb.git", rev = "96af39596dcf462cf42a8e72062ed031581b0b66" }
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
@@ -36,6 +37,7 @@ chrono-tz = "0.10"
 regex = "1.13.2"
 uuid = { version = "1.30.0", features = ["v4"] }
 arrow-array = { version = "60.2", features = ["ffi"] }
+arrow-buffer = "60.2"
 arrow-cast = "60.2"
 arrow-ipc = "60.2"
 arrow-json = "60.2"

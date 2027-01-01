@@ -259,6 +259,29 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(classify(err_case, err_bad_key, {}), ("error-class", None))
         self.assertEqual(classify(err_case, err_bad_type, {}), ("error-class", None))
 
+    def test_struct_width_and_typed_map_formatting(self):
+        from decimal import Decimal
+        from golden import compare_rows, encode, hive
+
+        # Nested STRUCT with extra element must NEVER match a narrower schema.
+        case = {
+            "case": "g_struct_width",
+            "query": "SELECT struct(1 AS a) AS x",
+            "schema": "struct<x:struct<a:int>>",
+            "expected": {"rows": ['{"a":1}']},
+        }
+        good = {"schema": "struct<x:struct<a:int>>", "fields": [["x", "struct<a:int>", False]], "rows": [[[1]]]}
+        wide = {"schema": "struct<x:struct<a:int>>", "fields": [["x", "struct<a:int>", False]], "rows": [[[1, 2]]]}
+        narrow = {"schema": "struct<x:struct<a:int>>", "fields": [["x", "struct<a:int>", False]], "rows": [[[]]]}
+        self.assertEqual(compare_rows(case, good), "equal")
+        self.assertEqual(compare_rows(case, wide), "mismatch")
+        self.assertEqual(compare_rows(case, narrow), "mismatch")
+
+        # MAP keys preserve types through encode() -> hive() matching HiveResult.scala.
+        self.assertEqual(hive(encode({(1,): 2}), "map<struct<a:int>,int>"), '{{"a":1}:2}')
+        self.assertEqual(hive(encode({float("nan"): 2}), "map<double,int>"), "{NaN:2}")
+        self.assertEqual(hive(encode({Decimal("0.0000001"): 2}), "map<decimal(10,7),int>"), "{0.0000001:2}")
+
 
 if __name__ == "__main__":
     unittest.main()

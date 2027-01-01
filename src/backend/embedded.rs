@@ -121,6 +121,7 @@ fn produce(
     // Export via GooseDB's zero-copy Arrow C stream ABI while capturing the exact
     // DataFrameError (including structured `error_report().user_error`) before IoError wrapping.
     let schema = stream.schema().clone();
+    let variant_format = stream.variant_wire_format();
     let captured: Arc<Mutex<Option<Status>>> = Arc::default();
     let captured_err = Arc::clone(&captured);
     let query_snapshot = Arc::clone(&q);
@@ -135,7 +136,11 @@ fn produce(
             Some(Err(e.raise(error)))
         }
     });
-    let stream = goose_io::arrow_ffi::export_arrow_stream_from_iter(schema, batches);
+    let stream = goose_io::arrow_ffi::export_arrow_stream_from_iter_with_options(
+        schema,
+        batches,
+        variant_format,
+    );
     // SAFETY: GooseDB transfers one owned Arrow C stream with its release callback.
     let ffi: FFI_ArrowArrayStream = unsafe { std::mem::transmute(stream) };
     let decode_err = |e: arrow_schema::ArrowError| {

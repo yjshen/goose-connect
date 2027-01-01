@@ -27,13 +27,6 @@ def binary_substring(s):
     return s.range(1).select(F.substring(typed_null(BinaryType()), 1, 2))
 
 
-def map_input(s, expr):
-    from pyspark.sql.types import IntegerType, MapType
-
-    m = typed_null(MapType(IntegerType(), IntegerType()))
-    return s.range(1).select(m.alias("m")).selectExpr(expr)
-
-
 def required_array(s, expr):
     from pyspark.sql.types import ArrayType, IntegerType, StructField, StructType
 
@@ -50,13 +43,6 @@ def legacy_days(s):
 def legacy_narrowing(s):
     s.conf.set("spark.sql.ansi.enabled", "false")
     return s.sql("SELECT CAST(1.5D AS INT)")
-
-
-def struct_output(s):
-    from pyspark.sql.types import IntegerType, StructField, StructType
-
-    st = typed_null(StructType([StructField("a", IntegerType(), True)]))
-    return s.range(1).select(st.alias("s"))
 
 
 def proto_named_arg(s):
@@ -88,7 +74,6 @@ REJECTIONS = {
     "U-constant-argument": "SELECT to_date('2000-01-01', fmt) FROM VALUES ('yyyy-MM-dd') t(fmt)",
     "U-date-add-string-days": legacy_days,
     "U-datetime-pattern": "SELECT to_date('2024-01-01 +08:00', 'yyyy-MM-dd XXX')",
-    "U-element-at-map": lambda s: map_input(s, "element_at(m, 1)"),
     "U-element-at-null-index": lambda s: required_array(s, "element_at(a, CAST(NULL AS INT))"),
     "U-field-extract": "SELECT col.a FROM (SELECT NULL AS col) t",
     "U-generator": "SELECT col+1 AS col2, explode(array(1,2,3)) AS col",
@@ -97,13 +82,11 @@ REJECTIONS = {
     "U-legacy-narrowing": legacy_narrowing,
     "U-literal": "SELECT DATE '999999-03-18'",
     "U-named-arg": proto_named_arg,
-    "U-output-type": struct_output,
     "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",
     "U-regexp": "SELECT rlike('ab', '(?=b)\\\\w+')",
     "U-round-double-range": "SELECT round(1e16, -1)",
     "U-round-precision": "SELECT round(CAST(1 AS DECIMAL(38,0)), 0)",
     "U-round-scale": "SELECT round(1.5e0, 19)",
-    "U-size-map": lambda s: map_input(s, "size(m)"),
     "U-sort-key-lazy": "SELECT id FROM (SELECT id FROM range(3) ORDER BY 1 DIV id) "
                        "WHERE CAST(CAST(id AS STRING) AS INT) > 0",
     "U-strict-math": "SELECT ln(3e0)",

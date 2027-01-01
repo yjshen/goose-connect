@@ -26,7 +26,7 @@ def encode(value):
     if isinstance(value, (list, tuple)):
         return [encode(v) for v in value]
     if isinstance(value, dict):
-        return {str(k): encode(v) for k, v in value.items()}
+        return {"map": [[encode(k), encode(v)] for k, v in value.items()]}
     if isinstance(value, float) and not math.isfinite(value):
         return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
     if isinstance(value, Decimal):
@@ -79,15 +79,118 @@ def ordered(query):
     return order_keys(query, []) is not None
 
 
+def split_top_level(text, sep=","):
+    parts = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "<(":
+            depth += 1
+        elif ch in ">)":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def parse_type(typ):
+    if typ.startswith("array<") and typ.endswith(">"):
+        return ("array", parse_type(typ[6:-1]))
+    if typ.startswith("map<") and typ.endswith(">"):
+        kv = split_top_level(typ[4:-1], ",")
+        if len(kv) == 2:
+            return ("map", parse_type(kv[0]), parse_type(kv[1]))
+    if typ.startswith("struct<") and typ.endswith(">"):
+        inner = typ[7:-1]
+        if not inner:
+            return ("struct", [])
+        fields = []
+        for item in split_top_level(inner, ","):
+            colon = item.find(":")
+            if colon == -1:
+                return ("scalar", typ)
+            fields.append((item[:colon], parse_type(item[colon + 1:])))
+        return ("struct", fields)
+    return ("scalar", typ)
+
+
+def type_supported(parsed):
+    kind = parsed[0]
+    if kind == "scalar":
+        t = parsed[1]
+        return t in SCALARS or bool(re.fullmatch(r"decimal\(\d+,-?\d+\)", t))
+    if kind == "array":
+        return type_supported(parsed[1])
+    if kind == "map":
+        return type_supported(parsed[1]) and type_supported(parsed[2])
+    if kind == "struct":
+        return all(type_supported(ft) for _, ft in parsed[1])
+    return False
+
+
+def format_type(parsed):
+    kind = parsed[0]
+    if kind == "scalar":
+        return parsed[1]
+    if kind == "array":
+        return f"array<{format_type(parsed[1])}>"
+    if kind == "map":
+        return f"map<{format_type(parsed[1])},{format_type(parsed[2])}>"
+    if kind == "struct":
+        return "struct<" + ",".join(f"{n}:{format_type(ft)}" for n, ft in parsed[1]) + ">"
+    return str(parsed)
+
+
+def hive_map_key(key_str, k_parsed):
+    if k_parsed[0] == "scalar":
+        kt = k_parsed[1]
+        if kt == "string":
+            return '"' + key_str + '"'
+        if kt == "boolean":
+            return key_str.lower()
+        return key_str
+    return key_str
+
+
 def hive(value, typ, nested=False):
     """Format JSON values as in HiveResult.toHiveString, except floating point spelling."""
     if value is None:
         return "null" if nested else "NULL"
-    if typ.startswith("array<"):
-        return "[" + ",".join(hive(v, typ[6:-1], True) for v in value) + "]"
-    if typ == "string" and nested:
+    parsed = parse_type(typ) if isinstance(typ, str) else typ
+    kind = parsed[0]
+    if kind == "array":
+        if not isinstance(value, list):
+            raise ValueError(f"expected list for array, got {type(value).__name__}")
+        return "[" + ",".join(hive(v, parsed[1], True) for v in value) + "]"
+    if kind == "struct":
+        fields = parsed[1]
+        if not isinstance(value, list) or len(value) != len(fields):
+            raise ValueError(
+                f"struct width mismatch: expected {len(fields)}, got {len(value) if isinstance(value, list) else type(value).__name__}"
+            )
+        return "{" + ",".join(f'"{name}":{hive(v, ft, True)}' for (name, ft), v in zip(fields, value)) + "}"
+    if kind == "map":
+        k_parsed, v_parsed = parsed[1], parsed[2]
+        if isinstance(value, dict) and "map" in value and len(value) == 1 and isinstance(value["map"], list):
+            pairs = value["map"]
+            entries = sorted(
+                f"{hive(k, k_parsed, True)}:{hive(v, v_parsed, True)}"
+                for k, v in pairs
+            )
+        elif isinstance(value, dict):
+            entries = sorted(
+                f"{hive_map_key(str(k), k_parsed)}:{hive(v, v_parsed, True)}"
+                for k, v in value.items()
+            )
+        else:
+            raise ValueError(f"expected map object, got {type(value).__name__}")
+        return "{" + ",".join(entries) + "}"
+    scalar = parsed[1]
+    if scalar == "string" and nested:
         return '"' + value + '"'
-    if typ == "boolean":
+    if scalar == "boolean":
         return "true" if value else "false"
     return str(value)
 
@@ -161,8 +264,7 @@ def compare_rows(case, actual):
     if case["schema"] != schema:
         return "mismatch"
     types = [f[1] for f in fields]
-    if any(t not in SCALARS and not re.fullmatch(r"decimal\(\d+,-?\d+\)", t)
-           for t in map(scalar_type, types)):
+    if any(not type_supported(parse_type(t)) for t in types):
         return "unsupported-type"
 
     # Only typed witnesses or explicit string literals can disambiguate
@@ -185,7 +287,12 @@ def compare_rows(case, actual):
             raise ValueError("invalid row width")
         if any(v is None and not field[2] for v, field in zip(row, fields)):
             return "mismatch"
-        observed.append(tuple(cell(v, t) for v, t in zip(row, types)))
+        try:
+            observed.append(tuple(cell(v, t) for v, t in zip(row, types)))
+        except ValueError as e:
+            if "struct width mismatch" in str(e):
+                return "mismatch"
+            raise
     keys = order_keys(case["query"], fields)
     same = Counter(expected) == Counter(observed)
     if keys:
