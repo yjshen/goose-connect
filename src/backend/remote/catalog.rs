@@ -1,5 +1,7 @@
-//! Operator policy, per-operation discovery and the GooseDB SQL schema contract.
+//! Operator policy, per-operation schema discovery via `POST /api/v1/catalog/describe`,
+//! and remote plan guard validation.
 use super::*;
+use goose_plan::{PlanField, PlanType, ScanBinding};
 use std::collections::HashSet;
 
 pub(super) struct Catalog {
@@ -7,8 +9,8 @@ pub(super) struct Catalog {
     prefixes: Vec<String>,
 }
 
-// Stock joins components and reparses them as a RelationRef. SQL quoting
-// alone cannot preserve quotes, separators or glob syntax on that path.
+// Stock joins components and reparses them as a RelationRef. Reject quotes,
+// separators, and glob syntax up front.
 fn component(s: &str) -> bool {
     !s.is_empty()
         && !s.contains(['"', '\'', '`', '*', '?', '[', ']', '.', '/', '\\', ':'])
@@ -29,6 +31,16 @@ fn valid_uri(uri: &str) -> bool {
         && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
         && !uri.contains(['%', '\\', '?', '#', '*', '[', ']'])
         && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+pub(super) fn target_table_name(mount: &str, namespace: &[String], table: &str) -> String {
+    let mut parts = Vec::with_capacity(namespace.len() + 2);
+    parts.push(mount);
+    for ns in namespace {
+        parts.push(ns.as_str());
+    }
+    parts.push(table);
+    parts.join(".")
 }
 
 impl Catalog {
@@ -100,66 +112,114 @@ impl Catalog {
     }
 }
 
-fn fields(schema: &Schema, record: &Value) -> Result<Arc<[ir::Field]>, Status> {
-    let mismatch = || Status::data_loss("Coordinator Arrow and terminal schemas disagree");
-    let expected = record["schema"].as_array().ok_or_else(mismatch)?;
-    if schema.fields().len() != expected.len() {
-        return Err(mismatch());
-    }
-    if expected.is_empty() {
+fn fields_from_plan(plan_fields: &[PlanField]) -> Result<Arc<[ir::Field]>, Status> {
+    if plan_fields.is_empty() {
         return Err(unsupported("scan-empty-schema", "empty remote schema"));
     }
     let mut names = HashSet::new();
-    let mut fields = Vec::new();
-    for (field, dto) in schema.fields().iter().zip(expected) {
-        let name = field.name();
+    let mut fields = Vec::with_capacity(plan_fields.len());
+    for field in plan_fields {
+        let name = &field.name;
         if name.is_empty() || name.contains('\0') || !name.is_ascii() {
             return Err(unsupported("source", "invalid or non-ASCII remote column name"));
         }
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(unsupported("case-collision", "ambiguous remote column names"));
         }
-        if field.metadata().keys().any(|k| k.starts_with("ARROW:extension:")) {
-            return Err(unsupported("type", "remote Arrow extension column"));
-        }
-        // c2f8d660 maps both Iceberg timestamp flavors to TIMESTAMP / UTC micros.
-        // Compare the SQL spelling used in FieldDto, including decimal scale.
-        let sql_type = match field.data_type() {
-            ArrowType::Boolean => "BOOLEAN",
-            ArrowType::Int8 => "TINYINT",
-            ArrowType::Int16 => "SMALLINT",
-            ArrowType::Int32 => "INTEGER",
-            ArrowType::Int64 => "BIGINT",
-            ArrowType::Float32 => "REAL",
-            ArrowType::Float64 => "DOUBLE",
-            ArrowType::Decimal128(p, s) if (1..=38).contains(p) && (0..=*p as i8).contains(s) => {
-                &format!("DECIMAL({p},{s})")
+        // Iceberg timestamps map both LTZ and NTZ flavors to TimestampMicros in GooseDB,
+        // so keep remote discovery restricted to unambiguous primitive types.
+        let ty = match &field.data_type {
+            PlanType::Boolean => ir::DataType::Boolean,
+            PlanType::Int8 => ir::DataType::Byte,
+            PlanType::Int16 => ir::DataType::Short,
+            PlanType::Int32 => ir::DataType::Int,
+            PlanType::Int64 => ir::DataType::Long,
+            PlanType::Float32 => ir::DataType::Float,
+            PlanType::Float64 => ir::DataType::Double,
+            PlanType::Decimal { precision, scale }
+                if (1..=38).contains(precision) && (0..=*precision as i8).contains(scale) =>
+            {
+                ir::DataType::Decimal(*precision, *scale)
             }
-            ArrowType::Utf8 => "VARCHAR",
-            ArrowType::Binary => "BINARY",
-            ArrowType::Date32 => "DATE",
-            _ => return Err(unsupported("type", "unsupported or ambiguous remote Arrow type")),
+            PlanType::Utf8 => ir::DataType::String,
+            PlanType::Binary => ir::DataType::Binary,
+            PlanType::Date32 => ir::DataType::Date,
+            _ => return Err(unsupported("type", "unsupported or ambiguous remote column type")),
         };
-        if dto["name"] != name.as_str()
-            || dto["nullable"] != field.is_nullable()
-            || dto["data_type"] != sql_type
-        {
-            return Err(mismatch());
-        }
         fields.push(ir::Field {
             name: name.clone(),
-            ty: types::from_arrow(field.data_type())?,
-            nullable: field.is_nullable(),
+            ty,
+            nullable: field.nullable,
         });
     }
     Ok(fields.into())
 }
 
-// Fable #26: every distinct canonical target costs one probe job per bind.
+fn describe_body(target: &RemoteTarget) -> Value {
+    match target {
+        RemoteTarget::Managed { mount, namespace, table } => {
+            json!({ "table": target_table_name(mount, namespace, table) })
+        }
+        RemoteTarget::Iceberg { mount, namespace, table, snapshot_id } => {
+            json!({
+                "table": target_table_name(mount, namespace, table),
+                "snapshot_id": snapshot_id,
+            })
+        }
+        RemoteTarget::IcebergUri { uri, snapshot_id } => {
+            json!({
+                "iceberg_uri": uri,
+                "snapshot_id": snapshot_id,
+            })
+        }
+    }
+}
+
+fn valid_owner(raw: &str) -> Option<String> {
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic())).then(|| raw.to_owned())
+}
+
+// Fable #26: every distinct canonical target costs one describe call per bind.
 const MAX_TARGETS: usize = 32;
 const MAX_CONCURRENT_PROBES: usize = 8;
 
 impl CoordinatorClient {
+    async fn describe_target(
+        self: Arc<Self>,
+        target: RemoteTarget,
+        token: CancellationToken,
+        deadline: Instant,
+    ) -> Result<(Arc<[ir::Field]>, Option<String>), RunError> {
+        let req = self.request(Method::POST, "catalog/describe", None)?.json(&describe_body(&target));
+        let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(Status::cancelled("client disconnected").into()),
+            _ = tokio::time::sleep_until(deadline) => return Err(deadline_error().into()),
+            result = self.send(req) => result?,
+        };
+        let status = response.status().as_u16();
+        let header_owner = response
+            .headers()
+            .get(OWNER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(valid_owner);
+        if status != 200 {
+            return Err(response_diagnostic(response, None, Phase::Describe)
+                .await
+                .unwrap_or_else(|| http_error(status).into()));
+        }
+        let body = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(Status::cancelled("client disconnected").into()),
+            _ = tokio::time::sleep_until(deadline) => return Err(deadline_error().into()),
+            result = json_body(response) => result?,
+        };
+        let owner = header_owner.or_else(|| body["coordinator_id"].as_str().and_then(valid_owner));
+        let raw_fields = body.get("fields").filter(|v| v.is_array()).ok_or_else(protocol)?;
+        let plan_fields: Vec<PlanField> = serde_json::from_value(raw_fields.clone()).map_err(|_| protocol())?;
+        Ok((fields_from_plan(&plan_fields)?, owner))
+    }
+
     pub(crate) async fn discover(self: &Arc<Self>, op: &Operation, requests: Requests) -> EvidenceMap {
         let started = Instant::now();
         let mut leaf_count = 0;
@@ -183,7 +243,7 @@ impl CoordinatorClient {
             };
             evidence.insert(key, result);
         }
-        // Refuse the whole read before any probe, never a partial subset of its tables.
+        // Refuse the whole read before any describe call, never a partial subset of its tables.
         if groups.len() > MAX_TARGETS {
             let error = unsupported("source", format!("more than {MAX_TARGETS} distinct remote tables"));
             for (key, _) in groups.into_values().flatten() {
@@ -193,25 +253,26 @@ impl CoordinatorClient {
             return evidence;
         }
 
-        // Detached tasks own the DELETE even if the discovery future itself is dropped.
         let cancel = op.remote_cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
         let mut pending = Vec::new();
         for (target, keys) in groups {
             let client = self.clone();
-            let job = Job::Probe(target.clone());
+            let target_for_task = target.clone();
             let token = cancel.child_token();
             let permits = permits.clone();
-            // Queued probes spend the same operation deadline. A cancelled
-            // queued probe returns from `run` before submitting anything.
             let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
             let handle = tokio::spawn(async move {
-                let _permit =
-                    permits.acquire_owned().await.map_err(|_| Status::internal("probe limiter closed"))?;
-                let (schema, record) = client.run(job, None, token, deadline).await?;
-                let owner = record["coordinator_id"].as_str().map(str::to_owned);
-                Ok::<_, RunError>((fields(&schema, &record)?, owner))
+                let _permit = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(Status::cancelled("client disconnected").into()),
+                    _ = tokio::time::sleep_until(deadline) => return Err(deadline_error().into()),
+                    permit = permits.acquire_owned() => {
+                        permit.map_err(|_| Status::internal("probe limiter closed"))?
+                    }
+                };
+                client.describe_target(target_for_task, token, deadline).await
             });
             pending.push((target, keys, handle));
         }
@@ -236,18 +297,18 @@ impl CoordinatorClient {
         evidence
     }
 
-    /// Validate every remote guard against the emitted table sites and return
-    /// the Execute affinity hint: the probes' common owner, if they agree.
-    pub(super) fn guard(&self, q: &Executable) -> Result<Option<String>, Status> {
-        // Fable #25: an import left after emission is an upload. Never stage
-        // one beside remote tables, and never degrade the read to LocalScaleUp.
-        if !q.imports.is_empty() && !q.remote_sites.is_empty() {
+    /// Validate every remote guard against the compiled plan's remote scans and return
+    /// the Execute affinity hint: the describe calls' common owner, if they agree.
+    pub(super) fn guard(&self, q: &CompiledPlan) -> Result<Option<String>, Status> {
+        // Fable #25: an oversized import queued for upload must never be combined
+        // with remote tables, and must never degrade a distributed read to LocalScaleUp.
+        if !q.pending_uploads.is_empty() && !q.remote_scans.is_empty() {
             return Err(unsupported(
                 "source",
                 "remote scans cannot be combined with an uploaded LocalRelation import",
             ));
         }
-        if q.imports.len() > 1 {
+        if q.pending_uploads.len() > 1 {
             return Err(unsupported("source", "multiple Coordinator imports"));
         }
         let invalid = || Status::failed_precondition("invalid remote schema guard");
@@ -260,11 +321,32 @@ impl CoordinatorClient {
                 }
                 ExecutionGuard::RemoteSchema(schema) => schema,
             };
-            // Each occurrence, including a self-join or self-union, owns one guard and
-            // one site. Its projection was checked in scan_emit.
-            let mut sites = q.remote_sites.iter().filter(|site| site.guard_index == index);
-            let (Some(site), None) = (sites.next(), sites.next()) else { return Err(invalid()) };
-            if q.sql.get(site.table_span.clone()).is_none_or(str::is_empty)
+            // Each occurrence, including a self-join or self-union, owns one guard and one scan.
+            let mut scans = q.remote_scans.iter().filter(|scan| scan.guard_index == index);
+            let (Some(scan), None) = (scans.next(), scans.next()) else { return Err(invalid()) };
+            let binding = q.envelope.scans.get(scan.scan_id as usize).ok_or_else(invalid)?;
+            let binding_matches = match (&schema.target, binding) {
+                (
+                    RemoteTarget::Managed { mount, namespace, table },
+                    ScanBinding::CatalogTable { name, snapshot_id: None },
+                ) => {
+                    let expected = target_table_name(mount, namespace, table);
+                    scan.table_name == expected && name == &expected
+                }
+                (
+                    RemoteTarget::Iceberg { mount, namespace, table, snapshot_id },
+                    ScanBinding::CatalogTable { name, snapshot_id: Some(sid) },
+                ) => {
+                    let expected = target_table_name(mount, namespace, table);
+                    scan.table_name == expected && name == &expected && sid == snapshot_id
+                }
+                (
+                    RemoteTarget::IcebergUri { uri, snapshot_id },
+                    ScanBinding::IcebergTable { location, snapshot_id: Some(sid) },
+                ) => scan.table_name == *uri && location == uri && sid == snapshot_id,
+                _ => false,
+            };
+            if !binding_matches
                 || schema.fields.is_empty()
                 || schema.base_url != self.config.base_url.as_str()
                 || self.config.catalog.resolve(&schema.request)? != schema.target
@@ -272,13 +354,13 @@ impl CoordinatorClient {
                 return Err(invalid());
             }
             let owner = schema.owner.as_deref();
-            // Probes may land on different coordinators. Drop the hint rather than fail.
+            // Describe calls may land on different coordinators. Drop the hint rather than fail.
             affinity = Some(match affinity {
                 Some(shared) if shared != owner => None,
                 _ => owner,
             });
         }
-        if q.local_scans != 0 || q.remote_sites.len() != q.guards.len() {
+        if q.local_scans != 0 || q.remote_scans.len() != q.guards.len() {
             return Err(Status::failed_precondition("missing remote schema guard"));
         }
         Ok(affinity.flatten().map(str::to_owned))
@@ -288,15 +370,19 @@ impl CoordinatorClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::TimeUnit;
 
     #[test]
     fn invalid_column_names_are_distinct_from_case_collisions() {
         let check = |names: &[&str]| {
-            let columns = names.iter().map(|&name| Field::new(name, ArrowType::Int64, false));
-            let dto = names.iter().map(|name| json!({"name":name,"data_type":"BIGINT","nullable":false}));
-            fields(&Schema::new(columns.collect::<Vec<_>>()), &json!({"schema":dto.collect::<Vec<_>>() }))
-                .unwrap_err()
+            let plan_fields: Vec<PlanField> = names
+                .iter()
+                .map(|&name| PlanField {
+                    name: name.into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                })
+                .collect();
+            fields_from_plan(&plan_fields).unwrap_err()
         };
         for name in ["", "a\0b", "\u{e9}"] {
             crate::errors::tests::assert_same_error(
@@ -308,48 +394,44 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_sql_primitives_without_extension_metadata_are_discoverable() {
-        let check = |field: Field, ty: &str| {
-            let record = json!({"schema":[{"name":"x","data_type":ty,"nullable":false}]});
-            fields(&Schema::new(vec![field]), &record)
+    fn only_exact_supported_plan_primitives_are_discoverable() {
+        let check = |data_type: PlanType| {
+            fields_from_plan(&[PlanField {
+                name: "x".into(),
+                data_type,
+                nullable: false,
+            }])
         };
-        let column = |ty| Field::new("x", ty, false);
-        for (ty, sql) in [
-            (ArrowType::Boolean, "BOOLEAN"),
-            (ArrowType::Int8, "TINYINT"),
-            (ArrowType::Int16, "SMALLINT"),
-            (ArrowType::Int32, "INTEGER"),
-            (ArrowType::Int64, "BIGINT"),
-            (ArrowType::Float32, "REAL"),
-            (ArrowType::Float64, "DOUBLE"),
-            (ArrowType::Decimal128(15, 2), "DECIMAL(15,2)"),
-            (ArrowType::Utf8, "VARCHAR"),
-            (ArrowType::Binary, "BINARY"),
-            (ArrowType::Date32, "DATE"),
+        for (plan_ty, expected) in [
+            (PlanType::Boolean, ir::DataType::Boolean),
+            (PlanType::Int8, ir::DataType::Byte),
+            (PlanType::Int16, ir::DataType::Short),
+            (PlanType::Int32, ir::DataType::Int),
+            (PlanType::Int64, ir::DataType::Long),
+            (PlanType::Float32, ir::DataType::Float),
+            (PlanType::Float64, ir::DataType::Double),
+            (PlanType::Decimal { precision: 15, scale: 2 }, ir::DataType::Decimal(15, 2)),
+            (PlanType::Utf8, ir::DataType::String),
+            (PlanType::Binary, ir::DataType::Binary),
+            (PlanType::Date32, ir::DataType::Date),
         ] {
-            let actual = check(column(ty.clone()), sql).unwrap();
-            assert_eq!(actual[0].ty, types::from_arrow(&ty).unwrap());
+            let actual = check(plan_ty).unwrap();
+            assert_eq!(actual[0].ty, expected);
             assert!(!actual[0].nullable);
         }
-        for ty in [
-            ArrowType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            ArrowType::Timestamp(TimeUnit::Microsecond, None),
-            ArrowType::UInt64,
-            ArrowType::Decimal128(9, -1),
-            ArrowType::Decimal128(4, 5),
-            ArrowType::Decimal256(9, 3),
-            ArrowType::Null,
-            ArrowType::Date64,
-            ArrowType::LargeBinary,
-            ArrowType::LargeUtf8,
-            ArrowType::Utf8View,
+        for plan_ty in [
+            PlanType::TimestampMicros,
+            PlanType::UInt8,
+            PlanType::UInt16,
+            PlanType::UInt32,
+            PlanType::UInt64,
+            PlanType::Decimal { precision: 9, scale: -1 },
+            PlanType::Decimal { precision: 4, scale: 5 },
+            PlanType::Decimal { precision: 39, scale: 2 },
+            PlanType::Null,
+            PlanType::Variant,
         ] {
-            assert_eq!(check(column(ty), "TIMESTAMP").unwrap_err().code(), tonic::Code::Unimplemented);
-        }
-        for (key, value) in [("name", "goose.variant_json"), ("name", "unknown"), ("metadata", "{}")] {
-            let f = column(ArrowType::Utf8)
-                .with_metadata(HashMap::from([(format!("ARROW:extension:{key}"), value.into())]));
-            assert_eq!(check(f, "VARCHAR").unwrap_err().code(), tonic::Code::Unimplemented);
+            assert_eq!(check(plan_ty).unwrap_err().code(), tonic::Code::Unimplemented);
         }
     }
 }

@@ -64,12 +64,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "annotate-snippets"
+version = "0.12.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
+dependencies = [
+ "anstyle",
+ "memchr",
+ "unicode-width",
+]
+
+[[package]]
+name = "anstream"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85c097ce94629611e0a15ef1078a2fe2ce3b4a0f4b44708e85eeb09dd5f188eb"
+dependencies = [
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0571a23d2188b4aae7adc1df454cc81d6232cf37674fa717ac119f6c74d0dc1"
+dependencies = [
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle-query"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -100,6 +167,15 @@ dependencies = [
  "strum",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -531,6 +607,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "by_address"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
+
+[[package]]
 name = "bytecheck"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -583,6 +665,15 @@ dependencies = [
  "log",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "castaway"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -661,6 +752,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+ "clap_derive",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -676,12 +807,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "colorchoice"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
+
+[[package]]
 name = "colored"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "compact_str"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dfdd1c2274d9aa354115b09dc9a901d6c5576818cdf70d14cae2bdb47df00ab"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "rustversion",
+ "ryu",
+ "static_assertions",
 ]
 
 [[package]]
@@ -722,6 +873,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -778,6 +938,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "critical-section"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,6 +967,33 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crossterm"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
+dependencies = [
+ "bitflags",
+ "crossterm_winapi",
+ "derive_more",
+ "document-features",
+ "mio",
+ "parking_lot 0.12.5",
+ "rustix",
+ "signal-hook",
+ "signal-hook-mio",
+ "winapi",
+]
+
+[[package]]
+name = "crossterm_winapi"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
+dependencies = [
+ "winapi",
+]
 
 [[package]]
 name = "crunchy"
@@ -894,6 +1087,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "derive_more"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
+dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "convert_case",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -938,10 +1153,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "document-features"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dyn-clone"
+version = "1.0.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "either"
@@ -1029,6 +1259,12 @@ name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
@@ -1187,9 +1423,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-cli"
+version = "0.1.0"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+dependencies = [
+ "annotate-snippets",
+ "asyncband 0.8.1",
+ "clap",
+ "crossterm",
+ "exn",
+ "goose-control",
+ "goose-dataframe",
+ "goose-exec",
+ "goose-io",
+ "goose-ir",
+ "goose-session",
+ "goose-vector",
+ "libc",
+ "log",
+ "logforth",
+ "parking_lot 0.13.0",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tikv-jemalloc-sys",
+ "tokio",
+ "toml",
+ "unicode-width",
+]
+
+[[package]]
 name = "goose-common"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "hashcrew",
  "rkyv",
@@ -1204,11 +1472,22 @@ dependencies = [
  "arrow-ipc",
  "arrow-json",
  "arrow-schema",
+ "asyncband 0.8.1",
  "bytes",
  "chrono",
  "chrono-tz",
+ "goose-cli",
+ "goose-common",
+ "goose-control",
  "goose-dataframe",
+ "goose-exec",
+ "goose-function",
  "goose-io",
+ "goose-ir",
+ "goose-plan",
+ "goose-types",
+ "goose-value",
+ "goose-vector",
  "http",
  "log",
  "logforth",
@@ -1216,6 +1495,7 @@ dependencies = [
  "prost",
  "prost-types",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlparser",
@@ -1228,25 +1508,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-control"
+version = "0.1.0"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+dependencies = [
+ "asyncband 0.8.1",
+ "blake3",
+ "bytes",
+ "exn",
+ "fastant",
+ "goose-exec",
+ "goose-io",
+ "goose-ir",
+ "goose-optimizer",
+ "goose-plan",
+ "goose-sample",
+ "goose-session",
+ "goose-sql",
+ "goose-vector",
+ "libc",
+ "log",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "goose-dataframe"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "goose-exec",
  "goose-io",
  "goose-ir",
+ "goose-plan",
  "goose-session",
  "goose-sql",
  "goose-vector",
- "parking_lot",
+ "parking_lot 0.13.0",
  "tikv-jemallocator",
 ]
 
 [[package]]
 name = "goose-exec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "crossbeam-deque",
  "datasketches",
@@ -1256,7 +1564,7 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "goose-vector",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rkyv",
  "stacksafe",
 ]
@@ -1264,7 +1572,7 @@ dependencies = [
 [[package]]
 name = "goose-format"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1280,7 +1588,7 @@ dependencies = [
 [[package]]
 name = "goose-function"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "base64 0.23.1",
  "exn",
@@ -1333,7 +1641,7 @@ dependencies = [
 [[package]]
 name = "goose-io"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1368,7 +1676,7 @@ dependencies = [
  "lz4_flex",
  "opendal",
  "opendal-http-transport-reqwest",
- "parking_lot",
+ "parking_lot 0.13.0",
  "parquet",
  "quick-xml",
  "reqsign-aliyun-oss",
@@ -1376,6 +1684,7 @@ dependencies = [
  "reqsign-core",
  "reqwest",
  "roaring",
+ "schemars",
  "serde",
  "serde_json",
  "snap",
@@ -1388,7 +1697,7 @@ dependencies = [
 [[package]]
 name = "goose-ir"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1401,7 +1710,7 @@ dependencies = [
 [[package]]
 name = "goose-optimizer"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "goose-function",
  "goose-ir",
@@ -1411,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "goose-parquet"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1421,7 +1730,7 @@ dependencies = [
  "goose-ir",
  "goose-vector",
  "lz4_flex",
- "parking_lot",
+ "parking_lot 0.13.0",
  "parquet",
  "snap",
  "zstd",
@@ -1430,7 +1739,7 @@ dependencies = [
 [[package]]
 name = "goose-parser"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "nom",
@@ -1439,9 +1748,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-plan"
+version = "0.1.0"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
+dependencies = [
+ "base64 0.23.1",
+ "exn",
+ "goose-common",
+ "goose-function",
+ "goose-ir",
+ "goose-optimizer",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "goose-sample"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "goose-ir",
@@ -1453,23 +1777,24 @@ dependencies = [
 [[package]]
 name = "goose-session"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "goose-exec",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-sql",
  "goose-vector",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "goose-sql"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "goose-function",
@@ -1481,7 +1806,7 @@ dependencies = [
 [[package]]
 name = "goose-types"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "goose-common",
  "rkyv",
@@ -1490,7 +1815,7 @@ dependencies = [
 [[package]]
 name = "goose-value"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1501,7 +1826,7 @@ dependencies = [
 [[package]]
 name = "goose-variant"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "goose-common",
  "goose-types",
@@ -1512,7 +1837,7 @@ dependencies = [
 [[package]]
 name = "goose-vector"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goosedb?rev=c2f8d660eb5856c1d732b9f8813d7f593809b205#c2f8d660eb5856c1d732b9f8813d7f593809b205"
+source = "git+https://github.com/yjshen/goosedb.git?rev=7ccac868a27d66f7f70abbe889d8915bd31f8a30#7ccac868a27d66f7f70abbe889d8915bd31f8a30"
 dependencies = [
  "exn",
  "goose-ir",
@@ -1563,7 +1888,7 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "foldhash",
+ "foldhash 0.1.5",
 ]
 
 [[package]]
@@ -1571,6 +1896,11 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "hashcrew"
@@ -1888,6 +2218,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "indoc"
+version = "2.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1895,6 +2234,19 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
+]
+
+[[package]]
+name = "instability"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c3b5acc1e2fd9375041a388da33d1eb8aed5f7a8c0dd3543e3ea2805adfbe20"
+dependencies = [
+ "darling",
+ "indoc",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1913,6 +2265,21 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+
+[[package]]
+name = "is_terminal_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itertools"
@@ -2107,6 +2474,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kasuari"
+version = "0.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd8ae6a725ed66ecc523fcafd0d3502c686869b65634a5c7e00eb25464ae1d4a"
+dependencies = [
+ "hashbrown 0.17.2",
+ "portable-atomic",
+ "thiserror",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2185,6 +2563,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "line-clipping"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc96128f24bfc91dd8b688b86038d5d1807b8105cce0a7291ca16e0d755885a5"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2195,6 +2582,21 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "litrs"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
+
+[[package]]
+name = "lock_api"
+version = "0.4.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
 
 [[package]]
 name = "lock_api"
@@ -2289,6 +2691,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2357,6 +2768,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -2491,6 +2903,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "num_threads"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2504,6 +2925,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opendal"
@@ -2734,13 +3161,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "palette"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddeed8580d347d2abf3dcf06a5f0b3dc020258338526b277847cd4248a70fc64"
+dependencies = [
+ "approx",
+ "libm",
+ "palette_derive",
+ "palette_math",
+]
+
+[[package]]
+name = "palette_derive"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88537020289b719d81be994ccf1bbf4990f477e2f69ee52fe3e45f43a02e56be"
+dependencies = [
+ "by_address",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "palette_math"
+version = "0.7.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e6eb142958d64335fb0e345c5b9ead2ecd6fc438c307e9d7d3c4fd428dbaf12"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2750,7 +3233,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -3025,7 +3508,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck 0.5.0",
- "itertools",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -3046,7 +3529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3264,6 +3747,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratatui"
+version = "0.30.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3274ba0a2c5e1bcad2a2005d20f4dc59dad26b2eb0940fb094500dba4099d57d"
+dependencies = [
+ "instability",
+ "ratatui-core",
+ "ratatui-crossterm",
+ "ratatui-widgets",
+ "serde",
+]
+
+[[package]]
+name = "ratatui-core"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbb175c433c8e28a809d1f5773a2ae96e68c0ce40db865cbab1020bf33ae479c"
+dependencies = [
+ "bitflags",
+ "compact_str",
+ "critical-section",
+ "hashbrown 0.17.2",
+ "itertools 0.14.0",
+ "kasuari",
+ "lru",
+ "palette",
+ "serde",
+ "strum",
+ "thiserror",
+ "unicode-segmentation",
+ "unicode-truncate",
+ "unicode-width",
+]
+
+[[package]]
+name = "ratatui-crossterm"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "567584a3b0e6a8203c23de40b4861497266725eb5363dbfd18a1edd603cca9f0"
+dependencies = [
+ "cfg-if",
+ "crossterm",
+ "instability",
+ "ratatui-core",
+]
+
+[[package]]
+name = "ratatui-widgets"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e3d19bcc9130ca376277d93b60767ff121ace3be06f5f95f81dd68956407d1"
+dependencies = [
+ "bitflags",
+ "hashbrown 0.17.2",
+ "indoc",
+ "instability",
+ "itertools 0.14.0",
+ "line-clipping",
+ "ratatui-core",
+ "serde",
+ "strum",
+ "time",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "recursive"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3285,11 +3835,40 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
+version = "0.5.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3725,6 +4304,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
+name = "schemars"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "schemars_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3823,6 +4427,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3894,6 +4509,37 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-mio"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b75a19a7a740b25bc7944bdee6172368f988763b744e3d4dfe753f6b4ece40cc"
+dependencies = [
+ "libc",
+ "mio",
+ "signal-hook",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
@@ -4173,8 +4819,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "libc",
  "num-conv",
+ "num_threads",
  "powerfmt",
+ "serde_core",
  "time-core",
  "time-macros",
 ]
@@ -4230,6 +4879,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",
@@ -4497,6 +5147,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "unicode-truncate"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16b380a1238663e5f8a691f9039c73e1cdae598a30e9855f541d29b08b53e9a5"
+dependencies = [
+ "itertools 0.14.0",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4522,6 +5195,12 @@ checksum = "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
 dependencies = [
  "utf_types",
 ]
+
+[[package]]
+name = "utf8parse"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utf_types"
@@ -4667,6 +5346,28 @@ checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+dependencies = [
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-core"

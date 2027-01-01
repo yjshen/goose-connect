@@ -1,13 +1,11 @@
-//! LocalRelation transport is decided once, before any Coordinator request.
+//! Validation and Arrow IPC staging for oversized remote LocalRelation uploads.
 use super::*;
-use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
 const MAX_BYTES: usize = 64 << 20;
 
 pub(super) struct Upload {
-    pub alias: String,
     pub bytes: Vec<u8>,
     pub digest: String,
 }
@@ -46,50 +44,7 @@ pub(super) fn input(import: &Import) -> Result<(SchemaRef, Option<StreamReader<&
     Ok((schema, Some(reader)))
 }
 
-// The emitter owns final composition and byte offsets. Only inspect
-// bounded candidates here; the upload path never mutates executable SQL.
-pub(super) fn inline(
-    config: &CoordinatorConfig,
-    import: &Import,
-    alias: &str,
-    cancelled: &AtomicBool,
-) -> Result<Option<String>, Status> {
-    let (schema, input) = input(import)?;
-    // Fable #25: decide by schema type before any value. An all-NULL string,
-    // binary or nested column must not inline just because no value is read.
-    use ArrowType::{Boolean, Float32, Float64, Int32, Int64};
-    if !schema.fields().iter().all(|f| matches!(f.data_type(), Boolean | Int32 | Int64 | Float32 | Float64)) {
-        return Ok(None);
-    }
-    let mut types = import.fields.iter().map(|f| types::goose_type(&f.ty)).collect::<Result<Vec<_>, _>>()?;
-    types.push("BIGINT".into());
-    let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(",");
-    let mut cte = format!("WITH {alias}({names}) AS (");
-    let mut total = 0;
-    let mut remaining = MAX_BYTES;
-    for batch in input.into_iter().flatten() {
-        check_cancelled(cancelled)?;
-        let batch = batch.map_err(err)?;
-        let rows = batch.num_rows();
-        if total + rows > config.inline_local_max_rows {
-            return Ok(None);
-        }
-        remaining = remaining.checked_sub(physical_bytes(&batch)?).ok_or_else(too_large)?;
-        let batch = normalize_batch(&batch, &schema, total as i64, cancelled).map_err(runtime)?;
-        if append_values(&mut cte, &types, &batch, total, config.inline_local_max_bytes).is_none() {
-            return Ok(None);
-        }
-        total += rows;
-    }
-    if total == 0 {
-        let columns = types.iter().map(|t| format!("CAST(NULL AS {t})")).collect::<Vec<_>>();
-        cte.push_str(&format!("SELECT {} WHERE FALSE", columns.join(",")));
-    }
-    cte.push_str(") ");
-    Ok((total == 0 || cte.len() <= config.inline_local_max_bytes).then_some(cte))
-}
-
-pub(super) fn prepare(import: Import, cancelled: &AtomicBool, alias: String) -> Result<Upload, Status> {
+pub(super) fn prepare(import: Import, cancelled: &AtomicBool) -> Result<Upload, Status> {
     let (schema, input) = input(&import)?;
     let mut writer = StreamWriter::try_new(Encoded::default(), &schema).map_err(encode_error)?;
     let mut total = 0;
@@ -112,7 +67,7 @@ pub(super) fn prepare(import: Import, cancelled: &AtomicBool, alias: String) -> 
     }
     check_cancelled(cancelled)?;
     let Encoded { bytes, hash } = writer.into_inner().map_err(encode_error)?;
-    Ok(Upload { alias, bytes, digest: format!("{:x}", hash.finalize()) })
+    Ok(Upload { bytes, digest: format!("{:x}", hash.finalize()) })
 }
 
 fn too_large() -> Status {
@@ -141,50 +96,6 @@ fn physical_bytes(batch: &RecordBatch) -> Result<usize, Status> {
         }
     }
     Ok(bytes)
-}
-
-fn append_values(
-    cte: &mut String,
-    types: &[String],
-    batch: &RecordBatch,
-    total: usize,
-    limit: usize,
-) -> Option<()> {
-    for row in 0..batch.num_rows() {
-        cte.push_str(if total + row == 0 { "VALUES (" } else { ",(" });
-        for (i, (col, ty)) in batch.columns().iter().zip(types).enumerate() {
-            if i != 0 {
-                cte.push(',');
-            }
-            // Keep free-form strings and non-finite numbers out of query history.
-            let value = if col.is_null(row) {
-                "NULL".to_owned()
-            } else {
-                match col.data_type() {
-                    ArrowType::Boolean => col.as_boolean().value(row).to_string(),
-                    ArrowType::Int32 => col.as_primitive::<Int32Type>().value(row).to_string(),
-                    ArrowType::Int64 => match col.as_primitive::<Int64Type>().value(row) {
-                        i64::MIN => format!("'{}'", i64::MIN),
-                        n => n.to_string(),
-                    },
-                    ArrowType::Float32 => float(col.as_primitive::<Float32Type>().value(row).into())?,
-                    ArrowType::Float64 => float(col.as_primitive::<Float64Type>().value(row))?,
-                    _ => return None,
-                }
-            };
-            cte.push_str(&format!("CAST({value} AS {ty})"));
-            if cte.len() > limit {
-                return None;
-            }
-        }
-        cte.push(')');
-    }
-    Some(())
-}
-
-fn float(value: f64) -> Option<String> {
-    // Quoted round-trip decimal text avoids integer inference and preserves -0.
-    value.is_finite().then(|| format!("'{value:?}'"))
 }
 
 #[derive(Default)]

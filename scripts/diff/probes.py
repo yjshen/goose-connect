@@ -52,6 +52,9 @@ REJECTIONS = {
     # Spark codegen can hoist the common cast above both false predicates.
     "U-agg-filter": "SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) "
                     "FROM VALUES (false,false,'bad'),(true,true,'1') t(p,q,s)",
+    "U-aggregate-call": "SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)",
+    "U-comparison-type": lambda s: required_array(s, "a = a"),
+    "U-expansion": "SELECT '" + "x" * (1 << 20) + "'",
     "U-star": "SELECT count(t.*) FROM range(2) t",
     "U-binary-substring": binary_substring,
     "U-cast-chain": "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) f FROM "

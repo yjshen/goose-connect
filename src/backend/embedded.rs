@@ -1,7 +1,6 @@
-//! Local footer discovery, private imports and Arrow C streams.
+//! Local footer discovery, direct Plan IR execution, and Arrow C streams.
 use super::*;
 use crate::errors::SparkError;
-use arrow_array::RecordBatchIterator;
 
 pub async fn discover_embedded(op: &Operation, requests: Requests) -> EvidenceMap {
     let started = std::time::Instant::now();
@@ -60,36 +59,19 @@ fn check_guards(guards: &[ExecutionGuard]) -> Result<(), Status> {
 pub async fn start_embedded(
     op: &Operation,
     sess: Arc<Sess>,
-    db: Arc<Database>,
-    mut q: Executable,
+    _db: Arc<Database>,
+    q: CompiledPlan,
 ) -> Result<RunningRead, Status> {
     let cancelled = op.cancelled.clone();
-    if q.transport != emit::Transport::Embedded {
-        return Err(Status::internal("executable emitted for another transport"));
+    if q.transport != Transport::Embedded {
+        return Err(Status::internal("plan compiled for another transport"));
     }
-    let (stream, sess, private, q) = spawn_blocking(move || {
+    let (stream, sess, q) = spawn_blocking(move || {
         check_cancelled(&cancelled)?;
         check_guards(&q.guards).map_err(runtime)?;
-        let private = if !q.imports.is_empty() {
-            let private = db.session(SessionOptions::default()).map_err(err)?;
-            for (i, local) in q.imports.drain(..).enumerate() {
-                let name = emit::embedded_alias(&q.nonce, logical::ImportId(i));
-                import(&private, &name, local, &cancelled).map_err(runtime)?;
-            }
-            Some(private)
-        } else {
-            None
-        };
-        let engine = private
-            .as_ref()
-            .or(sess.goose.as_ref())
-            .ok_or_else(|| Status::internal("missing embedded session"))?;
+        let engine = sess.goose.as_ref().ok_or_else(|| Status::internal("missing embedded session"))?;
         check_cancelled(&cancelled)?;
-        let stream = engine.query(&q.sql, &[]).map_err(|e| {
-            // The native parser runs inside query(), before execution.
-            let status = failure(&q, &e);
-            if e.code == goose_dataframe::internal::ErrorCode::InvalidSql { status } else { runtime(status) }
-        })?;
+        let stream = engine.execute_plan(&q.envelope).map_err(|e| runtime(failure(&q, &e)))?;
         if !stream.schema().fields.iter().map(|f| &f.data_type).eq(&q.physical) {
             return Err(runtime(runtime_error(
                 &q,
@@ -100,7 +82,7 @@ pub async fn start_embedded(
                 ),
             )));
         }
-        Ok((stream, sess, private, q))
+        Ok((stream, sess, q))
     })
     .await
     .map_err(err)??;
@@ -111,9 +93,9 @@ pub async fn start_embedded(
     let (tx, batches) = mpsc::channel(2);
     let cancelled = op.cancelled.clone();
     let terminal = spawn_blocking(move || {
-        // Retain the session and any imported table through the final pull.
-        let _sessions = (sess, private);
-        produce(stream, &producer_query, &cancelled, tx).map_err(runtime)
+        // Retain the embedded session through the final pull.
+        let _session = sess;
+        produce(stream, producer_query, &cancelled, tx).map_err(runtime)
     });
     Ok(RunningRead {
         query,
@@ -126,18 +108,42 @@ pub async fn start_embedded(
 
 fn produce(
     stream: goose_dataframe::QueryStream,
-    q: &Executable,
+    q: Arc<CompiledPlan>,
     cancelled: &AtomicBool,
     tx: mpsc::Sender<Result<RecordBatch, Status>>,
 ) -> Result<(), Status> {
     check_cancelled(cancelled)?;
-    let stream = stream.into_arrow_c_stream().map_err(|e| failure(q, &e))?;
+    // Export via GooseDB's zero-copy Arrow C stream ABI while capturing the exact
+    // DataFrameError (including structured `error_report().user_error`) before IoError wrapping.
+    let schema = stream.schema().clone();
+    let captured: Arc<Mutex<Option<Status>>> = Arc::default();
+    let captured_err = Arc::clone(&captured);
+    let query_snapshot = Arc::clone(&q);
+    let batches = stream.filter_map(move |r| match r {
+        Ok(batch) if batch.active_rows() == 0 => None,
+        Ok(batch) => Some(Ok(batch)),
+        Err(e) => {
+            if let Ok(mut slot) = captured_err.lock() {
+                *slot = Some(failure(&query_snapshot, &e));
+            }
+            let error = goose_io::IoError::new(e.code, e.message.clone());
+            Some(Err(e.raise(error)))
+        }
+    });
+    let stream = goose_io::arrow_ffi::export_arrow_stream_from_iter(schema, batches);
     // SAFETY: GooseDB transfers one owned Arrow C stream with its release callback.
     let ffi: FFI_ArrowArrayStream = unsafe { std::mem::transmute(stream) };
-    let reader = RecordBatchStreamReader::try_new(ffi).map_err(|e| arrow_failure(q, e))?;
+    let decode_err = |e: arrow_schema::ArrowError| {
+        captured
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|| arrow_failure(&q, e))
+    };
+    let reader = RecordBatchStreamReader::try_new(ffi).map_err(decode_err)?;
     for batch in reader {
         check_cancelled(cancelled)?;
-        let result = batch.map_err(|e| arrow_failure(q, e));
+        let result = batch.map_err(decode_err);
         let failure = result.as_ref().err().cloned();
         tx.blocking_send(result).map_err(|_| Status::cancelled("client disconnected"))?;
         if let Some(e) = failure {
@@ -147,8 +153,8 @@ fn produce(
     Ok(())
 }
 
-pub(super) fn runtime_error(q: &Executable, detail: impl AsRef<str>) -> Status {
-    if q.local_scans == 0 && q.remote_sites.is_empty() {
+pub(super) fn runtime_error(q: &CompiledPlan, detail: impl AsRef<str>) -> Status {
+    if q.local_scans == 0 && q.remote_scans.is_empty() {
         return SparkError::internal_error(detail.as_ref()).into_status();
     }
     // Even scans without file guards use U-scan-runtime for unknown failures.
@@ -156,47 +162,29 @@ pub(super) fn runtime_error(q: &Executable, detail: impl AsRef<str>) -> Status {
     check_guards(&q.guards).err().unwrap_or_else(|| unsupported("scan-runtime", detail.as_ref()))
 }
 
-pub(crate) fn failure(q: &Executable, error: &goose_dataframe::DataFrameError) -> Status {
-    if error.code == goose_dataframe::internal::ErrorCode::TypeMismatch
-        && let Some(status) = q.decode(&error.message)
-    {
-        return status;
+pub(crate) fn failure(q: &CompiledPlan, error: &goose_dataframe::DataFrameError) -> Status {
+    let report = error.error_report();
+    if let Some(detail) = &report.user_error {
+        return user_error_status(detail, &report.message);
     }
-    if error.message.starts_with("SQL parse error: SQL nesting limit exceeded") {
-        return unsupported("expansion", "emitted SQL exceeds parser depth");
-    }
-    runtime_error(q, &error.message)
+    runtime_error(q, &report.message)
 }
 
-pub(crate) fn arrow_failure(q: &Executable, error: arrow_schema::ArrowError) -> Status {
-    // Only Arrow's producer diagnostic carries a GooseError report.
-    // Panic text, SQL echoes and nested causes are never marker carriers.
+pub(crate) fn arrow_failure(q: &CompiledPlan, error: arrow_schema::ArrowError) -> Status {
+    // Only Arrow's producer diagnostic carries a GooseError JSON report with structured user_error.
     if let arrow_schema::ArrowError::CDataInterface(message) = &error
         && let Some(report) = message.strip_prefix(
             "Cannot get next batch from input stream. Error code: 5. Producer error: GooseError:",
         )
         && let Ok(report) = serde_json::from_str::<serde_json::Value>(report)
-        && report["error_code"] == "type_mismatch"
+        && matches!(
+            report["error_code"].as_str(),
+            Some("user_error" | "division_by_zero" | "overflow" | "type_mismatch")
+        )
         && report["category"] == "user"
-        && let Some(message) = report["error"].as_str()
-        && let Some(status) = q.decode(message)
+        && let Some(detail) = parse_user_error_detail(&report["user_error"])
     {
-        return status;
+        return user_error_status(&detail, report["error"].as_str().unwrap_or(""));
     }
     runtime_error(q, error.to_string())
-}
-
-pub(super) fn import(
-    session: &goose_dataframe::Session,
-    alias: &str,
-    import: Import,
-    cancelled: &AtomicBool,
-) -> Result<(), Status> {
-    let (schema, batches) = normalize(import, cancelled)?;
-    let ffi =
-        FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema)));
-    // SAFETY: both descriptors use the Arrow C stream ABI. Ownership transfers
-    // to the private session, which also owns the registered memory table.
-    let stream: goose_io::ArrowArrayStream = unsafe { std::mem::transmute(ffi) };
-    unsafe { session.import_arrow_stream(alias, stream) }.map_err(err)
 }

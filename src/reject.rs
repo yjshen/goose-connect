@@ -16,3 +16,7 @@ pub(crate) fn runtime(mut status: Status) -> Status {
     }
     status
 }
+
+pub(crate) fn is_unsupported(status: &Status) -> bool {
+    status.metadata().contains_key(PHASE)
+}

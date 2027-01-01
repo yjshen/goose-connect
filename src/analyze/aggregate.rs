@@ -50,6 +50,8 @@ fn function(name: &str) -> Option<AggFunc> {
         "max" => AggFunc::Max,
         "sum" => AggFunc::Sum,
         "avg" | "mean" => AggFunc::Avg,
+        "try_sum" => AggFunc::TrySum,
+        "try_avg" => AggFunc::TryAvg,
         _ => return None,
     })
 }
@@ -89,13 +91,21 @@ impl AggFunc {
         match (self, arg) {
             (Self::CountStar, None) | (Self::Count, Some(_)) => Some((T::Long, false)),
             (Self::Min | Self::Max, Some(x)) if key_type(&x.ty) => Some((x.ty.clone(), true)),
-            (Self::Sum, Some(x)) if types::is_integral(&x.ty) => Some((T::Long, true)),
-            (Self::Avg, Some(x)) if types::is_integral(&x.ty) => Some((T::Double, true)),
-            (Self::Sum | Self::Avg, Some(x)) if types::is_fractional(&x.ty) => Some((T::Double, true)),
-            (Self::Sum, Some(Expr { ty: T::Decimal(p, s), .. }))
+            (Self::Sum | Self::TrySum, Some(x)) if types::is_integral(&x.ty) => Some((T::Long, true)),
+            (Self::Avg | Self::TryAvg, Some(x)) if types::is_integral(&x.ty) => Some((T::Double, true)),
+            (Self::Sum | Self::Avg | Self::TrySum | Self::TryAvg, Some(x)) if types::is_fractional(&x.ty) => {
+                Some((T::Double, true))
+            }
+            (Self::TrySum | Self::TryAvg, Some(Expr { ty: T::Null, .. })) => Some((T::Double, true)),
+            (Self::Sum | Self::TrySum, Some(Expr { ty: T::Decimal(p, s), .. }))
                 if (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
             {
                 Some((T::Decimal((p + 10).min(38), *s), true))
+            }
+            (Self::Avg | Self::TryAvg, Some(Expr { ty: T::Decimal(p, s), .. }))
+                if (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
+            {
+                Some((T::Decimal((p + 4).min(38), (*s + 4).min(38)), true))
             }
             _ => None,
         }
@@ -347,7 +357,9 @@ impl Binder<'_> {
                 labels.push(label);
                 // Use the scalar Spark parser, including its ANSI and hex-float
                 // handling. Implicit casts never enter the display name.
-                if matches!(func, AggFunc::Sum | AggFunc::Avg) && x.ty == T::String {
+                if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
+                    && x.ty == T::String
+                {
                     x = types::implicit_cast(x, &T::Double, &self.rules.ctx)?;
                 }
                 if *distinct && !key_type(&x.ty) && x.ty != T::Null {

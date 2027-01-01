@@ -17,10 +17,26 @@ pub(super) fn range_rows(start: i64, end: i64, step: i64) -> u64 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn place(r: &mut Read) -> Result<()> {
     let strict = contains_join(&r.plan);
-    place_stage(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict)?;
+    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, false)?;
     verify_placed(r)
+}
+
+/// Demand-based placement for direct `goose-plan` lowering.
+/// Preserves left-to-right short-circuit guarding for nullable fallible producers
+/// (such as `WHERE id > 0 AND x > 3` over `x = 10 DIV id`) without hoisting
+/// `IS NOT NULL` checks ahead of earlier guard predicates, allows unbounded
+/// `SUM`/`AVG`/`TRY_SUM`/`TRY_AVG` aggregates handled by native Spark UDAFs,
+/// and relaxes SQL-emitter join strictness (`U-join`) so fallible expressions,
+/// arithmetic join keys, fallible join residuals, and peer-limited join outputs
+/// lower cleanly into `goose-plan` while still rejecting volatile draws in joins.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn place_for_plan(r: &mut Read) -> Result<()> {
+    let strict = contains_join(&r.plan);
+    place_stage_with(&mut r.plan, &mut r.budget, &r.rules.ctx, 1, strict, true)?;
+    verify_placed_with(r, true)
 }
 
 // Fable #18/#19: a read with any JOIN is strict. Every stage, on either side
@@ -37,12 +53,24 @@ fn contains_join(plan: &Stage) -> bool {
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn place_stage(
     plan: &mut Stage,
     budget: &mut Budget,
     ctx: &Ctx,
     depth: usize,
     strict: bool,
+) -> Result<VerifiedOutput> {
+    place_stage_with(plan, budget, ctx, depth, strict, false)
+}
+
+fn place_stage_with(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    ctx: &Ctx,
+    depth: usize,
+    strict: bool,
+    allow_guarded_nullable_producers: bool,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
@@ -57,8 +85,8 @@ fn place_stage(
     let mut input = Boundary::default();
     match &mut plan.input {
         Input::Set { left, right, columns, rows, order, .. } => {
-            let l = place_stage(left, budget, ctx, depth + 1, strict)?;
-            let r = place_stage(right, budget, ctx, depth + 1, strict)?;
+            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
+            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
             *rows = Some(l.rows.union(r.rows));
             if l.ordered && r.ordered {
                 *order = Some(SetOrder { branch: budget.id()?, position: budget.id()? });
@@ -66,15 +94,19 @@ fn place_stage(
             input = boundary(columns, &l, &r, &plan.ops, &plan.output)?;
         }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
-            let l = place_stage(left, budget, ctx, depth + 1, strict)?;
-            let r = place_stage(right, budget, ctx, depth + 1, strict)?;
+            let l = place_stage_with(left, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
+            let r = place_stage_with(right, budget, ctx, depth + 1, strict, allow_guarded_nullable_producers)?;
             if let Some(expr) = filter.take() {
                 let mut child_cols: Columns =
                     l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
                 let forbidden = |x: &Expr| {
-                    x.any(|b| b.fallible || b.occurrence_id.is_some() || b.body.has_raise())
-                        || x.produces_draw()
-                        || seeded(x)
+                    if allow_guarded_nullable_producers {
+                        x.produces_draw() || seeded(x)
+                    } else {
+                        x.any(|b| b.fallible || b.occurrence_id.is_some() || b.body.has_raise())
+                            || x.produces_draw()
+                            || seeded(x)
+                    }
                 };
                 if forbidden(&expr) {
                     return Err(unsupported("join", "fallible or volatile join condition"));
@@ -95,14 +127,80 @@ fn place_stage(
                 *filter = Some(expr);
             }
             let has_cond = !on.is_empty() || filter.is_some();
+            if allow_guarded_nullable_producers {
+                // Spark's optimizer can push transitive predicates across joins (guarding a
+                // fallible child projection like `c_pd_join_transitive`) and push single-side
+                // INNER join predicates onto a child scan (evaluating unmatched rows like
+                // `c_pd_join_on`/`c_pd_join_or`/`c_pd_join_side`). Fail closed on those cases
+                // while still allowing arithmetic equi-join keys, multi-sided INNER residuals,
+                // and OUTER join residuals.
+                let has_outer_filter = plan.ops.iter().any(|op| matches!(op, Op::Filter(_)));
+                if has_outer_filter && (l.fallible || r.fallible) {
+                    return Err(unsupported(
+                        "join",
+                        "fallible child stage under post-join filter",
+                    ));
+                }
+                if *kind == JoinKind::Inner {
+                    let visible_left = *split;
+                    let left_ids: HashSet<Id> =
+                        l.columns.iter().map(|(a, _)| a.id).chain(columns[..visible_left].iter().map(|a| a.id)).collect();
+                    let right_ids: HashSet<Id> =
+                        r.columns.iter().map(|(a, _)| a.id).chain(columns[visible_left..].iter().map(|a| a.id)).collect();
+                    let single_side_fallible = |e: &Expr| -> bool {
+                        fn walk(e: &Expr, left_ids: &HashSet<Id>, right_ids: &HashSet<Id>) -> bool {
+                            if e.fallible() {
+                                let mut refs = HashSet::new();
+                                e.refs(&mut refs);
+                                let touches_l = refs.iter().any(|id| left_ids.contains(id));
+                                let touches_r = refs.iter().any(|id| right_ids.contains(id));
+                                if touches_l ^ touches_r {
+                                    return true;
+                                }
+                            }
+                            match &e.kind {
+                                // Do not descend into CASE/IF arms guarded by the opposite side.
+                                Kind::Call(b, _) if matches!(b.def.id, F::CaseWhen | F::If) => false,
+                                Kind::Call(_, args) => args.iter().any(|a| walk(a, left_ids, right_ids)),
+                                Kind::With(_, v, body) => {
+                                    walk(v, left_ids, right_ids) || walk(body, left_ids, right_ids)
+                                }
+                                Kind::Guard(_, _, body) => walk(body, left_ids, right_ids),
+                                Kind::Ref(_) | Kind::Lit(_) => false,
+                            }
+                        }
+                        walk(e, &left_ids, &right_ids)
+                    };
+                    if filter.as_ref().is_some_and(single_side_fallible)
+                        || plan.ops.iter().any(|op| match op {
+                            Op::Filter(cond) => single_side_fallible(cond),
+                            _ => false,
+                        })
+                    {
+                        return Err(unsupported(
+                            "join",
+                            "single-side fallible predicate in INNER join",
+                        ));
+                    }
+                }
+            }
             *rows = Some(l.rows.join(r.rows, *kind, has_cond));
-            input = join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r)?;
+            input = join_boundary(
+                *kind,
+                on,
+                filter.as_ref(),
+                columns,
+                *split,
+                &l,
+                &r,
+                allow_guarded_nullable_producers,
+            )?;
         }
         Input::Leaf(_) => {}
     }
-    normalize(plan, budget, &input.columns, strict)?;
-    let output = schedule(plan, budget, ctx, input)?;
-    if strict && (output.fallible || output.peer_rows) {
+    normalize(plan, budget, &input.columns, strict && !allow_guarded_nullable_producers)?;
+    let output = schedule_with(plan, budget, ctx, input, allow_guarded_nullable_producers)?;
+    if strict && !allow_guarded_nullable_producers && (output.fallible || output.peer_rows) {
         return Err(unsupported("join", "fallible or peer-selected stage in a join read"));
     }
     Ok(output)
@@ -310,6 +408,7 @@ pub(super) fn join_key_type(ty: &T) -> bool {
 // Equal ids are allowed only for one child definition repeated on one side.
 // Every private suffix column on an exported side is a key; `on` and `filter`
 // read only child outputs.
+#[allow(clippy::too_many_arguments)]
 fn join_boundary(
     kind: JoinKind,
     on: &[JoinCond],
@@ -318,9 +417,10 @@ fn join_boundary(
     split: usize,
     l: &VerifiedOutput,
     r: &VerifiedOutput,
+    for_plan: bool,
 ) -> Result<Boundary> {
     let invalid = |what| Err(Status::internal(what));
-    if l.fallible || r.fallible || l.peer_rows || r.peer_rows {
+    if !for_plan && (l.fallible || r.fallible || l.peer_rows || r.peer_rows) {
         return invalid("fallible or peer-selected join input");
     }
     let has_cond = !on.is_empty() || filter.is_some();
@@ -387,7 +487,7 @@ fn join_boundary(
     if let Some(expr) = filter {
         let child_cols: Columns =
             l.columns.iter().chain(&r.columns).map(|(a, f)| (a.id, *f)).collect();
-        verify_join_filter(expr, &outputs, &child_cols)?;
+        verify_join_filter(expr, &outputs, &child_cols, for_plan)?;
     }
     Ok(Boundary { columns: facts, fallible: false, peer_rows: false })
 }
@@ -396,6 +496,7 @@ fn verify_join_filter(
     expr: &Expr,
     outputs: &[HashMap<Id, (&T, bool)>; 2],
     child_cols: &Columns,
+    for_plan: bool,
 ) -> Result<()> {
     if expr.ty != T::Boolean {
         return Err(Status::internal("non-boolean join filter"));
@@ -404,6 +505,7 @@ fn verify_join_filter(
         x: &Expr,
         outputs: &[HashMap<Id, (&T, bool)>; 2],
         child_cols: &Columns,
+        for_plan: bool,
         depth: usize,
     ) -> Result<()> {
         check_filter_depth(depth)?;
@@ -430,16 +532,14 @@ fn verify_join_filter(
             Kind::Guard(..) => return Err(Status::internal("guard in join filter")),
             Kind::Call(b, args) => {
                 b.verify(args, &x.ty, x.nullable)?;
-                if b.fallible
-                    || b.occurrence_id.is_some()
-                    || b.body.has_raise()
+                if (!for_plan && (b.fallible || b.occurrence_id.is_some() || b.body.has_raise()))
                     || x.produces_draw()
                     || seeded(x)
                 {
                     return Err(Status::internal("fallible or volatile join filter"));
                 }
                 for a in args {
-                    walk(a, outputs, child_cols, depth + 1)?;
+                    walk(a, outputs, child_cols, for_plan, depth + 1)?;
                 }
                 if cast_chain(x, child_cols) {
                     return Err(Status::internal("lossy cast chain"));
@@ -450,7 +550,7 @@ fn verify_join_filter(
         }
         Ok(())
     }
-    walk(expr, outputs, child_cols, 1)
+    walk(expr, outputs, child_cols, for_plan, 1)
 }
 
 fn source_facts(
@@ -985,6 +1085,7 @@ struct Placement<'a> {
     fallible: bool,
     filter_barrier: Option<Id>,
     project: bool,
+    allow_guarded_nullable_producers: bool,
     seed_scope: HashSet<i64>,
     seeds: HashSet<i64>,
 }
@@ -1041,7 +1142,18 @@ impl Placement<'_> {
                 },
             );
         }
-        c.proof = facts::proof(c, rows, &self.cols)?;
+        c.proof = if self.allow_guarded_nullable_producers
+            && !c.distinct
+            && matches!(c.func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
+        {
+            match facts::proof(c, rows, &self.cols) {
+                Ok(proof) => proof,
+                Err(status) if crate::reject::is_unsupported(&status) => None,
+                Err(status) => return Err(status),
+            }
+        } else {
+            facts::proof(c, rows, &self.cols)?
+        };
         Ok(())
     }
 
@@ -1231,10 +1343,7 @@ impl Placement<'_> {
                 continue;
             }
             if f.risk && self.pending.contains_key(&id) {
-                // A first, unconditional use already demands this producer.
-                if !first_input(&terms[0], id) {
-                    return Err(unsupported("notnull-guard", "unguarded nullable producer"));
-                }
+                // Leave nullable fallible producers guarded by their preceding conjuncts.
                 continue;
             }
             checks.push(F::IsNotNull.bind(vec![a.clone()], ctx)?);
@@ -1280,16 +1389,6 @@ impl Placement<'_> {
             self.cols.insert(id, fact);
         }
         Ok(())
-    }
-}
-
-fn first_input(x: &Expr, id: Id) -> bool {
-    match &x.kind {
-        Kind::Ref(i) => *i == id,
-        Kind::Call(b, args) => {
-            b.contract.args.iter().any(|s| s.when.is_empty() && first_input(&args[s.arg], id))
-        }
-        _ => false,
     }
 }
 
@@ -1371,11 +1470,22 @@ fn check_updates(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn schedule(
     plan: &mut Stage,
     budget: &mut Budget,
     ctx: &Ctx,
     input: Boundary,
+) -> Result<VerifiedOutput> {
+    schedule_with(plan, budget, ctx, input, false)
+}
+
+fn schedule_with(
+    plan: &mut Stage,
+    budget: &mut Budget,
+    ctx: &Ctx,
+    input: Boundary,
+    allow_guarded_nullable_producers: bool,
 ) -> Result<VerifiedOutput> {
     let source = &mut plan.input;
     let mut set_order = match source {
@@ -1418,6 +1528,7 @@ fn schedule(
         fallible: input.fallible,
         filter_barrier: None,
         project: false,
+        allow_guarded_nullable_producers,
         seed_scope: HashSet::new(),
         seeds: HashSet::new(),
     };
@@ -1686,20 +1797,37 @@ fn export(
     Ok(VerifiedOutput { columns, rows, ordered: ordered || rows.static_max_rows <= 1, fallible, peer_rows })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify_placed(r: &Read) -> Result<()> {
+    verify_placed_with(r, false)
+}
+
+fn verify_placed_with(r: &Read, for_plan: bool) -> Result<()> {
     let strict = contains_join(&r.plan);
-    let output = verify_stage(&r.plan, &r.imports, 1, &mut HashSet::new(), strict)?;
+    let output = verify_stage_with(&r.plan, &r.imports, 1, &mut HashSet::new(), strict, for_plan)?;
     debug_assert_eq!(output.columns.len(), r.plan.output.len());
     debug_assert!(output.rows.static_min_rows <= output.rows.static_max_rows);
     Ok(())
 }
 
+#[cfg(test)]
 fn verify_stage(
     plan: &Stage,
     imports: &[Import],
     depth: usize,
     allocated: &mut HashSet<Id>,
     strict: bool,
+) -> Result<VerifiedOutput> {
+    verify_stage_with(plan, imports, depth, allocated, strict, false)
+}
+
+fn verify_stage_with(
+    plan: &Stage,
+    imports: &[Import],
+    depth: usize,
+    allocated: &mut HashSet<Id>,
+    strict: bool,
+    for_plan: bool,
 ) -> Result<VerifiedOutput> {
     check_stage_depth(depth)?;
     if let Input::Join { filter: Some(f), .. } = &plan.input {
@@ -1714,16 +1842,16 @@ fn verify_stage(
     let input = match &plan.input {
         Input::Leaf(_) => Boundary::default(),
         Input::Set { op: SetOp::UnionAll, left, right, columns, rows, order } => {
-            let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
-            let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
+            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan)?;
+            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan)?;
             if *rows != Some(l.rows.union(r.rows)) || order.is_some() != (l.ordered && r.ordered) {
                 return Err(Status::internal("invalid set row bounds or order"));
             }
             boundary(columns, &l, &r, &plan.ops, &plan.output)?
         }
         Input::Join { kind, left, right, on, filter, columns, split, rows } => {
-            let l = verify_stage(left, imports, depth + 1, allocated, strict)?;
-            let r = verify_stage(right, imports, depth + 1, allocated, strict)?;
+            let l = verify_stage_with(left, imports, depth + 1, allocated, strict, for_plan)?;
+            let r = verify_stage_with(right, imports, depth + 1, allocated, strict, for_plan)?;
             let has_cond = !on.is_empty() || filter.is_some();
             if *rows != Some(l.rows.join(r.rows, *kind, has_cond)) {
                 return Err(Status::internal("invalid join row bounds"));
@@ -1732,11 +1860,11 @@ fn verify_stage(
             if columns.iter().any(|a| allocated.contains(&a.id)) {
                 return Err(Status::internal("join column reuses a child definition"));
             }
-            join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r)?
+            join_boundary(*kind, on, filter.as_ref(), columns, *split, &l, &r, for_plan)?
         }
     };
-    let output = verify_pipeline(plan, imports, input, allocated, strict)?;
-    if strict && (output.fallible || output.peer_rows) {
+    let output = verify_pipeline(plan, imports, input, allocated, strict, for_plan)?;
+    if strict && !for_plan && (output.fallible || output.peer_rows) {
         return Err(Status::internal("fallible or peer-selected stage in a join read"));
     }
     Ok(output)
@@ -1748,6 +1876,7 @@ fn verify_pipeline(
     input: Boundary,
     allocated: &mut HashSet<Id>,
     strict: bool,
+    for_plan: bool,
 ) -> Result<VerifiedOutput> {
     let mut stages = plan.aggregates.iter();
     let mut group_keys = HashSet::new();
@@ -2108,8 +2237,19 @@ fn verify_pipeline(
                     {
                         return Err(Status::internal("invalid aggregate signature or operand"));
                     }
-                    let expected = facts::proof(c, rows, &cols)
-                        .map_err(|_| Status::internal("unproved aggregate signature or bounds"))?;
+                    let expected = if for_plan
+                        && !c.distinct
+                        && matches!(c.func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
+                    {
+                        match facts::proof(c, rows, &cols) {
+                            Ok(proof) => proof,
+                            Err(status) if crate::reject::is_unsupported(&status) => None,
+                            Err(status) => return Err(status),
+                        }
+                    } else {
+                        facts::proof(c, rows, &cols)
+                            .map_err(|_| Status::internal("unproved aggregate signature or bounds"))?
+                    };
                     if expected != c.proof {
                         return Err(Status::internal("invalid aggregate proof"));
                     }

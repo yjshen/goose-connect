@@ -110,12 +110,13 @@ impl PreparedScan for RemoteRequest {
         };
         let mut columns = Vec::new();
         let mut attrs = Vec::new();
-        for field in guard.fields.iter() {
+        for (idx, field) in guard.fields.iter().enumerate() {
             let id = budget.id()?;
             columns.push(ScanColumn {
                 id,
                 ty: field.ty.clone(),
                 names: vec![Some(field.name.clone())].into(),
+                indices: vec![Some(idx)].into(),
             });
             attrs.push(Attr {
                 id,

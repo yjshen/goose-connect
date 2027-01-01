@@ -665,7 +665,24 @@ fn table_factor(t: &sql::TableFactor) -> Result<Plan, Status> {
                 return Err(unsup("table modifier"));
             }
             let node = match args {
-                None => Node::Table { name: object_name(name)? },
+                None => {
+                    if let [
+                        sql::ObjectNamePart::Identifier(fmt),
+                        sql::ObjectNamePart::Identifier(path),
+                    ] = name.0.as_slice()
+                        && fmt.value.eq_ignore_ascii_case("parquet")
+                        && path.quote_style == Some('`')
+                    {
+                        Node::Files(std::sync::Arc::new(crate::ir::RawScan {
+                            format: "parquet",
+                            paths: vec![path.value.clone()],
+                            options: std::collections::BTreeMap::new(),
+                            schema: None,
+                        }))
+                    } else {
+                        Node::Table { name: object_name(name)? }
+                    }
+                }
                 Some(a) if a.settings.is_none() => Node::TableFunction {
                     name: single_name(name)?.to_ascii_lowercase(),
                     args: arguments(&a.args, 0, &[])?,
@@ -1678,7 +1695,14 @@ mod tests {
             let cause = std::error::Error::source(&err).unwrap();
             let cause = cause.downcast_ref::<crate::errors::SparkError>().unwrap();
             assert_eq!(cause.condition, "PARSE_SYNTAX_ERROR", "{sql}");
-            assert_eq!(cause.params, [("error", token.to_string()), ("hint", hint.to_string())], "{sql}");
+            assert_eq!(
+                cause.params,
+                [
+                    (std::borrow::Cow::Borrowed("error"), token.to_string()),
+                    (std::borrow::Cow::Borrowed("hint"), hint.to_string()),
+                ],
+                "{sql}"
+            );
         }
         parse_query("SELECT `union` FROM (SELECT 1 AS `union`) t ORDER BY `union`").unwrap();
         parse_query("SELECT t.union by FROM (SELECT 1 AS `union`) t").unwrap();

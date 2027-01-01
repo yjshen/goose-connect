@@ -1,10 +1,10 @@
 //! Real Parquet files through Connect binding, GooseDB execution and IPC.
 use super::paths;
 use crate::{
-    emit, from_proto, from_sql,
+    from_proto, from_sql,
     ir::{DataType as T, Node},
     logical::{Input, Leaf, Read, Result},
-    pb, read,
+    lower_plan, pb, read,
     read::tests::run_query as run,
     tests::test_server,
 };
@@ -122,8 +122,8 @@ fn bind_conf(path: &Path, ddl: Option<&str>, sql: &str, conf: &HashMap<String, S
     read::tests::bind(plan, conf)
 }
 
-fn compile(path: &Path, ddl: Option<&str>, sql: &str) -> Result<emit::Executable> {
-    emit::emit(bind(path, ddl, sql)?, "scan_nonce".into())
+fn compile(path: &Path, ddl: Option<&str>, sql: &str) -> Result<lower_plan::CompiledPlan> {
+    lower_plan::compile_embedded(bind(path, ddl, sql)?, &AtomicBool::new(false))
 }
 
 fn query(path: &Path, sql: &str) -> Result<Vec<RecordBatch>> {
@@ -229,7 +229,7 @@ fn supported_scalars_retain_physical_width_and_arrow_values() {
             T::Long,
         ]
     );
-    let q = emit::emit(r, "types".into()).unwrap();
+    let q = lower_plan::compile_embedded(r, &AtomicBool::new(false)).unwrap();
     use goose_dataframe::internal::DataType as Phys;
     assert_eq!(q.physical[12..14], [Phys::Binary, Phys::Binary]);
     assert_eq!(q.physical[15], Phys::TimestampMicros);
@@ -280,7 +280,7 @@ fn constant_raise_depends_on_actual_row_demand() {
             assert_eq!(stats.max_opt(), data.iter().max());
         }
         let q = compile(&path, None, "SELECT 1 DIV 0 FROM t").unwrap();
-        assert!(q.sql.contains("substring(coalesce(CAST(_1 AS VARCHAR), ''),1,0)"), "{}", q.sql);
+        assert!(q.envelope.scans.iter().any(|s| matches!(s, goose_plan::ScanBinding::ParquetFiles { .. })));
         if data.is_empty() {
             assert_eq!(run(q).unwrap()[0].num_rows(), 0);
         } else {
@@ -292,7 +292,7 @@ fn constant_raise_depends_on_actual_row_demand() {
             assert_eq!(query(&path, sql).unwrap()[0].num_rows(), 0);
         }
         let q = compile(&path, None, "SELECT 1 FROM t").unwrap();
-        assert!(q.sql.contains("SELECT 1 AS _row FROM read_parquet("), "{}", q.sql);
+        assert!(q.envelope.scans.iter().any(|s| matches!(s, goose_plan::ScanBinding::ParquetFiles { .. })));
         assert_eq!(run(q).unwrap()[0].num_rows(), data.len());
     }
 }
@@ -303,11 +303,11 @@ fn zero_row_groups_preserve_schema_and_skip_page_access() {
     let path = dir.path("empty.parquet");
     ints(&path, "required int32 a;", &[&[]]);
     let q = compile(&path, None, "SELECT 1 DIV 0 FROM t").unwrap();
-    assert!(q.sql.contains("WHERE FALSE"), "{}", q.sql);
+    assert!(q.envelope.scans.is_empty(), "{:?}", q.envelope.scans);
     assert_eq!(run(q).unwrap()[0].num_rows(), 0);
     assert_eq!(query(&path, "SELECT 1 FROM t").unwrap()[0].num_rows(), 0);
     let grouped = compile(&path, None, "SELECT 'a', count(*) FROM t GROUP BY 'a'").unwrap();
-    assert!(grouped.sql.contains("GROUP BY"), "{}", grouped.sql);
+    assert!(grouped.envelope.nodes.iter().any(|n| matches!(n, goose_plan::PlanNode::Aggregate { .. })));
     assert_eq!(run(grouped).unwrap()[0].num_rows(), 0);
     ints(&dir.path("part.parquet"), "required int32 a;", &[&[7]]);
     let batches = query(&dir.0, "SELECT a FROM t").unwrap();
@@ -520,7 +520,7 @@ fn unordered_slices_and_effect_gates() {
         ("SELECT rand(7) FROM t LIMIT 0", 0),
     ] {
         let q = compile(&path, None, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        assert!(!q.sql.contains("ORDER BY") && !q.sql.contains("_0 "), "{}", q.sql);
+        assert!(!q.envelope.nodes.iter().any(|n| matches!(n, goose_plan::PlanNode::Sort { .. })));
         assert_eq!(run(q).unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), n);
     }
     let sorted = query(&path, "SELECT a FROM t ORDER BY a LIMIT 3").unwrap();
@@ -621,8 +621,16 @@ fn union_alignment_missing_columns_and_case_collisions() {
     ints(&one, both, &[&[11], &[12]]);
     ints(&two, both, &[&[21], &[22]]);
     let q = compile(&dir.0, None, "SELECT * FROM t ORDER BY a").unwrap();
-    assert_eq!(q.sql.matches("read_parquet(").count(), 2);
-    assert_eq!(q.sql.matches(" UNION ALL ").count(), 1);
+    let parquet_locations: usize = q
+        .envelope
+        .scans
+        .iter()
+        .map(|s| match s {
+            goose_plan::ScanBinding::ParquetFiles { locations } => locations.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(parquet_locations, 2);
     let batches = run(q).unwrap();
     assert_eq!(batches[0].column(0).as_primitive::<Int32Type>().values().as_ref(), &[11, 21]);
     assert_eq!(query(&dir.0, "SELECT 1 FROM t").unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 2);
@@ -637,7 +645,6 @@ fn union_alignment_missing_columns_and_case_collisions() {
     }
     ints(&two, "required int32 A; required int32 extra;", &[&[21], &[99]]);
     let q = compile(&dir.0, Some("B int, A int, absent binary"), "SELECT * FROM t ORDER BY A").unwrap();
-    assert!(q.sql.contains("CAST(NULL AS INTEGER)") && !q.sql.contains("extra"), "{}", q.sql);
     let b = &run(q).unwrap()[0];
     assert_eq!(b.schema().field(0).name(), "B");
     assert_eq!(b.column(0).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(12), None]);
@@ -646,7 +653,6 @@ fn union_alignment_missing_columns_and_case_collisions() {
     error(bind(&dir.0, Some("a long"), "SELECT * FROM t"), "U-parquet-schema-cast");
     error(compile(&dir.0, Some("b int"), "SELECT 1 DIV 0 FROM t"), "U-scan-raise-anchor");
     let q = compile(&dir.0, Some("missing int, b int, a int"), "SELECT 1 DIV 0 FROM t").unwrap();
-    assert!(q.sql.contains("CAST(_3 AS VARCHAR)") && !q.sql.contains(" AS _2"), "{}", q.sql);
     error(run(q), "DIVIDE_BY_ZERO");
     ints(&two, "required int32 A; required int32 a;", &[&[21], &[22]]);
     for ddl in [None, Some("a int")] {
@@ -677,7 +683,6 @@ fn missing_scalars_are_typed_nulls_even_without_a_live_file_column() {
     let ddl = "a boolean, b tinyint, c smallint, d int, e bigint, f float, g double,
                h decimal(38,4), i string, j binary, k date, l timestamp";
     let q = compile(&path, Some(ddl), "SELECT * FROM t").unwrap();
-    assert!(!q.sql.contains("extra"));
     let b = &run(q).unwrap()[0];
     assert_eq!((b.num_columns(), b.num_rows()), (12, 2));
     assert!(b.columns().iter().all(|c| c.null_count() == 2));
@@ -755,7 +760,6 @@ fn live_nullable_anchor_is_preferred_and_binary_is_never_an_anchor() {
     group.close().unwrap();
     w.close().unwrap();
     let q = compile(&path, None, "SELECT b, 1 DIV 0 FROM t").unwrap();
-    assert!(q.sql.contains("CAST(_2 AS VARCHAR)") && !q.sql.contains("\"a\""), "{}", q.sql);
     error(run(q), "DIVIDE_BY_ZERO");
     writer(&path, message("required binary x;"), vec![]).close().unwrap();
     error(compile(&path, None, "SELECT 1 DIV 0 FROM t"), "U-scan-raise-anchor");
@@ -943,7 +947,11 @@ fn repeated_roots_and_overlapping_globs_preserve_every_scan() {
             expected.iter().map(|&i| if i == 1 { &a } else { &b }).collect::<Vec<_>>()
         );
         let plan = from_proto::plan_with_default(&relation(d), "parquet").unwrap();
-        let q = emit::emit(read::tests::bind(plan, &HashMap::new()).unwrap(), "duplicates".into()).unwrap();
+        let q = lower_plan::compile_embedded(
+            read::tests::bind(plan, &HashMap::new()).unwrap(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let mut values: Vec<_> = run(q)
             .unwrap()
             .iter()
@@ -1020,7 +1028,7 @@ fn binding_reuses_discovery_without_reopening_the_file() {
     let read = bind();
     assert_eq!(read.plan, bind().plan);
     assert_eq!(read.plan.output[0].name, "a");
-    let q = emit::emit(read, "removed".into()).unwrap();
+    let q = lower_plan::compile_embedded(read, &AtomicBool::new(false)).unwrap();
     error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
 }
 
@@ -1040,8 +1048,8 @@ fn execution_guards_retain_the_listing_and_recheck_on_native_errors() {
     fs::remove_file(&path).unwrap();
     let missing = failure();
     assert!(missing.message().contains("[FAILED_READ_FILE.FILE_NOT_EXIST]"));
-    // A missing input takes precedence even over a native parser refusal.
-    q.sql = "SELECT (".into();
+    // A missing input takes precedence even over an invalid plan envelope.
+    q.envelope.nodes.clear();
     let start = error(run(q), "FAILED_READ_FILE.FILE_NOT_EXIST");
     crate::errors::tests::assert_same_error(start, missing);
     let empty = compile(&dir.0, Some("a int"), "SELECT * FROM t").unwrap();
@@ -1106,7 +1114,7 @@ fn int96_is_an_instant_in_session_calendar_expressions() {
     for (zone, hour, day) in [("America/Los_Angeles", 16, -1), ("UTC", 0, 0), ("+05:30", 5, 0)] {
         let conf = HashMap::from([("spark.sql.session.timeZone".into(), zone.into())]);
         let r = bind_conf(&file, None, sql, &conf).unwrap();
-        let q = emit::emit(r, "instant".into()).unwrap();
+        let q = lower_plan::compile_embedded(r, &AtomicBool::new(false)).unwrap();
         assert_eq!(q.physical[0], goose_dataframe::internal::DataType::TimestampMicros);
         let b = &run(q).unwrap()[0];
         assert_eq!(b.column(0).as_primitive::<TimestampMicrosecondType>().value(0), 0);
@@ -1312,7 +1320,7 @@ fn non_file_physical_mismatches_are_internal_errors() {
         local,
     ] {
         let read = read::tests::bind(plan, &HashMap::new()).unwrap();
-        let mut q = emit::emit(read, "nonfile".into()).unwrap();
+        let mut q = lower_plan::compile_embedded(read, &AtomicBool::new(false)).unwrap();
         q.physical[0] = goose_dataframe::internal::DataType::Boolean;
         error(run(q), "INTERNAL_ERROR");
     }
@@ -1370,7 +1378,7 @@ fn parquet_aggregates_use_footer_evidence_and_stage_local_anchors() {
     }
     write_groups(&path, &[([1, 2], [10, 20]), ([1, 2], [-2, 21])]);
     let count = compile(&path, None, "SELECT count(*) FROM t").unwrap();
-    assert!(count.sql.contains("1 AS _row FROM read_parquet"), "{}", count.sql);
+    assert!(count.envelope.scans.iter().any(|s| matches!(s, goose_plan::ScanBinding::ParquetFiles { .. })));
     assert_eq!(run(count).unwrap()[0].column(0).as_primitive::<Int64Type>().value(0), 4);
     let result =
         query(&path, "SELECT k,count(v),min(v),max(v),sum(v),avg(v) FROM t GROUP BY k ORDER BY k").unwrap();
@@ -1387,9 +1395,9 @@ fn parquet_aggregates_use_footer_evidence_and_stage_local_anchors() {
     write_groups(&extra, &[([1, 2], [i64::MAX, 0])]);
     let bounded = query(&dir.0, "SELECT sum(v) FROM t WHERE v BETWEEN 0 AND 10").unwrap();
     assert_eq!(bounded[0].column(0).as_primitive::<Int64Type>().value(0), 10);
-    for op in ["sum", "avg"] {
-        error(compile(&dir.0, None, &format!("SELECT {op}(v) FROM t")), "U-aggregate-call");
-    }
+    error(query(&dir.0, "SELECT sum(v) FROM t"), "ARITHMETIC_OVERFLOW");
+    let avg = query(&dir.0, "SELECT avg(v) FROM t").unwrap();
+    assert_eq!(avg[0].num_rows(), 1);
 }
 
 #[test]
@@ -1453,4 +1461,44 @@ fn parquet_unbounded_arithmetic_chains_execute_left_to_right() {
     // Strict left-to-right ANSI overflow on (c + MAX) + (-1) when c = 1
     // (reassociated `1 + (MAX + (-1)) = MAX` would NOT overflow).
     error(query(&path, "SELECT (c + 9223372036854775807) + (-1) FROM t WHERE a < 0"), "ARITHMETIC_OVERFLOW");
+}
+
+#[test]
+fn multi_file_parquet_case_varying_column_names_same_index() {
+    let dir = Temp::new();
+    let one = dir.path("one.parquet");
+    let two = dir.path("two.parquet");
+    ints(&one, "required int32 a;", &[&[11]]);
+    ints(&two, "required int32 A;", &[&[21]]);
+
+    let ds = pb::read::DataSource {
+        format: Some("parquet".into()),
+        paths: vec![
+            one.to_str().unwrap().into(),
+            two.to_str().unwrap().into(),
+        ],
+        schema: Some("a INT".into()),
+        ..Default::default()
+    };
+    let mut plan = from_sql::parse_query("SELECT SUM(a) FROM t").unwrap();
+    let mut leaf = &mut plan;
+    loop {
+        match &mut leaf.node {
+            Node::Project { input: Some(child), .. }
+            | Node::Aggregate { input: child, .. } => leaf = child,
+            node @ Node::Table { .. } => {
+                *node = from_proto::plan_with_default(&relation(ds), "parquet")
+                    .unwrap()
+                    .into_node();
+                break;
+            }
+            other => panic!("unexpected node: {other:?}"),
+        }
+    }
+
+    let bound = read::tests::bind(plan, &HashMap::new()).unwrap();
+    let compiled = lower_plan::compile_embedded(bound, &AtomicBool::new(false)).unwrap();
+    let batches = run(compiled).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 32);
 }

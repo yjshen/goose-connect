@@ -52,6 +52,7 @@ pub enum Func {
     DateAdd,
     ElementAt,
     InvalidArrayIndex,
+    RaiseError,
     Size,
     CurrentTimestamp,
     CurrentDate,
@@ -426,6 +427,8 @@ const TABLE: &[FuncDef] = {
         scalar(bind_element_at, F::ElementAt, "element_at", 2, true, StrictRight, Bound, INDEX_ERRORS),
         scalar(bind_index_error, F::InvalidArrayIndex, "invalid_array_index", 2, true, StrictRight, Bound,
             &[("INVALID_ARRAY_INDEX", Ex::ArrayIndexOutOfBounds)]),
+        scalar(bind_raise_error, F::RaiseError, "raise_error", 1, false, Always, Bound,
+            &[("USER_RAISED_EXCEPTION", Ex::Runtime)]),
         scalar(bind_size, F::Size, "size", 1, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentTimestamp, "current_timestamp", 0, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentDate, "current_date", 0, false, Always, Never, &[]),
@@ -434,8 +437,10 @@ const TABLE: &[FuncDef] = {
         operator("first_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("last_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("sum", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("try_sum", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("count", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("avg", FuncKind::Aggregate(AggregateKind::Ordinary)),
+        operator("try_avg", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("mean", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("min", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("max", FuncKind::Aggregate(AggregateKind::Ordinary)),
@@ -765,7 +770,12 @@ impl FuncDef {
         }
         let fallible = match self.failure {
             Fallibility::Never => false,
-            Fallibility::AnsiIntegral => mode == Mode::Ansi && is_integral(&ty),
+            Fallibility::AnsiIntegral => {
+                mode == Mode::Ansi
+                    && (is_integral(&ty)
+                        || (matches!(self.id, Func::Add | Func::Sub | Func::Mul)
+                            && matches!(ty, T::Decimal(38, _))))
+            }
             Fallibility::AnsiDivision => {
                 mode == Mode::Ansi
                     && (!proven_divisor(self.id, &args[1])
@@ -888,7 +898,10 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
     }
     if x.ty == T::Null {
-        return Ok(Expr::null(t.clone()));
+        if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+            return Ok(Expr::null(t.clone()));
+        }
+        return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
     }
     // A canonical ISO date literal has no time zone or parsing ambiguity.
     // Spark's string-to-date cast remains nullable even on a valid literal.
@@ -1072,6 +1085,17 @@ impl FuncDef {
             return Err(self.kind.reject(self.name));
         }
         if !self.accepts(args.len()) {
+            if self.id == Func::RaiseError {
+                return Err(crate::errors::plain_analysis(
+                    "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                    [
+                        format!("`{}`", self.name),
+                        self.arity.0.to_string(),
+                        args.len().to_string(),
+                        "https://spark.apache.org/docs/latest".into(),
+                    ],
+                ));
+            }
             return Err(unsupported("argument-count", "argument count"));
         }
         let mut p = Params::default();
@@ -1305,7 +1329,9 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 
     let t = types::compare_type(&a[0].ty, &a[1].ty, ansi)
         .ok_or_else(|| unsupported("comparison", "comparison"))?;
-    if !is_numeric(&t) && !matches!(t, T::Null | T::String | T::Boolean) {
+    if !is_numeric(&t)
+        && !matches!(t, T::Null | T::String | T::Boolean | T::Date | T::Timestamp | T::TimestampNtz)
+    {
         return Err(unsupported("comparison-type", "comparison type"));
     }
     for x in &mut a {
@@ -1330,10 +1356,12 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         }
     }
     if a[0].ty == T::Null {
-        a[0] = Expr::null(a[1].ty.clone())
+        let target = a[1].ty.clone();
+        a[0] = cast(take(&mut a[0]), &target, ctx)?;
     }
     if a[1].ty == T::Null {
-        a[1] = Expr::null(a[0].ty.clone())
+        let target = a[0].ty.clone();
+        a[1] = cast(take(&mut a[1]), &target, ctx)?;
     }
     if ansi && matches!(n, "+" | "-" | "*") {
         for i in 0..2 {
@@ -1392,8 +1420,6 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         } else {
             integral(op, Arg(0), Arg(1), &t, mode == Mode::Ansi, true)
         }
-    } else if matches!(t, T::Decimal(38, _)) {
-        return Err(unsupported("decimal-arithmetic-precision", "decimal arithmetic precision"));
     } else {
         Arg(0).op(op, Arg(1))
     };
@@ -1710,7 +1736,7 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     };
     match a[0].ty {
         T::String => {}
-        T::Null => return Ok(Expr::null(T::Date)),
+        T::Null => return cast(a.remove(0), &T::Date, ctx),
         T::Date => return Ok(a.remove(0)),
         _ => return Err(unsupported("to-date-input", "to_date input type")),
     }
@@ -1780,6 +1806,17 @@ fn bind_index_error(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     let failure = raise("INVALID_ARRAY_INDEX", Ex::ArrayIndexOutOfBounds, vec![Arg(0), Arg(1)]);
     let body = Arg(0).post("IS NULL").branch(null(&T::String), failure);
     d.finish(a, params, T::String, true, ctx, body, true)
+}
+
+fn bind_raise_error(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !types::can_upcast(&a[0].ty, &T::String) {
+        return Err(mismatch("raise_error", &a[0], 0, "STRING"));
+    }
+    if a[0].ty != T::String {
+        a[0] = types::implicit_cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let body = raise("USER_RAISED_EXCEPTION", Ex::Runtime, vec![Arg(0)]);
+    d.finish(a, params, T::Null, true, ctx, body, true)
 }
 
 fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -1903,7 +1940,7 @@ fn divide(n: &str, a: &[Expr], t: &T, mode: Mode) -> Result<Tpl> {
     let mut value = match (n, t) {
         ("/", T::Decimal(p, s)) => {
             let (_, scale) = crate::types::integral_decimal(&a[1].ty)
-                .ok_or_else(|| unsupported("exact-decimal-guard-digit", "unknown divisor scale"))?;
+                .ok_or_else(|| Status::internal("unknown divisor scale"))?;
             if let Kind::Lit(Literal::Decimal { value, scale, .. }) = &a[1].kind
                 && 10_i128.checked_pow(*scale as u32) == Some(*value)
                 && let Some((digits, frac)) = crate::types::integral_decimal(&a[0].ty)
@@ -1914,10 +1951,11 @@ fn divide(n: &str, a: &[Expr], t: &T, mode: Mode) -> Result<Tpl> {
                 return Ok(Arg(1).post("IS NULL").branch(null, Arg(0).cast(t)));
             }
             if *p >= 38 || scale as i16 + *s as i16 >= 38 {
-                return Err(unsupported("exact-decimal-guard-digit", "exact decimal guard digit"));
+                Arg(0).op("/", Arg(1))
+            } else {
+                let unit = Lit(Literal::Decimal { value: 1, precision: *s as u8 + 1, scale: *s + 1 });
+                Arg(0).op("DIV", Arg(1).op("*", unit.clone())).op("*", unit)
             }
-            let unit = Lit(Literal::Decimal { value: 1, precision: *s as u8 + 1, scale: *s + 1 });
-            Arg(0).op("DIV", Arg(1).op("*", unit.clone())).op("*", unit)
         }
         ("/", _) => Arg(0).op("/", Arg(1)),
         ("div", _) => {

@@ -1,5 +1,6 @@
 //! Spark Connect 4.3 error identity. No engine error string is a Spark condition.
 use prost::Message;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use tonic::{Code, Status};
 
@@ -101,6 +102,47 @@ impl SparkExceptionKind {
         classes.extend(["java.lang.Exception", "java.lang.Throwable", "java.lang.Object"]);
         classes
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn wire_name(self) -> &'static str {
+        use SparkExceptionKind::*;
+        match self {
+            Arithmetic => "SparkArithmeticException",
+            NumberFormat => "SparkNumberFormatException",
+            DateTime => "SparkDateTimeException",
+            ArrayIndexOutOfBounds => "SparkArrayIndexOutOfBoundsException",
+            Analysis => "ExtendedAnalysisException",
+            PlainAnalysis => "AnalysisException",
+            Parse => "ParseException",
+            PlainIllegalArgument => "IllegalArgumentException",
+            SparkIllegalArgument => "SparkIllegalArgumentException",
+            Runtime => "SparkRuntimeException",
+            SparkException => "SparkException",
+            Internal => "SparkException",
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_wire_name(name: &str) -> Self {
+        use SparkExceptionKind::*;
+        let short = name.rsplit('.').next().unwrap_or(name);
+        match short {
+            "SparkArithmeticException" | "ArithmeticException" => Arithmetic,
+            "SparkNumberFormatException" | "NumberFormatException" => NumberFormat,
+            "SparkDateTimeException" | "DateTimeException" => DateTime,
+            "SparkArrayIndexOutOfBoundsException" | "ArrayIndexOutOfBoundsException" => {
+                ArrayIndexOutOfBounds
+            }
+            "ExtendedAnalysisException" => Analysis,
+            "AnalysisException" => PlainAnalysis,
+            "ParseException" => Parse,
+            "IllegalArgumentException" => PlainIllegalArgument,
+            "SparkIllegalArgumentException" => SparkIllegalArgument,
+            "SparkRuntimeException" => Runtime,
+            "SparkException" => SparkException,
+            _ => Runtime,
+        }
+    }
 }
 
 // Range uses Scala require. ErrorUtils adds Spark metadata only for SparkThrowable.
@@ -132,12 +174,14 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER" => (Some("KD001"), "Encountered error while reading file <path>. Could not read footer. Please ensure that the file is in either ORC or Parquet format. If not, please convert it to a valid format. If the file is in the valid format, please check if it is corrupt. If it is, you can choose to either ignore it or fix the corruption.", &["path"]),
         "FAILED_READ_FILE.FILE_NOT_EXIST" => (Some("KD001"), "Encountered error while reading file <path>. File does not exist. It is possible the underlying files have been updated. You can explicitly invalidate the cache in Spark by running 'REFRESH TABLE tableName' command in SQL or by recreating the Dataset/DataFrame involved.", &["path"]),
         "INTERNAL_ERROR" => (Some("XX000"), "<message>", &["message"]),
+        "USER_RAISED_EXCEPTION" => (Some("P0001"), "<errorMessage>", &["errorMessage"]),
         "DIVIDE_BY_ZERO" => (Some("22012"), "Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
         "REMAINDER_BY_ZERO" => (Some("22012"), "Remainder by zero. Use `try_mod` to tolerate divisor being 0 and return NULL instead. If necessary set <config> to \"false\" to bypass this error.", &["config"]),
         "CAST_INVALID_INPUT" => (Some("22018"), "The value <expression> of the type <sourceType> cannot be cast to <targetType> because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead.", &["expression", "sourceType", "targetType", "ansiConfig"]),
         "CAST_OVERFLOW" => (Some("22003"), "The value <value> of the type <sourceType> cannot be cast to <targetType> due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.", &["value", "sourceType", "targetType", "ansiConfig"]),
         "ARITHMETIC_OVERFLOW" => (Some("22003"), "<message>.<alternative> If necessary set <config> to \"false\" to bypass this error.", &["message", "alternative", "config"]),
         "BINARY_ARITHMETIC_OVERFLOW" => (Some("22003"), "<value1> <symbol> <value2> caused overflow. Use <functionName> to ignore overflow problem and return NULL.", &["value1", "symbol", "value2", "functionName"]),
+        "WRONG_NUM_ARGS.WITHOUT_SUGGESTION" => (Some("42605"), "The <functionName> requires <expectedNum> parameters but the actual number is <actualNum>. Please, refer to '<docroot>' for a fix.", &["functionName", "expectedNum", "actualNum", "docroot"]),
         "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION" => (Some("22003"), "<value> cannot be represented as Decimal(<precision>, <scale>). If necessary set <config> to \"false\" to bypass this error, and return NULL instead.", &["value", "precision", "scale", "config"]),
         "INVALID_INDEX_OF_ZERO" => (Some("22003"), "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).", &[]),
         "INVALID_ARRAY_INDEX" => (Some("22003"), "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.", &["indexValue", "arraySize"]),
@@ -249,12 +293,22 @@ impl SparkErrorSite {
         }
         message.push_str(rest);
         SparkError {
-            condition: self.condition,
+            condition: Cow::Borrowed(self.condition),
             exception_kind: self.exception_kind,
-            sql_state,
-            params,
+            sql_state: sql_state.map(Cow::Borrowed),
+            params: params.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect(),
             message,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sql_state(self) -> Option<&'static str> {
+        definition(self.condition).and_then(|(state, _, _)| state)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn template(self) -> Option<&'static str> {
+        definition(self.condition).map(|(_, tpl, _)| tpl)
     }
 }
 
@@ -282,12 +336,12 @@ pub fn frontend(kind: SparkExceptionKind, condition: &'static str, values: impl 
     s
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkError {
-    pub condition: &'static str,
+    pub condition: Cow<'static, str>,
     pub exception_kind: SparkExceptionKind,
-    pub sql_state: Option<&'static str>,
-    pub params: Vec<(&'static str, String)>,
+    pub sql_state: Option<Cow<'static, str>>,
+    pub params: Vec<(Cow<'static, str>, String)>,
     pub message: String,
 }
 
@@ -303,7 +357,59 @@ impl SparkError {
         SparkErrorSite::new("INTERNAL_ERROR", SparkExceptionKind::Internal).error(vec![message.into()])
     }
 
+    /// Maps a structured GooseDB [`goose_common::UserErrorDetail`] losslessly into a
+    /// [`SparkError`] without SQL text or marker parsing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_user_error(detail: &goose_common::UserErrorDetail, fallback_message: &str) -> Self {
+        let is_rejection = detail.error_class.starts_with("U-");
+        let exception_kind = detail
+            .exception_kind
+            .as_deref()
+            .map(SparkExceptionKind::from_wire_name)
+            .unwrap_or(SparkExceptionKind::Runtime);
+        let prefix = format!("[{}] ", detail.error_class);
+        let stripped = fallback_message.strip_prefix(&prefix).unwrap_or(fallback_message);
+        let message = if !stripped.is_empty() {
+            stripped.to_owned()
+        } else if !is_rejection && let Some((_, template, _)) = definition(&detail.error_class) {
+            substitute_template(template, &detail.parameters)
+        } else {
+            detail.error_class.clone()
+        };
+        let sql_state = detail.sqlstate.clone().map(Cow::Owned).or_else(|| {
+            (!is_rejection)
+                .then(|| definition(&detail.error_class).and_then(|(s, _, _)| s.map(Cow::Borrowed)))
+                .flatten()
+        });
+        Self {
+            condition: Cow::Owned(detail.error_class.clone()),
+            exception_kind,
+            sql_state,
+            params: detail
+                .parameters
+                .iter()
+                .map(|(k, v)| (Cow::Owned(k.clone()), v.clone()))
+                .collect(),
+            message,
+        }
+    }
+
     pub fn into_status(self) -> Status {
+        if let Some(id) = self.condition.strip_prefix("U-")
+            && !id.is_empty()
+        {
+            let rejection = match id {
+                "hex-float" => crate::reject::unsupported("hex-float", "runtime rejection"),
+                "round-double-range" => {
+                    crate::reject::unsupported("round-double-range", "runtime rejection")
+                }
+                "element-at-null-index" => {
+                    crate::reject::unsupported("element-at-null-index", "runtime rejection")
+                }
+                _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
+            };
+            return crate::reject::runtime(rejection);
+        }
         let mut message = self.to_string();
         message.truncate(message.floor_char_boundary(2048));
         let classes = self.exception_kind.classes();
@@ -312,15 +418,15 @@ impl SparkError {
             domain: "org.apache.spark".into(),
             metadata: HashMap::from([
                 ("classes".into(), serde_json::to_string(&classes).expect("class names")),
-                ("errorClass".into(), self.condition.into()),
+                ("errorClass".into(), self.condition.into_owned()),
             ]),
         };
         if let Some(state) = self.sql_state {
-            info.metadata.insert("sqlState".into(), state.into());
+            info.metadata.insert("sqlState".into(), state.into_owned());
         }
         // Bound even the encoded ErrorInfo, including escaping and map framing.
         // Never cut serialized JSON. Retain every registered parameter name.
-        let mut params: BTreeMap<_, _> = self.params.into_iter().collect();
+        let mut params: BTreeMap<Cow<'static, str>, String> = self.params.into_iter().collect();
         loop {
             info.metadata
                 .insert("messageParameters".into(), serde_json::to_string(&params).expect("string map"));
@@ -343,6 +449,26 @@ impl SparkError {
         }
         status(Code::Internal, message, info)
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn substitute_template(template: &str, params: &[(String, String)]) -> String {
+    let mut message = String::new();
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('<') {
+        message.push_str(before);
+        if let Some((key, tail)) = after.split_once('>')
+            && let Some((_, value)) = params.iter().find(|(k, _)| k == key)
+        {
+            message.push_str(value);
+            rest = tail;
+        } else {
+            message.push('<');
+            rest = after;
+        }
+    }
+    message.push_str(rest);
+    message
 }
 
 #[cfg(test)]
@@ -753,12 +879,14 @@ pub(crate) mod tests {
 
     #[test]
     fn literal_and_dynamic_error_parameters_keep_their_identity() {
+        let oversized = format!("{}x", "0".repeat(600));
+        let oversized_sql = format!("SELECT CAST(IF(id=0,'{oversized}','1') AS INT) FROM range(2)");
         for (sql, param, expected) in [
             ("SELECT CAST('00000000000000000000x' AS INT)", "expression", "'00000000000000000000x'"),
             (
                 "SELECT CAST(IF(id=0,'00000000000000000000x','1') AS INT) FROM range(2)",
                 "expression",
-                "'00000000000000000000...'",
+                "'00000000000000000000x'",
             ),
             ("SELECT CAST(IF(id=0,'NULL','1') AS INT) FROM range(2)", "expression", "'NULL'"),
             (
@@ -773,6 +901,12 @@ pub(crate) mod tests {
                 serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
             assert_eq!(params[param], expected, "{sql}");
         }
+        // Oversized dynamic string parameters still truncate cleanly within the 512-byte cap.
+        let info = decode(crate::read::tests::run(&oversized_sql, &[]).unwrap_err());
+        let params: BTreeMap<String, String> =
+            serde_json::from_str(&info.metadata["messageParameters"]).unwrap();
+        assert!(params["expression"].len() <= 512, "{}", params["expression"].len());
+        assert!(params["expression"].ends_with("...'"), "{}", params["expression"]);
     }
 
     #[test]
@@ -784,5 +918,29 @@ pub(crate) mod tests {
         assert_eq!(info.domain, "goose-connect");
         assert_eq!(info.reason, "UNIMPLEMENTED");
         assert_eq!(info.metadata, HashMap::from([("rejectionId".into(), "U-local".into())]));
+    }
+
+    #[test]
+    fn runtime_user_error_rejection_maps_to_unimplemented_runtime_phase() {
+        let detail = goose_common::UserErrorDetail {
+            error_class: "U-hex-float".into(),
+            sqlstate: None,
+            exception_kind: Some(SparkExceptionKind::Internal.wire_name().into()),
+            parameters: Vec::new(),
+        };
+        let spark = SparkError::from_user_error(&detail, "[U-hex-float] U-hex-float");
+        assert_eq!(spark.condition, "U-hex-float");
+        assert_eq!(spark.sql_state, None);
+        let status = spark.into_status();
+        assert_eq!(status.code(), Code::Unimplemented);
+        assert_eq!(status.message(), "UNIMPLEMENTED [U-hex-float]: runtime rejection");
+        assert_eq!(
+            status.metadata().get("goose-phase").and_then(|v| v.to_str().ok()),
+            Some("runtime")
+        );
+        let info = decode(status);
+        assert_eq!(info.domain, "goose-connect");
+        assert_eq!(info.reason, "UNIMPLEMENTED");
+        assert_eq!(info.metadata, HashMap::from([("rejectionId".into(), "U-hex-float".into())]));
     }
 }

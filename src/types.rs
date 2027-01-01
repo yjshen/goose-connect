@@ -1,10 +1,11 @@
 //! Spark data types, literal serialization and signature helpers.
-use crate::ir::{DataType as T, Literal};
+pub use crate::ir::DataType as T;
+use crate::ir::Literal;
 use arrow_schema::{DataType as A, TimeUnit as ATU};
+pub use goose_dataframe::internal::DataType as Phys;
 use tonic::Status;
 
 pub(crate) struct RExpr {
-    pub(crate) sql: String,
     pub(crate) ty: T,
     pub(crate) nullable: bool,
     pub(crate) name: String,
@@ -53,10 +54,6 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         (T::Decimal(..), _) => false,
         _ => from == to || is_numeric(from) && common_type(from, to, false).as_ref() == Some(to),
     }
-}
-
-pub fn quote_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 pub fn is_string(t: &T) -> bool {
@@ -275,52 +272,55 @@ pub fn to_arrow(t: &T, session_tz: &str) -> Result<A, Status> {
 
 // --- literals ------------------------------------------------------------------------
 
-fn lit(sql: String, ty: T, name: String, null: bool) -> RExpr {
-    RExpr { sql, ty, nullable: null, name }
+fn lit(ty: T, name: String, null: bool) -> RExpr {
+    RExpr { ty, nullable: null, name }
 }
 
-fn typed(v: String, ty: T, name: String) -> Result<RExpr, Status> {
-    Ok(lit(format!("CAST({v} AS {})", goose_type(&ty)?), ty, name, false))
+fn typed(ty: T, name: String) -> Result<RExpr, Status> {
+    goose_type(&ty)?;
+    Ok(lit(ty, name, false))
 }
 
 pub(crate) fn literal(l: &Literal) -> Result<RExpr, Status> {
     use Literal as L;
     match l {
-        L::Null(T::Null) => Ok(lit("NULL".into(), T::Null, "NULL".into(), true)),
-        L::Null(t) => Ok(lit(format!("CAST(NULL AS {})", goose_type(t)?), t.clone(), "NULL".into(), true)),
-        L::Boolean(b) => typed(b.to_string().to_uppercase(), T::Boolean, b.to_string()),
-        L::Byte(v) => typed(v.to_string(), T::Byte, v.to_string()),
-        L::Short(v) => typed(v.to_string(), T::Short, v.to_string()),
-        L::Int(v) => typed(v.to_string(), T::Int, v.to_string()),
-        L::Long(v) => typed(v.to_string(), T::Long, v.to_string()),
-        L::Float(v) => float(*v as f64, T::Float, format!("{v:?}")),
-        L::Double(v) => float(*v, T::Double, format!("{v:?}")),
+        L::Null(T::Null) => Ok(lit(T::Null, "NULL".into(), true)),
+        L::Null(t) => {
+            goose_type(t)?;
+            Ok(lit(t.clone(), "NULL".into(), true))
+        }
+        L::Boolean(b) => typed(T::Boolean, b.to_string()),
+        L::Byte(v) => typed(T::Byte, v.to_string()),
+        L::Short(v) => typed(T::Short, v.to_string()),
+        L::Int(v) => typed(T::Int, v.to_string()),
+        L::Long(v) => typed(T::Long, v.to_string()),
+        L::Float(v) => float(T::Float, format!("{v:?}")),
+        L::Double(v) => float(T::Double, format!("{v:?}")),
         L::Decimal { value, precision, scale } => {
             let s = decimal_str(*value, *scale);
-            typed(quote_str(&s), T::Decimal(*precision, *scale), s)
+            typed(T::Decimal(*precision, *scale), s)
         }
-        L::String(s) => typed(quote_str(s), T::String, s.clone()),
+        L::String(s) => typed(T::String, s.clone()),
         L::Binary(_) => Err(crate::unsupported("binary-literal", "binary literal")),
         L::Date(d) => {
             let s = civil_date(*d as i64);
-            typed(format!("DATE {}", quote_str(&s)), T::Date, format!("DATE '{s}'"))
+            typed(T::Date, format!("DATE '{s}'"))
         }
         L::Timestamp(us) | L::LocalTimestamp(us) => {
             let s = civil_ts(*us);
             // ponytail: LTZ literal text is UTC; matches the server's UTC session zone only.
-            typed(quote_str(&format!("{s}+00:00")), T::Timestamp, format!("TIMESTAMP '{s}'"))
+            typed(T::Timestamp, format!("TIMESTAMP '{s}'"))
         }
         L::TimestampNtz(us) => {
             let s = civil_ts(*us);
-            typed(quote_str(&s), T::TimestampNtz, format!("TIMESTAMP_NTZ '{s}'"))
+            typed(T::TimestampNtz, format!("TIMESTAMP_NTZ '{s}'"))
         }
     }
 }
 
-fn float(v: f64, ty: T, name: String) -> Result<RExpr, Status> {
-    let g = goose_type(&ty)?;
-    let sql = if v.is_finite() { format!("CAST({v:?} AS {g})") } else { format!("CAST('{v}' AS {g})") };
-    Ok(lit(sql, ty, name, false))
+fn float(ty: T, name: String) -> Result<RExpr, Status> {
+    goose_type(&ty)?;
+    Ok(lit(ty, name, false))
 }
 
 pub(crate) fn decimal_str(v: i128, scale: i8) -> String {

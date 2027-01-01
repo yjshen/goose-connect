@@ -35,6 +35,8 @@ TOKEN = secrets.token_hex(24)
 ARROW = "application/vnd.apache.arrow.stream"
 HOST = "127.0.0.1"
 JOBS = "/api/v1/jobs"
+PLAN = "/api/v1/plan"
+DESCRIBE = "/api/v1/catalog/describe"
 OWNER = "X-Goose-Coordinator-Id"
 
 
@@ -317,9 +319,9 @@ class Coordinator(unittest.TestCase):
                     s.read.schema("x INT").parquet(path).collect()
             self.assertEqual(len(jobs(self.stock)), before)
 
-    def test_execute_time_missing_table_is_attributed_by_byte_span(self):
-        # Drop one table after discovery and before Execute. Only stock's exact
-        # sql_location byte span, never message text, can name the missing side.
+    def test_execute_time_missing_table_is_attributed_by_table_name(self):
+        # Drop one table after discovery and before Execute. Stock's structured
+        # table_not_found message identifies the missing plan scan target.
         warehouse = self.root / f"warehouse-{uuid.uuid4().hex}"
         warehouse.mkdir()
         sql = "SELECT 'é€' AS s, x FROM main.t_left UNION ALL SELECT 'é€', x FROM main.t_right"
@@ -339,15 +341,10 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(missing.exception.getCondition(), "TABLE_OR_VIEW_NOT_FOUND")
                     self.assertEqual(missing.exception.getMessageParameters()["relationName"],
                                      f"`main`.`{victim}`")
-                    # The literal makes byte and character offsets disagree before both tables.
-                    submitted = proxy.submitted["sql"].encode()
-                    quoted = f'"{victim}"'.encode()
-                    start = submitted.index(quoted)
-                    self.assertNotEqual(start, proxy.submitted["sql"].index(f'"{victim}"'))
-                    self.assertEqual(submitted.count(quoted), 1)
+                    scans = proxy.submitted["plan"]["scans"]
+                    self.assertEqual([scan["name"] for scan in scans], ["main.t_left", "main.t_right"])
                     envelope = missing_table_envelope(proxy.events)
-                    self.assertEqual(envelope["sql_location"]["primary"],
-                                     dict(start=start, end=start + len(quoted)))
+                    self.assertEqual(envelope["message"], f"Table 'main.{victim}' not found")
 
     def test_upload_and_cleanup(self):
         rows = [(i, f"value-{i}") for i in range(500, 0, -1)]
@@ -361,16 +358,13 @@ class Coordinator(unittest.TestCase):
             events = proxy.events
             self.assertEqual(events[0][:3], ("POST", "/api/v1/uploads?format=arrow", 201))
             receipt = json.loads(events[0][3])
-            self.assertEqual(events[1][:2], ("POST", JOBS))
+            self.assertEqual(events[1][:2], ("POST", PLAN))
             job = json.loads(events[1][3])
             self.assertEqual(receipt["coordinator_id"], job["coordinator_id"])
-            alias, = proxy.submitted["inputs"]
-            self.assertRegex(alias, r"^__gc_local_[A-Za-z0-9_]{1,53}$")
-            self.assertIn(f" FROM {alias})", proxy.submitted["sql"])
-            self.assertEqual(proxy.submitted["inputs"], {alias: "upload:" + receipt["upload_id"]})
-            self.assertEqual(proxy.submitted, dict(sql=proxy.submitted["sql"], read_only=True,
-                             result_mode="stream_arrow", wait_ms=0, limits={"timeout_ms": 30000},
-                             inputs=proxy.submitted["inputs"]))
+            scans = proxy.submitted["plan"]["scans"]
+            self.assertEqual(scans, [dict(kind="upload_ref", upload_id=receipt["upload_id"])])
+            self.assertEqual(proxy.submitted, dict(plan=proxy.submitted["plan"],
+                             result_mode="stream_arrow", wait_ms=0, limits={"timeout_ms": 30000}))
             self.assertEqual(events[-2][:3], ("GET", f"{JOBS}/{job['job_id']}?wait_ms=1000", 200))
             final = json.loads(events[-2][3])
             self.assertEqual(final["state"], "SUCCEEDED")
@@ -414,12 +408,16 @@ class Coordinator(unittest.TestCase):
                             self.assertTrue(item.HasField("arrow_batch"))
                             rows += item.arrow_batch.row_count
                     self.assertTrue(proxy.changed, "fault injection was not exercised")
-                    self.assertNotIn("DIVIDE_BY_ZERO", error.exception.details())
-                    if fault in ("no_eos", "empty_schema", "unit", "zone"):
-                        self.assertEqual(error.exception.code(), grpc.StatusCode.DATA_LOSS)
-                        self.assertEqual(rows, 3 if fault == "no_eos" else 0)
+                    if fault == "truncated":
+                        # Truncation only trims the message text; intact structured user_error must still decode.
+                        self.assertIn("DIVIDE_BY_ZERO", error.exception.details())
                     else:
-                        self.assertIn("INTERNAL_ERROR", error.exception.details())
+                        self.assertNotIn("DIVIDE_BY_ZERO", error.exception.details())
+                        if fault in ("no_eos", "empty_schema", "unit", "zone"):
+                            self.assertEqual(error.exception.code(), grpc.StatusCode.DATA_LOSS)
+                            self.assertEqual(rows, 3 if fault == "no_eos" else 0)
+                        else:
+                            self.assertIn("INTERNAL_ERROR", error.exception.details())
 
 
 @contextmanager
@@ -437,18 +435,24 @@ class Relay(BaseHTTPRequestHandler):
             return self.send_error(401)
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
         request_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if self.command == "POST" and self.path == JOBS:
+        if self.command == "POST" and self.path == PLAN:
             self.server.submitted = json.loads(request_body)
             hook = self.server.before_execute
             if hook and not self.server.submitted.get("ephemeral", False):
                 self.server.before_execute = None
                 hook()
-        elif self.command == "POST":
+        elif self.command == "POST" and self.path == JOBS:
+            self.server.submitted = json.loads(request_body)
+        elif self.command == "POST" and self.path.startswith("/api/v1/uploads"):
             import hashlib
             if self.headers["X-Content-SHA256"] != hashlib.sha256(request_body).hexdigest():
                 return self.send_error(422)
             self.server.upload_batches = [b.num_rows for b in pa.ipc.open_stream(request_body)]
-        needs_owner = self.command != "POST" or (self.path == JOBS and "inputs" in self.server.submitted)
+        has_upload_ref = (
+            self.path == PLAN
+            and any(s.get("kind") == "upload_ref" for s in self.server.submitted.get("plan", {}).get("scans", []))
+        )
+        needs_owner = self.command != "POST" or has_upload_ref
         if needs_owner and (not self.server.owner or self.headers.get(OWNER) != self.server.owner):
             return self.send_error(409)
 
@@ -461,13 +465,19 @@ class Relay(BaseHTTPRequestHandler):
                 conn.request(self.command, self.path, request_body or None, headers)
                 with conn.getresponse() as upstream:
                     code, mime, data = upstream.status, upstream.getheader("Content-Type", ""), upstream.read()
+                    upstream_owner = upstream.getheader(OWNER)
         if self.command == "POST" and code in (200, 201, 202):
-            self.server.owner = json.loads(data)["coordinator_id"]
+            parsed = json.loads(data)
+            owner = parsed.get("coordinator_id") or upstream_owner
+            if owner:
+                self.server.owner = owner
         self.server.events.append((self.command, self.path, code, data))
         data = self.mutate(mime, data)
         self.send_response(code)
         if mime:
             self.send_header("Content-Type", mime)
+        if self.server.owner and self.path == DESCRIBE and code == 200:
+            self.send_header(OWNER, self.server.owner)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -495,9 +505,11 @@ class Relay(BaseHTTPRequestHandler):
         if data and fault in ("category", "truncated", "cause"):
             record = json.loads(data)
             envelope = record.get("error_envelope") or record.get("error")
-            if isinstance(envelope, dict) and envelope.get("code") == "type_mismatch":
+            if (isinstance(envelope, dict) and isinstance(envelope.get("detail"), dict)
+                    and "user_error" in envelope["detail"]):
                 if fault == "cause":
                     envelope["detail"]["causes"] = [dict(code=envelope["code"], message=envelope["message"])]
+                    envelope["detail"].pop("user_error", None)
                     envelope["message"] = "redacted"
                 else:
                     envelope["detail"][fault] = True if fault == "truncated" else "internal"
@@ -809,12 +821,11 @@ class DistributedCoordinator(unittest.TestCase):
             # under --max-local-scan 0, with nothing uploaded.
             rows, record = self.collect_job(s.sql(values))
             self.distributed(record, rows, (dict(n=orders + 2, k=72_000_000),), orders + 2, heavy=False)
-            self.assertNotIn("inputs", proxy.submitted)
-            self.assertIn("(VALUES (", proxy.submitted["sql"])
+            self.assertTrue(any(n.get("op") == "values" for n in proxy.submitted["plan"]["nodes"]))
             self.assertFalse([e for e in proxy.events if e[1].startswith("/api/v1/uploads")])
 
             # Fable #25: a bounded createDataFrame joins a remote table in the same
-            # distributed job. The relation is inlined as a CTE, never uploaded.
+            # distributed job. The relation is inlined via InlineArrow, never uploaded.
             # Stock broadcasts the 3 inline rows from one shard, so distributed()
             # (two-shard scan stages only) does not apply; check the route directly.
             keys = s.createDataFrame([(1,), (71_999_976,), (1 << 40,)], "k BIGINT")
@@ -827,9 +838,8 @@ class DistributedCoordinator(unittest.TestCase):
             self.assertEqual(record["routing_mode"], "DistributedCluster")
             self.assertIs(record["result_cache_hit"], False)
             self.assertEqual(record["progress"]["rows_scanned"], orders + 3)
-            self.assertNotIn("inputs", proxy.submitted)
-            self.assertTrue(proxy.submitted["sql"].startswith("WITH __gc_local"), proxy.submitted["sql"])
-            self.assertIn("INNER JOIN", proxy.submitted["sql"])
+            self.assertTrue(any(sc.get("kind") == "inline_arrow" for sc in proxy.submitted["plan"]["scans"]))
+            self.assertTrue(any(n.get("op") == "join" for n in proxy.submitted["plan"]["nodes"]))
             self.assertFalse([e for e in proxy.events if e[1].startswith("/api/v1/uploads")])
 
     def test_join(self):

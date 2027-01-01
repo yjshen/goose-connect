@@ -184,7 +184,7 @@ struct PreparedParquet(Arc<RawScan>);
 pub struct ParquetEvidence {
     files: Vec<LocalFile>,
     inferred: Option<Vec<Field>>,
-    physical: Vec<HashMap<String, Field>>,
+    physical: Vec<HashMap<String, (usize, Field)>>,
     bounds: Vec<Option<parquet::Bounds>>,
 }
 
@@ -211,8 +211,13 @@ pub fn discover(raw: &RawScan, cancelled: &AtomicBool) -> Result<ParquetEvidence
                 inferred = Some(footer.clone());
             }
         }
-        physical
-            .push(footer.into_iter().map(|f| (f.name.to_ascii_lowercase(), f)).collect::<HashMap<_, _>>());
+        physical.push(
+            footer
+                .into_iter()
+                .enumerate()
+                .map(|(idx, f)| (f.name.to_ascii_lowercase(), (idx, f)))
+                .collect::<HashMap<_, _>>(),
+        );
     }
     Ok(ParquetEvidence { files, inferred, physical, bounds })
 }
@@ -242,13 +247,15 @@ impl PreparedScan for PreparedParquet {
         for field in fields {
             let id = budget.id()?;
             let mut names = Vec::with_capacity(files.len());
+            let mut indices = Vec::with_capacity(files.len());
             let key = field.name.to_ascii_lowercase();
             for file in physical {
                 let found = file.get(&key);
-                if found.is_some_and(|f| f.ty != field.ty) {
+                if found.is_some_and(|(_, f)| f.ty != field.ty) {
                     return Err(unsupported("parquet-schema-cast", &field.name));
                 }
-                names.push(found.map(|f| f.name.clone()));
+                names.push(found.map(|(_, f)| f.name.clone()));
+                indices.push(found.map(|(idx, _)| *idx));
             }
             // A missing projected column is a typed NULL in that file.
             if crate::types::is_integral(&field.ty) {
@@ -271,7 +278,12 @@ impl PreparedScan for PreparedParquet {
                     ranges.insert(id, range);
                 }
             }
-            columns.push(ScanColumn { id, ty: field.ty.clone(), names: names.into() });
+            columns.push(ScanColumn {
+                id,
+                ty: field.ty.clone(),
+                names: names.into(),
+                indices: indices.into(),
+            });
             attrs.push(Attr {
                 id,
                 name: field.name.clone(),

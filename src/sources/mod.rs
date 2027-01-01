@@ -190,6 +190,8 @@ pub struct ScanColumn {
     pub ty: T,
     // One physical name per input, or None for a typed NULL.
     pub names: Arc<[Option<String>]>,
+    // Optional 0-based physical column index per input for direct TableScan projection.
+    pub indices: Arc<[Option<usize>]>,
 }
 
 impl ScanColumn {

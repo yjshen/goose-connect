@@ -6,9 +6,9 @@ mod tests;
 
 use super::*;
 use crate::{
-    emit::Executable,
     files::{LocalFile, ParquetEvidence},
     logical::{Import, Snapshot},
+    lower_plan::CompiledPlan,
     reject::runtime,
     sources::{EvidenceMap, RemoteRequest, RemoteTarget, Requests},
 };
@@ -21,7 +21,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-pub(crate) use embedded::{arrow_failure, discover_embedded, failure};
+pub(crate) use embedded::{arrow_failure, discover_embedded};
+pub use crate::lower_plan::Transport;
 pub use remote::{CoordinatorClient, CoordinatorConfig};
 
 #[derive(Clone)]
@@ -31,15 +32,10 @@ pub enum GooseBackend {
 }
 
 impl GooseBackend {
-    pub fn emit(
-        &self,
-        read: logical::Read,
-        nonce: String,
-        cancelled: &AtomicBool,
-    ) -> Result<Executable, Status> {
+    pub fn compile(&self, read: logical::Read, cancelled: &AtomicBool) -> Result<CompiledPlan, Status> {
         match self {
-            GooseBackend::Embedded(_) => emit::emit(read, nonce),
-            GooseBackend::Remote(client) => client.emit(read, nonce, cancelled),
+            GooseBackend::Embedded(_) => lower_plan::compile_embedded(read, cancelled),
+            GooseBackend::Remote(client) => client.compile(read, cancelled),
         }
     }
 
@@ -51,7 +47,7 @@ impl GooseBackend {
     }
 
     /// Keep the operation alive through the final pull.
-    pub async fn start(&self, op: &Operation, sess: Arc<Sess>, q: Executable) -> Result<RunningRead, Status> {
+    pub async fn start(&self, op: &Operation, sess: Arc<Sess>, q: CompiledPlan) -> Result<RunningRead, Status> {
         match self {
             Self::Embedded(db) => embedded::start_embedded(op, sess, db.clone(), q).await,
             Self::Remote(client) => client.start(op, q).await,
@@ -125,6 +121,23 @@ pub struct RemoteSchemaGuard {
     owner: Option<String>,
 }
 
+#[cfg(test)]
+impl RemoteSchemaGuard {
+    pub(crate) fn for_test(
+        request: RemoteRequest,
+        target: RemoteTarget,
+        fields: Vec<ir::Field>,
+    ) -> Self {
+        Self {
+            request,
+            target,
+            fields: fields.into(),
+            base_url: String::new(),
+            owner: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExecutionGuard {
     RemoteSchema(RemoteSchemaGuard),
@@ -138,13 +151,56 @@ pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), Status> {
     Ok(())
 }
 
+/// Converts a structured GooseDB [`goose_common::UserErrorDetail`] into a gRPC [`Status`].
+/// Runtime refusal classes (`U-*`) preserve `UNIMPLEMENTED` rejection identity; all other
+/// Spark error classes map losslessly through [`errors::SparkError::from_user_error`].
+pub(crate) fn user_error_status(detail: &goose_common::UserErrorDetail, fallback_message: &str) -> Status {
+    errors::SparkError::from_user_error(detail, fallback_message).into_status()
+}
+
+/// Parses and validates a structured `user_error` JSON object from either an embedded
+/// Arrow C stream `GooseError:` report or a Coordinator HTTP error envelope.
+pub(crate) fn parse_user_error_detail(val: &serde_json::Value) -> Option<goose_common::UserErrorDetail> {
+    let obj = val.as_object()?;
+    let error_class = obj.get("error_class")?.as_str().filter(|s| !s.is_empty())?.to_owned();
+    let sqlstate = match obj.get("sqlstate") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let exception_kind = match obj.get("exception_kind") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let mut parameters = Vec::new();
+    match obj.get("parameters") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(map)) => {
+            for (k, v) in map {
+                let s = v.as_str()?.to_owned();
+                parameters.push((k.clone(), s));
+            }
+        }
+        Some(_) => return None,
+    }
+    let detail = goose_common::UserErrorDetail {
+        error_class,
+        sqlstate,
+        exception_kind,
+        parameters,
+    };
+    detail.validate().ok()?;
+    Some(detail)
+}
+
 enum CancelAction {
     Embedded(goose_dataframe::QueryCancelHandle),
     Remote(CancellationToken),
 }
 
 pub struct RunningRead {
-    query: Arc<Executable>,
+    query: Arc<CompiledPlan>,
     pub batches: mpsc::Receiver<Result<RecordBatch, Status>>,
     cancelled: Arc<AtomicBool>,
     handle: Option<CancelAction>,
@@ -199,7 +255,7 @@ impl Drop for RunningRead {
 }
 
 /// Both transports use the same physical columns, timezone and global row ordinal.
-fn import_schema(import: &Import) -> Result<SchemaRef, Status> {
+pub(crate) fn import_schema(import: &Import) -> Result<SchemaRef, Status> {
     let mut fields = import
         .fields
         .iter()
@@ -210,7 +266,7 @@ fn import_schema(import: &Import) -> Result<SchemaRef, Status> {
     Ok(Arc::new(Schema::new(fields)))
 }
 
-fn normalize_batch(
+pub(crate) fn normalize_batch(
     batch: &RecordBatch,
     schema: &SchemaRef,
     total: i64,
@@ -257,25 +313,4 @@ fn normalize_batch(
     let next = total + batch.num_rows() as i64;
     cols.push(Arc::new(Int64Array::from_iter_values(total..next)));
     RecordBatch::try_new(schema.clone(), cols).map_err(err)
-}
-
-fn normalize(import: Import, cancelled: &AtomicBool) -> Result<(SchemaRef, Vec<RecordBatch>), Status> {
-    let mut batches = vec![];
-    let mut total = 0i64;
-    let schema = import_schema(&import)?;
-    if let Some(data) = import.data {
-        let mut input = StreamReader::try_new(std::io::Cursor::new(data), None).map_err(err)?;
-        loop {
-            check_cancelled(cancelled)?;
-            let Some(batch) = input.next() else { break };
-            let batch = batch.map_err(err)?;
-            batches.push(normalize_batch(&batch, &schema, total, cancelled)?);
-            total += batch.num_rows() as i64;
-        }
-    }
-    check_cancelled(cancelled)?;
-    if batches.is_empty() {
-        batches.push(RecordBatch::new_empty(schema.clone()));
-    }
-    Ok((schema, batches))
 }

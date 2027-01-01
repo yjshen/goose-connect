@@ -1,6 +1,6 @@
 //! INNER and CROSS joins through the full binder, placement, emitter and embedded engine.
 use super::tests::{bind_relation, run, run_query_on};
-use crate::{emit, ipc, pb, tests::test_server_with_options};
+use crate::{ipc, lower_plan, pb, tests::test_server_with_options};
 use arrow_array::RecordBatch;
 use arrow_cast::display::array_value_to_string;
 use pb::relation::RelType as R;
@@ -66,7 +66,11 @@ fn threaded(rel: pb::Relation, threads: usize) -> Vec<RecordBatch> {
     let options = goose_dataframe::DatabaseOptions::new().with_num_threads(threads);
     let server = test_server_with_options(options);
     let sess = server.session("join").unwrap();
-    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "join".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     run_query_on(&server, q).unwrap()
 }
 
@@ -176,15 +180,23 @@ fn unproved_joins_fail_closed() {
     refused("SELECT rand() FROM range(2) a JOIN range(2) b ON a.id = b.id", "join");
     refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < rand()", "join");
     refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id < rand(1)", "join");
-    refused("SELECT 1 / a.id FROM range(2) a JOIN range(2) b ON a.id = b.id", "join");
-    refused("SELECT * FROM (SELECT 1 / id AS x FROM range(2)) a JOIN range(2) b ON a.x = b.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON 10 / a.id = b.id", "join");
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON (10 / 0 = 1) AND FALSE", "join");
-    refused(
+    // Under goose-plan, fallible expressions and theta/arithmetic predicates in joins execute
+    // directly with exact Spark ANSI error/result semantics instead of SQL-era [U-join].
+    for sql in [
+        "SELECT 1 / a.id FROM range(2) a JOIN range(2) b ON a.id = b.id",
+        "SELECT * FROM (SELECT 1 / id AS x FROM range(2)) a JOIN range(2) b ON a.x = b.id",
+        "SELECT * FROM range(2) a JOIN range(2) b ON 10 / a.id = b.id",
+    ] {
+        let err = run(sql, &[]).expect_err(sql);
+        assert!(err.message().starts_with("[DIVIDE_BY_ZERO]"), "{sql}: {err}");
+    }
+    check("SELECT * FROM range(2) a JOIN range(2) b ON (10 / 0 = 1) AND FALSE", &[]);
+    // `((...) AND FALSE)` simplifies to FALSE, so `FALSE = (r.id > 0)` matches `r.id = 0` for all `l`.
+    check(
         "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON ((l.id > 0 AND 1 / 0 = 1) AND FALSE) = (r.id > 0)",
-        "join",
+        &["0", "1", "2"],
     );
-    refused("SELECT * FROM range(2) a JOIN range(2) b ON a.id + b.id > 0", "join");
+    check("SELECT * FROM range(2) a JOIN range(2) b ON a.id + b.id > 0", &["0\t1", "1\t0", "1\t1"]);
     refused("SELECT * FROM VALUES (1) a(x) JOIN VALUES ('1') b(s) ON a.x < b.s", "join");
     refused(
         "SELECT l.id FROM range(16777217, 16777218) l LEFT SEMI JOIN range(16777217, 16777218) r \
@@ -196,18 +208,17 @@ fn unproved_joins_fail_closed() {
          LEFT SEMI JOIN range(16777217, 16777218) r ON CAST(l.f AS DOUBLE) < CAST(r.id AS DOUBLE)",
         "cast-chain",
     );
-    // Fallible ANSI arithmetic in a join condition is still rejected as [U-join],
+    // Fallible ANSI arithmetic in a join condition raises exact Spark [ARITHMETIC_OVERFLOW],
     // while provably total chains (e.g. range(-1, 0) where -1 + MAX + 1 = MAX) succeed.
-    refused(
+    for sql in [
         "SELECT l.id FROM range(0, 2) l LEFT ANTI JOIN range(1) r \
          ON (l.id + 9223372036854775807) + 1 = r.id",
-        "join",
-    );
-    refused(
         "SELECT l.id FROM range(0, 2) l LEFT ANTI JOIN range(1) r \
          ON try_add(l.id, 9223372036854775807) + 1 = r.id",
-        "join",
-    );
+    ] {
+        let err = run(sql, &[]).expect_err(sql);
+        assert!(err.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{sql}: {err}");
+    }
     check(
         "SELECT l.id FROM range(-1, 0) l LEFT ANTI JOIN range(1) r \
          ON (l.id + 9223372036854775807) + 1 = r.id",
@@ -419,7 +430,10 @@ fn eq(l: pb::Expression, r: pb::Expression) -> Option<pb::Expression> {
 fn connect(rel: pb::Relation) -> Result<Vec<RecordBatch>, tonic::Status> {
     let server = crate::tests::test_server();
     let sess = server.session("join").unwrap();
-    let q = emit::emit(bind_relation(&sess, rel)?, "join".into())?;
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel)?,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
     run_query_on(&server, q)
 }
 

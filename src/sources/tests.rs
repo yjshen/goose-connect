@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     analyze,
     backend::{Operation, discover_embedded},
-    emit, from_proto, from_sql, pb,
+    from_proto, from_sql, lower_plan, pb,
 };
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 
 #[test]
 fn canonical_names_and_aliases_are_unique() {
@@ -45,7 +46,12 @@ impl PreparedScan for PreparedMock {
             scan: Scan {
                 inputs: vec![ScanInput::NamedRelation(vec![self.0])].into(),
                 guards: Arc::default(),
-                columns: vec![ScanColumn { id, ty: T::Int, names: vec![Some("value".into())].into() }],
+                columns: vec![ScanColumn {
+                    id,
+                    ty: T::Int,
+                    names: vec![Some("value".into())].into(),
+                    indices: vec![Some(0)].into(),
+                }],
                 bounds: None,
                 row_anchor: None,
             },
@@ -76,8 +82,14 @@ async fn alias_uses_the_generic_decode_discover_bind_and_render_path() {
     let read = analyze::analyze(plan, &op.conf, &evidence).unwrap();
     assert!(read.plan.order.is_empty());
     assert!(read.plan.output[0].nullable);
-    let q = emit::emit(read, "mock".into()).unwrap();
-    assert_eq!(q.sql, r#"SELECT _1 FROM (SELECT "value" AS _1 FROM "odd""name") q"#);
+    let q = lower_plan::compile_embedded(read, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        q.envelope.scans,
+        vec![goose_plan::ScanBinding::CatalogTable {
+            name: "odd\"name".into(),
+            snapshot_id: None,
+        }]
+    );
     assert!(q.local_scans > 0 && q.guards.is_empty());
     assert_eq!(q.schema.field(0).name(), "x");
 }

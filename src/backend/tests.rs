@@ -1,23 +1,28 @@
-use super::embedded::import;
 use super::*;
 use crate::tests::test_server;
 use std::time::Duration;
 
-pub(super) fn executable(op: &Operation, sql: &str) -> Executable {
+pub(super) fn executable(op: &Operation, sql: &str) -> CompiledPlan {
     let plan = from_sql::parse_query(sql).unwrap();
     let read = analyze::analyze(plan, &op.conf, &EvidenceMap::new()).unwrap();
-    emit::emit(read, "test".into()).unwrap()
+    lower_plan::compile_embedded(read, &op.cancelled).unwrap()
 }
 
 #[test]
 fn cancelled_local_import_stops_before_batch_conversion() {
-    let server = test_server();
-    let sess = server.session("import").unwrap();
     let batch = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
-    let data = ipc(&batch.schema(), &[batch.clone(), batch]).unwrap();
+    let data = ipc(&batch.schema(), &[batch.clone(), batch.clone()]).unwrap();
     let fields = vec![ir::Field { name: "x".into(), ty: ir::DataType::Long, nullable: false }];
     let local = Import { data: Some(data), fields };
-    let error = import(sess.goose.as_ref().unwrap(), "input", local, &AtomicBool::new(true)).unwrap_err();
+    let schema = import_schema(&local).unwrap();
+    let error = normalize_batch(&RecordBatch::new_empty(batch.schema()), &schema, 0, &AtomicBool::new(true))
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Cancelled);
+
+    let plan = from_sql::parse_query("SELECT 1").unwrap();
+    let op = Operation::new(default_conf()).unwrap();
+    let read = analyze::analyze(plan, &op.conf, &EvidenceMap::new()).unwrap();
+    let error = lower_plan::compile_embedded(read, &AtomicBool::new(true)).unwrap_err();
     assert_eq!(error.code(), tonic::Code::Cancelled);
 }
 
@@ -172,11 +177,15 @@ fn embedded_uses_each_live_local_import_once() {
         });
         let r = read::tests::bind(p, &default_conf()).unwrap();
         assert_eq!(r.imports.len(), 2);
-        let q = emit::emit(r, "embedded".into()).unwrap();
-        assert_eq!(q.imports.len(), 1 + usize::from(!left.is_empty()));
-        for i in 0..q.imports.len() {
-            assert_eq!(q.sql.matches(&format!(" FROM _import_embedded_{i})")).count(), 1);
-        }
+        let q = lower_plan::compile_embedded(r, &AtomicBool::new(false)).unwrap();
+        assert!(q.pending_uploads.is_empty());
+        let inline_scans = q
+            .envelope
+            .scans
+            .iter()
+            .filter(|s| matches!(s, goose_plan::ScanBinding::InlineArrow { .. }))
+            .count();
+        assert_eq!(inline_scans, 1 + usize::from(!left.is_empty()));
         let batches = read::tests::run_query(q).unwrap();
         let actual: Vec<_> = batches
             .iter()

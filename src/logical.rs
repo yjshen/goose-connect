@@ -159,6 +159,8 @@ pub enum AggFunc {
     Max,
     Sum,
     Avg,
+    TrySum,
+    TryAvg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,12 +396,13 @@ impl Drop for Stage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Import {
     pub data: Option<Vec<u8>>,
     pub fields: Vec<crate::ir::Field>,
 }
 
+#[derive(Clone)]
 pub struct Read {
     pub plan: Stage,
     pub imports: Vec<Import>,
@@ -414,6 +417,7 @@ pub struct Snapshot {
     pub now: i64,
 }
 
+#[derive(Clone)]
 pub struct Rules {
     pub ctx: Ctx,
 }
@@ -421,7 +425,7 @@ pub struct Rules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OccurrenceId(pub u32);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Budget {
     next: Id,
     occurrence: u32,
@@ -435,10 +439,6 @@ impl Budget {
         self.charge(1)?;
         self.occurrence += 1;
         Ok(OccurrenceId(self.occurrence))
-    }
-
-    pub fn remaining(&self) -> usize {
-        Self::LIMIT.saturating_sub(self.cost)
     }
 
     pub fn charge(&mut self, n: usize) -> Result<()> {

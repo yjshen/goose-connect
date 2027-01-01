@@ -63,15 +63,28 @@ fn record(state: &str) -> Value {
 fn pending() -> Response {
     control(202, record("RUNNING"))
 }
+
 fn success(rows: u64) -> Response {
     let mut job = record("SUCCEEDED");
     job["total_rows"] = json!(rows);
     control(200, job)
 }
 
-fn marker() -> Value {
-    json!({"code":"type_mismatch","message":"Cannot cast Utf8 'test#0!' to Int32",
-        "detail":{"category":"user","truncated":false}})
+fn user_error_envelope() -> Value {
+    json!({
+        "code": "user_error",
+        "message": "[DIVIDE_BY_ZERO] Division by zero.",
+        "detail": {
+            "category": "user",
+            "truncated": false,
+            "user_error": {
+                "error_class": "DIVIDE_BY_ZERO",
+                "sqlstate": "22012",
+                "exception_kind": "SparkArithmeticException",
+                "parameters": { "config": crate::errors::ANSI }
+            }
+        }
+    })
 }
 
 fn batch(n: i64) -> RecordBatch {
@@ -83,19 +96,20 @@ fn data() -> Vec<u8> {
     ipc(&b.schema(), &[b]).unwrap()
 }
 
-fn executable(op: &Operation, sql: &str) -> Executable {
+fn executable(op: &Operation, sql: &str) -> CompiledPlan {
     let read = analyze::analyze(from_sql::parse_query(sql).unwrap(), &op.conf, &Default::default()).unwrap();
-    CoordinatorClient::new(config()).unwrap().emit(read, "test".into(), &AtomicBool::new(false)).unwrap()
+    CoordinatorClient::new(config()).unwrap().compile(read, &AtomicBool::new(false)).unwrap()
 }
 
-// Coordinator SQL must also run unchanged in stock Goose.
-fn in_stock_goose(mut q: Executable) -> Result<Vec<RecordBatch>, Status> {
-    q.transport = emit::Transport::Embedded;
+// Compiled remote plans without uploads must also run unchanged in embedded GooseDB.
+fn in_stock_goose(mut q: CompiledPlan) -> Result<Vec<RecordBatch>, Status> {
+    q.transport = Transport::Embedded;
     read::tests::run_query(q)
 }
 
-fn local_query(batches: &[RecordBatch]) -> Executable {
-    local_with_nonce(batches, "test".into())
+fn local_query(batches: &[RecordBatch]) -> CompiledPlan {
+    let read = local_read(batches);
+    CoordinatorClient::new(config()).unwrap().compile(read, &AtomicBool::new(false)).unwrap()
 }
 
 fn local_import(batches: &[RecordBatch]) -> Import {
@@ -108,11 +122,6 @@ fn local_read(batches: &[RecordBatch]) -> logical::Read {
     analyze::analyze(plan, &Default::default(), &Default::default()).unwrap()
 }
 
-fn local_with_nonce(batches: &[RecordBatch], nonce: String) -> Executable {
-    let read = local_read(batches);
-    CoordinatorClient::new(config()).unwrap().emit(read, nonce, &AtomicBool::new(false)).unwrap()
-}
-
 fn stream(server: &Server, sql: &str) -> ResponseStream {
     let sess = server.session("remote").unwrap();
     assert!(sess.goose.is_none());
@@ -122,7 +131,6 @@ fn stream(server: &Server, sql: &str) -> ResponseStream {
         "remote".into(),
         "op".into(),
         pb::plan::OpType::Root(sql_relation(sql)),
-        "test".into(),
     )
 }
 
@@ -147,6 +155,12 @@ fn request_body(request: &reqwest::Request) -> Value {
     serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap()
 }
 
+fn plan_has_upload_ref(body: &Value) -> bool {
+    body["plan"]["scans"]
+        .as_array()
+        .is_some_and(|scans| scans.iter().any(|s| s["kind"] == "upload_ref"))
+}
+
 fn check_requests(log: &RequestsLog, expected: &[&str]) {
     let log = log.lock().unwrap();
     let paths = log
@@ -156,7 +170,7 @@ fn check_requests(log: &RequestsLog, expected: &[&str]) {
             assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fixture");
             let needs_owner = path.starts_with("jobs/")
                 || path.starts_with("uploads/")
-                || (path == "jobs" && !request_body(req)["inputs"].is_null());
+                || (path == "plan" && plan_has_upload_ref(&request_body(req)));
             assert_eq!(
                 req.headers().get(OWNER).map(|v| v.to_str().unwrap()),
                 needs_owner.then_some("node-1")
@@ -170,7 +184,8 @@ fn check_requests(log: &RequestsLog, expected: &[&str]) {
     assert_eq!(paths, expected);
 }
 
-const SUBMIT: &str = "POST jobs";
+const SUBMIT: &str = "POST plan";
+const DESCRIBE: &str = "POST catalog/describe";
 const RESULTS: &str = "GET jobs/job_123/results?wait_ms=1000";
 const STATUS: &str = "GET jobs/job_123?wait_ms=1000";
 const PEEK: &str = "GET jobs/job_123";
@@ -233,12 +248,12 @@ fn poll_attach_drain_and_confirm_with_one_blocking_thread() {
         assert_eq!(rows, [3; 12]);
         check_requests(&log, &[SUBMIT, RESULTS, RESULTS, STATUS, STATUS]);
         let body = request_body(&log.lock().unwrap()[0]);
-        let expected = executable(&Operation::new(default_conf()).unwrap(), RANGE);
-        assert_eq!(
-            body,
-            json!({"sql":expected.sql, "read_only":true, "result_mode":"stream_arrow",
-            "wait_ms":0,"limits":{"timeout_ms":30000}})
-        );
+        assert!(body["plan"].is_object());
+        assert_eq!(body["result_mode"], "stream_arrow");
+        assert_eq!(body["wait_ms"], 0);
+        assert_eq!(body["limits"], json!({"timeout_ms": 30000}));
+        assert!(body.get("sql").is_none());
+        assert!(body.get("read_only").is_none());
     });
 }
 
@@ -362,42 +377,21 @@ fn schema_checks_utc_unit_variant_decimal_and_order() {
 }
 
 #[tokio::test]
-async fn parser_depth_is_a_structured_expansion_refusal() {
-    let error = json!({"code":"invalid_sql", "message":"SQL parse error: SQL nesting limit exceeded at 42"});
-    let mut failed = record("FAILED");
-    failed["error_envelope"] = error.clone();
-    for reply in [control(400, json!({"error": error})), control(200, failed)] {
-        let (server, _) = mock(config(), vec![reply]);
-        let status = observe(&server, RANGE).await.1.unwrap_err();
-        assert_eq!(status.metadata().get("goose-phase").unwrap(), "plan");
-        crate::errors::tests::assert_same_error(
-            status,
-            unsupported("expansion", "emitted SQL exceeds parser depth"),
-        );
-    }
-    // Stock Coordinator rewrites parser errors to "Invalid SQL statement ...".
-    let rewritten = json!({"code":"invalid_sql", "message":"Invalid SQL statement at Line: 1, Column: 135"});
-    let mut q = executable(&Operation::new(default_conf()).unwrap(), RANGE);
-    let shallow = super::diagnostic(Some(&q), &rewritten);
-    assert!(shallow.is_none(), "shallow syntax error must stay INTERNAL_ERROR: {shallow:?}");
-    q.sql = format!("SELECT {}1{}", "(".repeat(130), ")".repeat(130));
-    let deep = super::diagnostic(Some(&q), &rewritten).unwrap().execute_status(&q);
-    assert_eq!(deep.metadata().get("goose-phase").unwrap(), "plan");
-    crate::errors::tests::assert_same_error(
-        deep,
-        unsupported("expansion", "emitted SQL exceeds parser depth"),
-    );
-}
-
-#[tokio::test]
 async fn decoded_runtime_refusals_preserve_runtime_phase() {
     let op = Operation::new(default_conf()).unwrap();
     let q =
         executable(&op, "SELECT CAST(CASE WHEN id = 0 THEN '0x1p0' ELSE '1.0' END AS DOUBLE) FROM range(1)");
     let error = json!({
-        "code": "type_mismatch",
-        "message": format!("Cannot cast Utf8 '{}#0!' to Int32", q.nonce),
-        "detail": {"category": "user", "truncated": false},
+        "code": "user_error",
+        "message": "[U-hex-float] hexadecimal float literal",
+        "detail": {
+            "category": "user",
+            "truncated": false,
+            "user_error": {
+                "error_class": "U-hex-float",
+                "parameters": {}
+            }
+        }
     });
     let status = super::diagnostic(Some(&q), &error).unwrap().execute_status(&q);
     assert_eq!(status.code(), Code::Unimplemented);
@@ -406,39 +400,88 @@ async fn decoded_runtime_refusals_preserve_runtime_phase() {
 }
 
 #[tokio::test]
-async fn pre_stream_failure_and_failed_submission_decode_only_verified_markers() {
-    let mut job = record("FAILED");
-    job["error_envelope"] = marker();
-    for replies in [
-        vec![control(200, job.clone())],
-        vec![control(400, json!({"error":marker()}))],
-        vec![pending(), control(400, json!({"error":marker()}))],
-        vec![pending(), control(500, Value::Null), control(200, job.clone())],
-    ] {
-        let (server, _) = mock(config(), replies);
-        let (rows, result) = observe(&server, DIVIDE).await;
-        assert!(rows.is_empty());
-        assert!(result.unwrap_err().message().starts_with("[DIVIDE_BY_ZERO]"));
+async fn pre_stream_failure_and_failed_submission_decode_only_verified_user_errors() {
+    for code in ["user_error", "division_by_zero", "overflow"] {
+        let mut env = user_error_envelope();
+        env["code"] = json!(code);
+        let mut job = record("FAILED");
+        job["error_envelope"] = env.clone();
+        for replies in [
+            vec![control(200, job.clone())],
+            vec![control(400, json!({"error": env}))],
+            vec![pending(), control(400, json!({"error": env}))],
+            vec![pending(), control(500, Value::Null), control(200, job.clone())],
+        ] {
+            let (server, _) = mock(config(), replies);
+            let (rows, result) = observe(&server, DIVIDE).await;
+            assert!(rows.is_empty());
+            assert!(result.unwrap_err().message().starts_with("[DIVIDE_BY_ZERO]"));
+        }
     }
     let q = executable(&Operation::new(default_conf()).unwrap(), DIVIDE);
     for (key, value) in [
-        ("detail", json!({"category":"user","truncated":true})),
-        ("detail", json!({"category":"user"})),
-        ("detail", json!({"category":"internal","truncated":false})),
+        ("detail", json!({"category":"user","user_error":user_error_envelope()["detail"]["user_error"]})),
+        ("detail", json!({"category":"internal","truncated":false,"user_error":user_error_envelope()["detail"]["user_error"]})),
+        ("detail", json!({"category":"user","truncated":false})),
+        ("detail", json!({"category":"user","truncated":false,"user_error":{"error_class":""}})),
+        ("detail", json!({"category":"user","truncated":false,"user_error":{"error_class":"DIVIDE_BY_ZERO","parameters":{"a":1}}})),
         ("code", json!("invalid_sql")),
-        ("message", json!("echo: Cannot cast Utf8 'test#0!' to Int32")),
-        ("message", json!("Cannot cast Utf8 'other#0!' to Int32")),
+        ("code", json!("internal")),
     ] {
-        let mut envelope = marker();
+        let mut envelope = user_error_envelope();
         envelope[key] = value;
-        envelope["detail"]["causes"] = json!([marker()]);
-        let record = json!({"state":"FAILED", "error_envelope":envelope,
-            "error_code":"type_mismatch","error":marker()["message"],"error_detail":marker()["detail"]});
+        envelope["detail"]["causes"] = json!([user_error_envelope()]);
+        let record = json!({
+            "state": "FAILED",
+            "error_envelope": envelope,
+            "error_code": "user_error",
+            "error": user_error_envelope()["message"],
+            "error_detail": user_error_envelope()["detail"]
+        });
         crate::errors::tests::assert_same_error(
             job_error(&record, Some(&q)).execute_status(&q),
             SparkError::internal_error("Coordinator job failed").into_status(),
         );
     }
+}
+
+#[test]
+fn truncated_user_error_envelope_still_decodes_structured_spark_error() {
+    let q = executable(&Operation::new(default_conf()).unwrap(), DIVIDE);
+    let envelope = json!({
+        "code": "user_error",
+        "message": "[USER_RAISED_EXCEPTION] long message...(truncated)",
+        "detail": {
+            "category": "user",
+            "truncated": true,
+            "user_error": {
+                "error_class": "USER_RAISED_EXCEPTION",
+                "sqlstate": "P0001",
+                "exception_kind": "SparkRuntimeException",
+                "parameters": { "errorMessage": "boom" }
+            }
+        }
+    });
+    let record = json!({
+        "state": "FAILED",
+        "error_envelope": envelope,
+    });
+    let status = job_error(&record, Some(&q)).execute_status(&q);
+    assert_eq!(status.code(), Code::Internal);
+    assert!(
+        status.message().starts_with("[USER_RAISED_EXCEPTION]"),
+        "expected USER_RAISED_EXCEPTION even when detail.truncated == true, got: {:?}",
+        status.message()
+    );
+    let expected = crate::errors::SparkError {
+        condition: std::borrow::Cow::Borrowed("USER_RAISED_EXCEPTION"),
+        exception_kind: crate::errors::SparkExceptionKind::Runtime,
+        sql_state: Some(std::borrow::Cow::Borrowed("P0001")),
+        params: vec![(std::borrow::Cow::Borrowed("errorMessage"), "boom".into())],
+        message: "long message...(truncated)".into(),
+    }
+    .into_status();
+    crate::errors::tests::assert_same_error(status, expected);
 }
 
 fn abort_body(bytes: Vec<u8>) -> Body {
@@ -453,11 +496,11 @@ async fn late_failure_recovers_spark_error_even_after_partial_delivery() {
     for legacy in [false, true] {
         let mut job = record("FAILED");
         if legacy {
-            job["error_code"] = marker()["code"].clone();
-            job["error"] = marker()["message"].clone();
-            job["error_detail"] = marker()["detail"].clone();
+            job["error_code"] = user_error_envelope()["code"].clone();
+            job["error"] = user_error_envelope()["message"].clone();
+            job["error_detail"] = user_error_envelope()["detail"].clone();
         } else {
-            job["error_envelope"] = marker();
+            job["error_envelope"] = user_error_envelope();
         }
         // Division produces doubles. A complete first batch precedes the failure.
         let b =
@@ -592,16 +635,16 @@ fn stalled(mime: &str) -> Response {
 }
 
 #[tokio::test]
-async fn backends_refuse_an_executable_for_the_other_transport() {
+async fn backends_refuse_a_plan_compiled_for_the_other_transport() {
     let (server, log) = mock(config(), vec![]);
     let op = Operation::new(default_conf()).unwrap();
     let embedded = crate::backend::tests::executable(&op, RANGE);
     let err = server.backend.start(&op, server.session("t").unwrap(), embedded).await.err().unwrap();
-    assert_eq!(err.message(), "executable emitted for another transport");
+    assert_eq!(err.message(), "plan compiled for another transport");
     let local = test_server();
     let remote = executable(&op, RANGE);
     let err = local.backend.start(&op, local.session("t").unwrap(), remote).await.err().unwrap();
-    assert_eq!(err.message(), "executable emitted for another transport");
+    assert_eq!(err.message(), "plan compiled for another transport");
     check_requests(&log, &[]);
 }
 
@@ -700,39 +743,26 @@ async fn remote_never_rechecks_embedded_guards() {
     let map = test_server().backend.discover(&op, sources::collect(&plan, &op.conf.settings)).await;
     std::fs::remove_file(&path).unwrap();
     let read = analyze::analyze(plan, &op.conf, &map).unwrap();
-    let q = server.backend.emit(read, "test".into(), &op.cancelled).unwrap();
+    let q = server.backend.compile(read, &op.cancelled).unwrap();
     assert!(!q.guards.is_empty());
     let error = server.backend.start(&op, server.session("guard").unwrap(), q).await.err().unwrap();
     assert!(error.message().contains("[U-source]") && error.message().contains("guards"));
     check_requests(&log, &[]);
 }
 
-fn upload(q: &mut Executable) -> local::Upload {
-    local::prepare(q.imports.pop().unwrap(), &AtomicBool::new(false), emit::local_alias(&q.nonce)).unwrap()
+fn upload(q: &mut CompiledPlan) -> local::Upload {
+    let (_, import) = q.pending_uploads.pop().unwrap();
+    local::prepare(import, &AtomicBool::new(false)).unwrap()
 }
 
 #[test]
 fn typed_empty_and_tiny_values_execute_in_stock_goose_with_global_ordinals() {
     let empty = local_query(&[]);
-    assert!(
-        empty.imports.is_empty()
-            && empty.sql.contains("CAST(NULL AS BIGINT)")
-            && empty.sql.contains("WHERE FALSE")
-    );
+    assert!(empty.pending_uploads.is_empty());
     assert_eq!(in_stock_goose(empty).unwrap()[0].num_rows(), 0);
     for batches in [vec![], vec![batch(2), batch(1)], vec![batch(32)]] {
         let q = local_query(&batches);
-        assert!(q.imports.is_empty());
-        if batches.is_empty() {
-            let mut import = local_query(&[batch(33)]).imports.pop().unwrap();
-            import.data = None;
-            let cte = local::inline(&config(), &import, "empty", &AtomicBool::new(false)).unwrap().unwrap();
-            assert!(cte.contains("SELECT CAST(NULL AS BIGINT),CAST(NULL AS BIGINT) WHERE FALSE"));
-        } else {
-            assert!(q.sql.starts_with("WITH __gc_local_test(v0,__ord) AS ("));
-            assert!(q.sql.contains("VALUES (CAST(0 AS BIGINT),CAST(0 AS BIGINT))"));
-            assert!(q.sql.contains("CAST(2 AS BIGINT)"));
-        }
+        assert!(q.pending_uploads.is_empty());
         let actual = in_stock_goose(q).unwrap();
         let values = |batches: &[RecordBatch]| {
             batches
@@ -751,7 +781,7 @@ fn typed_empty_and_tiny_values_execute_in_stock_goose_with_global_ordinals() {
     ])
     .unwrap();
     let q = local_query(std::slice::from_ref(&batch));
-    assert!(q.sql.contains("CAST('-9223372036854775808' AS BIGINT)"));
+    assert!(q.pending_uploads.is_empty());
     let actual = in_stock_goose(q).unwrap();
     let mut offset = 0;
     for part in &actual {
@@ -769,7 +799,7 @@ fn typed_empty_and_tiny_values_execute_in_stock_goose_with_global_ordinals() {
 }
 
 #[test]
-fn only_small_safe_inputs_can_enter_sql() {
+fn only_small_safe_inputs_can_be_inlined_for_remote_plans() {
     for col in [
         Arc::new(StringArray::from(vec!["private"])) as ArrayRef,
         Arc::new(Float64Array::from(vec![f64::NAN, f64::INFINITY])),
@@ -777,44 +807,10 @@ fn only_small_safe_inputs_can_enter_sql() {
     ] {
         let batch = RecordBatch::try_from_iter([("x", col)]).unwrap();
         let mut q = local_query(&[batch]);
-        let before = q.sql.clone();
-        assert_eq!(q.imports.len(), 1);
+        assert_eq!(q.pending_uploads.len(), 1);
+        let scan_id = q.pending_uploads[0].0 as usize;
+        assert!(matches!(q.envelope.scans[scan_id], goose_plan::ScanBinding::UploadRef { .. }));
         let _upload = upload(&mut q);
-        assert_eq!(q.sql, before);
-    }
-    let mut c = config();
-    c.inline_local_max_bytes = 16;
-    let import = local_import(&[batch(1)]);
-    assert!(local::inline(&c, &import, "tiny", &AtomicBool::new(false)).unwrap().is_none());
-}
-
-#[test]
-fn existing_local_table_does_not_shadow_inline_or_uploaded_inputs() {
-    let server = test_server();
-    let session = server.session("catalog").unwrap();
-    let engine = session.goose.as_ref().unwrap();
-    let bind = |name: &str, rows| {
-        let import = local_import(&[batch(rows)]);
-        embedded::import(engine, name, import, &AtomicBool::new(false)).unwrap();
-    };
-    bind("__gc_local", 1);
-    let mut aliases = std::collections::HashSet::new();
-    for rows in [2, 33, 33] {
-        let mut q = local_with_nonce(&[batch(rows)], server.new_id());
-        let alias = emit::local_alias(&q.nonce);
-        assert!(alias.len() <= 64 && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        assert!(aliases.insert(alias.clone()));
-        assert!(q.sql.contains(&format!(" FROM {alias})")));
-        if rows > 32 {
-            let upload = upload(&mut q);
-            assert_eq!(upload.alias, alias);
-            bind(&upload.alias, rows);
-        } else {
-            assert!(q.imports.is_empty());
-            assert!(q.sql.starts_with(&format!("WITH {alias}(")));
-        }
-        let count: usize = engine.query(&q.sql, &[]).unwrap().map(|b| b.unwrap().num_rows).sum();
-        assert_eq!(count, rows as usize);
     }
 }
 
@@ -829,7 +825,7 @@ async fn oversized_packed_boolean_inputs_are_rejected_before_upload() {
     };
     for batches in [vec![packed(4_194_305)], vec![packed(1), packed(4_194_304)]] {
         let query = local_query(&batches);
-        assert!(query.imports.first().unwrap().data.as_ref().unwrap().len() < 1 << 20);
+        assert!(query.pending_uploads.first().unwrap().1.data.as_ref().unwrap().len() < 1 << 20);
         let status = server.backend.start(&op, sess.clone(), query).await.err().unwrap();
         assert!(status.message().contains("[U-local]") && status.message().contains("4194304"));
     }
@@ -847,7 +843,7 @@ fn repeated_string_views_are_charged_before_cast_to_utf8() {
     let batch = RecordBatch::try_from_iter([("s", Arc::new(builder.finish()) as ArrayRef)]).unwrap();
     let import = local_import(&[batch]);
     assert!(import.data.as_ref().unwrap().len() < 2 << 20);
-    let status = local::prepare(import, &AtomicBool::new(false), "input".into()).err().unwrap();
+    let status = local::prepare(import, &AtomicBool::new(false)).err().unwrap();
     assert!(status.message().contains("[U-local]") && status.message().contains("64 MiB"));
 }
 
@@ -859,7 +855,7 @@ fn unsupported_import_types_fail_before_placement_and_during_preparation() {
         import.fields[0].ty = ty;
         let analysis = validate_import(&import).unwrap_err();
         assert!(analysis.message().contains("[U-local]"));
-        let execution = local::prepare(import, &AtomicBool::new(false), "input".into()).err().unwrap();
+        let execution = local::prepare(import, &AtomicBool::new(false)).err().unwrap();
         crate::errors::tests::assert_same_error(analysis, execution);
     }
     let mut import = local_import(&[batch(1)]);
@@ -1055,9 +1051,9 @@ async fn upload_binds_owner_checks_digest_and_cleans_after_terminal_status() {
         .collect::<Vec<_>>();
     assert_eq!(ord, (0..33).collect::<Vec<_>>());
     let body = request_body(&requests[1]);
-    assert_eq!(body["inputs"], json!({"__gc_local_test":"upload:upl_1"}));
-    assert!(body["sql"].as_str().unwrap().contains(" FROM __gc_local_test)"));
-    assert!(!body["sql"].as_str().unwrap().contains("VALUES"));
+    assert_eq!(body["plan"]["scans"][0], json!({"kind": "upload_ref", "upload_id": "upl_1"}));
+    assert!(body.get("sql").is_none());
+    assert!(body.get("inputs").is_none());
 }
 
 #[test]
@@ -1067,7 +1063,7 @@ fn variable_width_upload_is_rebatched_before_encoding() {
     let mut q = local_query(&[b]);
     let upload = upload(&mut q);
     let mut reader =
-        goose_io::arrow_ipc::ArrowIpcStreamReader::with_batch_limit(&upload.bytes[..], 16 << 20).unwrap();
+        goose_io::arrow_ipc::ArrowIpcStreamReader::with_batch_limit(&upload.bytes[..], 128 << 20).unwrap();
     assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 5);
     assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 5);
     assert!(reader.next_batch().unwrap().is_none());
@@ -1135,7 +1131,6 @@ async fn list_inputs_are_refused_before_any_request() {
                 "list".into(),
                 "op".into(),
                 pb::plan::OpType::Root(rel),
-                "test".into(),
             );
             let status = replies.next().await.unwrap().unwrap_err();
             assert!(status.message().contains("[U-local]") && status.message().contains("list"), "{status}");

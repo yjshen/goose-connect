@@ -358,7 +358,7 @@ pub(super) fn aggregate(
                 // integer interval for a partial or non-integral reduction.
                 _ => None,
             },
-            AggFunc::Avg => None,
+            AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg => None,
         };
         let volatile = input.volatile || c.filter.as_ref().is_some_and(|p| infer(p, cols).volatile);
         let mut fact = Fact { range, nonnull: !c.nullable, volatile, ..Fact::default() };

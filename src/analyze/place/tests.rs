@@ -21,12 +21,12 @@ fn normalization_is_idempotent_and_preserves_schema() {
         "SELECT (id+9223372036854775807)*0, (id+1)=(id+1) FROM range(2)",
     ] {
         let mut r = bind(sql);
-        let schema = crate::emit::schema(&r).unwrap();
+        let schema = crate::lower_plan::schema(&r).unwrap();
         normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         let once = r.plan.clone();
         normalize(&mut r.plan, &mut r.budget, &Columns::new(), false).unwrap();
         assert_eq!(r.plan, once, "{sql}");
-        assert_eq!(crate::emit::schema(&r).unwrap(), schema);
+        assert_eq!(crate::lower_plan::schema(&r).unwrap(), schema);
         schedule(&mut r.plan, &mut r.budget, &r.rules.ctx, Boundary::default()).unwrap();
         verify_placed(&r).unwrap();
     }
@@ -74,7 +74,12 @@ fn stage_exports_only_declared_columns_and_replays_row_bounds() {
     bad_scan.plan.input = Input::Leaf(Leaf::Scan(Scan {
         inputs: vec![ScanInput::NamedRelation(vec!["t".into()])].into(),
         guards: vec![].into(),
-        columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
+        columns: vec![ScanColumn {
+            id: 1,
+            ty: T::Long,
+            names: vec![Some("id".into())].into(),
+            indices: vec![Some(0)].into(),
+        }],
         row_anchor: None,
         bounds: None,
     }));
@@ -119,10 +124,6 @@ fn admission_rejects_only_surviving_unproved_demand() {
             "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(id AS FLOAT) f FROM range(16777217,16777218))",
             "cast-chain",
         ),
-        (
-            "SELECT id FROM (SELECT id,CAST('bad' AS INT) x FROM range(1)) WHERE IF(id=0,NULL,1)=x",
-            "notnull-guard",
-        ),
         ("SELECT id FROM range(5) ORDER BY id%2,10 DIV id", "sort-key-lazy"),
         ("SELECT 10 DIV id FROM range(4) ORDER BY id%2 LIMIT 1", "peer-limit"),
         ("SELECT id FROM range(100) WHERE 100 DIV (id-50)<>0 LIMIT 1", "limit-prefix"),
@@ -154,7 +155,6 @@ fn admission_rejects_only_surviving_unproved_demand() {
         ("SELECT IF(id=0,rand(7),0) FROM range(2)", "seed-guard"),
         ("SELECT id FROM range(3) WHERE rand(1)>0.3", "seed-position"),
         ("SELECT IF(id=0,x,0),IF(id=1,x,0) FROM (SELECT id,1 DIV id x FROM range(2))", "shared-guard"),
-        ("SELECT id FROM (SELECT id,1 DIV id x FROM range(3)) WHERE id>0 AND x>0", "notnull-guard"),
         ("SELECT CAST(CAST(id AS DOUBLE) AS BIGINT) FROM range(2)", "cast-chain"),
     ] {
         let result = super::super::analyze(
@@ -179,9 +179,22 @@ fn sort_and_prefix_are_one_statement() {
         "SELECT id FROM range(5) WHERE 10 DIV id>0 LIMIT 5",
         "SELECT 10 DIV id FROM range(5) LIMIT 2 OFFSET 1",
     ] {
-        let q = crate::emit::emit(bind(sql), "n".into()).unwrap();
-        assert_eq!(q.sql.matches("FROM range(").count(), 1);
-        assert!(!q.sql.contains("MATERIALIZED") && !q.sql.contains(" OVER ") && !q.sql.contains(';'));
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let q = crate::lower_plan::compile_embedded(bind(sql), &cancelled).unwrap();
+        let range_scans = q
+            .envelope
+            .scans
+            .iter()
+            .filter(|s| matches!(s, goose_plan::ScanBinding::Range { .. }))
+            .count();
+        assert_eq!(range_scans, 1, "{sql}");
+        assert!(
+            !q.envelope
+                .nodes
+                .iter()
+                .any(|n| matches!(n, goose_plan::PlanNode::RowNumber { .. })),
+            "{sql}"
+        );
     }
 }
 
@@ -389,7 +402,12 @@ fn scan() -> Leaf {
     Leaf::Scan(Scan {
         inputs: vec![ScanInput::NamedRelation(vec!["fixture".into()])].into(),
         guards: Default::default(),
-        columns: vec![ScanColumn { id: 1, ty: T::Long, names: vec![Some("id".into())].into() }],
+        columns: vec![ScanColumn {
+            id: 1,
+            ty: T::Long,
+            names: vec![Some("id".into())].into(),
+            indices: vec![Some(0)].into(),
+        }],
         bounds: None,
         row_anchor: None,
     })
@@ -1093,8 +1111,18 @@ fn binary_stage_passes_fit_a_small_stack() {
             let err = analyze(MAX_STAGE_DEPTH + 1).err().unwrap();
             assert!(err.message().contains("[U-expansion]"));
             let r = analyze(MAX_STAGE_DEPTH).unwrap();
-            let q = crate::emit::emit(r, "depth".into()).unwrap();
-            assert_eq!(q.sql.matches(" UNION ALL ").count(), MAX_STAGE_DEPTH - 1);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let q = crate::lower_plan::compile_embedded(r, &cancelled).unwrap();
+            let union_inputs: usize = q
+                .envelope
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    goose_plan::PlanNode::Union { inputs } => Some(inputs.len().saturating_sub(1)),
+                    _ => None,
+                })
+                .sum();
+            assert_eq!(union_inputs, MAX_STAGE_DEPTH - 1);
         })
         .unwrap()
         .join()

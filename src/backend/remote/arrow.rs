@@ -117,7 +117,8 @@ pub(super) fn validate(schema: &Schema, expected: &[Phys]) -> Result<(), Status>
 
 pub(super) async fn stream(
     mut response: Response,
-    job: Job,
+    query: Arc<CompiledPlan>,
+    tx: mpsc::Sender<Result<RecordBatch, Status>>,
     token: CancellationToken,
 ) -> Result<Delivery, Status> {
     let (chunks, rx) = mpsc::channel(4);
@@ -139,15 +140,7 @@ pub(super) async fn stream(
             };
             let Some(batch) = decoder.decode(&mut bytes.into()).map_err(|_| invalid())? else {
                 let schema = decoder.schema().ok_or_else(invalid)?;
-                if let Job::Execute { query, .. } = &job {
-                    validate(&schema, &query.physical)?;
-                }
-                continue;
-            };
-            let Job::Execute { tx, .. } = &job else {
-                if batch.num_rows() != 0 {
-                    return Err(Status::data_loss("Coordinator LIMIT 0 returned rows"));
-                }
+                validate(&schema, &query.physical)?;
                 continue;
             };
             decoded_rows = decoded_rows.checked_add(batch.num_rows() as u64).ok_or_else(invalid)?;

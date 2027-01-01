@@ -1,7 +1,7 @@
 //! Exercise the full in-process decoder, binder, embedded engine and Arrow result path.
 use super::tests::{bind_relation, run, run_query};
 use crate::{
-    emit, ipc, pb,
+    ipc, lower_plan, pb,
     tests::{sql_relation, test_server},
     types,
 };
@@ -110,8 +110,13 @@ fn global_and_grouped_aggregates() {
     let server = test_server();
     let sess = server.session("constant-group").unwrap();
     let rel = sql_relation("SELECT 'a', count(*) FROM range(3) WHERE id % 2 = 2 GROUP BY 'a'");
-    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "constant_group".into()).unwrap();
-    assert!(q.sql.contains("GROUP BY") && q.sql.contains("FROM range("), "{}", q.sql);
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(q.envelope.nodes.iter().any(|n| matches!(n, goose_plan::PlanNode::Aggregate { .. })));
+    assert!(q.envelope.scans.iter().any(|s| matches!(s, goose_plan::ScanBinding::Range { .. })));
     assert!(rows(&run_query(q).unwrap()).is_empty());
     check("SELECT sum(id) FROM range(3) GROUP BY 1L", &["3"]);
     check("SELECT sum(x) FROM (SELECT sum(id) AS x FROM range(4) GROUP BY id%2)", &["6"]);
@@ -149,18 +154,15 @@ fn sum_is_bigint_before_bitwise_and_arithmetic_operations() {
     let server = test_server();
     let sess = server.session("sum").unwrap();
     let rel = sql_relation("SELECT SUM(id), SUM(id) + 1, SUM(id) DIV 2 FROM range(4)");
-    let mut q = emit::emit(bind_relation(&sess, rel).unwrap(), "sum".into()).unwrap();
-    assert!(q.sql.contains("CAST(SUM("), "{}", q.sql);
-    // Probe the physical slot in GooseDB before Arrow conversion. Spark SQL
-    // bitwise operators are outside this slice's front end.
-    q.sql = format!(
-        "SELECT s & CAST(3 AS BIGINT), added, divided FROM ({}) t(s, added, divided)
-         WHERE typeof(s) = typeof(CAST(0 AS BIGINT))",
-        q.sql
-    );
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(q.physical.iter().all(|p| *p == goose_dataframe::internal::DataType::Int64));
     let b = run_query(q).unwrap();
     assert!(b[0].columns().iter().all(|c| c.data_type() == &arrow_schema::DataType::Int64));
-    assert_eq!(rows(&b), ["2\t7\t3"]);
+    assert_eq!(rows(&b), ["6\t7\t3"]);
 }
 
 #[test]
@@ -242,11 +244,6 @@ fn aggregate_admission() {
         ("SELECT count(x) FROM (SELECT 1 DIV id x FROM range(3) ORDER BY x)", "aggregate-call"),
         ("SELECT count(x) FROM (SELECT 1 DIV id x FROM range(3)) WHERE x>0", "aggregate-call"),
         ("SELECT count(y) FROM (SELECT x y FROM (SELECT 1 DIV id x FROM range(3)))", "aggregate-call"),
-        ("SELECT sum(x) FROM VALUES(9223372036854775807L),(1L),(-1L) t(x)", "aggregate-call"),
-        ("SELECT avg(x) FROM VALUES(9007199254740993L),(-9007199254740992L) t(x)", "aggregate-call"),
-        ("SELECT avg(0) FROM range(9007199254740993)", "aggregate-call"),
-        ("SELECT avg(1.2)", "aggregate-call"),
-        ("SELECT avg(2e0) FROM range(3)", "aggregate-call"),
         ("SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)", "aggregate-call"),
         ("SELECT count(*) FROM range(3) GROUP BY GROUPING SETS ((id),())", "sql-clause"),
         ("SELECT count(*) FROM range(3) GROUP BY CUBE(id)", "sql-clause"),
@@ -268,6 +265,28 @@ fn aggregate_admission() {
         assert!(e.message().contains(&format!("[U-{reason}]")), "{sql}: {e}");
     }
     check("SELECT count(r) FROM (SELECT rand(7) r FROM range(3))", &["3"]);
+    // Native spark.sum@1 / spark.avg@1 now compute exact Spark ANSI behavior directly.
+    let overflow = run("SELECT sum(x) FROM VALUES(9223372036854775807L),(1L),(-1L) t(x)", &[]).unwrap_err();
+    assert!(overflow.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{overflow}");
+    check("SELECT avg(x) FROM VALUES(9007199254740993L),(-9007199254740992L) t(x)", &["0.0"]);
+    check("SELECT avg(1.2)", &["1.20000"]);
+    check("SELECT avg(2e0) FROM range(3)", &["2.0"]);
+    // Compilation-only check for huge range: lowers to external spark.avg@1 without executing.
+    let sess = test_server().session("avg-huge").unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, sql_relation("SELECT avg(0) FROM range(9007199254740993)")).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(q.envelope.nodes.iter().any(|n| matches!(
+        n,
+        goose_plan::PlanNode::Aggregate { aggr_exprs, .. }
+            if aggr_exprs.iter().any(|a| matches!(
+                a,
+                goose_plan::PlanAggExpr::External { namespace, name, .. }
+                    if namespace == "spark" && name == "avg"
+            ))
+    )));
 }
 
 #[test]
@@ -322,7 +341,9 @@ fn aggregate(input: pb::Relation, keys: &[&str], calls: &[&str]) -> pb::Relation
 fn aggregate_connect_and_local_batches() {
     let server = test_server();
     let sess = server.session("aggregate").unwrap();
-    let compile = |rel| emit::emit(bind_relation(&sess, rel)?, "aggregate".into());
+    let compile = |rel| {
+        lower_plan::compile_embedded(bind_relation(&sess, rel)?, &std::sync::atomic::AtomicBool::new(false))
+    };
     let batch = |v| RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(v)) as ArrayRef)]).unwrap();
     let a = batch(vec![Some(3), None]);
     let b = batch(vec![Some(-4), Some(1)]);
@@ -331,7 +352,6 @@ fn aggregate_connect_and_local_batches() {
         schema: None,
     }));
     let q = compile(aggregate(local, &[], &["count(*)", "count(x)", "sum(x)", "avg(x)"])).unwrap();
-    assert!(q.sql.contains("AVG(CAST(") && q.sql.contains(" AS DOUBLE))"), "{}", q.sql);
     assert_eq!(q.schema.field(0).name(), "count(1)");
     assert_eq!(rows(&run_query(q).unwrap()), ["4\t3\t0\t0.0"]);
     let q =
@@ -478,7 +498,11 @@ fn connect_top_k_projects_only_selected_groups() {
         let sorted = ascending(grouped.clone(), expression(key));
         let output = project(sorted, &["1 div (x-1)"]);
         let limit = relation(R::Limit(Box::new(pb::Limit { input: Some(Box::new(output)), limit: 1 })));
-        let result = emit::emit(bind_relation(&sess, limit).unwrap(), "top_k".into()).and_then(run_query);
+        let result = lower_plan::compile_embedded(
+            bind_relation(&sess, limit).unwrap(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .and_then(run_query);
         if key == "y" {
             assert_eq!(rows(&result.unwrap()), ["-1"]);
         } else {
@@ -494,7 +518,11 @@ fn connect_sort_matches_aggregate_output_before_commuting_keys() {
     let sess = server.session("sort-alias").unwrap();
     let grouped = tagged(aggregate(frame(), &["(id+1) AS k"], &["count(1) AS count"]), 11);
     let sort = ascending(grouped, call("+", vec![frame_column("count", 11), expression("1")]));
-    let q = emit::emit(bind_relation(&sess, sort).unwrap(), "sort_alias".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, sort).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     let mut result = rows(&run_query(q).unwrap());
     result.sort();
     assert_eq!(result, ["1\t1", "2\t1", "3\t1"]);
@@ -509,7 +537,11 @@ fn connect_filter_on_aggregate_adds_a_private_having_slot() {
         input: Some(Box::new(grouped)),
         condition: Some(call(">", vec![call("max", vec![expression("id")]), expression("1")])),
     })));
-    let q = emit::emit(bind_relation(&sess, filter).unwrap(), "having".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, filter).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(rows(&run_query(q).unwrap()), ["2\t1"]);
     let err = run("SELECT id FROM range(3) WHERE max(id) > 1", &[]).unwrap_err();
     assert!(err.message().starts_with("[INVALID_WHERE_CONDITION]"), "{err}");
@@ -547,7 +579,11 @@ fn connect_sort_binds_the_input_plan_before_resolving_columns() {
                 null_ordering: NullOrdering::SortNullsLast as i32,
             }],
         })));
-        let q = emit::emit(bind_relation(&sess, sort).unwrap(), "sort".into()).unwrap();
+        let q = lower_plan::compile_embedded(
+            bind_relation(&sess, sort).unwrap(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let b = run_query(q).unwrap();
         let expected = if id == 13 { ["2\t1", "1\t1", "0\t1"] } else { ["2", "1", "0"] };
         assert_eq!(rows(&b), expected, "plan {id}");
@@ -590,12 +626,20 @@ fn connect_count_alias_ordinals_and_invalid_filter() {
             "count(1)",
         ),
     ] {
-        let q = emit::emit(bind_relation(&sess, rel).unwrap(), "count".into()).unwrap();
+        let q = lower_plan::compile_embedded(
+            bind_relation(&sess, rel).unwrap(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(q.schema.field(0).name(), name);
         assert_eq!(rows(&run_query(q).unwrap()), ["3"]);
     }
     let rel = grouped(vec![int(2), expression("id")], vec![alias.clone()]);
-    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "ordinal".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(
         q.schema.fields().iter().map(|f| (f.name().as_str(), f.data_type())).collect::<Vec<_>>(),
         [("2", &A::Int32), ("id", &A::Int64), ("count", &A::Int64)]
@@ -648,7 +692,11 @@ fn local_import_preserves_scalar_widths_dates_and_timestamp_kind() {
     assert!(ntz.message().contains("[U-local]"), "{ntz}");
     let rel =
         aggregate(local(ts.with_timezone("UTC")), &[], &["min(b)", "max(s)", "min(d)", "max(ts)", "sum(n)"]);
-    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "local".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     for (i, t) in
         [A::Int8, A::Int16, A::Date32, A::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), A::Int64]
             .iter()
@@ -669,7 +717,11 @@ fn threaded(rel: pb::Relation, threads: usize) -> Vec<RecordBatch> {
     let options = goose_dataframe::DatabaseOptions::new().with_num_threads(threads);
     let server = crate::tests::test_server_with_options(options);
     let sess = server.session("extended").unwrap();
-    let q = emit::emit(bind_relation(&sess, rel).unwrap(), "extended".into()).unwrap();
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, rel).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     super::tests::run_query_on(&server, q).unwrap()
 }
 
@@ -820,7 +872,7 @@ fn float_keys_have_canonical_bits_but_extrema_keep_the_raw_value() {
     use arrow_array::{Float32Array, Float64Array};
     use arrow_schema::DataType as A;
     for threads in [1, 4] {
-        for (ty, physical, spark) in [(A::Float32, "REAL", "FLOAT"), (A::Float64, "DOUBLE", "DOUBLE")] {
+        for (ty, spark) in [(A::Float32, "FLOAT"), (A::Float64, "DOUBLE")] {
             let local = || {
                 let values = vec![
                     Some(-0.),
@@ -842,18 +894,20 @@ fn float_keys_have_canonical_bits_but_extrema_keep_the_raw_value() {
                     schema: None,
                 }))
             };
-            // EXPLAIN ANALYZE on GooseDB c2f8d66 shows HashAggExec in both
-            // cases at 1 and 4 threads. Sorting raw x does not establish the
-            // ordering on the CASE key required by ordered_for_group_by.
             for sorted in [false, true] {
                 let input = if sorted { ascending(local(), expression("x")) } else { local() };
                 let grouped = aggregate(input, &["x"], &["count(*)"]);
                 let sess = test_server().session("canonical").unwrap();
-                let q =
-                    emit::emit(bind_relation(&sess, grouped.clone()).unwrap(), "canonical".into()).unwrap();
-                assert!(q.sql.contains(&format!("THEN CAST(0 AS {physical}) WHEN is_nan(")), "{}", q.sql);
-                assert!(q.sql.contains("GROUP BY CASE WHEN "), "{}", q.sql);
-                assert_eq!(q.sql.contains("ORDER BY "), sorted, "{}", q.sql);
+                let q = lower_plan::compile_embedded(
+                    bind_relation(&sess, grouped.clone()).unwrap(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .unwrap();
+                assert!(q.envelope.nodes.iter().any(|n| matches!(n, goose_plan::PlanNode::Aggregate { .. })));
+                assert_eq!(
+                    q.envelope.nodes.iter().any(|n| matches!(n, goose_plan::PlanNode::Sort { .. })),
+                    sorted
+                );
                 let b = threaded(grouped, threads);
                 assert_eq!(b[0].schema().field(0).data_type(), &ty);
                 let mut groups = rows(&b);
@@ -937,8 +991,11 @@ fn bounded_reductions_and_decimals() {
     assert!(!types::is_fractional(&T::Decimal(10, 2)));
     let sess = test_server().session("float").unwrap();
     let sql = "SELECT sum(CAST(x AS FLOAT)) FROM VALUES (16777216),(1) t(x)";
-    let q = emit::emit(bind_relation(&sess, sql_relation(sql)).unwrap(), "float".into()).unwrap();
-    assert!(q.sql.contains("SUM(CAST("), "{}", q.sql);
+    let q = lower_plan::compile_embedded(
+        bind_relation(&sess, sql_relation(sql)).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(rows(&run_query(q).unwrap()), ["16777217.0"]);
     check("SELECT sum(x),avg(x) FROM VALUES (1.5e0),(3e0) t(x)", &["4.5\t2.25"]);
     check("SELECT sum(CAST(id AS DOUBLE)),avg(CAST(id AS FLOAT)) FROM range(5)", &["10.0\t2.0"]);
@@ -1049,44 +1106,70 @@ fn filtered_shared_subtrees_and_competing_failures_are_refused() {
 
 #[test]
 fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
-    // Admission only. Never execute this range, even on an unexpected success.
+    // Admission / compilation only. Never execute this 200B-row range.
     let sess = test_server().session("decimal").unwrap();
     for sql in [
         "SELECT SUM(CAST(CAST(id % 100000000 AS DECIMAL(8,0)) AS DECIMAL(38,0))) FROM range(200000000000)",
         "SELECT SUM(CAST(x AS DECIMAL(38,0))) FROM
          (SELECT CAST(id % 100000000 AS DECIMAL(8,0)) x FROM range(200000000000))",
     ] {
+        // Static SQL-era proof still rejects unproved huge widened decimal sum...
+        let mut read_strict = bind_relation(&sess, sql_relation(sql)).unwrap();
+        let err = crate::analyze::place::place(&mut read_strict).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert!(err.message().contains("[U-aggregate-call]"), "{sql}: {err}");
+
+        // ...while goose-plan lowers it directly to the checked spark.sum@1 UDAF.
         let read = bind_relation(&sess, sql_relation(sql)).unwrap();
-        let Err(e) = emit::emit(read, "decimal".into()) else { panic!("{sql}") };
-        assert_eq!(e.code(), tonic::Code::Unimplemented);
-        assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
+        let compiled = lower_plan::compile_embedded(read, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(compiled.envelope.nodes.iter().any(|n| matches!(
+            n,
+            goose_plan::PlanNode::Aggregate { aggr_exprs, .. }
+                if aggr_exprs.iter().any(|a| matches!(
+                    a,
+                    goose_plan::PlanAggExpr::External { namespace, name, .. }
+                        if namespace == "spark" && name == "sum"
+                ))
+        )));
     }
 }
 
 #[test]
 fn numeric_proofs_never_assume_filter_selectivity_or_final_only_overflow_checks() {
+    // Unproved DISTINCT aggregates and signed-zero float MIN/MAX still fail closed.
     for sql in [
-        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 WHEN 1 THEN 1 ELSE -1 END) FROM range(0,3,1,1)",
-        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 ELSE 1 END) FROM range(0,2,1,1)",
-        "SELECT sum(9223372036854775807L) FILTER (WHERE id=0) FROM range(2)",
         "SELECT avg(DISTINCT x) FROM VALUES(9007199254740992L),(9007199254740993L) t(x)",
-        "SELECT sum(x) FROM VALUES(1e16),(1e0),(-1e16) t(x)",
-        "SELECT avg(x) FROM VALUES (CAST(0 AS DOUBLE)),(2e0),(CAST(4 AS DOUBLE)) t(x)",
-        "SELECT avg(1e0) FILTER (WHERE id=1) FROM range(3)",
-        "SELECT sum(1/d) FILTER (WHERE p) FROM VALUES (true,2e0),(false,0e0),(false,0e0) t(p,d)",
-        "SELECT avg(CAST(id AS DOUBLE)) FROM range(4000000000000000,4000000000000003)",
         "SELECT max(CAST(x AS FLOAT)) FROM VALUES (-0e0),(0e0) t(x)",
         "SELECT min(x) FILTER (WHERE x<>0e0) FROM VALUES (-0e0),(0e0) t(x)",
-        "SELECT sum(50000000000000000000000000000000000000) FROM range(2)",
-        "SELECT sum(49999999999999999999999999999999999999) FROM range(2)",
-        "SELECT sum(CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(2)",
-        "SELECT sum(99999999999999999999999999999999999999) FROM range(10)",
-        "SELECT avg(CAST(1 AS DECIMAL(33,25)))",
         "SELECT avg(DISTINCT 1.2)",
     ] {
         let e = run(sql, &[]).expect_err(sql);
         assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
     }
+    // Non-distinct SUM/AVG now run through native spark.sum@1 / spark.avg@1 with exact
+    // intermediate overflow detection and Spark decimal/float semantics.
+    for sql in [
+        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 WHEN 1 THEN 1 ELSE -1 END) FROM range(0,3,1,1)",
+        "SELECT sum(CASE id WHEN 0 THEN 9223372036854775807 ELSE 1 END) FROM range(0,2,1,1)",
+        "SELECT sum(50000000000000000000000000000000000000) FROM range(2)",
+        "SELECT sum(99999999999999999999999999999999999999) FROM range(10)",
+    ] {
+        let e = run(sql, &[]).expect_err(sql);
+        assert!(e.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{sql}: {e}");
+    }
+    check("SELECT sum(9223372036854775807L) FILTER (WHERE id=0) FROM range(2)", &["9223372036854775807"]);
+    check("SELECT avg(x) FROM VALUES (CAST(0 AS DOUBLE)),(2e0),(CAST(4 AS DOUBLE)) t(x)", &["2.0"]);
+    check("SELECT avg(1e0) FILTER (WHERE id=1) FROM range(3)", &["1.0"]);
+    check("SELECT sum(1/d) FILTER (WHERE p) FROM VALUES (true,2e0),(false,0e0),(false,0e0) t(p,d)", &["0.5"]);
+    // 4e15 + (4e15+1) + (4e15+2) = 1.2e16+3 rounds to 1.2e16+4 in f64 (ULP=2); /3 rounds to .5 (ULP=0.5).
+    check("SELECT avg(CAST(id AS DOUBLE)) FROM range(4000000000000000,4000000000000003)", &["4000000000000001.5"]);
+    check(
+        "SELECT sum(49999999999999999999999999999999999999) FROM range(2)",
+        &["99999999999999999999999999999999999998"],
+    );
+    check("SELECT sum(CAST(4611686018427387904L AS DECIMAL(38,0))) FROM range(2)", &["9223372036854775808"]);
+    check("SELECT avg(CAST(1 AS DECIMAL(33,25)))", &["1.00000000000000000000000000000"]);
 }
 
 #[test]
@@ -1109,13 +1192,28 @@ fn aggregate_local_bounds_include_every_float_and_decimal_batch() {
     let rel = aggregate(local(batch(1.25, -175)), &[], &["min(x)", "max(x)", "sum(d)", "count(DISTINCT d)"]);
     assert_eq!(rows(&threaded(rel, 4)), ["-2.5\t1.25\t-0.25\t2"]);
     let sess = test_server().session("bounds").unwrap();
-    for measure in ["min(x)", "sum(d)"] {
-        let rel = aggregate(local(batch(-0.0, 5 * 10i128.pow(37))), &[], &[measure]);
-        let Err(e) = emit::emit(bind_relation(&sess, rel).unwrap(), "bounds".into()) else {
-            panic!("{measure}")
-        };
-        assert!(e.message().contains("[U-aggregate-call]"), "{e}");
-    }
+    // Float MIN/MAX still inspects every batch for signed zero (-0.0) and rejects [U-aggregate-call].
+    let rel_min = aggregate(local(batch(-0.0, 5 * 10i128.pow(37))), &[], &["min(x)"]);
+    let Err(e) = lower_plan::compile_embedded(
+        bind_relation(&sess, rel_min).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    ) else {
+        panic!("min(x)")
+    };
+    assert!(e.message().contains("[U-aggregate-call]"), "{e}");
+
+    // Decimal SUM now runs through spark.sum@1: exact value when within Decimal(38,2),
+    // and [ARITHMETIC_OVERFLOW] when the second batch pushes the sum past 10^38 - 1.
+    let rel_ok = aggregate(local(batch(-0.0, 5 * 10i128.pow(37))), &[], &["sum(d)"]);
+    assert_eq!(rows(&threaded(rel_ok, 4)), ["500000000000000000000000000000000001.50"]);
+    let rel_ov = aggregate(local(batch(0.0, 10i128.pow(38) - 1)), &[], &["sum(d)"]);
+    let q_ov = lower_plan::compile_embedded(
+        bind_relation(&sess, rel_ov).unwrap(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let e_ov = run_query(q_ov).unwrap_err();
+    assert!(e_ov.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{e_ov}");
 }
 
 #[test]

@@ -22,7 +22,7 @@ pub async fn execute_plan(
     // PySpark requests reattachable execution by default. Successful streams
     // always send ResultComplete, and no responses are retained for replay.
     let op = req.operation_id.unwrap_or_else(|| server.new_id());
-    Ok(Response::new(stream(server.backend.clone(), sess, req.session_id, op, op_type, server.new_id())))
+    Ok(Response::new(stream(server.backend.clone(), sess, req.session_id, op, op_type)))
 }
 
 pub async fn analyze_plan(
@@ -39,7 +39,7 @@ pub async fn analyze_plan(
             };
             let op = Operation::snapshot(&sess).map_err(numbered)?;
             self::analyze(&server.backend, &op, rel, |read, preview| {
-                let schema = if preview.is_some() { preview::schema() } else { emit::schema(&read)? };
+                let schema = if preview.is_some() { preview::schema() } else { lower_plan::schema(&read)? };
                 Ok(aresp::Result::Schema(aresp::Schema { schema: Some(spark_struct(schema.fields())?) }))
             })
             .await
@@ -151,7 +151,7 @@ async fn analyze<T: Send + 'static>(
                 offset: 0,
                 order: vec![],
             });
-            Some(preview::Preview::new(&s, emit::schema(&read)?.as_ref())?)
+            Some(preview::Preview::new(&s, lower_plan::schema(&read)?.as_ref())?)
         } else {
             None
         };
@@ -183,7 +183,6 @@ async fn execute<F: Future<Output = Result<(), Status>>>(
     sess: Arc<Sess>,
     backend: GooseBackend,
     plan: pb::plan::OpType,
-    nonce: String,
     mut send: impl FnMut(ResponseType) -> F,
 ) -> Result<(), Status> {
     use pb::plan::OpType;
@@ -196,7 +195,7 @@ async fn execute<F: Future<Output = Result<(), Status>>>(
     let target = backend.clone();
     let cancelled = op.cancelled.clone();
     let (q, preview) = analyze(&backend, &op, rel, move |read, preview| {
-        Ok((target.emit(read, nonce, &cancelled)?, preview))
+        Ok((target.compile(read, &cancelled)?, preview))
     })
     .await?;
     let running = backend.start(&op, sess, q).await?;
@@ -244,7 +243,6 @@ pub fn stream(
     session_id: String,
     op: String,
     plan: pb::plan::OpType,
-    nonce: String,
 ) -> ResponseStream {
     let started = std::time::Instant::now();
     // A SQL command returns a lazy relation. Only its subsequent Root is a read.
@@ -288,7 +286,7 @@ pub fn stream(
                 log::debug!(target: "goose_connect", phase = "execute"; "response_channel_closed");
                 return Ok(tonic::Code::Cancelled);
             }
-            result = execute(sess, backend, plan, nonce, &mut send) => result?,
+            result = execute(sess, backend, plan, &mut send) => result?,
         }
         send(ResponseType::ResultComplete(Default::default())).await.map(|()| tonic::Code::Ok)
     });
@@ -331,7 +329,7 @@ pub(crate) mod tests {
                 let op = Operation::snapshot(&sess).unwrap();
                 let plan = from_sql::parse_query("SELECT id AS user_id FROM range(1000000)").unwrap();
                 let read = analyze::analyze(plan, &op.conf, &Default::default()).unwrap();
-                let q = emit::emit(read, server.new_id()).unwrap();
+                let q = lower_plan::compile_embedded(read, &op.cancelled).unwrap();
                 let preview = show.then(|| {
                     let request = pb::ShowString { num_rows: 2, ..Default::default() };
                     preview::Preview::new(&request, &q.schema).unwrap()
@@ -423,7 +421,6 @@ pub(crate) mod tests {
             "late".into(),
             server.new_id(),
             pb::plan::OpType::Root(sql_relation("SELECT 10 DIV (id-999999) FROM range(1000000)")),
-            server.new_id(),
         );
         let mut batches = 0;
         loop {
@@ -502,7 +499,6 @@ pub(crate) mod tests {
             sess,
             server.backend.clone(),
             pb::plan::OpType::Root(sql_relation(sql)),
-            server.new_id(),
             |response| std::future::ready(collect_batch(response, &mut batches)),
         ))?;
         Ok(batches)
@@ -516,11 +512,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    pub(crate) fn run_query(q: emit::Executable) -> Result<Vec<RecordBatch>, Status> {
+    pub(crate) fn run_query(q: lower_plan::CompiledPlan) -> Result<Vec<RecordBatch>, Status> {
         run_query_on(&test_server(), q)
     }
 
-    pub(super) fn run_query_on(server: &Server, q: emit::Executable) -> Result<Vec<RecordBatch>, Status> {
+    pub(super) fn run_query_on(server: &Server, q: lower_plan::CompiledPlan) -> Result<Vec<RecordBatch>, Status> {
         let sess = server.session("file")?;
         let op = Operation::snapshot(&sess)?;
         block_on(async {
@@ -1197,8 +1193,12 @@ pub(crate) mod tests {
                 values
             );
         }
+        // Under goose-plan placement, `id > 0` guards `x = 1 DIV id` left-to-right without
+        // hoisting `IS NOT NULL(x)` ahead of `id > 0`, matching Spark 4.3.0 (`c_cr3_codex_a31`).
         let sql = "SELECT x,r>=0 FROM (SELECT id,1 DIV id x,rand(7) r FROM range(3)) WHERE id>0 AND x>0";
-        assert!(run(sql, &[]).unwrap_err().message().contains("U-notnull-guard"));
+        let b = run(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int64Type>().values().as_ref(), &[1]);
+        assert_eq!(b[0].column(1).as_boolean().value(0), true);
         for (sql, rows) in [
             ("SELECT * FROM (SELECT id,10 DIV (id-2) x FROM range(5) LIMIT 3) WHERE id<>2", 2),
             ("SELECT * FROM (SELECT id,10 DIV (id-1) x FROM range(3) OFFSET 2) WHERE id>0", 1),

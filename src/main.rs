@@ -2,7 +2,6 @@ mod analyze;
 mod backend;
 #[cfg(feature = "e1")]
 mod e1;
-mod emit;
 #[cfg(test)]
 mod engine_tests;
 mod errors;
@@ -12,13 +11,17 @@ mod from_sql;
 mod ir;
 mod logging;
 mod logical;
+mod lower_plan;
+#[cfg(test)]
+mod plan_backend;
 mod read;
 mod reject;
 #[path = "functions/mod.rs"]
 mod scalar;
-mod scan_emit;
 mod sources;
 mod types;
+
+use goose_connect::spark_kernels;
 
 #[allow(clippy::all)]
 pub mod pb {
@@ -447,8 +450,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             GooseBackend::Remote(Arc::new(CoordinatorClient::new(config)?))
         }
         None => {
-            let db = Database::open(":memory:", DatabaseOptions::new())
-                .map_err(|e| format!("{e:?}"))?;
+            let db = Database::open(
+                ":memory:",
+                DatabaseOptions::new().with_udf_registry(spark_kernels::spark_udf_registry()),
+            )
+            .map_err(|e| format!("{e:?}"))?;
             #[cfg(feature = "e1")]
             e1::register(&db)?;
             GooseBackend::Embedded(db)
@@ -516,7 +522,11 @@ mod tests {
     }
 
     pub(super) fn test_server_with_options(options: DatabaseOptions) -> Server {
-        let db = Database::open(":memory:", options).unwrap();
+        let db = Database::open(
+            ":memory:",
+            options.with_udf_registry(spark_kernels::spark_udf_registry()),
+        )
+        .unwrap();
         #[cfg(feature = "e1")]
         e1::register(&db).unwrap();
         Server { backend: GooseBackend::Embedded(db), sessions: Mutex::default(), ids: AtomicU64::new(0) }

@@ -24,9 +24,6 @@ async fn exercise() {
     success["routing_mode"] = json!("DistributedCluster");
     let mut running = record("RUNNING");
     running["routing_mode"] = json!("sentinel_route");
-    let mut failed = record("FAILED");
-    failed["routing_mode"] = json!("LocalScaleUp");
-    failed["error_code"] = json!("invalid_request");
     let (server, requests) = mock(
         config,
         vec![
@@ -37,7 +34,7 @@ async fn exercise() {
             control(202, running),
             stalled(ARROW),
             control(500, json!({"error":"sentinel_cleanup"})),
-            control(200, failed),
+            control(400, json!({"error":{"code":"invalid_request","message":"sentinel_describe"}})),
         ],
     );
 
@@ -46,7 +43,8 @@ async fn exercise() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0].headers()[header::AUTHORIZATION], "Bearer sentinel_token");
-        assert!(request_body(&requests[0])["sql"].as_str().unwrap().contains("sentinel_sql"));
+        assert!(requests[0].url().path().ends_with("/catalog/describe"));
+        assert!(request_body(&requests[0])["table"].as_str().unwrap().contains("sentinel_sql"));
     }
     let (rows, result) = observe(&server, RANGE).await;
     result.unwrap();
@@ -58,7 +56,7 @@ async fn exercise() {
     wait_for(&requests, 7).await;
     assert_eq!(requests.lock().unwrap()[6].method(), Method::DELETE);
 
-    // Three leaves, two scan keys and one canonical Coordinator probe.
+    // Three leaves, two scan keys and one canonical Coordinator describe call.
     let plan = from_sql::parse_query(
         "SELECT * FROM main.t UNION ALL SELECT * FROM main.t UNION ALL SELECT * FROM other.t",
     )
@@ -109,10 +107,8 @@ fn check_events(output: &str, level: &str, format: &str) {
         json!({"level":"INFO","event":"read_finished","backend":"remote","rows":3,"status_code":0}),
         json!({"level":"INFO","event":"read_finished","backend":"remote","rows":0,"status_code":1}),
         json!({"level":"INFO","event":"read_finished","backend":"embedded","rows":0,"status_code":13}),
-        json!({"level":"DEBUG","event":"remote_job_finished","routing_mode":"unknown","status_code":3}),
         json!({"level":"DEBUG","event":"remote_job_finished","routing_mode":"DistributedCluster","status_code":0}),
         json!({"level":"DEBUG","event":"remote_job_finished","routing_mode":"unknown","status_code":1}),
-        json!({"level":"DEBUG","event":"remote_job_finished","routing_mode":"LocalScaleUp","status_code":3}),
         json!({"level":"DEBUG","event":"discovery_finished","unique_targets":1,"leaf_count":3}),
         json!({"level":"DEBUG","event":"response_channel_closed","phase":"execute"}),
     ];
