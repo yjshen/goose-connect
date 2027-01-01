@@ -54,10 +54,8 @@ def rejection(s, reason):
         reader = reader.schema("a string")
     if reason == "parquet-option":
         reader = reader.option("mergeSchema", "true")
-    if reason == "scan-raise-anchor":
-        reader = reader.schema("missing int")
     df = reader.parquet(str(root))
-    expr = {"draw-scan": "rand()", "seed-source": "rand(7)", "scan-raise-anchor": "1 DIV 0"}.get(reason)
+    expr = {"draw-scan": "rand()", "seed-source": "rand(7)"}.get(reason)
     return df.selectExpr(expr) if expr else df
 
 

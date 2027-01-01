@@ -134,7 +134,6 @@ impl PreparedScan for RemoteRequest {
                 inputs: vec![ScanInput::Remote(guard.target.clone())].into(),
                 guards: vec![ExecutionGuard::RemoteSchema(guard)].into(),
                 columns,
-                row_anchor: None,
                 bounds: None,
                 first_fields,
             },

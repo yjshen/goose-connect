@@ -319,25 +319,6 @@ pub struct ScanColumn {
     pub indices: Arc<[Option<usize>]>,
 }
 
-impl ScanColumn {
-    pub fn can_anchor(&self) -> bool {
-        matches!(
-            self.ty,
-            T::Boolean
-                | T::Byte
-                | T::Short
-                | T::Int
-                | T::Long
-                | T::Float
-                | T::Double
-                | T::Date
-                | T::Timestamp
-                | T::Decimal(..)
-                | T::String
-        ) && self.names.iter().all(Option::is_some)
-    }
-}
-
 /// Optional evidence for numeric aggregate admission, independent of order.
 /// Parquet assumes the writer reported truthful row counts and exact signed
 /// extrema for every contributing row group. We check footer consistency and
@@ -349,13 +330,11 @@ pub struct ScanBounds {
 }
 
 /// A scan is an unordered union of projected inputs with no implicit ordinal.
-/// Column IDs and physical anchor candidates survive projection pruning.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scan {
     pub inputs: Arc<[ScanInput]>,
     pub guards: Arc<[ExecutionGuard]>,
     pub columns: Vec<ScanColumn>,
-    pub row_anchor: Option<Id>,
     pub bounds: Option<ScanBounds>,
     /// Physical column 0 `(name, type)` per input, retained across projection
     /// pruning so row-count-only scans still emit mandatory `expected_schema`.

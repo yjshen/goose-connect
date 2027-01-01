@@ -22,6 +22,10 @@ pub(crate) mod vec_util;
 pub use agg::{SparkAggMode, SparkAggPayload};
 pub use bitwise::BitGetPayload;
 pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
+#[doc(hidden)]
+pub use decimal::{
+    decimal_add_sub, decimal_cast, decimal_div, decimal_int_div, decimal_mod_fold, decimal_mul,
+};
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
 pub use string::{

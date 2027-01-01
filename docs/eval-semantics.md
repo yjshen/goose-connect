@@ -44,10 +44,10 @@ For every successful query, the following guarantees apply.
 - Sort ties may appear in any order for successful result comparison (peer-aware comparator). Queries without top-level `ORDER BY` are compared as multisets (except where `LIMIT`/`OFFSET` constrains an ordered prefix).
 - Specified Spark semantics are preserved verbatim: decimal precision/rounding, `NaN = NaN`, `-0.0`, whitespace-trimming casts, ANSI overflow/cast rules.
 - **Value-changing Spark optimizer/execution quirks (rejected, never imitated)**:
-  - `U-cast-chain`: lossy inner widening cast in `Cast(Cast(e, t1), t2)`.
   - `U-range-overflow`: extreme `Range` bounds whose end depends on codegen / partitioning.
   - `U-element-at-null-index`: `element_at` with NULL index where Spark's non-nullable path diverges between codegen and interpreted mode.
-- **Documented Spark 4.3.0 arithmetic & canonicalization bugs (never imitated; sound contract semantics preserved)**:
+- **Documented Spark 4.3.0 arithmetic, cast, & canonicalization bugs (never imitated; sound contract semantics preserved)**:
+  - Spark `SimplifyCasts` collapsing lossy `INT`/`LONG -> FLOAT -> DOUBLE` cast chains (`expressions.scala:1157-1180`, `isWiderCast`); Goose preserves exact IEEE-754 single-precision narrowing.
   - Spark `ReorderAssociativeOperator` on ANSI/TRY integral `Add`/`Multiply` (including mixed-`evalMode` overwrite `TODO` bug) — see §3 below (`D10-ansi-overflow-reassoc`).
   - Spark `Add.canonicalized` / `Multiply.canonicalized` asserting associativity for IEEE-754 floats and ANSI/TRY integers — see §3 below.
   - Spark `SimplifyConditionals` signed-zero folding via Scala boxed `Literal.equals` — see §3 below (`D9-signed-zero-fold`).
@@ -147,10 +147,10 @@ Every evaluation of an expression on a row produces either a Spark value or `⊥
   eliminates undemanded work before scheduling. A sort supplies no ordinal
   for seeded draws (`U-seed-source`). Live volatile scan projections would
   require unbounded materialization and give `U-draw-scan`.
-- Only a surviving `Raise` needs a row anchor. Prefer a live conversion-safe
-  physical scalar present in every file, keeping one hidden if necessary.
-  Reject with `U-scan-raise-anchor` if none exists. A zero-input-column
-  projection can otherwise use `SELECT 1 AS _row` to preserve multiplicity.
+- GooseDB's `ConstantFolding` never folds `ExternalScalar` (`spark.raise_error`),
+  and zero-column scans retain physical row multiplicity (known-empty files lower
+  to a zero-row `Values`, non-empty scans project a physical column for row count).
+  No separate scan row-anchor gate is needed.
 - For unordered `LIMIT n`, check cardinality `min(n, full_len)` and multiset
   inclusion in the full result. With ties, also compare the ordered key prefix
   against Spark, allowing different rows with equal keys.

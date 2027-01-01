@@ -52,7 +52,7 @@ For every query `goose-connect` answers without error or rejection, column names
 - Unbounded `collect()` and `toLocalIterator()` without a top-level `ORDER BY` guarantee the row multiset, including duplicates. `take`, `LIMIT` and `OFFSET` use the source ordinal for an unsorted prefix. Explicit sort peers can appear in any order.
 - `IF(NULL, 1, 2)` returns `2`. An untyped NULL predicate in `WHERE` or `CASE WHEN` still fails analysis.
 - Under full demand, a deterministic filter runs before a sort. The planner rechecks partial keys after filtering and rejects unproved comparator demand with `U-sort-key-lazy`.
-- **Value-sensitive rejections**: `U-cast-chain`, `U-range-overflow`, `U-element-at-null-index`. See the [ledger](divergences.md) for examples.
+- **Value-sensitive rejections**: `U-range-overflow`, `U-element-at-null-index`. See the [ledger](divergences.md) for examples.
 
 ---
 

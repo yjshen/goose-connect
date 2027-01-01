@@ -16,8 +16,8 @@ use goose_vector::{AlignedBuffer, FlatVector, MutableBitmap, MutableBuffer, Vect
 use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind};
 
 use super::decimal::{
-    MAX_DECIMAL_U128, POW10_I128, decimal_add_sub, decimal_arith_output_type, decimal_div,
-    decimal_mod, decimal_mul,
+    DecimalModError, MAX_DECIMAL_U128, POW10_I128, decimal_add_sub, decimal_arith_output_type,
+    decimal_div, decimal_mod, decimal_mul,
 };
 use super::raise_error::decimal_str_param;
 use super::vec_util::{DecimalSlice, flat_decimal_slice};
@@ -390,6 +390,19 @@ impl ArithKind {
         }
     }
 
+    fn division_impossible_error() -> UdfValueError {
+        UdfValueError::Structured {
+            code: ErrorCode::Overflow,
+            message: "Division impossible".into(),
+            detail: UserErrorDetail {
+                error_class: "ArithmeticException".into(),
+                sqlstate: None,
+                exception_kind: Some(SparkExceptionKind::PlainArithmetic.wire_name().into()),
+                parameters: Vec::new(),
+            },
+        }
+    }
+
     fn divide_by_zero_error(self) -> UdfValueError {
         let condition = if matches!(self, Self::Mod) {
             "REMAINDER_BY_ZERO"
@@ -588,6 +601,12 @@ impl ScalarUdf for SparkArithUdf {
             .into());
         };
         let is_try = self.kind.is_try();
+        let decimal_mod_can_raise_division_impossible = matches!(
+            arith_type,
+            ArithType::Decimal { lhs_p, lhs_s, rhs_s, .. }
+                if matches!(self.kind, ArithKind::Mod | ArithKind::TryMod)
+                    && i32::from(lhs_p) - i32::from(lhs_s) + i32::from(rhs_s) >= 40
+        );
         let infallible_narrow_decimal = matches!(
             arith_type,
             ArithType::Decimal { out_p, .. }
@@ -597,7 +616,9 @@ impl ScalarUdf for SparkArithUdf {
         let facts = UdfFacts {
             return_type: arith_type.return_type(),
             volatility: Volatility::Immutable,
-            fallibility: if is_try || infallible_narrow_decimal {
+            fallibility: if (is_try && !decimal_mod_can_raise_division_impossible)
+                || infallible_narrow_decimal
+            {
                 Fallibility::Infallible
             } else {
                 Fallibility::Fallible
@@ -1025,7 +1046,12 @@ fn eval_decimal(
                 ArithKind::Mod => match decimal_mod(a, lhs_s, b, rhs_s, out_p, out_s) {
                     Ok(Some(v)) => v,
                     Ok(None) => return Err(dec_ovf("%").into()),
-                    Err(()) => return Err(kind.divide_by_zero_error().into()),
+                    Err(DecimalModError::DivideByZero) => {
+                        return Err(kind.divide_by_zero_error().into());
+                    }
+                    Err(DecimalModError::DivisionImpossible) => {
+                        return Err(ArithKind::division_impossible_error().into());
+                    }
                 },
                 _ => unreachable!(),
             };
@@ -1048,7 +1074,13 @@ fn eval_decimal(
             ArithKind::TrySub => decimal_add_sub(a, lhs_s, b, rhs_s, true, out_p, out_s),
             ArithKind::TryMul => decimal_mul(a, lhs_s, b, rhs_s, out_p, out_s),
             ArithKind::TryDiv => decimal_div(a, lhs_s, b, rhs_s, out_p, out_s).ok().flatten(),
-            ArithKind::TryMod => decimal_mod(a, lhs_s, b, rhs_s, out_p, out_s).ok().flatten(),
+            ArithKind::TryMod => match decimal_mod(a, lhs_s, b, rhs_s, out_p, out_s) {
+                Ok(v) => v,
+                Err(DecimalModError::DivideByZero) => None,
+                Err(DecimalModError::DivisionImpossible) => {
+                    return Err(ArithKind::division_impossible_error().into());
+                }
+            },
             _ => unreachable!(),
         };
         match res {

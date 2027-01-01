@@ -361,7 +361,7 @@ class Gate(unittest.TestCase):
     def test_runner_includes_standalone_probes_by_default_and_by_name(self):
         reference = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         standalone = probes.REASONS.keys() | probes.CONTROLS.keys()
-        self.assertEqual(len(standalone), 51)
+        self.assertEqual(len(standalone), 55)
         self.assertEqual(probes.REASONS["c_probe_agg_filter"], "U-agg-filter")
         self.assertNotIn("c_probe_source_root", standalone)
         with TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):
@@ -495,6 +495,22 @@ class Gate(unittest.TestCase):
         mech = {"mechanism": "between-with-hoist", "provenance": "no-ansi.jsonl", "expected": ok_row}
         self.assertEqual(diff["classify"]("c_demo", ok_row, div_err, div_err, mechanism=mech), ("B-mechanism", None))
         self.assertEqual(diff["classify"]("c_demo", rows(2), div_err, div_err, mechanism=mech), ("mismatch", None))
+        # eager-scalar-subquery permits ONLY the exact SubqueryExec awaitResult INTERNAL wrapper,
+        # and rejects other RUNTIME_ERRORS (e.g. CAST_INVALID_INPUT, ARITHMETIC_OVERFLOW).
+        subq_err = error("INTERNAL", "Exception thrown in awaitResult: ")
+        subq_mech = {"mechanism": "eager-scalar-subquery", "provenance": "no-ansi.jsonl", "expected": ok_row}
+        self.assertEqual(diff["classify"]("c_subq", ok_row, subq_err, subq_err, mechanism=subq_mech), ("B-mechanism", None))
+        self.assertEqual(diff["classify"]("c_subq", rows(2), subq_err, subq_err, mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, subq_err, subq_err, mechanism=mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, error("INTERNAL", "other"), error("INTERNAL", "other"), mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, error("INTERNAL", "Exception thrown in awaitResult: unrelated timeout"), error("INTERNAL", "Exception thrown in awaitResult: unrelated timeout"), mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, error("INTERNAL", "prefix Exception thrown in awaitResult: "), error("INTERNAL", "prefix Exception thrown in awaitResult: "), mechanism=subq_mech), ("mismatch", None))
+        cast_err = error("CAST_INVALID_INPUT", "bad cast")
+        ovf_err = error("ARITHMETIC_OVERFLOW", "overflow")
+        self.assertEqual(diff["classify"]("c_subq", ok_row, cast_err, cast_err, mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, ovf_err, ovf_err, mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, subq_err, cast_err, mechanism=subq_mech), ("mismatch", None))
+        self.assertEqual(diff["classify"]("c_subq", ok_row, subq_err, ovf_err, mechanism=subq_mech), ("mismatch", None))
         # Stale witness / stale mechanism fails closed if Goose regresses to Spark's error
         with redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "stale ansi-witness"):

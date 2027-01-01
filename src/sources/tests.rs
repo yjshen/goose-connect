@@ -53,7 +53,6 @@ impl PreparedScan for PreparedMock {
                     indices: vec![Some(0)].into(),
                 }],
                 bounds: None,
-                row_anchor: None,
                 first_fields: vec![Some(("value".into(), T::Int))].into(),
             },
             attrs: vec![Attr { id, name: "x".into(), ty: T::Int, nullable: true, qualifier: None }],

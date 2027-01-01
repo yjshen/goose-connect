@@ -372,7 +372,7 @@ impl Binder<'_> {
             labels.push("1".into());
         } else {
             for arg in args {
-                let (label, mut x) = self.bind_expr(arg, None, filter.as_ref().map(|_| func))?;
+                let (label, mut x) = self.bind_expr(arg, None)?;
                 labels.push(label);
                 // Use the scalar Spark parser, including its ANSI and hex-float
                 // handling. Implicit casts never enter the display name.

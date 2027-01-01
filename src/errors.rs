@@ -51,6 +51,7 @@ pub fn unsupported_status(id: &str, msg: impl Into<String>) -> Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparkExceptionKind {
     Arithmetic,
+    PlainArithmetic,
     NumberFormat,
     DateTime,
     ArrayIndexOutOfBounds,
@@ -69,6 +70,7 @@ impl SparkExceptionKind {
         use SparkExceptionKind::*;
         let mut classes = match self {
             Arithmetic => vec!["org.apache.spark.SparkArithmeticException", "java.lang.ArithmeticException"],
+            PlainArithmetic => vec!["java.lang.ArithmeticException"],
             NumberFormat => vec![
                 "org.apache.spark.SparkNumberFormatException",
                 "java.lang.NumberFormatException",
@@ -108,6 +110,7 @@ impl SparkExceptionKind {
         use SparkExceptionKind::*;
         match self {
             Arithmetic => "SparkArithmeticException",
+            PlainArithmetic => "ArithmeticException",
             NumberFormat => "SparkNumberFormatException",
             DateTime => "SparkDateTimeException",
             ArrayIndexOutOfBounds => "SparkArrayIndexOutOfBoundsException",
@@ -127,7 +130,8 @@ impl SparkExceptionKind {
         use SparkExceptionKind::*;
         let short = name.rsplit('.').next().unwrap_or(name);
         match short {
-            "SparkArithmeticException" | "ArithmeticException" => Arithmetic,
+            "SparkArithmeticException" => Arithmetic,
+            "ArithmeticException" => PlainArithmetic,
             "SparkNumberFormatException" | "NumberFormatException" => NumberFormat,
             "SparkDateTimeException" | "DateTimeException" => DateTime,
             "SparkArrayIndexOutOfBoundsException" | "ArrayIndexOutOfBoundsException" => {
@@ -424,17 +428,21 @@ impl SparkError {
             .as_deref()
             .map(SparkExceptionKind::from_wire_name)
             .unwrap_or(SparkExceptionKind::Runtime);
+        let is_plain = matches!(
+            exception_kind,
+            SparkExceptionKind::PlainArithmetic | SparkExceptionKind::PlainIllegalArgument
+        );
         let prefix = format!("[{}] ", detail.error_class);
         let stripped = fallback_message.strip_prefix(&prefix).unwrap_or(fallback_message);
         let message = if !stripped.is_empty() {
             stripped.to_owned()
-        } else if !is_rejection && let Some((_, template, _)) = definition(&detail.error_class) {
+        } else if !is_rejection && !is_plain && let Some((_, template, _)) = definition(&detail.error_class) {
             substitute_template(template, &detail.parameters)
         } else {
             detail.error_class.clone()
         };
         let sql_state = detail.sqlstate.clone().map(Cow::Owned).or_else(|| {
-            (!is_rejection)
+            (!is_rejection && !is_plain)
                 .then(|| definition(&detail.error_class).and_then(|(s, _, _)| s.map(Cow::Borrowed)))
                 .flatten()
         });
@@ -466,6 +474,21 @@ impl SparkError {
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);
+        }
+        if self.exception_kind == SparkExceptionKind::PlainArithmetic {
+            let classes = self.exception_kind.classes();
+            return status(
+                Code::Internal,
+                self.message,
+                ErrorInfo {
+                    reason: classes[0].into(),
+                    domain: "org.apache.spark".into(),
+                    metadata: HashMap::from([(
+                        "classes".into(),
+                        serde_json::to_string(&classes).expect("class names"),
+                    )]),
+                },
+            );
         }
         let mut message = self.to_string();
         message.truncate(message.floor_char_boundary(2048));

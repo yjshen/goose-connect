@@ -49,16 +49,13 @@ def legacy_days(s):
 
 # Each probe must return its exact numbered refusal. None counts as a Spark pass.
 REJECTIONS = {
-    # Spark codegen can hoist the common cast above both false predicates.
-    "U-agg-filter": "SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) "
-                    "FROM VALUES (false,false,'bad'),(true,true,'1') t(p,q,s)",
-    "U-aggregate-call": "SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)",
+    "U-agg-filter": "SELECT lag(id) FILTER (WHERE id > 0) OVER (ORDER BY id) FROM range(3)",
+    "U-aggregate-call": "SELECT COUNT(id + 9223372036854775807) FROM range(2)",
     "U-comparison-type": lambda s: required_array(s, "a = a"),
+    "U-constant-fold": "SELECT id FROM range(3) WHERE 1 DIV id > 0 AND (length('ab') = 3)",
     "U-expansion": "SELECT '" + "x" * (1 << 20) + "'",
     "U-star": "SELECT count(t.*) FROM range(2) t",
     "U-binary-substring": binary_substring,
-    "U-cast-chain": "SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(x AS FLOAT) f FROM "
-                    "(SELECT IF(rand()<0.5e0,16777217L,16777219L) x FROM range(1)) a) b",
     "U-concat-ws-array": lambda s: required_array(s, "concat_ws(',', a)"),
     "U-constant-argument": "SELECT to_date('2000-01-01', fmt) FROM VALUES ('yyyy-MM-dd') t(fmt)",
     "U-date-add-string-days": legacy_days,
@@ -78,6 +75,7 @@ REJECTIONS = {
     "U-sort-key-lazy": "SELECT id FROM (SELECT id FROM range(3) ORDER BY 1 DIV id) "
                        "WHERE CAST(CAST(id AS STRING) AS INT) > 0",
     "U-strict-math": "SELECT ln(3e0)",
+    "U-subquery": "SELECT (SELECT rand())",
     "U-timestamp-unit": "SELECT timestampdiff(MONTH, DATE '2023-01-01', DATE '2023-02-01')",
     "U-to-date-input": "SELECT to_date(1, 'yyyy')",
     "U-try-eval": "SELECT try_add('bad', 1)",
@@ -100,7 +98,6 @@ REJECTIONS.update({
         "scan-files",
         "scan-glob",
         "scan-path",
-        "scan-raise-anchor",
         "scan-runtime",
         "scan-subdir",
         "seed-source",
@@ -116,4 +113,11 @@ CONTROLS = {
     "c_probe_absorb_and": ("SELECT id FROM range(3) WHERE (10 DIV id>5 OR id=0) AND id=0", [[0]]),
     "c_probe_random_alias": ("SELECT x FROM (SELECT id, (1 DIV id>0 OR r>=0e0) x FROM "
                           "(SELECT id, rand() r FROM range(2))) WHERE id>0", [[True]]),
+    # Exact IEEE narrowing (Spark SimplifyCasts drops lossy INT->FLOAT->DOUBLE).
+    "c_probe_cast_chain": ("SELECT CAST(f AS DOUBLE) FROM (SELECT CAST(id + 16777217 AS FLOAT) f FROM range(1))", [[16777216.0]]),
+    # Exact FILTER semantics (Spark HashAggregateExec CSE hoists shared CAST above false FILTERs).
+    "c_probe_agg_filter_cse": ("SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) "
+                               "FROM VALUES (false,false,'bad'),(true,true,'1') t(p,q,s)", [[1, 1]]),
+    # Float MIN/MAX with mixed signed zeros follows first-seen semantics (-0.0 == +0.0).
+    "c_probe_float_extremum": ("SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)", [[-0.0]]),
 }

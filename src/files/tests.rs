@@ -651,7 +651,9 @@ fn union_alignment_missing_columns_and_case_collisions() {
     assert_eq!(b.column(1).as_primitive::<Int32Type>().values().as_ref(), &[11, 21]);
     assert_eq!(b.column(2).null_count(), 2);
     error(bind(&dir.0, Some("a long"), "SELECT * FROM t"), "U-parquet-schema-cast");
-    error(compile(&dir.0, Some("b int"), "SELECT 1 DIV 0 FROM t"), "U-scan-raise-anchor");
+    // No scan row-anchor gate needed on goose-plan v2: non-empty scan raises DIVIDE_BY_ZERO.
+    let q = compile(&dir.0, Some("b int"), "SELECT 1 DIV 0 FROM t").unwrap();
+    error(run(q), "DIVIDE_BY_ZERO");
     let q = compile(&dir.0, Some("missing int, b int, a int"), "SELECT 1 DIV 0 FROM t").unwrap();
     error(run(q), "DIVIDE_BY_ZERO");
     ints(&two, "required int32 A; required int32 a;", &[&[21], &[22]]);
@@ -762,8 +764,48 @@ fn live_nullable_anchor_is_preferred_and_binary_is_never_an_anchor() {
     let q = compile(&path, None, "SELECT b, 1 DIV 0 FROM t").unwrap();
     error(run(q), "DIVIDE_BY_ZERO");
     writer(&path, message("required binary x;"), vec![]).close().unwrap();
-    error(compile(&path, None, "SELECT 1 DIV 0 FROM t"), "U-scan-raise-anchor");
+    // Empty Parquet file never constant-folds spark.raise_error (returns 0 rows).
+    let q = compile(&path, None, "SELECT 1 DIV 0 FROM t").unwrap();
+    assert_eq!(run(q).unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    let q = compile(&path, None, "SELECT raise_error('boom') FROM t").unwrap();
+    assert_eq!(run(q).unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0);
     assert_eq!(query(&path, "SELECT 1 FROM t").unwrap()[0].num_rows(), 0);
+
+    // Non-empty Parquet file raises USER_RAISED_EXCEPTION; filtered 0-row scan returns 0 rows.
+    let ne_path = dir.path("nonempty.parquet");
+    ints(&ne_path, "required int32 a;", &[&[1, 2]]);
+    let q = compile(&ne_path, None, "SELECT raise_error('boom') FROM t").unwrap();
+    let e = error(run(q), "USER_RAISED_EXCEPTION");
+    assert!(e.message().contains("boom"), "{e}");
+    let q = compile(&ne_path, None, "SELECT raise_error('boom') FROM t WHERE a > 100").unwrap();
+    assert_eq!(run(q).unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+
+    // Multi-file scan combining an empty Parquet file with a non-empty Parquet file still raises
+    // on the non-empty member without constant-folding or eliding the scan.
+    let multi_dir = dir.path("multi_raise");
+    fs::create_dir(&multi_dir).unwrap();
+    writer(&multi_dir.join("00_empty.parquet"), message("required int32 a;"), vec![])
+        .close()
+        .unwrap();
+    ints(&multi_dir.join("01_nonempty.parquet"), "required int32 a;", &[&[7]]);
+    let q = compile(&multi_dir, None, "SELECT raise_error('boom') FROM t").unwrap();
+    let e = error(run(q), "USER_RAISED_EXCEPTION");
+    assert!(e.message().contains("boom"), "{e}");
+
+    // Float MIN/MAX on an unbounded Parquet scan is admitted and executes cleanly.
+    let fpath = dir.path("floats.parquet");
+    let mut fw = writer(&fpath, message("required double v;"), vec![]);
+    let mut fg = fw.next_row_group().unwrap();
+    let mut fc = fg.next_column().unwrap().unwrap();
+    fc.typed::<parquet::data_type::DoubleType>()
+        .write_batch(&[3.5, -0.0, 0.0, -2.25], None, None)
+        .unwrap();
+    fc.close().unwrap();
+    fg.close().unwrap();
+    fw.close().unwrap();
+    let fb = query(&fpath, "SELECT MIN(v), MAX(v) FROM t").unwrap();
+    assert_eq!(fb[0].column(0).as_primitive::<arrow_array::types::Float64Type>().value(0), -2.25);
+    assert_eq!(fb[0].column(1).as_primitive::<arrow_array::types::Float64Type>().value(0), 3.5);
 }
 
 #[tokio::test]

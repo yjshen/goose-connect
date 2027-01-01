@@ -544,7 +544,11 @@
 {"case":"c_pd_div_priority","error":"ARITHMETIC_OVERFLOW","message":"[ARITHMETIC_OVERFLOW] overflow. Use 'try_add' to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003\n== SQL (line 1, position 9) ==\nSELECT (id+9223372036854775807) DIV (id-1) FROM range(1,2)\n        ^^^^^^^^^^^^^^^^^^^^^^","ansi":true,"spark_version":"4.3.0","witness_tier":"t1_no_cse_no_codegen"}
 {"case":"c_pd_fold","result":{"schema":[["CAST(x AS INT)","int",true]],"rows":[]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
 {"case":"c_pd_fold_and","result":{"schema":[["id","bigint",false]],"rows":[]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
+{"case":"c_pd_join_on","result":{"schema":[["id","bigint",false],["k","int",false],["s","string",false]],"rows":[[0,0,"1"]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t4_no_join_push"}
+{"case":"c_pd_join_or","result":{"schema":[["id","bigint",false]],"rows":[[0]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t4_no_join_push"}
+{"case":"c_pd_join_side","result":{"schema":[["id","bigint",false],["k","int",false],["s","string",false]],"rows":[[0,0,"1"]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t4_no_join_push"}
 {"case":"c_pd_limit_local","result":{"schema":[["s","int",true]],"rows":[[1]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
+{"case":"c_pd_local_filter","result":{"schema":[["count(1)","bigint",false]],"rows":[[1]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
 {"case":"c_pd_local_project","result":{"schema":[["id","int",true],["c","int",true]],"rows":[[1,1]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
 {"case":"c_pd_propagate","result":{"schema":[["id","bigint",false]],"rows":[]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}
 {"case":"c_r3_divpartial","result":{"schema":[["((1 / 0) / CASE WHEN (id >= 0) THEN CAST(NULL AS DOUBLE) ELSE id END)","double",true]],"rows":[[null],[null]]},"ordered":true,"ansi":true,"spark_version":"4.3.0","witness_tier":"t2_no_const_local"}

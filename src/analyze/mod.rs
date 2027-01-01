@@ -465,10 +465,6 @@ fn local_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, ra
         Values(l, h) => Values(l.min(v), h.max(v)),
         _ => Unknown,
     };
-    let float = |has_zero| match *range {
-        AllNull | NoFloatZero if !has_zero => NoFloatZero,
-        _ => Unknown,
-    };
     *range = match ty {
         A::Int8 => {
             column.as_primitive_opt::<Int8Type>().map(|a| a.iter().flatten().map(i64::from).fold(*range, add))
@@ -480,12 +476,6 @@ fn local_bounds(column: &dyn arrow_array::Array, ty: &arrow_schema::DataType, ra
             .as_primitive_opt::<Int32Type>()
             .map(|a| a.iter().flatten().map(i64::from).fold(*range, add)),
         A::Int64 => column.as_primitive_opt::<Int64Type>().map(|a| a.iter().flatten().fold(*range, add)),
-        A::Float32 => {
-            column.as_primitive_opt::<Float32Type>().map(|a| float(a.iter().flatten().any(|v| v == 0.0)))
-        }
-        A::Float64 => {
-            column.as_primitive_opt::<Float64Type>().map(|a| float(a.iter().flatten().any(|v| v == 0.0)))
-        }
         A::Decimal128(..) => column.as_primitive_opt::<Decimal128Type>().map(|a| {
             let prev = match *range {
                 AllNull => 0,
@@ -689,20 +679,26 @@ fn rebase(x: Expr, origin: &HashMap<Id, Id>) -> Expr {
             Kind::With(id, Box::new(rebase(*v, origin)), Box::new(rebase(*body, origin)))
         }
         Kind::Guard(id, t, body) => Kind::Guard(id, t, Box::new(rebase(*body, origin))),
-        Kind::ScalarSubquery { mut subquery, outer_refs } => {
+        Kind::ScalarSubquery { mut subquery, outer_refs, body_fallible } => {
             rebase_outer_in_stage(&mut subquery, 1, origin);
             let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
-            Kind::ScalarSubquery { subquery, outer_refs }
+            Kind::ScalarSubquery { subquery, outer_refs, body_fallible }
         }
-        Kind::Exists { mut subquery, negated, outer_refs } => {
+        Kind::Exists { mut subquery, negated, outer_refs, body_fallible } => {
             rebase_outer_in_stage(&mut subquery, 1, origin);
             let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
-            Kind::Exists { subquery, negated, outer_refs }
+            Kind::Exists { subquery, negated, outer_refs, body_fallible }
         }
-        Kind::InSubquery { expr, mut subquery, negated, outer_refs } => {
+        Kind::InSubquery { expr, mut subquery, negated, outer_refs, body_fallible } => {
             rebase_outer_in_stage(&mut subquery, 1, origin);
             let outer_refs = outer_refs.into_iter().map(|id| origin.get(&id).copied().unwrap_or(id)).collect();
-            Kind::InSubquery { expr: Box::new(rebase(*expr, origin)), subquery, negated, outer_refs }
+            Kind::InSubquery {
+                expr: Box::new(rebase(*expr, origin)),
+                subquery,
+                negated,
+                outer_refs,
+                body_fallible,
+            }
         }
         lit @ Kind::Lit(_) => lit,
     };
@@ -913,8 +909,8 @@ fn contains_in_subquery(e: &Expr) -> bool {
 fn push_not_in_subquery(e: Expr, ctx: &Ctx) -> Result<Expr> {
     let nullable = e.nullable;
     match e.kind {
-        Kind::InSubquery { expr, subquery, negated, outer_refs } => Ok(Expr {
-            kind: Kind::InSubquery { expr, subquery, negated: !negated, outer_refs },
+        Kind::InSubquery { expr, subquery, negated, outer_refs, body_fallible } => Ok(Expr {
+            kind: Kind::InSubquery { expr, subquery, negated: !negated, outer_refs, body_fallible },
             ty: T::Boolean,
             nullable,
         }),
@@ -1420,8 +1416,8 @@ impl Binder<'_> {
         self.restore_stage(saved);
         let popped = self.outer_scopes.pop().expect("outer scope");
         let sub = res?.stage;
-        if stage_has_draw(&sub, &self.cte_risk) || stage_has_fallible(&sub, &self.cte_risk) {
-            return Err(unsupported("subquery", "fallible or volatile subquery"));
+        if stage_has_draw(&sub, &self.cte_risk) {
+            return Err(unsupported("subquery", "volatile subquery"));
         }
         let mut seen = std::collections::HashSet::new();
         let mut outer_refs = Vec::new();
@@ -2826,15 +2822,10 @@ impl Binder<'_> {
     }
 
     fn scoped_expr(&mut self, e: &E, group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
-        self.bind_expr(e, group, None)
+        self.bind_expr(e, group)
     }
 
-    fn bind_expr(
-        &mut self,
-        e: &E,
-        mut group: Option<&mut aggregate::Grouping>,
-        filtered_update: Option<AggFunc>,
-    ) -> Result<(String, Expr)> {
+    fn bind_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
             && let Some(slot) = self.group_slot(e, g)?
@@ -2889,7 +2880,7 @@ impl Binder<'_> {
                 }
                 Err(unresolved_column(name, &self.output))
             }
-            E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group, filtered_update)?.1)),
+            E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
                 use chrono::TimeZone;
                 let tz =
@@ -2958,15 +2949,6 @@ impl Binder<'_> {
                     ir::EvalMode::Try => Some(Mode::Try),
                     ir::EvalMode::Unspecified => None,
                 };
-                // ANSI string parsing is partial. Report the FILTER hazard
-                // even when scalar binding would reject String -> Decimal.
-                if filtered_update == Some(AggFunc::Sum)
-                    && matches!(to, T::Decimal(..))
-                    && x.ty == T::String
-                    && params.mode(ctx) == Mode::Ansi
-                {
-                    return Err(unsupported("agg-filter", "decimal parsing may precede FILTER"));
-                }
                 let op = if params.mode(ctx) == Mode::Try { "TRY_CAST" } else { "CAST" };
                 let name = format!("{op}({label} AS {})", types::spark_sql_type(to));
                 Ok((name, Func::Cast.definition().bind_with(vec![x], params, ctx)?))
@@ -3170,10 +3152,15 @@ impl Binder<'_> {
                     ));
                 }
                 let ty = sub.output[0].ty.clone();
+                let body_fallible = stage_has_fallible(&sub, &self.cte_risk);
                 Ok((
                     format!("scalarsubquery({})", outer_names.join(", ")),
                     Expr {
-                        kind: Kind::ScalarSubquery { subquery: Box::new(sub), outer_refs },
+                        kind: Kind::ScalarSubquery {
+                            subquery: Box::new(sub),
+                            outer_refs,
+                            body_fallible,
+                        },
                         ty,
                         nullable: true,
                     },
@@ -3184,11 +3171,17 @@ impl Binder<'_> {
                 if sub.output.is_empty() {
                     return Err(unsupported("subquery", "zero-column EXISTS subquery"));
                 }
+                let body_fallible = stage_has_fallible(&sub, &self.cte_risk);
                 let label = if *negated { "(NOT exists())" } else { "exists()" };
                 Ok((
                     label.into(),
                     Expr {
-                        kind: Kind::Exists { subquery: Box::new(sub), negated: *negated, outer_refs },
+                        kind: Kind::Exists {
+                            subquery: Box::new(sub),
+                            negated: *negated,
+                            outer_refs,
+                            body_fallible,
+                        },
                         ty: T::Boolean,
                         nullable: false,
                     },
@@ -3218,6 +3211,7 @@ impl Binder<'_> {
                     sub.output[0].nullable = cast.nullable;
                     sub.ops.push(Op::Let(Binding::Project(vec![(id, cast)])));
                 }
+                let body_fallible = stage_has_fallible(&sub, &self.cte_risk);
                 let nullable = lhs.nullable || sub.output[0].nullable;
                 let label = if *negated {
                     format!("(NOT ({lhs_lbl} IN (listquery())))")
@@ -3232,6 +3226,7 @@ impl Binder<'_> {
                             subquery: Box::new(sub),
                             negated: *negated,
                             outer_refs,
+                            body_fallible,
                         },
                         ty: T::Boolean,
                         nullable,
@@ -3566,9 +3561,9 @@ fn expand(
         if contains_in_subquery(&a[0]) {
             return push_not_in_subquery(a.remove(0), ctx);
         }
-        if let Kind::Exists { subquery, negated, outer_refs } = a[0].kind.clone() {
+        if let Kind::Exists { subquery, negated, outer_refs, body_fallible } = a[0].kind.clone() {
             return Ok(Expr {
-                kind: Kind::Exists { subquery, negated: !negated, outer_refs },
+                kind: Kind::Exists { subquery, negated: !negated, outer_refs, body_fallible },
                 ty: T::Boolean,
                 nullable: false,
             });
@@ -3737,8 +3732,7 @@ mod tests {
             allow_missing: true,
         });
         let mut cast_read = super::analyze(cast_plan, &Default::default(), &Default::default()).unwrap();
-        let cast_err = super::place::place(&mut cast_read).unwrap_err();
-        assert!(cast_err.message().contains("[U-cast-chain]"), "{cast_err}");
+        super::place::place_for_plan(&mut cast_read).unwrap();
         let peer_union = ir::Plan::new(Node::SetOp {
             left: Box::new(
                 crate::from_sql::parse_query("SELECT id AS k FROM range(3) GROUP BY id LIMIT 2").unwrap(),
@@ -3770,7 +3764,7 @@ mod tests {
             },
         });
         let mut peer_read = super::analyze(peer_div, &Default::default(), &Default::default()).unwrap();
-        let peer_err = super::place::place(&mut peer_read).unwrap_err();
+        let peer_err = super::place::place_for_plan(&mut peer_read).unwrap_err();
         assert!(peer_err.message().contains("[U-peer-limit]"), "{peer_err}");
         // Spark would merge nested fields by name; only flat scalars are aligned.
         for allow_missing in [false, true] {

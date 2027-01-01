@@ -1045,9 +1045,20 @@ impl FuncDef {
                                 && matches!(ty, T::Decimal(38, s) if proven_decimal_mul(&args[0], &args[1], 38, s)))))
             }
             Fallibility::AnsiDivision => {
-                mode == Mode::Ansi
-                    && (!proven_divisor(self.id, &args[1])
-                        || matches!(self.id, Func::Div | Func::Pmod) && matches!(ty, T::Decimal(..)))
+                // Spark Decimal.% (`Decimal.scala:557-565`) uses `BigDecimal.remainder(MathContext(39))`,
+                // which throws `ArithmeticException: Division impossible` in ANSI, legacy, and TRY modes
+                // whenever `p1 - s1 + s2 >= 40` allows a >= 40-digit quotient (`>= 10^39`) after stripping trailing zeros.
+                let wide_decimal_mod = self.id == Func::Rem
+                    && args.len() == 2
+                    && matches!(
+                        (&args[0].ty, &args[1].ty),
+                        (T::Decimal(p1, s1), T::Decimal(_, s2))
+                            if i32::from(*p1) - i32::from(*s1) + i32::from(*s2) >= 40
+                    );
+                wide_decimal_mod
+                    || (mode == Mode::Ansi
+                        && (!proven_divisor(self.id, &args[1])
+                            || matches!(self.id, Func::Div | Func::Pmod) && matches!(ty, T::Decimal(..))))
             }
             Fallibility::Conversion => checked_cast || (args[0].ty == T::String && is_fractional(&ty)),
             Fallibility::Bound => checked_cast,

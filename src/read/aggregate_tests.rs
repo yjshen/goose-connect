@@ -240,21 +240,12 @@ fn aggregate_admission() {
         ),
         ("SELECT count(r), 1 DIV (count(*) - 1) FROM (SELECT rand() r FROM range(2))", "random-guard"),
         ("SELECT 1 DIV count(*) FROM range(2) WHERE rand() > 0.5e0", "random-guard"),
-        ("SELECT count(1 DIV id) FROM range(3)", "aggregate-call"),
-        ("SELECT count(x) FROM (SELECT 1 DIV id x FROM range(3) ORDER BY x)", "aggregate-call"),
-        ("SELECT count(x) FROM (SELECT 1 DIV id x FROM range(3)) WHERE x>0", "aggregate-call"),
-        ("SELECT count(y) FROM (SELECT x y FROM (SELECT 1 DIV id x FROM range(3)))", "aggregate-call"),
-        ("SELECT min(x) FROM VALUES (-0e0),(0e0) t(x)", "aggregate-call"),
+        ("SELECT count(id + 9223372036854775807) FROM range(3)", "aggregate-call"),
         ("SELECT count(*) FROM range(3) GROUP BY GROUPING SETS ((id),())", "sql-clause"),
         ("SELECT count(*) FROM range(3) GROUP BY CUBE(id)", "sql-clause"),
         ("SELECT count(*) FROM range(3) GROUP BY ROLLUP(id)", "sql-clause"),
         ("SELECT count(DISTINCT id,id),sum(id) FROM range(2)", "distinct-call"),
-        ("SELECT sum(id) FILTER(WHERE 1 DIV id>0),max(1 DIV id) FROM range(3)", "agg-filter"),
         ("SELECT count(t.*) FROM range(2) t", "star"),
-        (
-            "SELECT count(*) FROM (SELECT k, CAST(s AS INT) c FROM VALUES (0,'bad'),(1,'1') t(k,s)) WHERE k>0",
-            "local",
-        ),
         ("SELECT id,first(x) FROM VALUES(1,2) t(id,x) GROUP BY id", "first-last"),
         ("SELECT count()", "aggregate-call"),
         ("SELECT count(1,2)", "aggregate-call"),
@@ -1028,65 +1019,31 @@ fn bounded_reductions_and_decimals() {
 }
 
 #[test]
-fn unsafe_filter_evaluation_is_refused_before_execution() {
+fn non_aggregate_filter_is_refused_and_filtered_aggregates_guard_inputs() {
+    // FILTER on non-aggregate window functions or containing aggregates/windows is still rejected.
     for sql in [
-        "SELECT AVG(CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
-        "SELECT AVG(CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
-        "SELECT SUM(CAST(s AS DECIMAL(5,0))) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)",
-        "SELECT SUM(CAST(s AS DECIMAL(5,0))) FILTER (WHERE p) FROM VALUES (false,100000),(true,1) t(p,s)",
-        "SELECT COUNT(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT COUNT(NOT x) FILTER (WHERE 1 DIV id > 0)
-         FROM (SELECT TRY_CAST('bad' AS BOOLEAN) x,id FROM range(2))",
-        "SELECT SUM(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT AVG(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT MIN(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT MAX(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
         "SELECT lag(id) FILTER (WHERE id > 0) OVER (ORDER BY id) FROM range(3)",
-        "SELECT MAX(1 + CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (true,'2147483647'),(true,'bad') t(p,s)",
-        "SELECT COUNT(*) FILTER (WHERE 1 + CAST(s AS INT) > 0) FROM VALUES ('2147483647'),('bad') t(s)",
-        "SELECT sum(1/CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (true,'2'),(false,'bad') t(p,s)",
+        "SELECT sum(id) FILTER (WHERE count(*) > 0) FROM range(2)",
     ] {
         let e = run(sql, &[]).expect_err(sql);
         assert_eq!(e.code(), tonic::Code::Unimplemented, "{sql}: {e}");
         assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
         assert_eq!(e.metadata().get("goose-phase").unwrap(), "plan", "{sql}");
     }
+    // Filtered AVG, Decimal SUM, and nested fallible FILTER updates evaluate FILTER first.
+    check("SELECT AVG(CAST(s AS INT)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)", &["1.0"]);
+    check("SELECT AVG(CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (false,'bad'),(true,'1') t(p,s)", &["1.0"]);
+    check("SELECT SUM(CAST(s AS DECIMAL(5,0))) FILTER (WHERE p) FROM VALUES (false,100000),(true,1) t(p,s)", &["1"]);
+    check("SELECT sum(1/CAST(s AS DOUBLE)) FILTER (WHERE p) FROM VALUES (true,'2'),(false,'bad') t(p,s)", &["0.5"]);
+    check("SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) FROM VALUES (false,false,'bad',0),(true,true,'1',1) t(p,q,s,i)", &["1\t1"]);
+    check("SELECT max(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))", &["1"]);
+    check("SELECT count(1 DIV id) FILTER (WHERE id>0) FROM range(3)", &["2"]);
+    check("SELECT count(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))", &["2"]);
 }
 
 #[test]
-fn filtered_shared_subtrees_and_competing_failures_are_refused() {
-    for measures in [
-        "SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q)",
-        "MAX(CAST(s AS INT)+1) FILTER (WHERE p), MIN(CAST(s AS INT)-1) FILTER (WHERE q)",
-        "MIN(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT))",
-        "COUNT(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT))",
-        "MAX(CAST(s AS INT)) FILTER (WHERE p), COUNT(*) FILTER (WHERE CAST(s AS INT)>0)",
-        "MAX(CAST(s AS INT)) FILTER (WHERE 1 DIV i>0)",
-        "MAX(CAST(s AS INT) + (1 DIV i)) FILTER (WHERE p)",
-        "COUNT(*) FILTER (WHERE CAST(s AS INT)>0 AND 1 DIV i>0)",
-        "COUNT(*) FILTER (WHERE 1 DIV i>0), COUNT(*) FILTER (WHERE CAST(s AS INT)>0)",
-        "COUNT(NULL) FILTER (WHERE 1 DIV i>0)",
-        "COUNT(CAST(NULL AS INT)) FILTER (WHERE 1 DIV i>0)",
-        "SUM(DISTINCT CAST(s AS INT)) FILTER (WHERE p)",
-        "MAX(DISTINCT CAST(s AS INT)) FILTER (WHERE p)",
-        "COUNT(DISTINCT i) FILTER (WHERE CAST(s AS INT)>0)",
-        "SUM(CAST(s AS INT)) FILTER (WHERE p), COUNT(DISTINCT i)",
-    ] {
-        let sql = format!("SELECT {measures} FROM VALUES (false,false,'bad',0),(true,true,'1',1) t(p,q,s,i)");
-        let e = run(&sql, &[]).expect_err(&sql);
-        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
-    }
+fn fallible_tuple_distinct_aggregates_are_refused() {
     for sql in [
-        "SELECT max(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))",
-        "SELECT max(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3) ORDER BY x)",
-    ] {
-        let e = run(sql, &[]).expect_err(sql);
-        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
-    }
-    for sql in [
-        "SELECT count(1 DIV id) FILTER (WHERE id>0) FROM range(3)",
-        "SELECT count(DISTINCT 1 DIV id) FROM range(3)",
-        "SELECT count(x) FILTER (WHERE id>0) FROM (SELECT id,1 DIV id AS x FROM range(3))",
         "SELECT count(DISTINCT id,1 DIV id) FROM range(3)",
         "SELECT count(DISTINCT x,id) FROM (SELECT id,1 DIV id AS x FROM range(3))",
         "SELECT count(DISTINCT id,2) FILTER (WHERE 1 DIV id>0) FROM range(3)",
@@ -1105,7 +1062,7 @@ fn filtered_shared_subtrees_and_competing_failures_are_refused() {
 }
 
 #[test]
-fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
+fn widened_decimal_sum_lowers_to_spark_udaf() {
     // Admission / compilation only. Never execute this 200B-row range.
     let sess = test_server().session("decimal").unwrap();
     for sql in [
@@ -1113,13 +1070,7 @@ fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
         "SELECT SUM(CAST(x AS DECIMAL(38,0))) FROM
          (SELECT CAST(id % 100000000 AS DECIMAL(8,0)) x FROM range(200000000000))",
     ] {
-        // Static SQL-era proof still rejects unproved huge widened decimal sum...
-        let mut read_strict = bind_relation(&sess, sql_relation(sql)).unwrap();
-        let err = crate::analyze::place::place(&mut read_strict).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
-        assert!(err.message().contains("[U-aggregate-call]"), "{sql}: {err}");
-
-        // ...while goose-plan lowers it directly to the checked spark.sum@1 UDAF.
+        // Non-distinct SUM lowers directly to the checked spark.sum@1 UDAF.
         let read = bind_relation(&sess, sql_relation(sql)).unwrap();
         let compiled = lower_plan::compile_embedded(read, &std::sync::atomic::AtomicBool::new(false))
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -1133,20 +1084,30 @@ fn widened_decimal_sum_must_fit_sparks_long_accumulator() {
                 ))
         )));
     }
+    // Unproved DISTINCT decimal SUM still fails closed until GooseDB supports External DISTINCT.
+    let mut read_distinct = bind_relation(
+        &sess,
+        sql_relation("SELECT SUM(DISTINCT CAST(id % 100000000 AS DECIMAL(8,0))) FROM range(200000000000)"),
+    )
+    .unwrap();
+    let err = crate::analyze::place::place_for_plan(&mut read_distinct).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert!(err.message().contains("[U-aggregate-call]"), "{err}");
 }
 
 #[test]
 fn numeric_proofs_never_assume_filter_selectivity_or_final_only_overflow_checks() {
-    // Unproved DISTINCT aggregates and signed-zero float MIN/MAX still fail closed.
+    // Unproved DISTINCT aggregates still fail closed.
     for sql in [
         "SELECT avg(DISTINCT x) FROM VALUES(9007199254740992L),(9007199254740993L) t(x)",
-        "SELECT max(CAST(x AS FLOAT)) FROM VALUES (-0e0),(0e0) t(x)",
-        "SELECT min(x) FILTER (WHERE x<>0e0) FROM VALUES (-0e0),(0e0) t(x)",
         "SELECT avg(DISTINCT 1.2)",
     ] {
         let e = run(sql, &[]).expect_err(sql);
         assert!(e.message().contains("[U-aggregate-call]"), "{sql}: {e}");
     }
+    // Float MIN/MAX with mixed signed zeros is admitted and matches first-seen semantics.
+    check("SELECT max(CAST(x AS FLOAT)) FROM VALUES (-0e0),(0e0) t(x)", &["-0.0"]);
+    check("SELECT min(x) FILTER (WHERE x<>0e0) FROM VALUES (-0e0),(0e0) t(x)", &["NULL"]);
     // Non-distinct SUM/AVG now run through native spark.sum@1 / spark.avg@1 with exact
     // intermediate overflow detection and Spark decimal/float semantics.
     for sql in [
@@ -1192,15 +1153,9 @@ fn aggregate_local_bounds_include_every_float_and_decimal_batch() {
     let rel = aggregate(local(batch(1.25, -175)), &[], &["min(x)", "max(x)", "sum(d)", "count(DISTINCT d)"]);
     assert_eq!(rows(&threaded(rel, 4)), ["-2.5\t1.25\t-0.25\t2"]);
     let sess = test_server().session("bounds").unwrap();
-    // Float MIN/MAX still inspects every batch for signed zero (-0.0) and rejects [U-aggregate-call].
+    // Float MIN/MAX is now admitted even when batches contain -0.0.
     let rel_min = aggregate(local(batch(-0.0, 5 * 10i128.pow(37))), &[], &["min(x)"]);
-    let Err(e) = lower_plan::compile_embedded(
-        bind_relation(&sess, rel_min).unwrap(),
-        &std::sync::atomic::AtomicBool::new(false),
-    ) else {
-        panic!("min(x)")
-    };
-    assert!(e.message().contains("[U-aggregate-call]"), "{e}");
+    assert_eq!(rows(&threaded(rel_min, 4)), ["-2.5"]);
 
     // Decimal SUM now runs through spark.sum@1: exact value when within Decimal(38,2),
     // and [ARITHMETIC_OVERFLOW] when the second batch pushes the sum past 10^38 - 1.
@@ -1217,14 +1172,64 @@ fn aggregate_local_bounds_include_every_float_and_decimal_batch() {
 }
 
 #[test]
-fn filtered_foldable_null_subexpressions_are_refused() {
+fn filtered_aggregates_and_nullable_count_execute_with_exact_filter_semantics() {
+    // Filtered AVG, Decimal SUM, competing FILTER updates, and nullable COUNT all execute cleanly.
+    check(
+        "SELECT SUM(CAST(s AS INT)) FILTER (WHERE p), MAX(CAST(s AS INT)) FILTER (WHERE q) \
+         FROM VALUES (false,false,'bad'),(true,true,'1') t(p,q,s)",
+        &["1\t1"],
+    );
+    check(
+        "SELECT AVG(CAST(s AS INT)) FILTER (WHERE p), SUM(CAST(d AS DECIMAL(5,0))) FILTER (WHERE p) \
+         FROM VALUES (false,'bad',100000),(true,'2',2),(true,'4',4) t(p,s,d)",
+        &["3.0\t6"],
+    );
+    check(
+        "SELECT SUM(1/CAST(s AS DOUBLE)) FILTER (WHERE valid) \
+         FROM VALUES (true,'1'),(false,'bad') t(valid,s)",
+        &["1.0"],
+    );
+    check(
+        "SELECT COUNT(CAST(s AS INT)) FILTER (WHERE p) \
+         FROM VALUES (false,'bad'),(true,'1'),(true,NULL) t(p,s)",
+        &["1"],
+    );
+    // Nullable fallible COUNT evaluates its input (matching Spark Count.scala:90-100).
+    let err = run("SELECT COUNT(10 DIV id) FROM range(2)", &[]).unwrap_err();
+    assert!(err.message().starts_with("[DIVIDE_BY_ZERO]"), "{err}");
+    check("SELECT COUNT(10 DIV id) FROM range(1, 4)", &["3"]);
+    // Non-nullable non-DISTINCT fallible COUNT still fails closed (Spark elides non-nullable COUNT args).
+    let err = run("SELECT COUNT(id + 9223372036854775807) FROM range(2)", &[]).unwrap_err();
+    assert!(err.message().contains("[U-aggregate-call]"), "{err}");
+    // P2-2: Non-nullable COUNT(DISTINCT ...) is NOT elided by Spark (`expressions.scala:918-920`
+    // `isDistinct = false`), and COUNT(DISTINCT ...) FILTER preserves guarded evaluation.
+    check("SELECT COUNT(DISTINCT id + 9223372036854775807) FROM range(1)", &["1"]);
+    let err = run("SELECT COUNT(DISTINCT id + 9223372036854775807) FROM range(2)", &[]).unwrap_err();
+    assert!(err.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{err}");
+    check("SELECT COUNT(DISTINCT 1 DIV id) FILTER (WHERE id > 0) FROM range(3)", &["2"]);
+    // P1-3: Spark NullPropagation (`expressions.scala:916-920`) folds `COUNT(NULL)` (with or
+    // without FILTER / DISTINCT) to `0L` without evaluating its FILTER predicate.
     for sql in [
+        "SELECT COUNT(NULL) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT(CAST(NULL AS INT)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT(TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
         "SELECT COUNT((id > 0) = TRY_CAST('bad' AS BOOLEAN)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
-        "SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = TRY_CAST('bad' AS BOOLEAN)) FROM range(2)",
+        "SELECT COUNT(DISTINCT NULL) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
     ] {
-        let e = run(sql, &[]).expect_err(sql);
-        assert!(e.message().contains("[U-agg-filter]"), "{sql}: {e}");
+        check(sql, &["0"]);
+    }
+    // Un-foldable nullable constant / IF / CASE / empty-subquery COUNT under a fallible
+    // FILTER fails closed narrowly instead of raising DIVIDE_BY_ZERO.
+    for sql in [
+        "SELECT COUNT(TRY_CAST('bad' AS DOUBLE)) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT(IF(id = 0, TRY_CAST('bad' AS DOUBLE), CAST(NULL AS DOUBLE))) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT(CASE WHEN id = 0 THEN TRY_CAST('bad' AS DOUBLE) END) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+        "SELECT COUNT((SELECT id FROM range(0))) FILTER (WHERE 1 DIV id > 0) FROM range(2)",
+    ] {
+        let err = run(sql, &[]).unwrap_err();
+        assert!(err.message().contains("[U-constant-fold]"), "{sql}: {err}");
     }
     // Literal NULL propagation is already folded locally just like Spark.
     check("SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = CAST(NULL AS BOOLEAN)) FROM range(2)", &["NULL"]);
+    check("SELECT SUM(id) FILTER (WHERE (1 DIV id > 0) = TRY_CAST('bad' AS BOOLEAN)) FROM range(2)", &["NULL"]);
 }

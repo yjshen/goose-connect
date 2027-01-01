@@ -19,11 +19,7 @@ pub(super) struct Fact {
     // A rounded floating cast must never prove integral arithmetic safe.
     integer_origin: Option<Interval>,
     decimal_magnitude: Option<u128>,
-    zero_safe: bool,
     integral_text: bool,
-    // Produced (through renames) by a widening cast that rounds. Spark can
-    // drop it below a later cast (SimplifyCasts), even through a set.
-    pub lossy_cast: bool,
     pub unique: bool,
     pub group_key: Option<Id>,
     nonzero: bool,
@@ -33,12 +29,6 @@ pub(super) struct Fact {
     // Unlike pending evaluation risk, COUNT needs to know whether any
     // producer could fail even after a sort or filter has forced its slot.
     pub partial: bool,
-    // Extracted siblings or a parent and child can fail on different rows.
-    pub competing: bool,
-    // Track dependencies through slots even when a call is no longer foldable.
-    pub input_independent: bool,
-    // Expression is NULL, contains an unfolded nullable constant, or propagates one.
-    pub may_fold_null: bool,
     pub constant: bool,
 }
 
@@ -69,10 +59,8 @@ pub(super) fn union_column(a: Fact, b: Fact, nullable: bool) -> Fact {
         range: a.range.zip(b.range).map(|(a, b)| hull(a, b)),
         integer_origin: a.integer_origin.zip(b.integer_origin).map(|(a, b)| hull(a, b)),
         decimal_magnitude: a.decimal_magnitude.zip(b.decimal_magnitude).map(|(a, b)| a.max(b)),
-        zero_safe: a.zero_safe && b.zero_safe,
         nonzero: a.nonzero && b.nonzero,
         nonnull: !nullable,
-        lossy_cast: a.lossy_cast || b.lossy_cast,
         ..Fact::default()
     }
 }
@@ -86,11 +74,9 @@ pub(super) fn join_column(f: Fact, padded: bool) -> Fact {
         range: f.range,
         integer_origin: f.integer_origin,
         decimal_magnitude: f.decimal_magnitude,
-        zero_safe: f.zero_safe,
         integral_text: f.integral_text,
         nonzero: f.nonzero,
         nonnull: f.nonnull && !padded,
-        lossy_cast: f.lossy_cast,
         ..Fact::default()
     }
 }
@@ -146,14 +132,12 @@ pub(super) fn input(leaf: &Leaf, cols: &mut Columns, aggregating: bool) -> Sourc
             for (i, id) in columns.iter().enumerate() {
                 let mut f = Fact { nonnull: rows.iter().all(|r| !r[i].nullable), ..Fact::default() };
                 if aggregating && types::is_fractional(&rows[0][i].ty) {
-                    f.zero_safe = true;
                     f.integer_origin = Some((0, 0));
                     for x in rows.iter().map(|row| &row[i]) {
                         if matches!(x.kind, Kind::Lit(L::Null(_))) {
                             continue;
                         }
                         let cell = infer(x, &Columns::new());
-                        f.zero_safe &= cell.nonzero || cell.zero_safe;
                         f.integer_origin = f
                             .integer_origin
                             .zip(cell.integer_origin)
@@ -202,7 +186,6 @@ pub(super) fn input(leaf: &Leaf, cols: &mut Columns, aggregating: bool) -> Sourc
                 if aggregating {
                     match *range {
                         LocalBounds::Values(l, h) => fact.range = Some((l.into(), h.into())),
-                        LocalBounds::NoFloatZero => fact.zero_safe = true,
                         LocalBounds::DecimalMagnitude(n) => fact.decimal_magnitude = Some(n),
                         LocalBounds::Unknown | LocalBounds::AllNull => {}
                     }
@@ -463,16 +446,7 @@ pub(super) fn proof(call: &AggCall, rows: Rows, cols: &Columns) -> Result<Option
     let n = rows.static_max_rows;
     let input = arg.map(|x| infer(x, cols)).unwrap_or_default();
     let evidence = match (call.func, arg.map(|x| &x.ty), &call.ty) {
-        (AggFunc::CountStar | AggFunc::Count, _, T::Long) => return Ok(None),
-        (AggFunc::Min | AggFunc::Max, _, ty) => {
-            if !types::is_fractional(ty) {
-                return Ok(None);
-            }
-            if n > 1 && !input.nonzero && !input.zero_safe {
-                return Err(unproved());
-            }
-            AggProof::FloatExtremum { rows: n }
-        }
+        (AggFunc::CountStar | AggFunc::Count | AggFunc::Min | AggFunc::Max, _, _) => return Ok(None),
         (AggFunc::Sum, Some(T::Decimal(p, _)), T::Decimal(precision, _)) => {
             let magnitude = input.decimal_magnitude.unwrap_or_else(|| 10u128.pow((*p).into()) - 1);
             // Spark DecimalAggregates can remove a scale-preserving widening
@@ -536,13 +510,8 @@ pub(super) fn aggregate(
         // A unique input key remains unique in a composite grouping.
         f.unique |= keys.len() == 1;
         f.group_key = Some(*id);
-        // The physical grouping key canonicalizes both zero signs and NaNs.
-        f.zero_safe |= types::is_fractional(&x.ty);
         f.risk = false;
         f.partial = false;
-        f.competing = false;
-        // PullOutGroupingExpressions gives an outer cast an attribute operand.
-        f.lossy_cast = false;
         out.insert(*id, f);
     }
     for (id, c) in calls {
@@ -566,7 +535,6 @@ pub(super) fn aggregate(
         let volatile = input.volatile || c.filter.as_ref().is_some_and(|p| infer(p, cols).volatile);
         let mut fact = Fact { range, nonnull: !c.nullable, volatile, ..Fact::default() };
         if matches!(c.func, AggFunc::Min | AggFunc::Max) {
-            fact.zero_safe = input.zero_safe;
             fact.nonzero = input.nonzero;
             fact.integer_origin = input.integer_origin;
             fact.decimal_magnitude = input.decimal_magnitude;
@@ -705,25 +673,50 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                 f = *c;
             }
         }
-        Kind::OuterRef { .. } | Kind::Exists { .. } => {}
-        Kind::ScalarSubquery { .. } => {
+        Kind::OuterRef { .. } => {}
+        Kind::Exists { outer_refs, body_fallible, .. } => {
+            for id in outer_refs {
+                if let Some(c) = cols.get(id) {
+                    f.volatile |= c.volatile;
+                    f.risk |= c.risk;
+                    f.partial |= c.partial;
+                }
+            }
+            if *body_fallible {
+                f.risk = true;
+                f.partial = true;
+            }
+        }
+        Kind::ScalarSubquery { outer_refs, .. } => {
+            for id in outer_refs {
+                if let Some(c) = cols.get(id) {
+                    f.volatile |= c.volatile;
+                    f.risk |= c.risk;
+                    f.partial |= c.partial;
+                }
+            }
             if e.fallible() {
                 f.risk = true;
                 f.partial = true;
             }
         }
-        Kind::InSubquery { expr, .. } => {
+        Kind::InSubquery { expr, outer_refs, body_fallible, .. } => {
             let inner = infer(expr, cols);
             f.volatile = inner.volatile;
-            f.risk = inner.risk;
-            f.partial = inner.partial;
+            f.risk = inner.risk || *body_fallible;
+            f.partial = inner.partial || *body_fallible;
+            for id in outer_refs {
+                if let Some(c) = cols.get(id) {
+                    f.volatile |= c.volatile;
+                    f.risk |= c.risk;
+                    f.partial |= c.partial;
+                }
+            }
         }
         Kind::Lit(l) => {
             let is_null = matches!(l, L::Null(_));
             f.nonnull = !is_null;
-            f.may_fold_null = is_null;
             f.constant = true;
-            f.input_independent = true;
             f.range = integer(l).map(|n| (n, n));
             f.decimal_magnitude = match l {
                 L::Decimal { value, .. } => Some(value.unsigned_abs()),
@@ -743,15 +736,12 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f = infer(x, cols);
             f.nonnull = false;
             f.volatile |= cols.get(c).is_some_and(|v| v.volatile);
-            f.may_fold_null |= cols.get(c).is_some_and(|v| v.may_fold_null);
         }
         Kind::Call(b, args) => {
             let op = b.def.id;
             let a: Vec<_> = args.iter().map(|x| infer(x, cols)).collect();
             f.volatile = b.def.stability == Stability::Volatile || a.iter().any(|c| c.volatile);
             f.constant = b.foldable;
-            f.input_independent = a.iter().all(|c| c.input_independent);
-            f.may_fold_null = (f.input_independent && !f.nonnull) || a.iter().any(|c| c.may_fold_null);
             // Intermediates fit i128 because child domains always fit i64.
             f.range = interval(op, &a).filter(|r| fits(&e.ty, *r));
             if op == F::Cast && types::is_fractional(&e.ty) {
@@ -763,12 +753,8 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                         .or_else(|| integral_domain(src))
                         .filter(|(l, h)| *l >= -limit && *h <= limit);
                     f.nonzero = a[0].nonzero;
-                    f.zero_safe = true;
-                } else if matches!(src, T::Decimal(..)) {
-                    f.zero_safe = true;
                 } else if src == &T::Float && e.ty == T::Double || src == &e.ty {
                     f.nonzero = a[0].nonzero;
-                    f.zero_safe = a[0].zero_safe;
                     f.integer_origin = a[0].integer_origin;
                 }
             }
@@ -787,22 +773,6 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
                 }
             }
             f.integral_text = op == F::Cast && e.ty == T::String && types::is_integral(&args[0].ty);
-            f.lossy_cast = match op {
-                F::Cast => {
-                    (types::is_fractional(&e.ty)
-                        && types::can_upcast(&args[0].ty, &e.ty)
-                        && args[0].ty != e.ty
-                        && matches!(
-                            (&args[0].ty, &e.ty),
-                            (T::Long, _) | (T::Int, T::Float) | (T::Decimal(..), _)
-                        ))
-                        || (args[0].ty == e.ty && a[0].lossy_cast)
-                }
-                F::Positive | F::Coalesce | F::If | F::CaseWhen => {
-                    a.iter().any(|c| c.lossy_cast)
-                }
-                _ => false,
-            };
             let safe = match op {
                 F::Cast if e.ty == T::Long && a[0].integral_text => true,
                 F::Div if a[1].nonzero && !matches!(e.ty, T::Decimal(..)) => true,
@@ -820,7 +790,6 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             let failures = usize::from(own_failure) + a.iter().filter(|c| c.partial).count();
             f.risk = own_failure || a.iter().any(|c| c.risk);
             f.partial = failures > 0;
-            f.competing = failures > 1 || a.iter().any(|c| c.competing);
             if f.risk {
                 f.range = None;
             }

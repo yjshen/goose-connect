@@ -42,21 +42,24 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
         return Some(L::Boolean(!boolean(&a[0])?));
     }
     if op == F::Cast {
-        if let (L::Decimal { value, scale, .. }, T::Decimal(p, s)) = (x, t)
-            && s >= scale
-        {
-            let value = value.checked_mul(10_i128.checked_pow((*s - *scale) as u32)?)?;
-            if value.unsigned_abs() >= 10_u128.checked_pow(*p as u32)? {
-                return None;
-            }
+        if let (L::Decimal { value, scale, .. }, T::Decimal(p, s)) = (x, t) {
+            let value = crate::spark_kernels::decimal_cast(*value, *scale, *p, *s)?;
             return Some(L::Decimal { value, precision: *p, scale: *s });
         }
-        // Keep potentially lossy widenings visible to the cast-chain check.
-        if matches!((x, t), (L::Long(_), T::Float | T::Double) | (L::Int(_), T::Float)) {
-            return None;
-        }
-        return match x {
-            L::String(v) if types::is_integral(t) => {
+        return match (x, t) {
+            (L::Float(v), T::Double) => Some(L::Double(*v as f64)),
+            (L::Double(v), T::Float) => Some(L::Float(*v as f32)),
+            (L::String(v), T::Boolean) => {
+                let trimmed = v.trim_matches(|c: char| c.is_ascii_control() || c == ' ');
+                if matches!(trimmed.to_ascii_lowercase().as_str(), "true" | "t" | "yes" | "y" | "1") {
+                    Some(L::Boolean(true))
+                } else if matches!(trimmed.to_ascii_lowercase().as_str(), "false" | "f" | "no" | "n" | "0") {
+                    Some(L::Boolean(false))
+                } else {
+                    None
+                }
+            }
+            (L::String(v), _) if types::is_integral(t) => {
                 number(v.trim_matches(|c: char| c.is_ascii_control() || c == ' ').parse().ok()?, t)
             }
             _ => number(integer(x)?, t),
@@ -116,6 +119,20 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
             _ => return None,
         }));
     }
+    if let (L::Float(l), L::Float(r), T::Float) = (x, y, t) {
+        let v = match op {
+            F::Add => l + r,
+            F::Sub => l - r,
+            F::Mul => l * r,
+            F::Div if *r != 0.0 => l / r,
+            F::Rem | F::Pmod if *r != 0.0 => {
+                let v = l % r;
+                if op == F::Pmod && v < 0.0 { (v + r) % r } else { v }
+            }
+            _ => return None,
+        };
+        return Some(L::Float(v));
+    }
     if let (L::Double(l), L::Double(r)) = (x, y) {
         let v = match op {
             F::Add => l + r,
@@ -131,15 +148,29 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
         return Some(L::Double(v));
     }
     if let (
-        F::Rem,
-        L::Decimal { value: l, scale: s, .. },
-        L::Decimal { value: r, scale: u, .. },
-        T::Decimal(p, v),
-    ) = (op, x, y, t)
-        && s == u
-        && s == v
+        L::Decimal { value: l, scale: s1, .. },
+        L::Decimal { value: r, scale: s2, .. },
+        T::Decimal(p, s),
+    ) = (x, y, t)
     {
-        return Some(L::Decimal { value: l.checked_rem(*r)?, precision: *p, scale: *s });
+        let value = match op {
+            F::Add => crate::spark_kernels::decimal_add_sub(*l, *s1, *r, *s2, false, *p, *s)?,
+            F::Sub => crate::spark_kernels::decimal_add_sub(*l, *s1, *r, *s2, true, *p, *s)?,
+            F::Mul => crate::spark_kernels::decimal_mul(*l, *s1, *r, *s2, *p, *s)?,
+            F::Div => crate::spark_kernels::decimal_div(*l, *s1, *r, *s2, *p, *s).ok()??,
+            F::Rem => crate::spark_kernels::decimal_mod_fold(*l, *s1, *r, *s2, *p, *s)?,
+            _ => return None,
+        };
+        return Some(L::Decimal { value, precision: *p, scale: *s });
+    }
+    if let (
+        F::Quotient,
+        L::Decimal { value: l, scale: s1, .. },
+        L::Decimal { value: r, scale: s2, .. },
+        T::Long,
+    ) = (op, x, y, t)
+    {
+        return Some(L::Long(crate::spark_kernels::decimal_int_div(*l, *s1, *r, *s2)?));
     }
     let (l, r) = (integer(x)?, integer(y)?);
     let v = match op {
@@ -376,14 +407,19 @@ fn rewrite(
             }
             return res;
         }
-        Kind::InSubquery { expr, subquery, negated, outer_refs } => {
+        Kind::InSubquery { expr, subquery, negated, outer_refs, body_fallible } => {
             let expr = simplify(*expr, false, aliases, cols, budget)?;
             // Spark 4.3.0 NullPropagation (`expressions.scala:960-963`):
             // An uncorrelated `NULL IN (sub)` simplifies to `IF(EXISTS(sub), NULL, FALSE)`,
             // and `NULL NOT IN (sub)` to `IF(EXISTS(sub), NULL, TRUE)`.
             if null(&expr) && outer_refs.is_empty() {
                 let exists = Expr {
-                    kind: Kind::Exists { subquery, negated: false, outer_refs: Vec::new() },
+                    kind: Kind::Exists {
+                        subquery,
+                        negated: false,
+                        outer_refs: Vec::new(),
+                        body_fallible,
+                    },
                     ty: T::Boolean,
                     nullable: false,
                 };
@@ -399,7 +435,13 @@ fn rewrite(
                 );
             }
             return Ok(Expr {
-                kind: Kind::InSubquery { expr: Box::new(expr), subquery, negated, outer_refs },
+                kind: Kind::InSubquery {
+                    expr: Box::new(expr),
+                    subquery,
+                    negated,
+                    outer_refs,
+                    body_fallible,
+                },
                 ..e
             });
         }
@@ -444,16 +486,26 @@ fn rewrite(
             }
         }
         F::Not => {
-            if let Kind::InSubquery { expr, subquery, negated, outer_refs } = a[0].kind.clone() {
+            if let Kind::InSubquery { expr, subquery, negated, outer_refs, body_fallible } =
+                a[0].kind.clone()
+            {
                 return Ok(Expr {
-                    kind: Kind::InSubquery { expr, subquery, negated: !negated, outer_refs },
+                    kind: Kind::InSubquery {
+                        expr,
+                        subquery,
+                        negated: !negated,
+                        outer_refs,
+                        body_fallible,
+                    },
                     ty: T::Boolean,
                     nullable: a[0].nullable,
                 });
             }
-            if let Kind::Exists { subquery, negated, outer_refs } = a[0].kind.clone() {
+            if let Kind::Exists { subquery, negated, outer_refs, body_fallible } =
+                a[0].kind.clone()
+            {
                 return Ok(Expr {
-                    kind: Kind::Exists { subquery, negated: !negated, outer_refs },
+                    kind: Kind::Exists { subquery, negated: !negated, outer_refs, body_fallible },
                     ty: T::Boolean,
                     nullable: false,
                 });
@@ -587,11 +639,11 @@ fn rewrite(
         if let Some(v) = fold(op, &call.ty, args) {
             return Expr::lit(v);
         }
-        // For an integral TRY_CAST, fold accepts exactly the signed decimal
-        // grammar of parse_number. A failed parse or narrowing yields NULL.
+        // For an integral or boolean TRY_CAST, fold accepts the exact Spark
+        // literal grammar. A failed parse or narrowing yields NULL.
         if op == F::Cast
             && bound.params.mode(&bound.ctx) == Mode::Try
-            && types::is_integral(&call.ty)
+            && (types::is_integral(&call.ty) || call.ty == T::Boolean)
             && matches!(lit(&args[0]), Some(L::String(_)))
         {
             return Ok(Expr::null(call.ty));

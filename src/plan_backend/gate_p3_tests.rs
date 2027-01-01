@@ -1078,12 +1078,6 @@ async fn gate_p3_cte_embedded_distributed_and_pyspark_parity() {
              SELECT v FROM b WHERE id <> 1 UNION ALL SELECT v FROM b WHERE id <> 1",
             "[U-multi]",
         ),
-        // P1-09: subquery reading a fallible CTE.
-        (
-            "WITH a AS (SELECT id, 10 DIV (id - 1) AS v FROM range(3)) \
-             SELECT id FROM range(3) WHERE id IN (SELECT id FROM a WHERE v > 0)",
-            "[U-subquery]",
-        ),
         // Opus P2 #7: multi-referenced CTE containing a fallible scalar subquery (`TOO_MANY_ROWS`).
         (
             "WITH a AS (SELECT (SELECT id FROM range(2)) AS s) \
@@ -1104,6 +1098,17 @@ async fn gate_p3_cte_embedded_distributed_and_pyspark_parity() {
     let dup_err = crate::from_sql::parse_query("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a")
         .unwrap_err();
     assert!(dup_err.message().contains("DUPLICATED_CTE_NAMES"), "{dup_err}");
+
+    // P1-09: IN subquery over fallible CTE executes with Spark 4.3.0 parity (raises DIVIDE_BY_ZERO).
+    let cte_in_sql = "\
+        WITH a AS (SELECT id, 10 DIV (id - 1) AS v FROM range(3)) \
+        SELECT id FROM range(3) WHERE id IN (SELECT id FROM a WHERE v > 0)";
+    let cte_in_plan = analyze_plan(crate::from_sql::parse_query(cte_in_sql).unwrap());
+    let cte_in_env = lower_read_to_plan(&cte_in_plan).unwrap();
+    let emb_err = embedded.execute_envelope(&cte_in_env).await.unwrap_err();
+    assert_eq!(emb_err.condition, "DIVIDE_BY_ZERO", "embedded P1-09: {emb_err:?}");
+    let dist_err = cluster.client().execute_plan(&cte_in_env).await.unwrap_err();
+    assert_eq!(dist_err.condition, "DIVIDE_BY_ZERO", "distributed P1-09: {dist_err:?}");
 
     cluster.stop().await;
 }
@@ -1487,7 +1492,6 @@ async fn gate_p3_subquery_embedded_distributed_and_pyspark_parity() {
     // Negative subquery checks.
     for (sql, expected_marker) in [
         ("SELECT id FROM range(3) ORDER BY (SELECT 1)", "[U-subquery]"),
-        ("SELECT (SELECT 1 DIV id FROM range(1))", "[U-subquery]"),
         ("SELECT (SELECT rand())", "[U-subquery]"),
         (
             "SELECT (SELECT 1, 2)",
@@ -1508,6 +1512,74 @@ async fn gate_p3_subquery_embedded_distributed_and_pyspark_parity() {
             err.message().contains(expected_marker),
             "{sql}: expected {expected_marker}, got {err}"
         );
+    }
+
+    // Fallible scalar subqueries are now admitted: raise DIVIDE_BY_ZERO when evaluated,
+    // succeed when safe, fold under LIMIT 0, and preserve conditional demand guards under CASE/WHERE
+    // (both embedded and distributed, matching live PySpark 4.3.0).
+    let err_plan = analyze_plan(crate::from_sql::parse_query("SELECT (SELECT 1 DIV id FROM range(1))").unwrap());
+    let err_env = lower_read_to_plan(&err_plan).unwrap();
+    let err = embedded.execute_envelope(&err_env).await.unwrap_err();
+    assert_eq!(err.condition, "DIVIDE_BY_ZERO", "{err:?}");
+    let dist_err = cluster.client().execute_plan(&err_env).await.unwrap_err();
+    assert_eq!(dist_err.condition, "DIVIDE_BY_ZERO", "{dist_err:?}");
+
+    let ok_plan = analyze_plan(crate::from_sql::parse_query("SELECT (SELECT id + 1 FROM range(1))").unwrap());
+    let ok_env = lower_read_to_plan(&ok_plan).unwrap();
+    let ok_rows = batches_to_typed_rows(&embedded.execute_envelope(&ok_env).await.unwrap());
+    assert_eq!(ok_rows, vec![vec![TypedVal::Int64(1)]]);
+
+    let empty_plan = analyze_plan(
+        crate::from_sql::parse_query("SELECT * FROM (SELECT (SELECT CAST('bad' AS INT)) x) q LIMIT 0").unwrap(),
+    );
+    let empty_env = lower_read_to_plan(&empty_plan).unwrap();
+    let empty_rows = batches_to_typed_rows(&embedded.execute_envelope(&empty_env).await.unwrap());
+    assert!(empty_rows.is_empty());
+
+    // P1-1: Conditional demand paths over fallible subqueries (uncorrelated & correlated)
+    // must preserve guard placement and NEVER hoist the subquery into an unconditional Project.
+    for (label, sql, expected) in [
+        (
+            "uncorrelated_case_alias",
+            "SELECT CASE WHEN id < 0 THEN s ELSE 42L END \
+             FROM (SELECT id, (SELECT 1 DIV 0) AS s FROM range(3)) q ORDER BY id",
+            vec![vec![TypedVal::Int64(42)], vec![TypedVal::Int64(42)], vec![TypedVal::Int64(42)]],
+        ),
+        (
+            "correlated_case_alias",
+            "SELECT CASE WHEN id <> 0 THEN s ELSE 42L END \
+             FROM (SELECT id, (SELECT 1 DIV t.id) AS s FROM range(3) t) q ORDER BY id",
+            vec![vec![TypedVal::Int64(42)], vec![TypedVal::Int64(1)], vec![TypedVal::Int64(0)]],
+        ),
+        (
+            "correlated_outer_ref_fallible_case_alias",
+            "SELECT CASE WHEN id <> 0 THEN s ELSE 42L END \
+             FROM (SELECT id, (SELECT t.v) AS s FROM (SELECT id, 1 DIV id AS v FROM range(3)) t) q \
+             ORDER BY id",
+            vec![vec![TypedVal::Int64(42)], vec![TypedVal::Int64(1)], vec![TypedVal::Int64(0)]],
+        ),
+        (
+            "correlated_where_and",
+            "SELECT id FROM range(3) t \
+             WHERE id > 0 AND (SELECT max(10 DIV s.id) FROM range(3) s WHERE s.id = t.id) > 1 \
+             ORDER BY id",
+            vec![vec![TypedVal::Int64(1)], vec![TypedVal::Int64(2)]],
+        ),
+        (
+            "outer_ref_demanded_in_where_then_filtered_agg",
+            "SELECT MAX(x) FILTER (WHERE p) \
+             FROM (SELECT CAST(s AS INT) AS x, p FROM VALUES ('1', true), ('2', false) t(s, p)) q \
+             WHERE (SELECT q.x) > 0",
+            vec![vec![TypedVal::Int32(1)]],
+        ),
+    ] {
+        let plan = analyze_plan(crate::from_sql::parse_query(sql).unwrap());
+        let env = lower_read_to_plan(&plan).unwrap();
+        let emb_rows = batches_to_typed_rows(&embedded.execute_envelope(&env).await.unwrap());
+        assert_eq!(emb_rows, expected, "embedded {label}");
+        let dist_rows =
+            batches_to_typed_rows(&cluster.client().execute_plan(&env).await.unwrap().batches);
+        assert_eq!(dist_rows, expected, "distributed {label}");
     }
 
     cluster.stop().await;

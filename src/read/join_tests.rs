@@ -197,16 +197,17 @@ fn unproved_joins_fail_closed() {
         &["0", "1", "2"],
     );
     check("SELECT * FROM range(2) a JOIN range(2) b ON a.id + b.id > 0", &["0\t1", "1\t0", "1\t1"]);
-    refused("SELECT * FROM VALUES (1) a(x) JOIN VALUES ('1') b(s) ON a.x < b.s", "join");
-    refused(
+    // Single-side fallible INNER JOIN predicates and lossy cast chains now execute cleanly.
+    check("SELECT * FROM VALUES (1) a(x) JOIN VALUES ('1') b(s) ON a.x < b.s", &[]);
+    check(
         "SELECT l.id FROM range(16777217, 16777218) l LEFT SEMI JOIN range(16777217, 16777218) r \
          ON CAST(CAST(l.id AS FLOAT) AS DOUBLE) < CAST(r.id AS DOUBLE)",
-        "cast-chain",
+        &["16777217"],
     );
-    refused(
+    check(
         "SELECT l.id FROM (SELECT id, CAST(id AS FLOAT) f FROM range(16777217, 16777218)) l \
          LEFT SEMI JOIN range(16777217, 16777218) r ON CAST(l.f AS DOUBLE) < CAST(r.id AS DOUBLE)",
-        "cast-chain",
+        &["16777217"],
     );
     // Fallible ANSI arithmetic in a join condition raises exact Spark [ARITHMETIC_OVERFLOW],
     // while provably total chains (e.g. range(-1, 0) where -1 + MAX + 1 = MAX) succeed.

@@ -5784,7 +5784,6 @@ mod tests {
                 names: vec![Some("id".into())].into(),
                 indices: vec![Some(0)].into(),
             }],
-            row_anchor: None,
             bounds: None,
             first_fields: vec![Some(("id".into(), T::Long))].into(),
         }));
@@ -5792,9 +5791,10 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unimplemented);
         assert!(err.message().contains("[U-aggregate-call]"), "{err}");
 
-        // Unproved float MIN/MAX with possible -0.0 must still be rejected with U-aggregate-call.
-        let err = compile_sql("SELECT MIN(x) FROM VALUES (-0.0e0), (0.0e0) t(x)", &[]).unwrap_err();
-        assert!(err.message().contains("[U-aggregate-call]"), "{err}");
+        // Float MIN/MAX with -0.0 / +0.0 is now admitted and returns first-seen (-0.0).
+        let batches = run_plan_sql("SELECT MIN(x) FROM VALUES (-0.0e0), (0.0e0) t(x)", &[]).unwrap();
+        let v = batches[0].column(0).as_primitive::<Float64Type>().value(0);
+        assert!(v == 0.0 && v.is_sign_negative(), "expected -0.0, got {v:?}");
     }
 
     #[test]
@@ -5947,7 +5947,6 @@ mod tests {
                 names: vec![Some("id".into()), Some("id".into())].into(),
                 indices: vec![Some(0), Some(0)].into(),
             }],
-            row_anchor: None,
             bounds: None,
             first_fields: vec![Some(("id".into(), T::Long)), Some(("id".into(), T::Long))].into(),
         }));

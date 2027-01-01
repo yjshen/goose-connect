@@ -328,6 +328,7 @@ B_MECHANISMS = {
     "conditional-equal-branch",
     "boolean-annihilator",
     "lazy-sort-and-filter-order",
+    "eager-scalar-subquery",
 }
 
 
@@ -540,7 +541,24 @@ def per_master(name, goose, reference, witnesses, mechanism=None):
         expected == "_LEGACY_ERROR_TEMP_2172"
         and "Once strategy's idempotence is broken" in reference.get("message", "")
     )
-    if not spark_idempotence and (expected not in RUNTIME_ERRORS or "error" in goose and actual not in RUNTIME_ERRORS):
+    # Spark Connect strips the underlying DIVIDE_BY_ZERO cause from SubqueryExec.executeCollect
+    # (SparkPlan.waitForSubqueries, basicPhysicalOperators.scala:1610) into INTERNAL with this
+    # exact wrapper message. Permit it ONLY for an explicit eager-scalar-subquery B-mechanism
+    # entry with exact message equality, and explicitly reject any other Spark error class
+    # (including RUNTIME_ERRORS like CAST_INVALID_INPUT or ARITHMETIC_OVERFLOW) or altered message.
+    is_eager_subquery_mech = (
+        mechanism is not None and mechanism.get("mechanism") == "eager-scalar-subquery"
+    )
+    spark_eager_subquery = (
+        is_eager_subquery_mech
+        and expected == "INTERNAL"
+        and reference.get("message") == "Exception thrown in awaitResult: "
+    )
+    if is_eager_subquery_mech and not spark_eager_subquery:
+        return "error-class" if "error" in goose else "mismatch"
+    if not spark_idempotence and not spark_eager_subquery and (
+        expected not in RUNTIME_ERRORS or "error" in goose and actual not in RUNTIME_ERRORS
+    ):
         return "error-class" if "error" in goose else "mismatch"
     for record in witnesses:
         if not record or record.get("ordered") != goose.get("ordered"):

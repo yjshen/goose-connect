@@ -140,6 +140,33 @@ impl U512 {
         Self::ONE.mul_pow10(exp)
     }
 
+    fn div_rem_u64(self, rhs: u64) -> (Self, u64) {
+        let mut q = [0u64; 8];
+        let mut rem = 0u128;
+        let den = u128::from(rhs);
+        for i in (0..8).rev() {
+            let cur = (rem << 64) | u128::from(self.0[i]);
+            q[i] = (cur / den) as u64;
+            rem = cur % den;
+        }
+        (Self(q), rem as u64)
+    }
+
+    /// Strips trailing base-10 zeros (matching Java `BigDecimal.divideToIntegralValue`
+    /// stripping trailing zeros before checking `MathContext(39)` precision).
+    fn strip_trailing_zeros(mut self) -> Self {
+        if self.is_zero() {
+            return self;
+        }
+        loop {
+            let (q, rem) = self.div_rem_u64(10);
+            if rem != 0 {
+                return self;
+            }
+            self = q;
+        }
+    }
+
     #[inline]
     fn bit_len(self) -> usize {
         for i in (0..8).rev() {
@@ -279,7 +306,7 @@ fn apply_sign_checked(mag: u128, neg: bool, limit: u128) -> Option<i128> {
 }
 
 #[inline]
-pub(super) fn decimal_add_sub(
+pub fn decimal_add_sub(
     a: i128,
     s1: i8,
     b: i128,
@@ -288,6 +315,9 @@ pub(super) fn decimal_add_sub(
     out_p: u8,
     out_s: i8,
 ) -> Option<i128> {
+    if out_p == 0 || out_p > 38 || s1 < 0 || s1 > 38 || s2 < 0 || s2 > 38 || out_s < 0 || out_s > out_p as i8 {
+        return None;
+    }
     let limit = MAX_DECIMAL_U128[out_p as usize];
     let max_s = s1.max(s2);
 
@@ -341,7 +371,10 @@ pub(super) fn decimal_add_sub(
 }
 
 #[inline]
-pub(super) fn decimal_mul(a: i128, s1: i8, b: i128, s2: i8, out_p: u8, out_s: i8) -> Option<i128> {
+pub fn decimal_mul(a: i128, s1: i8, b: i128, s2: i8, out_p: u8, out_s: i8) -> Option<i128> {
+    if out_p == 0 || out_p > 38 || s1 < 0 || s1 > 38 || s2 < 0 || s2 > 38 || out_s < 0 || out_s > out_p as i8 {
+        return None;
+    }
     let limit = MAX_DECIMAL_U128[out_p as usize];
     let raw_s = i32::from(s1) + i32::from(s2);
     let target_s = i32::from(out_s);
@@ -368,7 +401,7 @@ pub(super) fn decimal_mul(a: i128, s1: i8, b: i128, s2: i8, out_p: u8, out_s: i8
 }
 
 #[inline]
-pub(super) fn decimal_div(
+pub fn decimal_div(
     a: i128,
     s1: i8,
     b: i128,
@@ -378,6 +411,9 @@ pub(super) fn decimal_div(
 ) -> Result<Option<i128>, ()> {
     if b == 0 {
         return Err(());
+    }
+    if out_p == 0 || out_p > 38 || s1 < 0 || s1 > 38 || s2 < 0 || s2 > 38 || out_s < 0 || out_s > out_p as i8 {
+        return Ok(None);
     }
     if a == 0 {
         return Ok(Some(0));
@@ -401,6 +437,14 @@ pub(super) fn decimal_div(
         .and_then(|mag| apply_sign_checked(mag, neg, limit)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecimalModError {
+    DivideByZero,
+    /// Integer quotient reached or exceeded `10^39`, matching Spark
+    /// `Decimal.scala:557-565` `MathContext(39)` `ArithmeticException: Division impossible`.
+    DivisionImpossible,
+}
+
 #[inline]
 pub(super) fn decimal_mod(
     a: i128,
@@ -409,9 +453,20 @@ pub(super) fn decimal_mod(
     s2: i8,
     out_p: u8,
     out_s: i8,
-) -> Result<Option<i128>, ()> {
+) -> Result<Option<i128>, DecimalModError> {
     if b == 0 {
-        return Err(());
+        return Err(DecimalModError::DivideByZero);
+    }
+    if out_p == 0
+        || out_p > 38
+        || s1 < 0
+        || s1 > 38
+        || s2 < 0
+        || s2 > 38
+        || out_s < 0
+        || out_s > out_p as i8
+    {
+        return Ok(None);
     }
     if a == 0 {
         return Ok(Some(0));
@@ -420,13 +475,33 @@ pub(super) fn decimal_mod(
     let max_s = s1.max(s2);
     let a_mag = U512::from_u128(a.unsigned_abs()).mul_pow10((max_s - s1) as u32);
     let b_mag = U512::from_u128(b.unsigned_abs()).mul_pow10((max_s - s2) as u32);
-    let (_, mut rem) = a_mag.div_rem(b_mag);
+    let (q, mut rem) = a_mag.div_rem(b_mag);
+    if q.strip_trailing_zeros().cmp_val(U512::pow10(39)) != Ordering::Less {
+        return Err(DecimalModError::DivisionImpossible);
+    }
     if max_s > out_s {
         rem = U512::div_round_half_up(rem, U512::pow10((max_s - out_s) as u32));
     }
     Ok(rem
         .to_u128()
         .and_then(|mag| apply_sign_checked(mag, a < 0, limit)))
+}
+
+/// Checked constant-fold helper for Spark `Decimal % Decimal`: returns `None` on
+/// division by zero, precision overflow, invalid precision/scale, or when the
+/// exact integer quotient reaches or exceeds `10^39` (matching Spark
+/// `Decimal.scala:557-565` `MathContext(39)` `ArithmeticException: Division
+/// impossible` boundary).
+#[inline]
+pub fn decimal_mod_fold(
+    a: i128,
+    s1: i8,
+    b: i128,
+    s2: i8,
+    out_p: u8,
+    out_s: i8,
+) -> Option<i128> {
+    decimal_mod(a, s1, b, s2, out_p, out_s).ok().flatten()
 }
 
 /// Exact `Decimal` division `(sum * 10^scale_diff) / count` with `HALF_UP` rounding
@@ -457,5 +532,62 @@ pub(super) fn decimal_avg_div(sum: i128, count: i64, scale_diff: u32, out_p: u8)
     let den = U512::from_u128(count_u128);
     let q = U512::div_round_half_up(num, den).to_u128()?;
     apply_sign_checked(q, neg, limit)
+}
+
+/// Exact `Decimal(src_s) -> Decimal(dst_p, dst_s)` rescaling with Spark `HALF_UP` rounding.
+/// Returns `None` on precision overflow or invalid precision/scale.
+#[inline]
+pub fn decimal_cast(value: i128, src_scale: i8, dst_p: u8, dst_s: i8) -> Option<i128> {
+    if dst_p == 0 || dst_p > 38 || src_scale < 0 || src_scale > 38 || dst_s < 0 || dst_s > dst_p as i8 {
+        return None;
+    }
+    let limit = MAX_DECIMAL_U128[dst_p as usize];
+    if value == 0 {
+        return Some(0);
+    }
+    let neg = value < 0;
+    let mag = U512::from_u128(value.unsigned_abs());
+    let rescaled = if dst_s >= src_scale {
+        mag.mul_pow10((dst_s - src_scale) as u32)
+    } else {
+        U512::div_round_half_up(mag, U512::pow10((src_scale - dst_s) as u32))
+    };
+    let out_mag = rescaled.to_u128()?;
+    apply_sign_checked(out_mag, neg, limit)
+}
+
+/// Exact truncating-toward-zero integer division `a * 10^(-s1) DIV b * 10^(-s2)` -> `i64`.
+/// Returns `None` if `b == 0`, scales are negative, or the quotient overflows `i64`.
+#[inline]
+pub fn decimal_int_div(a: i128, s1: i8, b: i128, s2: i8) -> Option<i64> {
+    if b == 0 || s1 < 0 || s1 > 38 || s2 < 0 || s2 > 38 {
+        return None;
+    }
+    if a == 0 {
+        return Some(0);
+    }
+    let neg = (a < 0) ^ (b < 0);
+    let (num, den) = if s2 >= s1 {
+        (
+            U512::from_u128(a.unsigned_abs()).mul_pow10((s2 - s1) as u32),
+            U512::from_u128(b.unsigned_abs()),
+        )
+    } else {
+        (
+            U512::from_u128(a.unsigned_abs()),
+            U512::from_u128(b.unsigned_abs()).mul_pow10((s1 - s2) as u32),
+        )
+    };
+    let (q, _) = num.div_rem(den);
+    let q_u128 = q.to_u128()?;
+    if neg {
+        if q_u128 == (i64::MAX as u128) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(q_u128).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(q_u128).ok()
+    }
 }
 

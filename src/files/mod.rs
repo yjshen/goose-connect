@@ -314,7 +314,7 @@ impl PreparedScan for PreparedParquet {
             })
             .collect();
         Ok(BoundScan {
-            scan: Scan { inputs, columns, guards, row_anchor: None, bounds, first_fields },
+            scan: Scan { inputs, columns, guards, bounds, first_fields },
             attrs,
         })
     }

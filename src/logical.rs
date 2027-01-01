@@ -65,17 +65,20 @@ pub enum Kind {
     ScalarSubquery {
         subquery: Box<Stage>,
         outer_refs: Vec<Id>,
+        body_fallible: bool,
     },
     Exists {
         subquery: Box<Stage>,
         negated: bool,
         outer_refs: Vec<Id>,
+        body_fallible: bool,
     },
     InSubquery {
         expr: Box<Expr>,
         subquery: Box<Stage>,
         negated: bool,
         outer_refs: Vec<Id>,
+        body_fallible: bool,
     },
 }
 
@@ -131,9 +134,12 @@ impl Expr {
                 Kind::Call(b, a) => b.fallible || a.iter().any(walk),
                 Kind::With(_, c, x) => walk(c) || walk(x),
                 Kind::Guard(_, _, x) => walk(x),
-                Kind::InSubquery { expr, .. } => walk(expr),
-                Kind::ScalarSubquery { subquery, .. } => !stage_at_most_one_row(subquery),
-                Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) | Kind::Exists { .. } => false,
+                Kind::InSubquery { expr, body_fallible, .. } => *body_fallible || walk(expr),
+                Kind::ScalarSubquery { subquery, body_fallible, .. } => {
+                    *body_fallible || !stage_at_most_one_row(subquery)
+                }
+                Kind::Exists { body_fallible, .. } => *body_fallible,
+                Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
             }
         }
         walk(self)
@@ -223,7 +229,6 @@ pub enum AggProof {
     DoubleSum { rows: u64, integer_origin: Option<(i128, i128)> },
     DoubleAvg { rows: u64, integer_origin: Option<(i128, i128)> },
     DecimalSum { rows: u64, magnitude: u128, precision: u8 },
-    FloatExtremum { rows: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,10 +254,6 @@ impl Ordinal {
     }
 }
 
-// An anchor prevents eager evaluation of Raise. It never grants an ordinal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Anchor(pub Id);
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AggregateStage {
     pub bound_keys: usize,
@@ -260,7 +261,6 @@ pub struct AggregateStage {
     pub tuple_keys: usize,
     // Keep only the ids for FILTER totality after normalizing MIN/MAX.
     pub distinct_extrema: Vec<Id>,
-    pub anchor: Option<Anchor>,
     pub private_count: Option<Id>,
 }
 
@@ -268,7 +268,6 @@ pub struct AggregateStage {
 pub enum LocalBounds {
     AllNull,
     Values(i64, i64),
-    NoFloatZero,
     DecimalMagnitude(u128),
     Unknown,
 }

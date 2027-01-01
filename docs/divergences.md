@@ -19,10 +19,49 @@ Unverified outcomes and mismatches block the comparison.
   `ReorderAssociativeOperator` bypasses intermediate overflow.
 
 The [standalone probes](../scripts/diff/probes.py) use the `c_probe_` prefix.
-The default run checks 44 exact refusals. Four additional controls check returned
-values. The gate reports all 48 separately from the Spark comparisons.
+The default run checks 48 exact refusals. Seven additional controls check returned
+values. The gate reports all 55 separately from the Spark comparisons.
 The [golden comparator](../scripts/golden/compare) checks cases prefixed
 with `g_`. Listing a mismatch here does not waive it in strict mode.
+
+### Documented Spark 4.3.0 optimizer bugs and execution-model differences
+
+Goose follows SQL-standard and IEEE-754 semantics instead of gating or imitating
+these confirmed Apache Spark `v4.3.0` (`98bc0212c94`) optimizer bugs and
+physical execution-model behaviors:
+
+- **`SimplifyCasts` drops lossy widening casts** (`sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/expressions.scala:1157-1180`, `isWiderCast` at line 1178): delegates to `Cast.canUpCast` despite its comment claiming no precision/range loss, collapsing `CAST(CAST(x AS FLOAT) AS DOUBLE)` on non-constant `INT`/`LONG` inputs and losing IEEE-754 single-precision rounding (e.g., `16777217 -> 16777217.0` instead of `16777216.0`). Goose preserves exact IEEE narrowing (checked by `c_probe_cast_chain` and all 7 unlocked Diff cases).
+- **`PushPredicateThroughJoin` / `PushExtraPredicateThroughJoin` ignore throwing casts and arithmetic** (`sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/Optimizer.scala:2765-2808` lines 2776/2808, `Optimizer.scala:2487-2492`, `PushExtraPredicateThroughJoin.scala:33`): guard pushdown with `!cond.throwable`, but `Expression.throwable` (`sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala:169`) is opt-in and not overridden on `Cast` or arithmetic (explicitly noted as broken in `ExprUtils.scala:244-247`). Spark pushes `CAST(b.s AS INT) > 0` below `INNER JOIN` and crashes on unmatched rows. Goose keeps fallible predicates on/above the join and returns SQL-standard rows (`c_pd_join_on`, `c_pd_join_side`, `c_pd_join_or`, all `B-verified` under witness tier `t4_no_join_push`).
+- **`ConvertToLocalRelation` eagerly evaluates pruned `Project` columns on `VALUES`/`LocalRelation`** (`Optimizer.scala:3071-3095`): crashes on dead fallible projections before `ColumnPruning` (whereas Spark succeeds on identical `range()` inputs). Goose prunes dead columns and returns SQL-standard rows (`c_pd_local_filter`, `B-verified` under witness tier `t2_no_const_local`).
+- **`HashAggregateExec` whole-stage codegen evaluates shared inputs before `FILTER (WHERE ...)`** (`sql/core/src/main/scala/org/apache/spark/sql/execution/aggregate/AggregateCodegenSupport.scala:237-240, 265-272, 297-305`): whole-stage codegen emits shared aggregate input expressions ahead of each per-aggregate `FILTER` guard, evaluating shared `CAST`/`AVG`/Decimal `SUM` operands even when all `FILTER` predicates are false. Goose evaluates `FILTER` first via explicit guarded slots (`c_pd_agg_filter_div` matches `1.0`, `c_probe_agg_filter_cse` verifies `[[1, 1]]`).
+- **`RewriteDistinctAggregates` `Expand` eagerly evaluates `COUNT(DISTINCT ...)` arguments before `FILTER`** (`sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/RewriteDistinctAggregates.scala:286-319, 383-396`): places DISTINCT arguments and FILTER predicates as sibling projections in `Expand`, so `SELECT COUNT(DISTINCT 1 DIV id) FILTER (WHERE id > 0) FROM range(3)` raises `DIVIDE_BY_ZERO` on `id = 0` in Spark 4.3.0. Under Goose's asymmetric compatibility contract, Goose guards the argument with `FILTER` and returns `[[2]]`.
+- **`SubqueryExec` eager `waitForSubqueries` execution model** (`SparkPlan.scala:300`, `basicPhysicalOperators.scala:1610`): Spark's physical execution model evaluates uncorrelated scalar subqueries upfront before outer filters run and wraps `DIVIDE_BY_ZERO` as `INTERNAL` (`Exception thrown in awaitResult: `) even when an outer predicate (`id < 0` on `range(3)`) yields zero rows (`c_pd_subquery_eager`, verified under `eager-scalar-subquery` in `b-mechanisms.json`).
+
+**Reproducible Spark 4.3.0 ANSI-on witness commands** (`spark.sql.ansi.enabled=true`):
+- `t4_no_join_push` (`c_pd_join_on`, `c_pd_join_or`, `c_pd_join_side`): exclude all four rules because `PushDownPredicates` internally invokes `PushPredicateThroughJoin.applyLocally` (`Optimizer.scala:2487-2492`):
+  ```bash
+  tmp/compat/venv-4.3.0/bin/python -c '
+  from pyspark.sql import SparkSession
+  rules = ",".join([
+      "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates",
+      "org.apache.spark.sql.catalyst.optimizer.InferFiltersFromConstraints",
+      "org.apache.spark.sql.catalyst.optimizer.PushPredicateThroughJoin",
+      "org.apache.spark.sql.catalyst.optimizer.PushExtraPredicateThroughJoin",
+  ])
+  s = SparkSession.builder.master("local[1]").config("spark.sql.ansi.enabled", "true").config("spark.sql.optimizer.excludedRules", rules).getOrCreate()
+  for q in [
+      "SELECT * FROM range(2) a JOIN VALUES (0,\x271\x27),(5,\x27bad\x27) b(k,s) ON a.id=b.k AND CAST(b.s AS INT)>0",
+      "SELECT a.id FROM range(2) a JOIN VALUES (0,\x271\x27),(5,\x27bad\x27) b(id,s) ON a.id=b.id AND ((a.id=0 AND CAST(b.s AS INT)>0) OR (a.id=1 AND b.s=\x27ok\x27))",
+      "SELECT * FROM range(2) a JOIN VALUES (0,\x271\x27),(5,\x27bad\x27) b(k,s) ON a.id=b.k WHERE CAST(b.s AS INT)>0",
+  ]:
+      print(s.sql(q).collect())
+  '
+  ```
+- `t2_no_const_local` (`c_pd_local_filter`): run with `spark.sql.ansi.enabled=true` and `spark.sql.optimizer.excludedRules=org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation` (returns `[[1]]`).
+
+**Aligned Spark 4.3.0 `COUNT` rules (imitated / preserved)**:
+- **`NullPropagation` for `COUNT(NULL)`** (`expressions.scala:916-920`): `COUNT(NULL)` (with or without `FILTER` / `DISTINCT`) folds to constant `0L` without evaluating its `FILTER` predicate; un-foldable nullable constant `COUNT` under a fallible `FILTER` fails closed with `U-constant-fold`.
+- **`Count` non-nullable argument elision** (`Count.scala:95-102`, `expressions.scala:918-920` `isDistinct = false`): Spark elides non-nullable non-DISTINCT `COUNT(x)` inputs, while nullable or DISTINCT fallible inputs are evaluated normally. Goose admits all nullable and DISTINCT fallible `COUNT(x)` inputs and retains `U-aggregate-call` only for non-nullable non-DISTINCT fallible `COUNT(x)` (`c_probe_aggregate_call`).
 
 ### Coordinator reads
 
@@ -86,14 +125,13 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-scan-files | plan | More than 128 files | Each file needs a separate SQL branch. | Add a bounded multi-file reader | c_probe_scan_files |
 | U-scan-glob | plan | Unsupported glob syntax | Brace expansion is unavailable. | Implement Hadoop glob expansion | c_probe_scan_glob |
 | U-scan-path | plan | Non-literal resolved path | The engine can expand the path again. | Provide literal path binding | c_probe_scan_path |
-| U-scan-raise-anchor | plan | No common scalar field | A constant error could fire without a row. | Provide a physical row anchor | c_probe_scan_raise_anchor |
 | U-scan-runtime | runtime | Unclassified file scan failure | The engine cannot prove a Spark condition. | Add typed reader errors | c_probe_scan_runtime |
 | U-scan-subdir | plan | Nested input directory | Recursive discovery is unavailable. | Implement recursive listing | c_probe_scan_subdir |
 | U-seed-source | plan | Seeded draw without ordinal | A sort cannot reconstruct a file ordinal. | Expose stable row ordinals | c_probe_seed_source |
 | U-source-root | plan | Path outside the configured root | Canonical paths must stay within the root. | Keep the allowlist enforced | files::tests::configured_root_is_enforced_during_binding |
 | U-source-uri | plan | Remote file URI | The server only reads local paths. | Implement remote storage | c_probe_source_uri |
-| U-agg-filter | plan | Unproved aggregate FILTER demand | Spark can hoist repeated inputs or fold away a predicate. Splitting nested failures can change error order. Window FILTER is unsupported. | Prove shared demand and error priority | c_pd_agg_filter_div c_probe_agg_filter |
-| U-aggregate-call | plan | Unsupported grouping key or aggregate input | COUNT needs total arguments. Floating extrema require proof against signed-zero ties. Unproved DISTINCT SUM/AVG is unsupported. | Extend signed-zero float extrema and DISTINCT proofs | c_probe_aggregate_call |
+| U-agg-filter | plan | Unsupported FILTER position (non-aggregate window or aggregate/window inside FILTER) | FILTER is only supported on aggregates and aggregate window functions without nested aggregates/windows. | Extend FILTER diagnostics and window semantics | c_probe_agg_filter |
+| U-aggregate-call | plan | Unsupported grouping key, non-nullable non-DISTINCT fallible COUNT, or unproved DISTINCT SUM/AVG | Spark elides non-nullable non-DISTINCT COUNT arguments (`Count.scala:95-102`, `expressions.scala:918-920`). Unproved DISTINCT SUM/AVG awaits ExternalAgg DISTINCT support in GooseDB. | Support DISTINCT on ExternalAgg and non-nullable COUNT elision | c_probe_aggregate_call |
 | U-argument-count | plan | Wrong function argument count | The scalar contract has no binding at this arity. | Implement Spark function-specific arity diagnostics | c_cr3_arity c_cr4_arity_zero |
 | U-arithmetic-operands | plan | Arithmetic coercion | The binary operands lack a common arithmetic signature. | Bind ANSI and legacy conversions | c_cr2_p2_29 c_cr2_p7_legacy_cmp |
 | U-binary-operator | plan | Unsupported binary operator | The SQL front end cannot represent bitwise evaluation. | Add typed operator binding | c_cr2_p3_09 |
@@ -101,7 +139,6 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-boolean-factor | plan | Common Boolean factor with fallible branches | Factoring can move or skip an exception and projection CSE changes demand. | Model BooleanSimplification and physical CSE together | c_cr2_p4_07 c_cr2_p4_08 |
 | U-branch-types | plan | Incompatible conditional branches | Implicit branch conversions can fail. | Model conditional coercion | c_cr2_p3_13 |
 | U-case-predicate | plan | Non-boolean conditional test | The bound conditional requires a boolean predicate. | Implement conditional predicate coercion and analysis errors | c_cr3_case_type |
-| U-cast-chain | plan | Lossy intermediate widening | A collapsed alias can change the value | Prove widening equivalence | c_cr2_p2_19 c_cr2_p2_31 c_cr2_p2_32 c_cr4_bindings_075 c_cr4_bindings_077 c_cr5_decimals_576 c_int_float_cmp c_probe_cast_chain |
 | U-cast-pair | plan | Unbound source and target pair | Boolean, temporal and string conversions lack a typed lowering. | Bind the specific pair with value tests | c_cr2_p1_22 c_cr2_p1_23 c_cr2_p6_str2dec c_cr2_p6_ts_int c_session_tz |
 | U-collection-call | plan | Array operation | No element scope or typed result mapping. | Step 3 nested functions | c_rt4_repeat c_r2_aggrep c_r2_withcol |
 | U-command | plan | Unsupported command or RPC | Reads complete on one stream. Writes, global temp views, operation replay and interruption by ID are unavailable. | Step 3 commands and operation registry | c_cr2_p7_explain c_cr2_p7_semantic c_cr2_p7_sql_cmd c_csv_quote c_csv_wire c_cte_scope c_cte_self c_drop_qualified c_drop_unqualified c_global_sessions c_global_view c_json_append c_json_append_fields c_nested_nonfinite c_pd_view_path c_r2_ansi c_r2_csv_double c_r2_csv_quoteheader c_r2_csv_tz c_r2_csvnull c_r2_csvpart c_r2_csvslash c_r2_csvts c_r2_global c_r3_csvslash c_r3_csvslashes c_r3_ctealias |
@@ -110,7 +147,7 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-concat-ws-array | plan | Array input to concat_ws | The scalar template only joins strings. | Implement array expansion and NULL handling | c_probe_concat_ws_array |
 | U-configuration | plan | Unmodeled semantic setting | A changed setting such as case sensitivity affects binding or evaluation. | Add a reviewed rule or context field in analyzer phase 10 | c_np_conf |
 | U-constant-argument | plan | Row-dependent date format | The current formatter requires a constant pattern. | Bind dynamic pattern evaluation | c_probe_constant_argument |
-| U-constant-fold | plan | Unproved constant filter guard | Folding may suppress an earlier failure | Prove the remaining exact literal folds | c_cr4_pred_022 c_cr4_pred_025 c_cr4_pred_028 c_cr4_pred_031 c_cr4_pred_049 |
+| U-constant-fold | plan | Unproved constant filter guard | Folding may suppress an earlier failure | Prove the remaining exact literal folds | c_probe_constant_fold |
 | U-constructor | plan | Collection or struct construction | No typed constructor for nested values. | Step 3 nested lowering | c_element_at_bigint c_fallback_expr c_fallback_filter c_map_order c_multi_generator c_nan_nested c_nested_cast c_nested_dynamic c_nested_more c_nested_order c_nested_shapes c_parquet_nested c_pd_nested_empty c_pd_zero c_posexplode_map c_r2_floats c_r2_nonfinite_guard c_r2_vectors c_r2_win_supported c_r2_withcast c_r3_legacy c_r3_legacy_more c_rt4_chain c_rt4_legacy_map c_rt4_map_key c_rt4_map_value c_rt4_nested |
 | U-ctas | plan | CREATE TABLE AS SELECT | Raw GooseDB SQL rounded CAST(1.9 AS INT) to 2 instead of 1 and used double division. | Step 3 CTAS through the typed write path | c_r3_ctas c_r3_ctas_dec |
 | U-date-add-string-days | plan | Legacy date_add with string days | Legacy conversion depends on literal status. | Model nonliteral day-count analysis | c_probe_date_add_string_days |
@@ -133,7 +170,7 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-ignore-nulls | plan | IGNORE NULLS inside arguments | The parser loses the argument modifier. | Step 3 aggregate null treatment | c_ignore_nulls |
 | U-in-subquery | plan | Multi-column tuple or unsupported IN subquery | Multi-column tuple IN and unsupported IN key types lack typed semi-join lowering. | Extend tuple IN subquery lowering | c_probe_in_subquery |
 | U-interval | plan | SQL interval literal | The current IR lacks Spark interval units. | Step 3 literal typing | c_interval |
-| U-join | plan | NATURAL semi/anti join; volatile expressions in joins; fallible child projections under post-join filters; single-side fallible INNER join predicates | Transitive join constraint propagation and single-side INNER join pushdown can change row demand in Spark. | Prove transitive and pushdown join demand | c_pd_join_on c_pd_join_or c_pd_join_side c_pd_join_transitive c_pd_view_random |
+| U-join | plan | NATURAL semi/anti join; volatile expressions in joins; fallible child projections under same-side or transitive/sibling-alias post-join filters | On locked GooseDB `e05bdb21`, predicate pushdown does not cross unreferenced `ExternalScalar` projections on the same side (`push.rs:246-249`) and `propagate.rs:639-650` does not propagate `NotEq` across equi-join keys (`InferFiltersFromConstraints`). | Propagate `NotEq` and allow filter pushdown past unreferenced `ExternalScalar` in GooseDB | c_pd_join_transitive c_pd_view_random |
 | U-lateral-alias | plan | Reference to an earlier select-list alias | A sibling alias needs a second resolution stage. | Bind lateral aliases in select order | c_cr2_p7_lateral_alias |
 | U-lateral-view | plan | SQL lateral view | Expansion has no unary scalar contract. | Add a generator plan node with outer semantics | c_cr3_lateral |
 | U-legacy-narrowing | plan | Legacy numeric narrowing | Native overflow differs from Spark wrapping. | Implement legacy wrap and saturation | c_cr2_p7_legacy_arith |
@@ -142,7 +179,7 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-limit-prefix | plan | Counted partial filter | Rows after the last pass can fail | Implement prefix commitment | c_cr2_p4_46 c_cr2_p4_47 c_cr2_prefix_filter c_cr6_fable_u_64 c_gen_chain_0808 c_gen_chain_0809 c_gen_chain_0810 c_gen_chain_0811 c_gen_chain_0812 c_gen_chain_0813 c_gen_chain_0822 c_gen_chain_0823 c_gen_chain_0824 c_gen_chain_0825 c_gen_chain_0826 c_gen_chain_0827 c_gen_chain_0836 c_gen_chain_0837 c_gen_chain_0838 c_gen_chain_0839 c_gen_chain_0840 c_gen_chain_0841 c_gen_chain_0864 c_gen_chain_0865 c_gen_chain_0866 c_gen_chain_0867 c_gen_chain_0868 c_gen_chain_0869 c_gen_chain_0878 c_gen_chain_0879 c_gen_chain_0880 c_gen_chain_0881 c_gen_chain_0882 c_gen_chain_0883 c_gen_chain_0892 c_gen_chain_0893 c_gen_chain_0894 c_gen_chain_0895 c_gen_chain_0896 c_gen_chain_0897 c_gen_chain_0906 c_gen_chain_0907 c_gen_chain_0908 c_gen_chain_0909 c_gen_chain_0910 c_gen_chain_0911 c_gen_chain_0914 c_gen_chain_0915 c_gen_chain_0916 c_gen_chain_0917 c_gen_chain_0918 c_gen_chain_0919 c_gen_chain_0924 c_gen_chain_0925 c_gen_chain_0926 c_gen_chain_0927 c_gen_chain_0928 c_gen_chain_0929 c_gen_chain_0930 c_gen_chain_0931 c_gen_chain_0932 c_gen_chain_0933 c_gen_chain_0934 c_gen_chain_0935 c_gen_chain_0936 c_gen_chain_0937 c_gen_chain_0938 c_gen_chain_0939 c_gen_chain_0940 c_gen_chain_0941 c_gen_chain_0942 c_gen_chain_0943 c_gen_chain_0944 c_gen_chain_0945 c_gen_chain_0946 c_gen_chain_0947 c_gen_chain_0948 c_gen_chain_0949 c_gen_chain_0950 c_gen_chain_0951 c_gen_chain_0952 c_gen_chain_0953 c_gen_chain_0954 c_gen_chain_0955 c_gen_chain_0956 c_gen_chain_0957 c_gen_chain_0958 c_gen_chain_0959 c_gen_chain_0960 c_gen_chain_0961 c_gen_chain_0962 c_gen_chain_0963 c_gen_chain_0964 c_gen_chain_0965 c_gen_chain_0966 c_gen_chain_0967 c_gen_df_0169 c_gen_df_0173 c_gen_df_0174 c_gen_df_0177 c_gen_df_0178 c_gen_df_0188 c_gen_df_0192 c_gen_df_0196 c_gen_df_0197 c_gen_df_0200 c_gen_df_0201 c_gen_df_0204 c_gen_df_0205 c_pd_limit_filter |
 | U-literal | plan | Extended-year date or timestamp | The Arrow parser accepts a narrower year grammar than Spark. | Parse Spark extended years and check calendar bounds | c_probe_literal |
 | U-literal-zone | plan | Named zone or timestamp in a daylight saving gap | Local wall-clock conversion needs Spark zone and gap resolution. | Apply JVM zone, gap and overlap rules | c_cr3_literal_zone c_cr6_sql_0388 c_cr6_sql_0389 c_cr6_sql_0390 c_cr6_sql_0392 c_cr6_sql_0393 c_cr6_sql_0394 |
-| U-local | plan | Unproved Local or VALUES evaluation | Imports need a supported conversion. A filtered local projection can fail before aggregate pruning. | Prove conversion and eager evaluation | c_local_nonfinite c_pd_local_filter |
+| U-local | plan | Unproved Local or VALUES evaluation | Imports need a supported conversion and fallible inline VALUES cells require plan-time evaluation. | Prove conversion and inline table evaluation | c_local_nonfinite |
 | U-max-iterations | plan | Non-default spark.sql.optimizer.maxIterations | A different Catalyst batch bound is an optimizer implementation artifact rather than a Spark SQL contract and can change plan-time error visibility. | Retain fail-closed rejection under default-deny configuration policy unless explicitly proven no-op. | c_np_iterations c_cr4_iterations |
 | U-missing-reference | plan | Hidden attribute of a projected input | A plan-id reference can identify a removed column even when another output reuses its name. | Carry hidden attributes through legal operators and trim after use | c_cr2_hidden_filter c_cr2_hidden_sort c_cr2_p5_filter_hidden c_cr2_p5_sort_planid c_cr3_df_sort_hidden c_cr3_order_hidden c_cr3_p1 c_cr3_p10 c_cr3_p2 c_cr3_p4 c_cr3_p8 c_cr3_p9 c_cr3_replaced c_cr3_replaced_hidden c_cr3_sort_hidden c_pd_plan_sort |
 | U-multi | plan | Volatile/fallible multi-referenced CTEs, unsupported set operations, subset deduplication and plan IDs repeated outside one join | Non-volatile, infallible CTEs, UNION ALL/DISTINCT and unionByName are admitted. Multi-ref volatile/fallible CTEs and non-union set operations are rejected safely. | Extend set operations and FIRST | c_pd_cte_filters c_pd_cte_prune c_pd_cte_random c_pd_cte_self c_pd_cte_union c_pd_dedup c_r3_cte_use_twice |
@@ -186,7 +223,7 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-statement | plan | Unmodeled SQL command | Passing raw statements to GooseDB skipped catalog and type analysis. | Step 3 typed command dispatch | c_cr2_p7_sql_show c_statement |
 | U-statistic | plan | Statistical aggregate | Requires grouped state and result types. | Step 3 aggregate registry | c_r3_agglimit c_r3_aggmod c_r3_aggs c_r3_cteprobe c_r3_limit_corr c_r3_limit_max_by c_r3_limit_median c_r3_limit_variance c_r3_limits c_r3_stddev |
 | U-strict-math | plan | Logarithm without E1 | Native results can differ from StrictMath by one ulp. | Enable exact logarithms | c_probe_strict_math |
-| U-subquery | plan | Fallible, volatile, or unsupported subquery shape | Subqueries whose decorrelation could alter error/volatility semantics or unsupported HAVING/Sort subquery forms are rejected safely. | Extend subquery error placement | c_pd_subquery c_pd_subquery_eager |
+| U-subquery | plan | Volatile or unsupported subquery shape | Volatile subqueries (`rand()`) and unsupported HAVING/Sort subquery forms are rejected safely. | Extend subquery volatility placement | c_probe_subquery |
 | U-table-function | plan | Unsupported table-valued function | Only Range has a bound table-function contract here. | Add table-function resolution and execution | c_cr3_table_func |
 | U-tail | plan | Tail relation | A trailing slice has different partition demand. | Implement the trailing prefix scan | c_cr2_p7_tail |
 | U-timestamp-precision | plan | Typed timestamp with over six fractional digits | Spark Connect may reject the type at collection. Microsecond truncation would silently change the contract. | Represent higher precision and the client error path | c_cr6_focused_0032 c_cr6_focused_0033 c_cr6_sql_0368 c_cr6_sql_0370 c_cr6_sql_0396 c_cr6_sql_0398 |
