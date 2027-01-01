@@ -47,27 +47,59 @@ def legacy_days(s):
     return s.sql("SELECT date_add(DATE '2024-01-01', CAST(id AS STRING)) FROM range(2)")
 
 
+def legacy_narrowing(s):
+    s.conf.set("spark.sql.ansi.enabled", "false")
+    return s.sql("SELECT CAST(1.5D AS INT)")
+
+
+def struct_output(s):
+    from pyspark.sql.types import IntegerType, StructField, StructType
+
+    st = typed_null(StructType([StructField("a", IntegerType(), True)]))
+    return s.range(1).select(st.alias("s"))
+
+
+def proto_named_arg(s):
+    from pyspark.sql.connect import functions as F
+    from pyspark.sql.connect.column import Column
+    from pyspark.sql.connect.expressions import Expression
+
+    class NamedArg(Expression):
+        def to_plan(self, session):
+            expr = self._create_proto_expression()
+            expr.named_argument_expression.key = "x"
+            expr.named_argument_expression.value.CopyFrom(F.lit(1)._expr.to_plan(session))
+            return expr
+
+    return s.range(1).select(F.call_function("abs", Column(NamedArg())))
+
+
 # Each probe must return its exact numbered refusal. None counts as a Spark pass.
 REJECTIONS = {
     "U-agg-filter": "SELECT lag(id) FILTER (WHERE id > 0) OVER (ORDER BY id) FROM range(3)",
     "U-aggregate-call": "SELECT COUNT(id + 9223372036854775807) FROM range(2)",
+    "U-binary-operator": "SELECT abs(expr := 1)",
     "U-comparison-type": lambda s: required_array(s, "a = a"),
-    "U-constant-fold": "SELECT id FROM range(3) WHERE 1 DIV id > 0 AND (length('ab') = 3)",
+    "U-constant-fold": "SELECT id FROM range(3) WHERE 1 DIV id > 0 AND (lower('A') = 'b')",
     "U-expansion": "SELECT '" + "x" * (1 << 20) + "'",
     "U-star": "SELECT count(t.*) FROM range(2) t",
     "U-binary-substring": binary_substring,
     "U-concat-ws-array": lambda s: required_array(s, "concat_ws(',', a)"),
     "U-constant-argument": "SELECT to_date('2000-01-01', fmt) FROM VALUES ('yyyy-MM-dd') t(fmt)",
     "U-date-add-string-days": legacy_days,
-    "U-datetime-pattern": "SELECT to_date('2024/Jan/01', 'yyyy/MMM/dd')",
+    "U-datetime-pattern": "SELECT to_date('2024-01-01 +08:00', 'yyyy-MM-dd XXX')",
     "U-element-at-map": lambda s: map_input(s, "element_at(m, 1)"),
     "U-element-at-null-index": lambda s: required_array(s, "element_at(a, CAST(NULL AS INT))"),
     "U-field-extract": "SELECT col.a FROM (SELECT NULL AS col) t",
     "U-generator": "SELECT col+1 AS col2, explode(array(1,2,3)) AS col",
+    "U-group-all": "SELECT t.* FROM range(1) t GROUP BY ALL",
     "U-in-subquery": "SELECT (1, 2) IN (SELECT 1, 2)",
+    "U-legacy-narrowing": legacy_narrowing,
     "U-literal": "SELECT DATE '999999-03-18'",
-    "U-named-arg": "SELECT abs(expr => 1)",
+    "U-named-arg": proto_named_arg,
+    "U-output-type": struct_output,
     "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",
+    "U-regexp": "SELECT rlike('ab', '(?=b)\\\\w+')",
     "U-round-double-range": "SELECT round(1e16, -1)",
     "U-round-precision": "SELECT round(CAST(1 AS DECIMAL(38,0)), 0)",
     "U-round-scale": "SELECT round(1.5e0, 19)",
@@ -76,9 +108,8 @@ REJECTIONS = {
                        "WHERE CAST(CAST(id AS STRING) AS INT) > 0",
     "U-strict-math": "SELECT ln(3e0)",
     "U-subquery": "SELECT (SELECT rand())",
-    "U-timestamp-unit": "SELECT timestampdiff(MONTH, DATE '2023-01-01', DATE '2023-02-01')",
     "U-to-date-input": "SELECT to_date(1, 'yyyy')",
-    "U-try-eval": "SELECT try_add('bad', 1)",
+    "U-try-eval": "SELECT try_add(true, 1)",
 }
 REJECTIONS.update({
     "U-" + reason: partial(parquet_rejection, reason=reason)

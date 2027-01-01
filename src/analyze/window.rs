@@ -16,7 +16,8 @@ pub(super) fn contains(e: &E) -> bool {
         E::Alias { expr, .. }
         | E::MultiAlias { expr, .. }
         | E::Cast { expr, .. }
-        | E::InSubquery { expr, .. } => contains(expr),
+        | E::InSubquery { expr, .. }
+        | E::NamedArg { value: expr, .. } => contains(expr),
         // Do not descend across subquery boundaries.
         E::Literal(_)
         | E::Interval(_)

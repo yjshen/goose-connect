@@ -59,13 +59,55 @@ impl Dialect for Spark {
         supports_pipe_operator() -> bool;
     }
 
+    fn get_next_precedence(
+        &self,
+        parser: &Parser,
+    ) -> Option<Result<u8, sqlparser::parser::ParserError>> {
+        match parser.peek_token_ref().token {
+            // Spark binds <<, >>, >>> looser than +/- (30) and tighter than & (23).
+            Token::ShiftLeft | Token::ShiftRight => Some(Ok(25)),
+            _ => SparkSqlDialect.get_next_precedence(parser),
+        }
+    }
+
     fn parse_infix(
         &self,
         parser: &mut Parser,
         expr: &sql::Expr,
         precedence: u8,
     ) -> Option<Result<sql::Expr, sqlparser::parser::ParserError>> {
-        SparkSqlDialect.parse_infix(parser, expr, precedence)
+        match parser.peek_token_ref().token {
+            Token::ShiftLeft => Some((|| {
+                parser.next_token();
+                let right = parser.parse_subexpr(25)?;
+                Ok(sql::Expr::BinaryOp {
+                    left: Box::new(expr.clone()),
+                    op: sql::BinaryOperator::PGBitwiseShiftLeft,
+                    right: Box::new(right),
+                })
+            })()),
+            Token::ShiftRight => Some((|| {
+                let is_unsigned = {
+                    let t0 = parser.peek_token_ref();
+                    let t1 = parser.peek_nth_token_ref(1);
+                    t1.token == Token::Gt && t0.span.end == t1.span.start
+                };
+                parser.next_token();
+                let op = if is_unsigned {
+                    parser.next_token();
+                    sql::BinaryOperator::Custom(">>>".into())
+                } else {
+                    sql::BinaryOperator::PGBitwiseShiftRight
+                };
+                let right = parser.parse_subexpr(25)?;
+                Ok(sql::Expr::BinaryOp {
+                    left: Box::new(expr.clone()),
+                    op,
+                    right: Box::new(right),
+                })
+            })()),
+            _ => SparkSqlDialect.parse_infix(parser, expr, precedence),
+        }
     }
 
     fn supports_cross_join_constraint(&self) -> bool {
@@ -88,7 +130,7 @@ fn unsup(what: &str) -> Status {
 // Catch syntax that SparkSqlDialect rejects or drops before it reaches the AST.
 // Returns `true` if the token stream contained a SQL `INTERVAL` literal introduction.
 fn check_tokens(p: &Parser) -> Result<bool, Status> {
-    let mut previous = None;
+    let mut previous: Option<&sqlparser::tokenizer::TokenWithSpan> = None;
     let mut after_call = false;
     let mut depth = 0usize;
     let mut offset_depth = None;
@@ -99,6 +141,18 @@ fn check_tokens(p: &Parser) -> Result<bool, Status> {
     let mut set_by: Option<(String, usize)> = None;
     // 1 after NATURAL, 2 after NATURAL CROSS.
     let mut natural_cross = 0u8;
+    // 1 after IS, 2 after IS NOT, 3 after IS [NOT] NULL.
+    let mut is_null_seq = 0u8;
+    // 1 after IN, 2 after IN (.
+    let mut in_empty_seq = 0u8;
+    // Tracks whether whitespace appeared since the previous non-whitespace token,
+    // plus the token before `previous` (for `.e3` detection).
+    let mut saw_ws = false;
+    let mut prev_prev: Option<&sqlparser::tokenizer::TokenWithSpan> = None;
+    // Track angle-bracket nesting inside complex DDL/CAST types like `ARRAY<ARRAY<INT> >`
+    // so spaced closing `> >` is not misdiagnosed as a malformed shift operator.
+    let mut type_angle_depth: usize = 0;
+    let mut expect_type_angle = false;
     for i in 0.. {
         let b = p.token_at(i);
         match &b.token {
@@ -106,10 +160,141 @@ fn check_tokens(p: &Parser) -> Result<bool, Status> {
                 return Err(crate::unsupported("sql-hint", "SQL optimizer hint"));
             }
             Token::EOF => break,
-            Token::Whitespace(_) => continue,
+            Token::Whitespace(_) => {
+                saw_ws = true;
+                continue;
+            }
             _ => {}
         }
+        let had_ws = std::mem::replace(&mut saw_ws, false);
+        // Empty IN predicate: `x IN ()` / `x NOT IN ()`.
+        if in_empty_seq == 2 && matches!(b.token, Token::RParen) {
+            return Err(frontend(Parse, "INVALID_SQL_SYNTAX.EMPTY_IN_PREDICATE", []));
+        }
+        in_empty_seq = match (&b.token, in_empty_seq) {
+            (Token::Word(w), _) if w.quote_style.is_none() && w.keyword == K::IN => 1,
+            (Token::LParen, 1) => 2,
+            _ => 0,
+        };
+        let in_type_angle = type_angle_depth > 0;
+        // Malformed shift sequences (`> >`, `< <`, `> >>`, `<<<`, `>>>>`), `.e3`, and `GEO '...'`.
+        if let Some(prev) = previous {
+            match (&prev.token, had_ws, &b.token) {
+                (Token::Gt, true, Token::Gt) if !in_type_angle => {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'>'".into(), String::new()]));
+                }
+                (Token::Lt, true, Token::Lt) if !in_type_angle => {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'<'".into(), String::new()]));
+                }
+                (Token::Gt, true, Token::ShiftRight) if !in_type_angle => {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'>>'".into(), String::new()]));
+                }
+                (Token::ShiftLeft, false, Token::Lt) if !in_type_angle => {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'<'".into(), String::new()]));
+                }
+                (Token::ShiftRight, false, Token::ShiftRight) if !in_type_angle => {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'>'".into(), String::new()]));
+                }
+                (Token::Period, false, Token::Word(w))
+                    if w.quote_style.is_none()
+                        && w.value.len() >= 2
+                        && matches!(w.value.as_bytes()[0], b'e' | b'E')
+                        && w.value[1..].bytes().all(|c| c.is_ascii_digit())
+                        && !matches!(
+                            prev_prev.map(|t| &t.token),
+                            Some(Token::Word(pw))
+                                if pw.quote_style.is_some()
+                                    || !matches!(
+                                        pw.keyword,
+                                        K::SELECT
+                                            | K::WHERE
+                                            | K::HAVING
+                                            | K::QUALIFY
+                                            | K::AND
+                                            | K::OR
+                                            | K::NOT
+                                            | K::ON
+                                            | K::AS
+                                            | K::BY
+                                            | K::IN
+                                            | K::IS
+                                            | K::CASE
+                                            | K::WHEN
+                                            | K::THEN
+                                            | K::ELSE
+                                            | K::BETWEEN
+                                            | K::LIKE
+                                            | K::ILIKE
+                                            | K::RLIKE
+                                            | K::REGEXP
+                                            | K::DIV
+                                            | K::DISTINCT
+                                            | K::ALL
+                                            | K::RETURN
+                                            | K::SET
+                                    )
+                        )
+                        && !matches!(
+                            prev_prev.map(|t| &t.token),
+                            Some(Token::RParen | Token::RBracket | Token::Number(..))
+                        ) =>
+                {
+                    return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'.'".into(), String::new()]));
+                }
+                (Token::Word(w), _, Token::SingleQuotedString(_))
+                    if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("GEO") =>
+                {
+                    return Err(frontend(
+                        Parse,
+                        "UNSUPPORTED_TYPED_LITERAL",
+                        [
+                            "\"GEO\"".into(),
+                            "\"DATE\", \"TIMESTAMP_NTZ\", \"TIMESTAMP_LTZ\", \"TIMESTAMP\", \"INTERVAL\", \"X\", \"TIME\"".into(),
+                        ],
+                    ));
+                }
+                _ => {}
+            }
+        }
+        match &b.token {
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && (w.value.eq_ignore_ascii_case("ARRAY")
+                        || w.value.eq_ignore_ascii_case("MAP")
+                        || w.value.eq_ignore_ascii_case("STRUCT")) =>
+            {
+                expect_type_angle = true;
+            }
+            Token::Lt if expect_type_angle || type_angle_depth > 0 => {
+                type_angle_depth += 1;
+                expect_type_angle = false;
+            }
+            Token::Gt if type_angle_depth > 0 => {
+                type_angle_depth -= 1;
+                expect_type_angle = false;
+            }
+            Token::ShiftRight if type_angle_depth > 0 => {
+                type_angle_depth = type_angle_depth.saturating_sub(2);
+                expect_type_angle = false;
+            }
+            _ => {
+                expect_type_angle = false;
+            }
+        }
+        if is_null_seq == 3 && matches!(b.token, Token::DoubleColon) {
+            return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'::'".into(), String::new()]));
+        }
+        is_null_seq = match &b.token {
+            Token::Word(w) if w.quote_style.is_none() => match (is_null_seq, w.keyword) {
+                (_, K::IS) => 1,
+                (1, K::NOT) => 2,
+                (1 | 2, K::NULL) => 3,
+                _ => 0,
+            },
+            _ => 0,
+        };
         // OFFSET can also be an unquoted column name.
+        prev_prev = previous;
         let prior = previous.replace(b);
         // Spark's grammar has no BY NAME set quantifier; its parser fails at BY.
         if let Token::Word(w) = &b.token
@@ -302,6 +487,35 @@ impl Drop for LitPrefixGuard {
     }
 }
 
+fn spark_parser(normalized: &str) -> Result<Parser<'static>, Status> {
+    let mut tokens = sqlparser::tokenizer::Tokenizer::new(&Spark, normalized)
+        .tokenize_with_location()
+        .map_err(syntax)?;
+    // Disambiguate `all.col` / `all .col` (table alias `all` followed by `.`) from the
+    // `ALL` keyword/quantifier anywhere in a query (`SELECT all.e3`, `SELECT 1, all.e3`,
+    // `SELECT all .e3`, etc.).
+    let non_ws: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (!matches!(t.token, Token::Whitespace(_))).then_some(i))
+        .collect();
+    for win in non_ws.windows(2) {
+        let [i0, i1] = [win[0], win[1]];
+        let is_all = matches!(
+            &tokens[i0].token,
+            Token::Word(w) if w.quote_style.is_none() && w.keyword == K::ALL
+        );
+        let is_dot = matches!(tokens[i1].token, Token::Period);
+        if is_all && is_dot
+            && let Token::Word(w) = &mut tokens[i0].token
+        {
+            w.quote_style = Some('`');
+            w.keyword = K::NoKeyword;
+        }
+    }
+    Ok(Parser::new(&Spark).with_tokens_with_locations(tokens))
+}
+
 pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     use sql::{ObjectType as O, Statement as S};
 
@@ -311,7 +525,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     }
     let (normalized, lit_prefix) = spark_strings(sql)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
-    let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
+    let mut p = spark_parser(&normalized)?;
     let has_interval = check_tokens(&p)?;
     while p.consume_token(&Token::SemiColon) {}
     // sqlparser consumes GLOBAL but does not retain it on CreateView.
@@ -398,7 +612,7 @@ pub fn parse_query(sql: &str) -> Result<Plan, Status> {
 pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
     let (normalized, lit_prefix) = spark_strings(sql)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
-    let mut p = Parser::new(&Spark).try_with_sql(&normalized).map_err(syntax)?;
+    let mut p = spark_parser(&normalized)?;
     let has_interval = check_tokens(&p)?;
     let parse_err = |e: sqlparser::parser::ParserError| {
         if has_interval {
@@ -557,9 +771,6 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
         }
         windows.push((key, window_spec(spec, 0)?));
     }
-    if s.qualify.is_some() {
-        return Err(unsup("QUALIFY"));
-    }
     if !s.cluster_by.is_empty() || !s.distribute_by.is_empty() || !s.sort_by.is_empty() {
         return Err(unsup("CLUSTER BY, DISTRIBUTE BY or SORT BY"));
     }
@@ -596,16 +807,16 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     }
 
     let exprs = s.projection.iter().map(|item| select_item(item, &windows)).collect::<Result<Vec<_>, _>>()?;
-    let group_by = match &s.group_by {
-        sql::GroupByExpr::All(_) => return Err(crate::unsupported("group-all", "sql GROUP BY ALL")),
+    let (group_by, group_by_all) = match &s.group_by {
+        sql::GroupByExpr::All(_) => (Vec::new(), true),
         sql::GroupByExpr::Expressions(keys, mods) => {
             if let Some(modifier) = mods.first() {
                 return Err(unsup(&format!("GROUP BY {modifier}")));
             }
-            keys
+            (keys.clone(), false)
         }
     };
-    let plan = if group_by.is_empty() && s.having.is_none() {
+    let mut plan = if !group_by_all && group_by.is_empty() && s.having.is_none() {
         Plan::new(Node::Project { input, exprs })
     } else {
         let group = group_by.iter().map(expr).collect::<Result<_, _>>()?;
@@ -615,8 +826,15 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
             aggs: exprs,
             keep_group: false,
             having: s.having.as_ref().map(|e| expr_at(e, 0, &windows)).transpose()?,
+            group_by_all,
         })
     };
+    if let Some(qualify) = &s.qualify {
+        plan = Plan::new(Node::Qualify {
+            input: Box::new(plan),
+            cond: expr_at(qualify, 0, &windows)?,
+        });
+    }
     match s.distinct {
         None | Some(sql::Distinct::All) => Ok(plan),
         Some(sql::Distinct::Distinct) => {
@@ -820,6 +1038,12 @@ fn arguments(args: &[sql::FunctionArg], depth: usize, windows: &Windows) -> Resu
             A::Unnamed(E::Wildcard) => star(None),
             A::Unnamed(E::QualifiedWildcard(name)) => star(Some(name)),
             A::Unnamed(E::WildcardWithOptions(_)) => Err(unsup("wildcard modifier")),
+            A::Named { name, arg: E::Expr(e), operator: sql::FunctionArgOperator::RightArrow } => {
+                Ok(Expr::NamedArg {
+                    name: name.value.clone(),
+                    value: Box::new(expr_at(e, depth, windows)?),
+                })
+            }
             _ => Err(crate::unsupported("named-arg", "named function argument")),
         })
         .collect()
@@ -897,7 +1121,10 @@ fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, 
         Args::List(_) => return Err(unsup("function argument clause")),
     };
     let name = single_name(&f.name)?.to_ascii_lowercase();
-    if matches!(name.as_str(), "unary_plus" | "unary_minus") {
+    if matches!(
+        name.as_str(),
+        "unary_plus" | "unary_minus" | "isunknown" | "isnotunknown" | "$isunknown" | "$isnotunknown"
+    ) {
         return Err(frontend(
             Analysis,
             "UNRESOLVED_ROUTINE",
@@ -960,6 +1187,10 @@ fn binary(op: &sql::BinaryOperator) -> Result<&'static str, Status> {
         B::StringConcat => "concat",
         B::PGBitwiseShiftLeft => "<<",
         B::PGBitwiseShiftRight => ">>",
+        B::Custom(s) if s == ">>>" => ">>>",
+        B::BitwiseAnd => "&",
+        B::BitwiseOr => "|",
+        B::BitwiseXor => "^",
         _ => return Err(crate::unsupported("binary-operator", format!("sql binary operator {op}"))),
     })
 }
@@ -1045,6 +1276,7 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 }
             }
             U::Not | U::BangNot => call("not", vec![expr(child)?]),
+            U::BitwiseNot => call("~", vec![expr(child)?]),
             _ => return Err(unsup(&format!("unary operator {op}"))),
         },
         // booleanExpression allows exactly one trailing predicate.
@@ -1056,6 +1288,16 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         }
         E::IsNull(x) => call("isnull", vec![expr(x)?]),
         E::IsNotNull(x) => call("isnotnull", vec![expr(x)?]),
+        E::IsTrue(x) => call("<=>", vec![expr(x)?, Expr::Literal(Literal::Boolean(true))]),
+        E::IsNotTrue(x) => {
+            call("not", vec![call("<=>", vec![expr(x)?, Expr::Literal(Literal::Boolean(true))])])
+        }
+        E::IsFalse(x) => call("<=>", vec![expr(x)?, Expr::Literal(Literal::Boolean(false))]),
+        E::IsNotFalse(x) => {
+            call("not", vec![call("<=>", vec![expr(x)?, Expr::Literal(Literal::Boolean(false))])])
+        }
+        E::IsUnknown(x) => call("$isunknown", vec![expr(x)?]),
+        E::IsNotUnknown(x) => call("$isnotunknown", vec![expr(x)?]),
         E::IsDistinctFrom(x, y) | E::IsNotDistinctFrom(x, y) => {
             negate(call("<=>", vec![expr(x)?, expr(y)?]), matches!(e, E::IsDistinctFrom(..)))
         }
@@ -1107,6 +1349,7 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::RLike { expr: x, pattern, negated, .. } => {
             negate(call("rlike", vec![expr(x)?, expr(pattern)?]), *negated)
         }
+        E::Position { expr: sub, r#in } => call("locate", vec![expr(sub)?, expr(r#in)?]),
         E::Case { operand, conditions, else_result, .. } => {
             // Spark 4.3 CaseKeyWhen expands the key into each EqualTo.
             // Each syntactic copy gets its own occurrence during binding.
@@ -2141,6 +2384,7 @@ mod tests {
             aggs: vec![col("k"), count.clone()],
             keep_group: false,
             having: Some(call(">", vec![count.clone(), int(1)])),
+            group_by_all: false,
         });
         assert_eq!(
             parse_query("SELECT k, count(*) FROM t GROUP BY 1 HAVING count(*) > 1").unwrap(),
@@ -2154,6 +2398,7 @@ mod tests {
                 aggs: vec![named(col("k"), "x")],
                 keep_group: false,
                 having: None,
+                group_by_all: false,
             })
         );
         assert_eq!(
@@ -2164,6 +2409,7 @@ mod tests {
                 aggs: vec![count],
                 keep_group: false,
                 having: Some(Expr::Literal(Literal::Boolean(true))),
+                group_by_all: false,
             })
         );
     }
@@ -2619,9 +2865,9 @@ mod tests {
     }
 
     #[test]
-    fn named_function_arguments_have_a_dedicated_rejection() {
-        let err = parse_query("SELECT abs(expr => 1)").unwrap_err();
-        assert!(err.message().contains("[U-named-arg]"));
+    fn named_function_arguments_parse_to_named_arg() {
+        let plan = parse_query("SELECT mask('Abc', lowerChar => 'q')").unwrap();
+        assert!(matches!(plan.node, Node::Project { .. }));
     }
 
     #[test]
@@ -2649,7 +2895,6 @@ mod tests {
             "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t",
             "WITH t(c INT) AS (SELECT 1) SELECT * FROM t",
             "SELECT 1 LIMIT ALL",
-            "SELECT a FROM t GROUP BY ALL",
             "SELECT a FROM t GROUP BY ROLLUP(a)",
             "SELECT a FROM t GROUP BY CUBE(a)",
             "SELECT a FROM t GROUP BY GROUPING SETS ((a),())",
@@ -2658,7 +2903,6 @@ mod tests {
             "SELECT * FROM t DISTRIBUTE BY a",
             "SELECT * FROM t CLUSTER BY a",
             "SELECT * FROM t TABLESAMPLE (10 PERCENT)",
-            "SELECT * FROM t QUALIFY a = 1",
             "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a GROUPS CURRENT ROW)",
             "SELECT * FROM t PIVOT (sum(a) FOR k IN (1, 2))",
             "SELECT a FROM t LIMIT k",

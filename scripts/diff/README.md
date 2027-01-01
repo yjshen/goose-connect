@@ -23,10 +23,10 @@ scripts/diff/compare tmp/goose.jsonl \
 tmp/compat/venv-4.3.0/bin/python -B scripts/diff/test_diff.py
 ```
 
-A full run records 6,660 observations. The comparator checks 6,605 cases
-against both Spark masters. It reports the [55 standalone probes](probes.py)
+A full run records 6,664 observations. The comparator checks 6,605 cases
+against both Spark masters. It reports the [59 standalone probes](probes.py)
 separately. The default build must produce the exact refusal ID and phase
-for 48 probes and the expected typed rows for seven controls.
+for 52 probes and the expected typed rows for seven controls.
 
 The file probes write temporary fixtures under the client temp directory.
 The default server can leave `GOOSE_CONNECT_ROOT` unset. The Rust test

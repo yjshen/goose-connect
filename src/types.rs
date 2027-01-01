@@ -456,12 +456,15 @@ pub(crate) fn arith_type(op: &str, a: &T, b: &T, ansi: bool) -> Option<T> {
     common_type(a, b, ansi)
 }
 
-/// Common type for comparison operands (Spark ANSI: string vs number casts the string).
+/// Common type for comparison operands (Spark ANSI: string vs number/temporal casts the string).
 pub(crate) fn compare_type(a: &T, b: &T, ansi: bool) -> Option<T> {
     match (a, b) {
         (s, n) | (n, s) if is_string(s) && is_numeric(n) => {
             Some(if is_integral(n) { T::Long } else { T::Double })
         }
+        (T::Date, T::String) | (T::String, T::Date) => Some(T::Date),
+        (T::Timestamp, T::String) | (T::String, T::Timestamp) => Some(T::Timestamp),
+        (T::TimestampNtz, T::String) | (T::String, T::TimestampNtz) => Some(T::TimestampNtz),
         _ => common_type(a, b, ansi),
     }
 }

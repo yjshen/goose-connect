@@ -36,10 +36,13 @@ use crate::logical::{
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    AnsiPayload, BRoundPayload, BitGetPayload, CeilFloorPayload, ConvPayload, DatePartField,
-    DatePartPayload, ILikePayload, KERNEL_VERSION, LikePayload, MaskPayload, RaiseErrorPayload,
-    SPARK_NAMESPACE, SparkAggMode, SparkAggPayload, StrLenMode, StrLenPayload, TrimMode,
-    TrimPayload, format_raise_param,
+    AnsiPayload, BRoundPayload, BitGetPayload, CaseConvertPayload, CastDateTsPayload,
+    CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload, ConvPayload,
+    DateFormatPayload, DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION,
+    LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MaskPayload, ParseDtPatternPayload,
+    ParseDtReturnKind, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload, SparkAggMode,
+    SparkAggPayload, StrLenMode, StrLenPayload, TimestampUnitPayload, TrimMode, TrimPayload,
+    TryPayload, UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
 };
 use crate::types::Phys;
 
@@ -131,7 +134,7 @@ pub fn compile(
 
     let out_schema = schema(&read)?;
     for attr in &read.plan.output {
-        if matches!(attr.ty, T::TimestampNtz | T::Map(..) | T::Struct(_)) {
+        if matches!(attr.ty, T::Map(..) | T::Struct(_)) {
             return Err(crate::unsupported("output-type", "unproved output type"));
         }
     }
@@ -3237,6 +3240,92 @@ impl PlanBuilder<'_> {
                 {
                     return self.lower_raise_error_call(&inner_args[0], ret_ty, env);
                 }
+                if let Tpl::Fn(kname, _) = &bound.body {
+                    let arg0 = self.lower_call_arg(bound, args, 0, env)?;
+                    let ansi = mode == Mode::Ansi;
+                    let (kernel, payload) = match *kname {
+                        "spark_cast_to_binary" => ("cast_to_binary", Vec::new()),
+                        "spark_cast_bool_to_str" => ("cast_bool_to_str", Vec::new()),
+                        "spark_cast_str_to_date" => (
+                            "cast_str_to_date",
+                            AnsiPayload { ansi }.encode().map_err(Status::internal)?,
+                        ),
+                        "spark_cast_str_to_timestamp" => {
+                            let zone = resolve_spark_zone(&bound.ctx.tz)
+                                .unwrap_or(crate::spark_kernels::SparkZone::Fixed(0));
+                            let now_days = zone.utc_micros_to_days(bound.ctx.now);
+                            let p = CastStrTsPayload {
+                                ansi,
+                                tz: bound.ctx.tz.to_string(),
+                                ntz: *ret_ty == T::TimestampNtz,
+                                now_days,
+                                now_micros: Some(bound.ctx.now),
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_str_to_timestamp", p)
+                        }
+                        "spark_cast_str_to_decimal" => {
+                            let T::Decimal(precision, scale) = *ret_ty else {
+                                return Err(Status::internal("cast_str_to_decimal non-decimal ret_ty"));
+                            };
+                            let p = CastStrDecPayload { ansi, precision, scale }
+                                .encode()
+                                .map_err(Status::internal)?;
+                            ("cast_str_to_decimal", p)
+                        }
+                        "spark_cast_float_to_timestamp" => (
+                            "cast_float_to_timestamp",
+                            AnsiPayload { ansi }.encode().map_err(Status::internal)?,
+                        ),
+                        "spark_cast_date_to_timestamp" => {
+                            let p = CastDateTsPayload {
+                                tz: bound.ctx.tz.to_string(),
+                                ntz: *ret_ty == T::TimestampNtz,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_date_to_timestamp", p)
+                        }
+                        "spark_cast_ts_tz_convert" => {
+                            let p = CastTsTzPayload {
+                                tz: bound.ctx.tz.to_string(),
+                                to_ntz: *ret_ty == T::TimestampNtz,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_ts_tz_convert", p)
+                        }
+                        "spark_cast_legacy_narrow" => {
+                            let target_bits = match ret_ty {
+                                T::Byte => 8,
+                                T::Short => 16,
+                                T::Int => 32,
+                                _ => {
+                                    return Err(Status::internal(
+                                        "cast_legacy_narrow unexpected target type",
+                                    ));
+                                }
+                            };
+                            let p = LegacyNarrowPayload { target_bits }
+                                .encode()
+                                .map_err(Status::internal)?;
+                            ("cast_legacy_narrow", p)
+                        }
+                        _ => ("", Vec::new()),
+                    };
+                    if !kernel.is_empty() {
+                        return self.push_expr(ExprNode::ExternalScalar {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: kernel.into(),
+                                version: KERNEL_VERSION,
+                                payload,
+                            },
+                            args: vec![arg0],
+                        });
+                    }
+                }
                 // Only bypass `lower_tpl` for bare identity `Tpl::Arg(0)` or direct
                 // `Tpl::Cast(Tpl::Arg(0), ..)`. Non-trivial Spark cast templates (e.g.,
                 // Integral->Timestamp, Timestamp->Date/Long, Numeric->Boolean, Legacy/Try
@@ -3862,6 +3951,479 @@ impl PlanBuilder<'_> {
                         payload,
                     },
                     args: vec![a0, a1, a2],
+                })
+            }
+            Func::DateFromUnixDate => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "date_from_unix_date".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::UnixDate => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "unix_date".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::Weekday => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "weekday".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::ToDate
+            | Func::ToTimestamp
+            | Func::TryToTimestamp
+            | Func::UnixTimestamp
+            | Func::ToUnixTimestamp => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                if matches!(bound.def.id, Func::UnixTimestamp | Func::ToUnixTimestamp)
+                    && args[0].ty == T::Timestamp
+                {
+                    let payload = UnixEpochPayload { unit: UnixEpochUnit::TruncSeconds }
+                        .encode()
+                        .map_err(Status::internal)?;
+                    return self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "unix_epoch".into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
+                        args: vec![a0],
+                    });
+                }
+                let pattern = bound
+                    .params
+                    .literals
+                    .iter()
+                    .find_map(|(pos, lit)| {
+                        if *pos == 1 {
+                            if let L::String(s) = lit { Some(s.clone()) } else { None }
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| Status::internal("missing datetime pattern literal"))?;
+                let (return_kind, suggestion_func, ansi) = match bound.def.id {
+                    Func::ToDate => (
+                        ParseDtReturnKind::Date,
+                        "`try_to_date`",
+                        bound.ctx.mode == Mode::Ansi,
+                    ),
+                    Func::ToTimestamp => (
+                        ParseDtReturnKind::Timestamp,
+                        "`try_to_timestamp`",
+                        bound.ctx.mode == Mode::Ansi,
+                    ),
+                    Func::TryToTimestamp => {
+                        (ParseDtReturnKind::Timestamp, "`try_to_timestamp`", false)
+                    }
+                    Func::UnixTimestamp | Func::ToUnixTimestamp => (
+                        ParseDtReturnKind::UnixSeconds,
+                        "`try_to_timestamp`",
+                        bound.ctx.mode == Mode::Ansi,
+                    ),
+                    _ => unreachable!(),
+                };
+                let payload = ParseDtPatternPayload {
+                    pattern,
+                    ansi,
+                    is_try: bound.def.id == Func::TryToTimestamp,
+                    tz: bound.ctx.tz.to_string(),
+                    return_kind,
+                    suggestion_func: suggestion_func.into(),
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                if payload.len() > 4096 {
+                    return Err(crate::reject::unsupported(
+                        "datetime-pattern",
+                        "parse datetime pattern serialized payload exceeds 4096 bytes",
+                    ));
+                }
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "parse_dt_pattern".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::DateFormat => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let pattern = bound
+                    .params
+                    .literals
+                    .iter()
+                    .find_map(|(pos, lit)| {
+                        if *pos == 1 {
+                            if let L::String(s) = lit { Some(s.clone()) } else { None }
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| Status::internal("missing date_format pattern literal"))?;
+                let mut payload = DateFormatPayload {
+                    pattern: pattern.clone(),
+                    tz: bound.ctx.tz.to_string(),
+                    ntz: args[0].ty == T::TimestampNtz,
+                    err: None,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                // Check serialized JSON payload length against GooseDB's 4096-byte MAX_PAYLOAD_BYTES.
+                if payload.len() > 4096 {
+                    let err = match crate::spark_kernels::compile_dt_pattern(&pattern, false) {
+                        Ok(_) => {
+                            return Err(crate::reject::unsupported(
+                                "datetime-pattern",
+                                "date_format serialized payload exceeds 4096 bytes",
+                            ));
+                        }
+                        Err(e) => e.truncated(),
+                    };
+                    payload = DateFormatPayload {
+                        pattern: String::new(),
+                        tz: bound.ctx.tz.to_string(),
+                        ntz: args[0].ty == T::TimestampNtz,
+                        err: Some(err),
+                    }
+                    .encode()
+                    .map_err(Status::internal)?;
+                    if payload.len() > 4096 {
+                        return Err(crate::reject::unsupported(
+                            "datetime-pattern",
+                            "date_format serialized payload exceeds 4096 bytes",
+                        ));
+                    }
+                }
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "date_format".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::RegexpExtract => {
+                let lowered = (0..3)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_extract".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::RegexpReplace => {
+                let mut lowered = (0..3)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let pos = match bound.params.literals.iter().find(|(idx, _)| *idx == 3) {
+                    Some((_, lit)) => crate::scalar::eval_regexp_replace_pos(
+                        lit,
+                        bound.ctx.mode == Mode::Ansi,
+                    )?
+                    .unwrap_or(1),
+                    None => 1,
+                };
+                let pos_expr =
+                    self.push_expr(ExprNode::Literal { value: PlanLiteral::Int32(pos) })?;
+                lowered.push(pos_expr);
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_replace".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::RegexpLike => {
+                let lowered = (0..2)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_like".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::RegexpCount => {
+                let lowered = (0..2)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_count".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::RegexpSubstr => {
+                let lowered = (0..2)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_substr".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::RegexpInstr => {
+                let lowered = (0..3)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "regexp_instr".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::ParseUrl => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let payload = AnsiPayload { ansi: bound.ctx.mode == Mode::Ansi }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "parse_url".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: lowered,
+                })
+            }
+            Func::UrlEncode => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "url_encode".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::UrlDecode | Func::TryUrlDecode => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let payload = TryPayload { try_mode: bound.def.id == Func::TryUrlDecode }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "url_decode".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::Encode => {
+                let lowered = (0..2)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "encode".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::Locate => {
+                let lowered = (0..3)
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "locate".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::Lower | Func::Upper => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let payload = CaseConvertPayload { upper: bound.def.id == Func::Upper }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "case_convert".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::Uuid => self.push_expr(ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: SPARK_NAMESPACE.into(),
+                    name: "uuid".into(),
+                    version: KERNEL_VERSION,
+                    payload: Vec::new(),
+                },
+                args: Vec::new(),
+            }),
+            Func::Randn => {
+                let payload = SeedPayload { seed: bound.params.seed }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "randn".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: Vec::new(),
+                })
+            }
+            Func::BitwiseAnd | Func::BitwiseOr | Func::BitwiseXor => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let kname = match bound.def.id {
+                    Func::BitwiseAnd => "bit_and",
+                    Func::BitwiseOr => "bit_or",
+                    _ => "bit_xor",
+                };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: kname.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::BitwiseNot => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "bit_not".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::MakeTimestamp | Func::TryMakeTimestamp => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ansi = bound.ctx.mode == Mode::Ansi && bound.def.id == Func::MakeTimestamp;
+                let payload = MakeTimestampPayload {
+                    ansi,
+                    tz: bound.ctx.tz.to_string(),
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "make_timestamp".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: lowered,
+                })
+            }
+            Func::TimestampAdd | Func::TimestampDiff => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let unit = bound
+                    .params
+                    .literals
+                    .iter()
+                    .find_map(|(pos, lit)| {
+                        if *pos == 0 {
+                            if let L::String(s) = lit { Some(s.clone()) } else { None }
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| Status::internal("missing timestamp unit literal"))?;
+                let ntz = if bound.def.id == Func::TimestampAdd {
+                    *ret_ty == T::TimestampNtz
+                } else {
+                    args[0].ty == T::TimestampNtz && args[1].ty == T::TimestampNtz
+                };
+                let payload = TimestampUnitPayload {
+                    unit,
+                    tz: bound.ctx.tz.to_string(),
+                    ntz,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                let kname = if bound.def.id == Func::TimestampAdd {
+                    "timestamp_add"
+                } else {
+                    "timestamp_diff"
+                };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: kname.into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1],
                 })
             }
             Func::NextDay => {

@@ -168,7 +168,7 @@ pub(crate) fn user_error_status(detail: &goose_common::UserErrorDetail, fallback
 /// Arrow C stream `GooseError:` report or a Coordinator HTTP error envelope.
 pub(crate) fn parse_user_error_detail(val: &serde_json::Value) -> Option<goose_common::UserErrorDetail> {
     let obj = val.as_object()?;
-    let error_class = obj.get("error_class")?.as_str().filter(|s| !s.is_empty())?.to_owned();
+    let error_class = obj.get("error_class")?.as_str()?.to_owned();
     let sqlstate = match obj.get("sqlstate") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.clone()),
@@ -179,6 +179,10 @@ pub(crate) fn parse_user_error_detail(val: &serde_json::Value) -> Option<goose_c
         Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(_) => return None,
     };
+    // Allow empty error_class only when an explicit exception_kind (e.g. PlainArithmeticException) is present.
+    if error_class.is_empty() && exception_kind.is_none() {
+        return None;
+    }
     let mut parameters = Vec::new();
     match obj.get("parameters") {
         None | Some(serde_json::Value::Null) => {}

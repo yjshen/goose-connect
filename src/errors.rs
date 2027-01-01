@@ -60,6 +60,7 @@ pub enum SparkExceptionKind {
     Parse,
     PlainIllegalArgument,
     SparkIllegalArgument,
+    SparkUpgrade,
     Runtime,
     SparkException,
     Internal,
@@ -95,6 +96,7 @@ impl SparkExceptionKind {
             SparkIllegalArgument => {
                 vec!["org.apache.spark.SparkIllegalArgumentException", "java.lang.IllegalArgumentException"]
             }
+            SparkUpgrade => vec!["org.apache.spark.SparkUpgradeException"],
             Runtime => vec!["org.apache.spark.SparkRuntimeException"],
             SparkException | Internal => vec!["org.apache.spark.SparkException"],
         };
@@ -119,6 +121,7 @@ impl SparkExceptionKind {
             Parse => "ParseException",
             PlainIllegalArgument => "IllegalArgumentException",
             SparkIllegalArgument => "SparkIllegalArgumentException",
+            SparkUpgrade => "SparkUpgradeException",
             Runtime => "SparkRuntimeException",
             SparkException => "SparkException",
             Internal => "SparkException",
@@ -131,7 +134,7 @@ impl SparkExceptionKind {
         let short = name.rsplit('.').next().unwrap_or(name);
         match short {
             "SparkArithmeticException" => Arithmetic,
-            "ArithmeticException" => PlainArithmetic,
+            "ArithmeticException" | "PlainArithmeticException" => PlainArithmetic,
             "SparkNumberFormatException" | "NumberFormatException" => NumberFormat,
             "SparkDateTimeException" | "DateTimeException" => DateTime,
             "SparkArrayIndexOutOfBoundsException" | "ArrayIndexOutOfBoundsException" => {
@@ -142,6 +145,7 @@ impl SparkExceptionKind {
             "ParseException" => Parse,
             "IllegalArgumentException" => PlainIllegalArgument,
             "SparkIllegalArgumentException" => SparkIllegalArgument,
+            "SparkUpgradeException" => SparkUpgrade,
             "SparkRuntimeException" => Runtime,
             "SparkException" => SparkException,
             _ => Runtime,
@@ -268,6 +272,31 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "DATATYPE_MISMATCH.INPUT_SIZE_NOT_ONE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Length of <exprName> should be 1.", &["sqlExpr", "exprName"]),
         "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION" => (Some("22023"), "<rangeMessage>.", &["rangeMessage"]),
         "ILLEGAL_DAY_OF_WEEK" => (Some("22009"), "Illegal input for day of week: <string>.", &["string"]),
+        "DATETIME_OVERFLOW" => (Some("22008"), "Datetime operation overflow: <operation>.", &["operation"]),
+        "INVALID_FRACTION_OF_SECOND" => (Some("22023"), "The fraction of sec must be zero. Valid range is [0, 60].", &["secAndMicros"]),
+        "INVALID_PARAMETER_VALUE.DATETIME_UNIT" => (Some("22023"), "The value of parameter(s) <parameter> in <functionName> is invalid: <invalidValue>.", &["functionName", "invalidValue", "parameter"]),
+        "INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION" => (Some("42K0B"), "Fail to recognize <pattern> pattern in the DateTimeFormatter. 1) You can set <config> to \"LEGACY\". 2) See '<docroot>/sql-ref-datetime-pattern.html'.", &["pattern", "config", "docroot"]),
+        "INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN" => (Some("42K0B"), "Fail to recognize '<c>' pattern in the DateTimeFormatter.", &["c"]),
+        "INVALID_DATETIME_PATTERN.LENGTH" => (Some("22007"), "Too many letters in datetime pattern: <pattern>.", &["pattern"]),
+        "INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER" => (Some("22007"), "Illegal pattern character found in datetime pattern: <c>.", &["c", "pattern"]),
+        "INVALID_DATETIME_PATTERN.WITH_SUGGESTION" => (Some("22007"), "Unrecognized datetime pattern: <pattern>. See '<docroot>/sql-ref-datetime-pattern.html'.", &["pattern", "docroot"]),
+        "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX" => (Some("22023"), "The value of parameter(s) <parameter> in <functionName> is invalid: expects a group index between 0 and <groupCount>, but got <groupIndex>.", &["functionName", "parameter", "groupIndex", "groupCount"]),
+        "INVALID_PARAMETER_VALUE.PATTERN" => (Some("22023"), "The value of parameter(s) <parameter> in <functionName> is invalid: <value>.", &["functionName", "parameter", "value"]),
+        "INVALID_PARAMETER_VALUE.CHARSET" => (Some("22023"), "The value of parameter(s) <parameter> in <functionName> is invalid: expects one of the <charsets>, but got <charset>.", &["functionName", "parameter", "charsets", "charset"]),
+        "INVALID_REGEXP_REPLACE" => (Some("22023"), "Could not perform regexp_replace for source = \"<source>\", pattern = \"<pattern>\", replacement = \"<replacement>\" and position = <position>.", &["source", "pattern", "replacement", "position"]),
+        "INVALID_URL" => (Some("22P02"), "The url is invalid: <url>. Use `try_parse_url` to tolerate invalid URL and return NULL instead.", &["url"]),
+        "MALFORMED_CHARACTER_CODING" => (Some("22000"), "Invalid value found when performing <function> with <charset>", &["function", "charset"]),
+        "QUALIFY_REQUIRES_WINDOW_FUNCTION" => (Some("42903"), "The QUALIFY clause requires at least one window function in the current SELECT list or the QUALIFY condition.", &[]),
+        "UNRESOLVED_ALL_IN_GROUP_BY" => (Some("42803"), "Cannot infer grouping columns for GROUP BY ALL based on the select clause. Please explicitly specify the grouping columns.", &[]),
+        "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <exprName> must be in <valueRange>, but got <currentValue>.", &["sqlExpr", "exprName", "valueRange", "currentValue"]),
+        "CANNOT_DECODE_URL" => (Some("22546"), "The provided URL cannot be decoded: <url>.", &["url"]),
+        "INVALID_SQL_SYNTAX.EMPTY_IN_PREDICATE" => (Some("42000"), "Invalid SQL syntax: IN predicate requires at least one value. Empty IN clauses like 'IN ()' are not allowed. Consider using 'WHERE FALSE' if you need an always-false condition, or provide at least one value in the IN list.", &[]),
+        "UNEXPECTED_POSITIONAL_ARGUMENT" => (Some("4274K"), "Cannot invoke routine <routineName> because it contains positional argument(s) following the named argument assigned to <parameterName>; please rearrange them so the positional arguments come first and then retry the query again.", &["routineName", "parameterName"]),
+        "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE" => (Some("4274K"), "Call to routine <routineName> is invalid because it includes multiple argument assignments to the same parameter name <parameterName>. More than one named argument referred to the same parameter. Please assign a value only once.", &["routineName", "parameterName"]),
+        "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.BOTH_POSITIONAL_AND_NAMED" => (Some("4274K"), "Call to routine <routineName> is invalid because it includes multiple argument assignments to the same parameter name <parameterName>. A positional argument and named argument both referred to the same parameter. Please remove the named argument referring to this parameter.", &["routineName", "parameterName"]),
+        "REQUIRED_PARAMETER_NOT_FOUND" => (Some("4274K"), "Cannot invoke routine <routineName> because the parameter named <parameterName> is required, but the routine call did not supply a value. Please update the routine call to supply an argument value (either positionally at index <index> or by name) and retry the query again.", &["routineName", "parameterName", "index"]),
+        "UNRECOGNIZED_PARAMETER_NAME" => (Some("4274K"), "Cannot invoke routine <routineName> because the routine call included a named argument reference for the argument named <argumentName>, but this routine does not include any signature containing an argument with this name. Did you mean one of the following? [<proposal>].", &["routineName", "argumentName", "proposal"]),
+        "NAMED_PARAMETERS_NOT_SUPPORTED" => (Some("4274K"), "Named parameters are not supported for function <functionName>; please retry the query with positional arguments to the function call instead.", &["functionName"]),
         _ => {
             debug_assert!(false, "unregistered Spark condition: {condition}");
             return None;
@@ -408,7 +437,11 @@ pub struct SparkError {
 
 impl std::fmt::Display for SparkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.condition, self.message)
+        if self.condition.is_empty() {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "[{}] {}", self.condition, self.message)
+        }
     }
 }
 impl std::error::Error for SparkError {}
@@ -423,6 +456,7 @@ impl SparkError {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_user_error(detail: &goose_common::UserErrorDetail, fallback_message: &str) -> Self {
         let is_rejection = detail.error_class.starts_with("U-");
+        let is_empty_class = detail.error_class.is_empty();
         let exception_kind = detail
             .exception_kind
             .as_deref()
@@ -433,16 +467,24 @@ impl SparkError {
             SparkExceptionKind::PlainArithmetic | SparkExceptionKind::PlainIllegalArgument
         );
         let prefix = format!("[{}] ", detail.error_class);
-        let stripped = fallback_message.strip_prefix(&prefix).unwrap_or(fallback_message);
+        let stripped = if is_empty_class {
+            fallback_message
+        } else {
+            fallback_message.strip_prefix(&prefix).unwrap_or(fallback_message)
+        };
         let message = if !stripped.is_empty() {
             stripped.to_owned()
-        } else if !is_rejection && !is_plain && let Some((_, template, _)) = definition(&detail.error_class) {
+        } else if !is_rejection
+            && !is_plain
+            && !is_empty_class
+            && let Some((_, template, _)) = definition(&detail.error_class)
+        {
             substitute_template(template, &detail.parameters)
         } else {
             detail.error_class.clone()
         };
         let sql_state = detail.sqlstate.clone().map(Cow::Owned).or_else(|| {
-            (!is_rejection && !is_plain)
+            (!is_rejection && !is_plain && !is_empty_class)
                 .then(|| definition(&detail.error_class).and_then(|(s, _, _)| s.map(Cow::Borrowed)))
                 .flatten()
         });
@@ -471,6 +513,7 @@ impl SparkError {
                 "element-at-null-index" => {
                     crate::reject::unsupported("element-at-null-index", "runtime rejection")
                 }
+                "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);
@@ -493,13 +536,17 @@ impl SparkError {
         let mut message = self.to_string();
         message.truncate(message.floor_char_boundary(2048));
         let classes = self.exception_kind.classes();
+        let mut metadata = HashMap::from([(
+            "classes".into(),
+            serde_json::to_string(&classes).expect("class names"),
+        )]);
+        if !self.condition.is_empty() {
+            metadata.insert("errorClass".into(), self.condition.into_owned());
+        }
         let mut info = ErrorInfo {
             reason: classes[0].into(),
             domain: "org.apache.spark".into(),
-            metadata: HashMap::from([
-                ("classes".into(), serde_json::to_string(&classes).expect("class names")),
-                ("errorClass".into(), self.condition.into_owned()),
-            ]),
+            metadata,
         };
         if let Some(state) = self.sql_state {
             info.metadata.insert("sqlState".into(), state.into_owned());
@@ -558,6 +605,11 @@ pub(crate) fn decode_error_class_and_state(s: Status) -> (String, String) {
         info.metadata.get("errorClass").cloned().unwrap_or_default(),
         info.metadata.get("sqlState").cloned().unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn decode_error_reason(s: &Status) -> String {
+    tests::decode(s.clone()).reason
 }
 
 #[cfg(test)]

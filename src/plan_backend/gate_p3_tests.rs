@@ -371,6 +371,10 @@ fn substitute_tables(plan: Plan, tables: &HashMap<&str, PathBuf>) -> Plan {
             input: Box::new(substitute_tables(*input, tables)),
             cond: map_expr(cond, tables),
         },
+        Node::Qualify { input, cond } => Node::Qualify {
+            input: Box::new(substitute_tables(*input, tables)),
+            cond: map_expr(cond, tables),
+        },
         Node::Sort {
             input,
             order,
@@ -403,12 +407,14 @@ fn substitute_tables(plan: Plan, tables: &HashMap<&str, PathBuf>) -> Plan {
             aggs,
             keep_group,
             having,
+            group_by_all,
         } => Node::Aggregate {
             input: Box::new(substitute_tables(*input, tables)),
             group: group.into_iter().map(|e| map_expr(e, tables)).collect(),
             aggs: aggs.into_iter().map(|e| map_expr(e, tables)).collect(),
             keep_group,
             having: having.map(|h| map_expr(h, tables)),
+            group_by_all,
         },
         Node::Join {
             left,

@@ -77,6 +77,8 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         hidden: vec![],
         using_hidden: vec![],
         order_input: vec![],
+        qualify_fallback: vec![],
+        dropped_agg_inputs: vec![],
         sql_order: false,
         plans: HashMap::new(),
         lateral: vec![],
@@ -88,6 +90,8 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         stage_depth: 1,
         allow_window: false,
         pending_windows: vec![],
+        last_had_window: false,
+        last_window_refs: std::collections::HashSet::new(),
         forbid_subquery: false,
     };
     let analyzed = *b.analyze_stage(p, 1)?;
@@ -116,12 +120,16 @@ struct SavedStage {
     hidden: Vec<Attr>,
     using_hidden: Vec<Attr>,
     order_input: Vec<Attr>,
+    qualify_fallback: Vec<Attr>,
+    dropped_agg_inputs: Vec<String>,
     sql_order: bool,
     plans: Plans,
     lateral: Vec<String>,
     generator_aliases: Vec<String>,
     allow_window: bool,
     pending_windows: Vec<window::ExtractedWindow>,
+    last_had_window: bool,
+    last_window_refs: std::collections::HashSet<Id>,
     forbid_subquery: bool,
 }
 
@@ -141,6 +149,8 @@ struct Binder<'a> {
     // `SELECT *`, still reachable via qualifier, `t.*`, or Connect plan_id.
     using_hidden: Vec<Attr>,
     order_input: Vec<Attr>,
+    qualify_fallback: Vec<Attr>,
+    dropped_agg_inputs: Vec<String>,
     sql_order: bool,
     plans: Plans,
     lateral: Vec<String>,
@@ -157,6 +167,8 @@ struct Binder<'a> {
     stage_depth: usize,
     allow_window: bool,
     pending_windows: Vec<window::ExtractedWindow>,
+    last_had_window: bool,
+    last_window_refs: std::collections::HashSet<Id>,
     forbid_subquery: bool,
 }
 
@@ -334,7 +346,7 @@ fn number(e: &E) -> Result<i64> {
 
 fn plan_has_filter_aggregate(plan: &ir::Plan) -> bool {
     match &plan.node {
-        Node::Filter { input, cond } => {
+        Node::Filter { input, cond } | Node::Qualify { input, cond } => {
             aggregate::contains(cond) || plan_has_filter_aggregate(input)
         }
         Node::Project { input, .. } => input.as_deref().is_some_and(plan_has_filter_aggregate),
@@ -945,8 +957,9 @@ enum Unary {
     Alias(String, Vec<String>),
     ToDf(Vec<String>),
     Filter(E),
+    Qualify(E),
     Limit(Option<i64>, Option<i64>),
-    Aggregate(Vec<E>, Vec<E>, bool, Option<E>),
+    Aggregate(Vec<E>, Vec<E>, bool, Option<E>, bool),
     Distinct,
     Pass,
 }
@@ -1031,9 +1044,10 @@ impl Binder<'_> {
                     p = *input;
                     continue;
                 }
+                Node::Qualify { input, cond } => (input, Unary::Qualify(cond)),
                 Node::Limit { input, limit, offset } => (input, Unary::Limit(limit, offset)),
-                Node::Aggregate { input, group, aggs, keep_group, having } => {
-                    (input, Unary::Aggregate(group, aggs, keep_group, having))
+                Node::Aggregate { input, group, aggs, keep_group, having, group_by_all } => {
+                    (input, Unary::Aggregate(group, aggs, keep_group, having, group_by_all))
                 }
                 Node::Distinct { input, columns } if columns.is_empty() => (input, Unary::Distinct),
                 node => {
@@ -1093,12 +1107,16 @@ impl Binder<'_> {
             hidden: std::mem::take(&mut self.hidden),
             using_hidden: std::mem::take(&mut self.using_hidden),
             order_input: std::mem::take(&mut self.order_input),
+            qualify_fallback: std::mem::take(&mut self.qualify_fallback),
+            dropped_agg_inputs: std::mem::take(&mut self.dropped_agg_inputs),
             sql_order: std::mem::replace(&mut self.sql_order, false),
             plans: std::mem::take(&mut self.plans),
             lateral: std::mem::take(&mut self.lateral),
             generator_aliases: std::mem::take(&mut self.generator_aliases),
             allow_window: std::mem::replace(&mut self.allow_window, false),
             pending_windows: std::mem::take(&mut self.pending_windows),
+            last_had_window: std::mem::replace(&mut self.last_had_window, false),
+            last_window_refs: std::mem::take(&mut self.last_window_refs),
             forbid_subquery: std::mem::replace(&mut self.forbid_subquery, false),
         }
     }
@@ -1112,12 +1130,16 @@ impl Binder<'_> {
         self.hidden = saved.hidden;
         self.using_hidden = saved.using_hidden;
         self.order_input = saved.order_input;
+        self.qualify_fallback = saved.qualify_fallback;
+        self.dropped_agg_inputs = saved.dropped_agg_inputs;
         self.sql_order = saved.sql_order;
         self.plans = saved.plans;
         self.lateral = saved.lateral;
         self.generator_aliases = saved.generator_aliases;
         self.allow_window = saved.allow_window;
         self.pending_windows = saved.pending_windows;
+        self.last_had_window = saved.last_had_window;
+        self.last_window_refs = saved.last_window_refs;
         self.forbid_subquery = saved.forbid_subquery;
     }
 
@@ -1150,6 +1172,7 @@ impl Binder<'_> {
             self.aggregates = std::mem::take(&mut child.stage.aggregates);
             self.plans.clear();
             self.order_input.clear();
+            self.dropped_agg_inputs.clear();
             self.using_hidden.clear();
             if let Some(expected_fields) = schema {
                 let mut project_items: Vec<(Id, Expr)> = Vec::new();
@@ -2127,6 +2150,11 @@ impl Binder<'_> {
             if let Some(found) = lookup(&self.output, name)? {
                 return Ok(Some(found));
             }
+            if !self.qualify_fallback.is_empty()
+                && let Some(found) = lookup(&self.qualify_fallback, name)?
+            {
+                return Ok(Some(found));
+            }
             // Spark marks USING/NATURAL hidden columns qualifiedAccessOnly:
             // unqualified names never resolve against hidden metadata.
             if name.len() > 1 {
@@ -2443,11 +2471,15 @@ impl Binder<'_> {
     }
 
     fn unary(&mut self, op: Unary, id: Option<i64>, mut sort: Option<Sort>) -> Result<()> {
-        let direct = matches!(op, Unary::Project(_));
+        let direct = matches!(op, Unary::Project(_) | Unary::Qualify(_));
+        if !matches!(op, Unary::Qualify(_)) {
+            self.last_had_window = false;
+            self.last_window_refs.clear();
+        }
         match op {
             Unary::Project(exprs) => {
                 if exprs.iter().any(aggregate::contains) {
-                    self.aggregate(vec![], exprs, false, None, sort.take(), id)?;
+                    self.aggregate(vec![], exprs, false, None, false, sort.take(), id)?;
                 } else {
                     self.project(exprs, false)?;
                 }
@@ -2458,6 +2490,7 @@ impl Binder<'_> {
             Unary::Alias(name, columns) => {
                 check_names([&name])?;
                 self.order_input.clear();
+                self.dropped_agg_inputs.clear();
                 // Aliasing a relation replaces its qualifier scope and drops
                 // any inner USING/NATURAL hidden columns.
                 self.using_hidden.clear();
@@ -2507,6 +2540,72 @@ impl Binder<'_> {
                 let (name, x) = self.expr(&cond)?;
                 self.filter(name, x)?;
             }
+            Unary::Qualify(cond) => {
+                if aggregate::contains(&cond) {
+                    return Err(self.invalid_aggregate("Qualify", &cond)?);
+                }
+                let select_had_window = std::mem::replace(&mut self.last_had_window, false);
+                let window_refs = std::mem::take(&mut self.last_window_refs);
+                let saved_output = self.output.clone();
+                // Spark Analyzer.scala:4375-4453:
+                // - When SELECT contains a window (`select_had_window == true`), ExtractWindowExpressions
+                //   inserts `Project -> Window -> Child` where Window retains ONLY the input/grouping
+                //   columns referenced by window expressions (plus SELECT outputs). Distinct ids with
+                //   the same name among those retained columns and SELECT outputs trigger
+                //   `AMBIGUOUS_REFERENCE`, while unreferenced input columns are NOT retained by Window
+                //   (only non-shadowed input columns remain reachable as fallback).
+                // - When SELECT has no window, QUALIFY resolves `order_input` (and rejects dropped
+                //   pre-agg inputs with `UNRESOLVED_COLUMN`), falling back to non-shadowed SELECT aliases.
+                let mut qualify_scope = Vec::new();
+                let mut qualify_fallback = Vec::new();
+                if select_had_window {
+                    for inp in &self.order_input {
+                        if window_refs.contains(&inp.id) {
+                            qualify_scope.push(inp.clone());
+                        }
+                    }
+                    for sel in &saved_output {
+                        if !qualify_scope.iter().any(|a| a.id == sel.id) {
+                            qualify_scope.push(sel.clone());
+                        }
+                    }
+                    // Fallback: `self.order_input` is searched ONLY when `qualify_scope` has no
+                    // match — so unqualified SELECT aliases shadow bare input names, while
+                    // qualified input refs (`t.x`) and duplicate unshadowed input columns
+                    // (`t(x, x, y)`) still resolve / report `AMBIGUOUS_REFERENCE`.
+                    qualify_fallback.extend(self.order_input.iter().cloned());
+                } else {
+                    qualify_scope.extend(self.order_input.iter().cloned());
+                    for sel in &saved_output {
+                        if !self.order_input.iter().any(|a| a.name.eq_ignore_ascii_case(&sel.name))
+                            && !self
+                                .dropped_agg_inputs
+                                .iter()
+                                .any(|n| n.eq_ignore_ascii_case(&sel.name))
+                        {
+                            qualify_scope.push(sel.clone());
+                        }
+                    }
+                }
+                self.output = qualify_scope;
+                let prev_qualify_fallback = std::mem::replace(&mut self.qualify_fallback, qualify_fallback);
+                let prev_allow = self.allow_window;
+                let prev_pending = std::mem::take(&mut self.pending_windows);
+                self.allow_window = true;
+                let res = self.expr(&cond);
+                self.allow_window = prev_allow;
+                let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending);
+                self.qualify_fallback = prev_qualify_fallback;
+                self.output = saved_output;
+                let (name, x) = res?;
+                if !select_had_window && extracted_windows.is_empty() {
+                    return Err(plain_analysis("QUALIFY_REQUIRES_WINDOW_FUNCTION", []));
+                }
+                if !extracted_windows.is_empty() {
+                    self.emit_window_stages(extracted_windows);
+                }
+                self.filter(name, x)?;
+            }
             Unary::Limit(limit, offset) => {
                 let count =
                     limit.map(u64::try_from).transpose().map_err(|_| negative("LIMIT", limit.unwrap()))?;
@@ -2524,8 +2623,8 @@ impl Binder<'_> {
                 }
                 self.ops.push(Op::Limit { count, offset, order: vec![] });
             }
-            Unary::Aggregate(group, aggs, keep_group, having) => {
-                self.aggregate(group, aggs, keep_group, having, sort.take(), id)?;
+            Unary::Aggregate(group, aggs, keep_group, having, group_by_all) => {
+                self.aggregate(group, aggs, keep_group, having, group_by_all, sort.take(), id)?;
             }
             Unary::Distinct => self.distinct()?,
             Unary::Pass => {}
@@ -2784,6 +2883,8 @@ impl Binder<'_> {
         self.allow_window = prev_allow_window;
         let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending_windows);
         loop_res?;
+        self.last_had_window = !extracted_windows.is_empty();
+        self.last_window_refs = collect_window_refs(&extracted_windows, &items);
         if !extracted_windows.is_empty() {
             self.emit_window_stages(extracted_windows);
         }
@@ -2803,6 +2904,7 @@ impl Binder<'_> {
         self.using_hidden.retain(|a| !self.output.iter().any(|o| o.id == a.id));
         self.hidden.extend(previous.iter().filter(|a| !self.output.iter().any(|o| o.id == a.id)).cloned());
         self.order_input = previous;
+        self.dropped_agg_inputs.clear();
         self.ops.push(Op::Let(Binding::Project(items)));
         Ok(())
     }
@@ -3027,21 +3129,93 @@ impl Binder<'_> {
                         }
                     };
                 }
+                // Named function arguments (`param => expr`) rearrange into positional order
+                // before evaluating arguments, matching Spark `NamedParametersSupport`.
+                let rearranged_storage;
+                let args: &[E] = if args.iter().any(|a| matches!(a, E::NamedArg { .. })) {
+                    rearranged_storage = rearrange_named_args(&name, args)?;
+                    &rearranged_storage
+                } else {
+                    args
+                };
+                if name == "format_string" && args.is_empty() {
+                    return Err(plain_analysis(
+                        "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                        [
+                            "`format_string`".into(),
+                            "> 0".into(),
+                            "0".into(),
+                            "https://spark.apache.org/docs/latest".into(),
+                        ],
+                    ));
+                }
                 // UUID has no scalar implementation yet, but its projection
                 // would require the same materialization as an unseeded draw.
                 if name == "uuid" && args.is_empty() && matches!(self.input, Some(Input::Leaf(Leaf::Scan(_))))
                 {
                     return Err(unsupported("draw-scan", "uuid on a file scan"));
                 }
-                // DATEADD(unit, n, ts) and its aliases take a bare unit keyword.
+                // DATEADD / DATE_ADD(3-arg) / TIMESTAMPADD and DATEDIFF / DATE_DIFF(3-arg) / TIMESTAMPDIFF / TIMEDIFF
+                // take a bare unquoted datetime unit keyword as their first argument.
                 if args.len() == 3
-                    && (matches!(
+                    && matches!(
                         name.as_str(),
-                        "date_add" | "dateadd" | "timestampadd" | "date_diff" | "datediff"
-                    ) || matches!(name.as_str(), "timestampdiff" | "timediff")
-                        && matches!(args[0], E::Column { .. }))
+                        "date_add"
+                            | "dateadd"
+                            | "timestampadd"
+                            | "date_diff"
+                            | "datediff"
+                            | "timestampdiff"
+                            | "timediff"
+                    )
                 {
-                    return Err(unsupported("timestamp-unit", "datetime unit argument"));
+                    let is_add = matches!(name.as_str(), "date_add" | "dateadd" | "timestampadd");
+                    let unit_opt = match &args[0] {
+                        E::Column { name: parts, plan_id: None } if parts.len() == 1 => {
+                            let up = parts[0].to_ascii_uppercase();
+                            let valid = match up.as_str() {
+                                "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "HOUR"
+                                | "MINUTE" | "SECOND" | "MILLISECOND" | "MICROSECOND" => true,
+                                "DAYOFYEAR" if is_add => true,
+                                _ => false,
+                            };
+                            valid.then_some(up)
+                        }
+                        _ => None,
+                    };
+                    let Some(unit) = unit_opt else {
+                        let invalid_val = match &args[0] {
+                            E::Literal(L::String(s)) => format!("'{s}'"),
+                            E::Column { name: parts, .. } => parts.join("."),
+                            _ => "invalid".into(),
+                        };
+                        return Err(crate::errors::frontend(
+                            crate::errors::SparkExceptionKind::Parse,
+                            "INVALID_PARAMETER_VALUE.DATETIME_UNIT",
+                            [format!("`{name}`"), invalid_val, "`unit`".into()],
+                        ));
+                    };
+                    let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
+                    let (n2, x2) = self.scoped_expr(&args[2], group.as_deref_mut())?;
+                    let func = if is_add { Func::TimestampAdd } else { Func::TimestampDiff };
+                    let canonical_fn = if is_add { "timestampadd" } else { "timestampdiff" };
+                    let expr = func.definition().bind_with(
+                        vec![x1, x2],
+                        Params { literals: vec![(0, L::String(unit.clone()))], ..Params::default() },
+                        &self.rules.ctx,
+                    )?;
+                    return Ok((format!("{canonical_fn}({unit}, {n1}, {n2})"), expr));
+                }
+                // to_char(date/ts, fmt) and to_varchar(date/ts, fmt) lower to date_format.
+                if args.len() == 2 && matches!(name.as_str(), "to_char" | "to_varchar") {
+                    let (n0, x0) = self.scoped_expr(&args[0], group.as_deref_mut())?;
+                    if matches!(x0.ty, T::Date | T::Timestamp | T::TimestampNtz) {
+                        let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
+                        let (fa, fp) = Func::DateFormat.definition().extract(vec![x0, x1])?;
+                        let expr = Func::DateFormat.definition().bind_with(fa, fp, &self.rules.ctx)?;
+                        return Ok((format!("date_format({n0}, {n1})"), expr));
+                    }
+                    return Err(unsupported("function-name", format!("unbound Scalar {name}")));
                 }
                 // An unsupported aggregate or generator owns its argument
                 // scope. Do not diagnose its inputs as ungrouped scalars.
@@ -3079,9 +3253,20 @@ impl Binder<'_> {
                     ("random", _) => format!("rand({})", names.join(", ")),
                     ("div", [l, r]) => format!("({l} div {r})"),
                     ("==" | "=", [l, r]) => format!("({l} = {r})"),
-                    ("+" | "-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>" | "<<" | ">>" | ">>>", [l, r]) => {
+                    ("+", [l, r]) => match (&args[0].ty, &args[1].ty) {
+                        (T::Date, T::Byte | T::Short | T::Int) => format!("date_add({l}, {r})"),
+                        (T::Byte | T::Short | T::Int, T::Date) => format!("date_add({r}, {l})"),
+                        (T::Date, T::Null) => format!("{l} + {r}"),
+                        (T::Null, T::Date) => format!("{r} + {l}"),
+                        _ => format!("({l} + {r})"),
+                    },
+                    ("-", [l, r]) if matches!((&args[0].ty, &args[1].ty), (T::Date, T::Byte | T::Short | T::Int)) => {
+                        format!("date_sub({l}, {r})")
+                    }
+                    ("-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>" | "<<" | ">>" | ">>>" | "&" | "|" | "^", [l, r]) => {
                         format!("({l} {name} {r})")
                     }
+                    ("~", [a]) => format!("(~{a})"),
                     ("unary_plus" | "positive", [a]) => format!("(+ {a})"),
                     ("ceil", [a]) => format!("CEIL({a})"),
                     ("floor", [a]) => format!("FLOOR({a})"),
@@ -3112,6 +3297,15 @@ impl Binder<'_> {
                         }
                     }
                     ("ilike", [s, p, ..]) => format!("ilike({s}, {p})"),
+                    ("regexp_extract", [s, p]) => format!("regexp_extract({s}, {p}, 1)"),
+                    ("regexp_replace", [s, p, r]) => format!("regexp_replace({s}, {p}, {r}, 1)"),
+                    ("regexp_instr", [s, p]) => format!("regexp_instr({s}, {p}, 0)"),
+                    ("regexp_like" | "regexp" | "rlike", [s, p]) => {
+                        format!("{}({s}, {p})", name.to_uppercase())
+                    }
+                    ("locate" | "position", [sub, s]) => format!("{name}({sub}, {s}, 1)"),
+                    ("$isunknown", [a]) => format!("({a} IS NULL)"),
+                    ("$isnotunknown", [a]) => format!("({a} IS NOT NULL)"),
                     ("assert_true", [c]) => format!("assert_true({c}, '{c}' is not true!)"),
                     (
                         "boolean" | "tinyint" | "smallint" | "int" | "bigint" | "float" | "double"
@@ -3233,6 +3427,9 @@ impl Binder<'_> {
                     },
                 ))
             }
+            E::NamedArg { .. } => {
+                return Err(unsupported("named-arg", "named argument outside function call"));
+            }
             E::Function { filter: Some(_), .. } => Err(unsupported("agg-filter", "FILTER outside aggregate")),
             E::Function { .. } => Err(unsupported("distinct-call", "distinct function")),
             E::MultiAlias { .. } => Err(unsupported("multi-alias", "multiple aliases")),
@@ -3273,6 +3470,52 @@ fn select_string(index: Expr, values: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
 
 // Runtime replacements belong to analysis. A binder never allocates a
 // column or occurrence id and only sees a canonical operation.
+/// Collects input column IDs retained in Spark's `Window` output:
+/// 1. Direct column references (`Kind::Ref(id)`) in window partition/order/args
+///    (compound expressions like `x + 1` become internal `_w0` aliases).
+/// 2. Any input column referenced by a SELECT item that contains a window expression
+///    (e.g. `row_number() OVER (...) + t.x`), since Spark evaluates window-containing
+///    SELECT items above `Window` and non-window SELECT items below `Window`.
+fn collect_window_refs(
+    windows: &[window::ExtractedWindow],
+    items: &[(Id, Expr)],
+) -> std::collections::HashSet<Id> {
+    let mut refs = std::collections::HashSet::new();
+    let mut win_ids = std::collections::HashSet::new();
+    for w in windows {
+        win_ids.insert(w.id);
+        for p in &w.partition {
+            if let Some(id) = p.id() {
+                refs.insert(id);
+            }
+        }
+        for o in &w.order {
+            if let Some(id) = o.expr.id() {
+                refs.insert(id);
+            }
+        }
+        for a in &w.call.args {
+            if let Some(id) = a.id() {
+                refs.insert(id);
+            }
+        }
+    }
+    if !win_ids.is_empty() {
+        for (_, expr) in items {
+            let mut item_refs = std::collections::HashSet::new();
+            expr.refs(&mut item_refs);
+            if item_refs.iter().any(|id| win_ids.contains(id)) {
+                for id in item_refs {
+                    if !win_ids.contains(&id) {
+                        refs.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
 fn canonical_name(name: &str) -> &str {
     match name {
         "try_add" => "+",
@@ -3316,7 +3559,108 @@ fn expanded(name: &str) -> bool {
             | "assert_true"
             | "in"
             | "elt"
+            | "$isunknown"
+            | "$isnotunknown"
     ) || type_ctor_target(name).is_some()
+}
+
+fn rearrange_named_args(func_name: &str, args: &[E]) -> Result<Vec<E>> {
+    let params: Vec<(&'static str, Option<E>)> = match func_name {
+        "mask" => vec![
+            ("str", None),
+            ("upperChar", Some(E::Literal(L::String("X".into())))),
+            ("lowerChar", Some(E::Literal(L::String("x".into())))),
+            ("digitChar", Some(E::Literal(L::String("n".into())))),
+            ("otherChar", Some(E::Literal(L::Null(T::Null)))),
+        ],
+        _ => {
+            // Do not fabricate NAMED_PARAMETERS_NOT_SUPPORTED for generators or unimplemented
+            // functions that may support named arguments in Spark (e.g. `explode(collection => ...)`).
+            let canon = canonical_name(func_name);
+            let def = scalar::lookup(canon)?;
+            if def.kind != scalar::FuncKind::Scalar {
+                return Err(def.kind.reject(func_name));
+            }
+            return Err(plain_analysis(
+                "NAMED_PARAMETERS_NOT_SUPPORTED",
+                [format!("`{func_name}`")],
+            ));
+        }
+    };
+    let mut assigned: Vec<Option<E>> = vec![None; params.len()];
+    let mut by_pos = vec![false; params.len()];
+    let mut first_named: Option<String> = None;
+    let mut pos_idx = 0usize;
+    for arg in args {
+        match arg {
+            E::NamedArg { name: arg_name, value } => {
+                if first_named.is_none() {
+                    first_named = Some(arg_name.clone());
+                }
+                let Some(idx) = params.iter().position(|(p, _)| p.eq_ignore_ascii_case(arg_name))
+                else {
+                    let proposal = params
+                        .iter()
+                        .take(3)
+                        .map(|(p, _)| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return Err(plain_analysis(
+                        "UNRECOGNIZED_PARAMETER_NAME",
+                        [format!("`{func_name}`"), format!("`{arg_name}`"), proposal],
+                    ));
+                };
+                if assigned[idx].is_some() {
+                    let cond = if by_pos[idx] {
+                        "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.BOTH_POSITIONAL_AND_NAMED"
+                    } else {
+                        "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE"
+                    };
+                    return Err(plain_analysis(
+                        cond,
+                        [format!("`{func_name}`"), format!("`{}`", params[idx].0)],
+                    ));
+                }
+                assigned[idx] = Some((**value).clone());
+            }
+            positional => {
+                if let Some(prev) = &first_named {
+                    return Err(plain_analysis(
+                        "UNEXPECTED_POSITIONAL_ARGUMENT",
+                        [format!("`{func_name}`"), format!("`{prev}`")],
+                    ));
+                }
+                if pos_idx >= params.len() {
+                    return Err(plain_analysis(
+                        "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                        [
+                            format!("`{func_name}`"),
+                            format!("[1, {}]", params.len()),
+                            args.len().to_string(),
+                            "https://spark.apache.org/docs/latest".into(),
+                        ],
+                    ));
+                }
+                assigned[pos_idx] = Some(positional.clone());
+                by_pos[pos_idx] = true;
+                pos_idx += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(params.len());
+    for (idx, (pname, default)) in params.into_iter().enumerate() {
+        if let Some(e) = assigned[idx].take() {
+            out.push(e);
+        } else if let Some(def) = default {
+            out.push(def);
+        } else {
+            return Err(plain_analysis(
+                "REQUIRED_PARAMETER_NOT_FOUND",
+                [format!("`{func_name}`"), format!("`{pname}`"), idx.to_string()],
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn expand(
@@ -3327,9 +3671,64 @@ fn expand(
     ctx: &Ctx,
     budget: &mut Budget,
 ) -> Result<Expr> {
+    if name == "randn" {
+        if a.len() > 1 {
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    "`randn`".into(),
+                    "[0, 1]".into(),
+                    a.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
+        }
+        let seed = if let Some(s) = a.pop() {
+            if !matches!(s.ty, T::Int | T::Long | T::Null) {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        format!(r#""{call_label}""#),
+                        "first".into(),
+                        r#"("INT" or "BIGINT")"#.into(),
+                        format!(r#""{}""#, arg_names[0]),
+                        format!(r#""{}""#, types::spark_sql_type(&s.ty)),
+                    ],
+                ));
+            }
+            let folded = if s.atom() {
+                s
+            } else if s.foldable() {
+                simplify::simplify(s, false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+            } else {
+                return Err(unsupported("seed", "non-foldable random seed"));
+            };
+            match folded.kind {
+                Kind::Lit(L::Int(v)) => Some(i64::from(v)),
+                Kind::Lit(L::Long(v)) => Some(v),
+                Kind::Lit(L::Null(_)) => Some(0),
+                _ => return Err(unsupported("seed", "non-literal random seed")),
+            }
+        } else {
+            None
+        };
+        let mut x = Func::Randn.definition().bind_with(vec![], Params { seed, ..Params::default() }, ctx)?;
+        if let Kind::Call(b, _) = &mut x.kind {
+            Arc::make_mut(b).occurrence_id = Some(budget.occurrence()?);
+        }
+        return Ok(x);
+    }
     if name == "mask" {
         if a.is_empty() || a.len() > 5 {
-            return Err(unsupported("argument-count", "mask"));
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    "`mask`".into(),
+                    "[1, 2, 3, 4, 5]".into(),
+                    a.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
         }
         let param_names = ["upperChar", "lowerChar", "digitChar", "otherChar"];
         let ordinals = ["second", "third", "fourth", "fifth"];
@@ -3460,16 +3859,44 @@ fn expand(
             }
         }
     }
+    if name == "regexp_replace" && a.len() == 4 && !a[3].foldable() {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+            [
+                format!("\"{call_label}\""),
+                "`position`".into(),
+                "\"INT\"".into(),
+                format!("\"{}\"", arg_names[3]),
+            ],
+        ));
+    }
     if expanded(name) {
         let valid = match name {
             "between" | "nvl2" => a.len() == 3,
-            "nullifzero" | "zeroifnull" | "typeof" => a.len() == 1,
+            "nullifzero" | "zeroifnull" | "typeof" | "$isunknown" | "$isnotunknown" => a.len() == 1,
             "assert_true" => matches!(a.len(), 1 | 2),
             "in" | "elt" => a.len() >= 2,
             _ => a.len() == 2,
         };
         if !valid {
             return Err(unsupported("argument-count", name));
+        }
+        if matches!(name, "$isunknown" | "$isnotunknown") {
+            let x = a.remove(0);
+            if !matches!(x.ty, T::Boolean | T::Null) {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        format!("\"{call_label}\""),
+                        "first".into(),
+                        "\"BOOLEAN\"".into(),
+                        format!("\"{}\"", arg_names[0]),
+                        format!("\"{}\"", types::spark_sql_type(&x.ty)),
+                    ],
+                ));
+            }
+            let f = if name == "$isunknown" { Func::IsNull } else { Func::IsNotNull };
+            return f.bind(vec![x], ctx);
         }
         if matches!(name, "nvl" | "ifnull") {
             return Func::Coalesce.bind(a, ctx);
@@ -3512,8 +3939,12 @@ fn expand(
         if name == "in" {
             // IN coerces the whole list together before sharing its search key.
             let ty = a.iter().try_fold(T::Null, |t, x| {
-                types::common_type(&t, &x.ty, ctx.mode == Mode::Ansi)
-                    .ok_or_else(|| unsupported("comparison", "IN list types"))
+                let common = if ctx.mode == Mode::Ansi {
+                    types::compare_type(&t, &x.ty, true)
+                } else {
+                    types::common_type(&t, &x.ty, false)
+                };
+                common.ok_or_else(|| unsupported("comparison", "IN list types"))
             })?;
             a = a.into_iter().map(|x| types::implicit_cast(x, &ty, ctx)).collect::<Result<_>>()?;
         }
@@ -3586,6 +4017,84 @@ fn expand(
                 &mut facts::Columns::new(),
                 budget,
             )?;
+            if let Kind::Call(b, inner) = &x.kind
+                && b.def.id == Func::Cast
+                && inner.len() == 1
+                && let Kind::Lit(lit) = &inner[0].kind
+                && matches!(x.ty, T::Double | T::Float)
+            {
+                let mut invalid_string_float: Option<String> = None;
+                let num_str: Option<String> = match lit {
+                    L::Decimal { value, scale, .. } => Some(if *scale >= 0 {
+                        format!("{value}e-{scale}")
+                    } else {
+                        format!("{value}e{}", -(*scale))
+                    }),
+                    L::String(s) => {
+                        // Spark CastUtils.stringToDouble / stringToFloat trims Java ASCII <= 0x20
+                        // only (NEVER 0x7F DEL).
+                        let t = s.trim_matches(|c: char| (c as u32) <= 0x20);
+                        let low = t.to_ascii_lowercase();
+                        if low == "nan" || matches!(t, "+NaN" | "-NaN") {
+                            Some("NaN".into())
+                        } else if matches!(low.as_str(), "inf" | "+inf" | "infinity" | "+infinity") {
+                            Some("inf".into())
+                        } else if matches!(low.as_str(), "-inf" | "-infinity") {
+                            Some("-inf".into())
+                        } else if low.starts_with("0x")
+                            || low.starts_with("+0x")
+                            || low.starts_with("-0x")
+                        {
+                            None
+                        } else {
+                            let core = t.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(t);
+                            let bare = core.trim_start_matches(['+', '-']).to_ascii_lowercase();
+                            if !core.is_empty()
+                                && core.is_ascii()
+                                && !matches!(bare.as_str(), "nan" | "inf" | "infinity")
+                                && core.parse::<f64>().is_ok()
+                            {
+                                Some(core.to_string())
+                            } else {
+                                invalid_string_float = Some(s.clone());
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(bad) = invalid_string_float {
+                    if b.params.mode(&b.ctx) == Mode::Ansi {
+                        let tgt = if x.ty == T::Float { "\"FLOAT\"" } else { "\"DOUBLE\"" };
+                        return Err(crate::errors::SparkErrorSite::new(
+                            "CAST_INVALID_INPUT",
+                            crate::errors::SparkExceptionKind::NumberFormat,
+                        )
+                        .error(vec![
+                            format!("'{bad}'"),
+                            "\"STRING\"".into(),
+                            tgt.into(),
+                            "\"spark.sql.ansi.enabled\"".into(),
+                        ])
+                        .into_status());
+                    }
+                    *x = Expr::null(x.ty.clone());
+                } else if let Some(s) = num_str {
+                    match x.ty {
+                        T::Double => {
+                            if let Ok(v) = s.parse::<f64>() {
+                                *x = Expr::lit(L::Double(v))?;
+                            }
+                        }
+                        T::Float => {
+                            if let Ok(v) = s.parse::<f32>() {
+                                *x = Expr::lit(L::Float(v))?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     let (args, mut params) = def.extract(a)?;
@@ -3593,7 +4102,10 @@ fn expand(
         params.options.push(("alias".into(), "getbit".into()));
     }
     if canonical != name {
-        if args.iter().any(|x| !types::is_numeric(&x.ty)) {
+        let supported = args
+            .iter()
+            .all(|x| types::is_numeric(&x.ty) || matches!(x.ty, T::String | T::Date | T::Null));
+        if !supported {
             return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
         }
         params.eval_mode = Some(Mode::Try);
@@ -3832,7 +4344,7 @@ mod tests {
         }
         assert_eq!(call(0).body, call(1).body);
         assert_eq!(call(2).params.eval_mode, Some(Mode::Try));
-        let unsupported = crate::from_sql::parse_query("SELECT try_add('bad',1)").unwrap();
+        let unsupported = crate::from_sql::parse_query("SELECT try_add(true,1)").unwrap();
         let Err(err) = analyze(unsupported, &HashMap::new()) else { panic!() };
         assert!(err.message().contains("[U-try-eval]"));
         assert_eq!(call(2).ctx.mode, Mode::Ansi);

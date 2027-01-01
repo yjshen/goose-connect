@@ -160,6 +160,7 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
                 collect_expr(expr, ctes, conf, requests);
                 collect_plan(subquery, ctes, conf, requests);
             }
+            Expr::NamedArg { value, .. } => collect_expr(value, ctes, conf, requests),
         }
     }
 
@@ -219,7 +220,7 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
                     stack.push((input.as_ref(), scope, cur_conf));
                     continue;
                 }
-                Node::Filter { input, cond } => {
+                Node::Filter { input, cond } | Node::Qualify { input, cond } => {
                     collect_expr(cond, &scope, cur_conf, requests);
                     stack.push((input.as_ref(), scope, cur_conf));
                     continue;

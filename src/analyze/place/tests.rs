@@ -119,7 +119,7 @@ fn admission_rejects_only_surviving_unproved_demand() {
             "SELECT id FROM range(3) WHERE (10 DIV id > 5 AND id <> 0) OR (10 DIV id < 3 AND id <> 0)",
             "boolean-factor",
         ),
-        ("SELECT id FROM range(3) WHERE 1 DIV id>0 AND (length('ab')=3)", "constant-fold"),
+        ("SELECT id FROM range(3) WHERE 1 DIV id>0 AND (lower('A')='b')", "constant-fold"),
         ("SELECT id FROM range(5) ORDER BY id%2,10 DIV id", "sort-key-lazy"),
         ("SELECT 10 DIV id FROM range(4) ORDER BY id%2 LIMIT 1", "peer-limit"),
         ("SELECT id FROM range(100) WHERE 100 DIV (id-50)<>0 LIMIT 1", "limit-prefix"),

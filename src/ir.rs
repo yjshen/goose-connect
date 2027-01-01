@@ -163,6 +163,10 @@ pub enum Expr {
         subquery: Box<Plan>,
         negated: bool,
     },
+    NamedArg {
+        name: String,
+        value: Box<Expr>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +321,10 @@ pub enum Node {
         input: Box<Plan>,
         cond: Expr,
     },
+    Qualify {
+        input: Box<Plan>,
+        cond: Expr,
+    },
     Limit {
         input: Box<Plan>,
         limit: Option<i64>,
@@ -337,6 +345,7 @@ pub enum Node {
         aggs: Vec<Expr>,
         keep_group: bool,
         having: Option<Expr>,
+        group_by_all: bool,
     },
     Join {
         left: Box<Plan>,
@@ -869,6 +878,7 @@ impl Drop for Plan {
                 | Node::LateralView { input, .. }
                 | Node::RepartitionByColumn { input, .. }
                 | Node::Filter { input, .. }
+                | Node::Qualify { input, .. }
                 | Node::Limit { input, .. }
                 | Node::Sort { input, .. }
                 | Node::Aggregate { input, .. }

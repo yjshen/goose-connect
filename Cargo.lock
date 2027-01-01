@@ -1498,6 +1498,7 @@ dependencies = [
  "parquet",
  "prost",
  "prost-types",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -1509,6 +1510,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "uuid",
 ]
 
 [[package]]

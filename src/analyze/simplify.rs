@@ -69,6 +69,21 @@ fn fold(op: F, t: &T, a: &[Expr]) -> Option<L> {
         let i = integer(x)?;
         return number(if op == F::Abs { i.abs() } else { -i }, t);
     }
+    if op == F::CharLength {
+        if let L::String(s) = x {
+            return i32::try_from(s.chars().count()).ok().map(L::Int);
+        }
+    }
+    if op == F::OctetLength {
+        if let L::String(s) = x {
+            return i32::try_from(s.len()).ok().map(L::Int);
+        }
+    }
+    if op == F::BitLength {
+        if let L::String(s) = x {
+            return i32::try_from(s.len().saturating_mul(8)).ok().map(L::Int);
+        }
+    }
     if let L::Date(days) = x {
         use crate::spark_kernels::DatePartField;
         let field = match op {

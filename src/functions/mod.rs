@@ -100,6 +100,39 @@ pub enum Func {
     DayOfWeek,
     DayOfYear,
     WeekOfYear,
+    DateFromUnixDate,
+    UnixDate,
+    Weekday,
+    LocalTimestamp,
+    MakeTimestamp,
+    TryMakeTimestamp,
+    TimestampAdd,
+    TimestampDiff,
+    ToTimestamp,
+    TryToTimestamp,
+    UnixTimestamp,
+    ToUnixTimestamp,
+    DateFormat,
+    RegexpExtract,
+    RegexpReplace,
+    RegexpLike,
+    RegexpCount,
+    RegexpSubstr,
+    RegexpInstr,
+    ParseUrl,
+    UrlEncode,
+    UrlDecode,
+    TryUrlDecode,
+    Encode,
+    Locate,
+    Lower,
+    Upper,
+    Uuid,
+    Randn,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +169,7 @@ enum Policy {
     Always,
     StrictRight,
     DivisorFirst,
+    LocatePosFirst,
     RightIf(Test),
     Branches,
     Coalesce,
@@ -294,14 +328,24 @@ const fn scalar(
             | Func::Log
             | Func::Substring
             | Func::ToDate
+            | Func::ToTimestamp
+            | Func::TryToTimestamp
+            | Func::ToUnixTimestamp
             | Func::LPad
             | Func::RPad
             | Func::Replace
             | Func::Trim
             | Func::BTrim
             | Func::LTrim
-            | Func::RTrim => (arity, arity + 1),
-            Func::Rand => (0, 1),
+            | Func::RTrim
+            | Func::RegexpExtract
+            | Func::RegexpReplace
+            | Func::RegexpInstr
+            | Func::ParseUrl
+            | Func::Locate => (arity, arity + 1),
+            Func::Rand | Func::Randn => (0, 1),
+            Func::UnixTimestamp => (0, 2),
+            Func::MakeTimestamp | Func::TryMakeTimestamp => (1, 7),
             _ => (arity, arity),
         },
         aliases: match id {
@@ -313,21 +357,39 @@ const fn scalar(
             Func::Positive => &["positive"],
             Func::Substring => &["substr"],
             Func::CurrentTimestamp => &["now"],
+            Func::CurrentDate => &["curdate"],
             Func::BitGet => &["getbit"],
             Func::ShiftLeft => &["<<"],
             Func::ShiftRight => &[">>"],
             Func::ShiftRightUnsigned => &[">>>"],
             Func::Ceil => &["ceiling"],
-            Func::CharLength => &["character_length", "length"],
+            Func::CharLength => &["character_length", "length", "len"],
             Func::DayOfMonth => &["day"],
+            Func::RegexpLike => &["regexp", "rlike"],
+            Func::Locate => &["position"],
+            Func::Lower => &["lcase"],
+            Func::Upper => &["ucase"],
             _ => &[],
         },
         constants: match id {
             Func::Round | Func::BRound | Func::Ceil | Func::Floor => {
                 ConstSpec::Positions(&[(1, ConstRole::Literal(Need::SparkFoldable))])
             }
-            Func::ToDate => ConstSpec::TailFrom(1, ConstRole::Literal(Need::LoweringRequired)),
-            Func::Rand => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
+            Func::RegexpReplace => {
+                ConstSpec::Positions(&[(3, ConstRole::Literal(Need::SparkFoldable))])
+            }
+            Func::ToDate
+            | Func::ToTimestamp
+            | Func::TryToTimestamp
+            | Func::UnixTimestamp
+            | Func::ToUnixTimestamp
+            | Func::DateFormat => {
+                ConstSpec::TailFrom(1, ConstRole::Literal(Need::LoweringRequired))
+            }
+            Func::TimestampAdd | Func::TimestampDiff => {
+                ConstSpec::Positions(&[(0, ConstRole::Literal(Need::SparkLiteral))])
+            }
+            Func::Rand | Func::Randn => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
             Func::Cast => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
             _ => ConstSpec::None,
         },
@@ -338,12 +400,14 @@ const fn scalar(
             _ => InputSpec::Custom,
         },
         stability: match id {
-            Func::Rand => Stability::Volatile,
-            Func::CurrentTimestamp | Func::CurrentDate => Stability::Stable,
+            Func::Rand | Func::Randn | Func::Uuid => Stability::Volatile,
+            Func::CurrentTimestamp | Func::CurrentDate | Func::LocalTimestamp | Func::UnixTimestamp => {
+                Stability::Stable
+            }
             _ => Stability::Immutable,
         },
-        state: if matches!(id, Func::Rand) { StateKind::OrderedStream } else { StateKind::None },
-        positional: false,
+        state: if matches!(id, Func::Rand | Func::Randn) { StateKind::OrderedStream } else { StateKind::None },
+        positional: matches!(id, Func::Uuid),
         // Opt in only functions with a literal result when all children are literals.
         can_fold: matches!(
             id,
@@ -427,11 +491,47 @@ const fn scalar(
                 | Func::DayOfWeek
                 | Func::DayOfYear
                 | Func::WeekOfYear
+                | Func::DateFromUnixDate
+                | Func::UnixDate
+                | Func::Weekday
+                | Func::MakeTimestamp
+                | Func::TryMakeTimestamp
+                | Func::TimestampAdd
+                | Func::TimestampDiff
+                | Func::ToTimestamp
+                | Func::TryToTimestamp
+                | Func::ToUnixTimestamp
+                | Func::DateFormat
+                | Func::RegexpExtract
+                | Func::RegexpReplace
+                | Func::RegexpLike
+                | Func::RegexpCount
+                | Func::RegexpSubstr
+                | Func::RegexpInstr
+                | Func::ParseUrl
+                | Func::UrlEncode
+                | Func::UrlDecode
+                | Func::TryUrlDecode
+                | Func::Encode
+                | Func::Locate
+                | Func::Lower
+                | Func::Upper
+                | Func::BitwiseAnd
+                | Func::BitwiseOr
+                | Func::BitwiseXor
+                | Func::BitwiseNot
         ),
         rejections: match id {
             Func::Cast => &["U-hex-float"],
             Func::Round => &["U-round-double-range"],
             Func::ElementAt => &["U-element-at-null-index"],
+            Func::RegexpExtract
+            | Func::RegexpReplace
+            | Func::RegexpLike
+            | Func::RegexpCount
+            | Func::RegexpSubstr
+            | Func::RegexpInstr
+            | Func::ParseUrl => &["U-regexp"],
             _ => &[],
         },
         null_intolerant,
@@ -697,6 +797,196 @@ const TABLE: &[FuncDef] = {
         scalar(bind_str_len, F::BitLength, "bit_length", 1, true, Always, Never, &[]),
         scalar(bind_str_len, F::OctetLength, "octet_length", 1, true, Always, Never, &[]),
         scalar(bind_str_len, F::CharLength, "char_length", 1, true, Always, Never, &[]),
+        scalar(bind_date_from_unix_date, F::DateFromUnixDate, "date_from_unix_date", 1, true, Always, Never, &[]),
+        scalar(bind_unix_date, F::UnixDate, "unix_date", 1, true, Always, Never, &[]),
+        scalar(bind_weekday, F::Weekday, "weekday", 1, true, Always, Never, &[]),
+        scalar(bind_now, F::LocalTimestamp, "localtimestamp", 0, false, Always, Never, &[]),
+        scalar(
+            bind_make_timestamp,
+            F::MakeTimestamp,
+            "make_timestamp",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime),
+                ("INVALID_FRACTION_OF_SECOND", Ex::DateTime),
+            ],
+        ),
+        scalar(bind_make_timestamp, F::TryMakeTimestamp, "try_make_timestamp", 1, true, StrictRight, Never, &[]),
+        scalar(
+            bind_timestamp_add,
+            F::TimestampAdd,
+            "timestampadd",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[("DATETIME_OVERFLOW", Ex::Arithmetic)],
+        ),
+        scalar(bind_timestamp_diff, F::TimestampDiff, "timestampdiff", 3, true, StrictRight, Bound, &[]),
+        scalar(
+            bind_to_timestamp,
+            F::ToTimestamp,
+            "to_timestamp",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)],
+        ),
+        scalar(bind_to_timestamp, F::TryToTimestamp, "try_to_timestamp", 1, true, Always, Never, &[]),
+        scalar(
+            bind_unix_timestamp,
+            F::UnixTimestamp,
+            "unix_timestamp",
+            0,
+            false,
+            Always,
+            Bound,
+            &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)],
+        ),
+        scalar(
+            bind_unix_timestamp,
+            F::ToUnixTimestamp,
+            "to_unix_timestamp",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)],
+        ),
+        scalar(
+            bind_date_format,
+            F::DateFormat,
+            "date_format",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION", Ex::SparkUpgrade),
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.LENGTH", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.WITH_SUGGESTION", Ex::Runtime),
+            ],
+        ),
+        scalar(
+            bind_regexp_extract,
+            F::RegexpExtract,
+            "regexp_extract",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime),
+                ("INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", Ex::Runtime),
+            ],
+        ),
+        scalar(
+            bind_regexp_replace,
+            F::RegexpReplace,
+            "regexp_replace",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime),
+                ("INVALID_REGEXP_REPLACE", Ex::Runtime),
+                ("DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE", Ex::Analysis),
+            ],
+        ),
+        scalar(
+            bind_regexp_like,
+            F::RegexpLike,
+            "regexp_like",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime)],
+        ),
+        scalar(
+            bind_regexp_count,
+            F::RegexpCount,
+            "regexp_count",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime)],
+        ),
+        scalar(
+            bind_regexp_substr,
+            F::RegexpSubstr,
+            "regexp_substr",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime)],
+        ),
+        scalar(
+            bind_regexp_instr,
+            F::RegexpInstr,
+            "regexp_instr",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime),
+                ("INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", Ex::Runtime),
+            ],
+        ),
+        scalar(
+            bind_parse_url,
+            F::ParseUrl,
+            "parse_url",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_URL", Ex::SparkIllegalArgument)],
+        ),
+        scalar(bind_url_encode, F::UrlEncode, "url_encode", 1, true, Always, Never, &[]),
+        scalar(
+            bind_url_decode,
+            F::UrlDecode,
+            "url_decode",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("CANNOT_DECODE_URL", Ex::SparkIllegalArgument)],
+        ),
+        scalar(bind_url_decode, F::TryUrlDecode, "try_url_decode", 1, true, Always, Never, &[]),
+        scalar(
+            bind_encode,
+            F::Encode,
+            "encode",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.CHARSET", Ex::SparkIllegalArgument),
+                ("MALFORMED_CHARACTER_CODING", Ex::Runtime),
+            ],
+        ),
+        scalar(bind_locate, F::Locate, "locate", 2, false, LocatePosFirst, Never, &[]),
+        scalar(bind_case_convert, F::Lower, "lower", 1, true, Always, Never, &[]),
+        scalar(bind_case_convert, F::Upper, "upper", 1, true, Always, Never, &[]),
+        scalar(bind_uuid, F::Uuid, "uuid", 0, false, Always, Never, &[]),
+        scalar(bind_randn, F::Randn, "randn", 0, false, Always, Never, &[]),
+        scalar(bind_bitwise_bin, F::BitwiseAnd, "&", 2, true, StrictRight, Never, &[]),
+        scalar(bind_bitwise_bin, F::BitwiseOr, "|", 2, true, StrictRight, Never, &[]),
+        scalar(bind_bitwise_bin, F::BitwiseXor, "^", 2, true, StrictRight, Never, &[]),
+        scalar(bind_bitwise_not, F::BitwiseNot, "~", 1, true, Always, Never, &[]),
         operator("first", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("last", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("first_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
@@ -1009,6 +1299,19 @@ impl FuncDef {
                 eval[0].when = vec![(1, test)];
                 eval.swap(0, 1);
             }
+            Policy::LocatePosFirst => {
+                // Spark StringLocate evaluates pos (arg 2) first, then substr (arg 0), then str (arg 1).
+                // When pos IS NULL, StringLocate returns 0 without evaluating substr or str.
+                if args[2].nullable {
+                    eval[0].when.push((2, Test::NotNull));
+                    eval[1].when.push((2, Test::NotNull));
+                }
+                if args[0].nullable {
+                    eval[1].when.push((0, Test::NotNull));
+                }
+                let pos = eval.remove(2);
+                eval.insert(0, pos);
+            }
             Policy::Branches => {
                 let mut prior = vec![];
                 for (i, slot) in eval.iter_mut().enumerate() {
@@ -1317,7 +1620,155 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             arg = Fn("trunc", vec![arg]);
             true
         }
-        (n, i) if is_integral(n) && is_integral(i) => common_type(n, i, true).as_ref() != Some(i),
+        (n, i) if is_integral(n) && is_integral(i) => {
+            if mode == Mode::Legacy && common_type(n, i, true).as_ref() != Some(i) {
+                if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                    return Ok(Expr::null(t.clone()));
+                }
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    nullable,
+                    ctx,
+                    Fn("spark_cast_legacy_narrow", vec![Arg(0)]),
+                    false,
+                );
+            }
+            common_type(n, i, true).as_ref() != Some(i)
+        }
+        (T::String, T::Binary) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_to_binary", vec![Arg(0)]),
+                false,
+            );
+        }
+        (i, T::Binary) if is_integral(i) => {
+            if ctx.mode == Mode::Ansi {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION",
+                    ["CAST".into(), sql_type(&x.ty), sql_type(t), ANSI.into(), r#""false""#.into()],
+                ));
+            }
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_to_binary", vec![Arg(0)]),
+                false,
+            );
+        }
+        (T::Boolean, T::String) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_bool_to_str", vec![Arg(0)]),
+                false,
+            );
+        }
+        (T::Date, T::Timestamp | T::TimestampNtz) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_date_to_timestamp", vec![Arg(0)]),
+                false,
+            );
+        }
+        (T::Timestamp, T::TimestampNtz) | (T::TimestampNtz, T::Timestamp) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_ts_tz_convert", vec![Arg(0)]),
+                false,
+            );
+        }
+        (T::String, T::Date) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_str_to_date", vec![Arg(0)]),
+                ansi,
+            );
+        }
+        (T::String, T::Timestamp | T::TimestampNtz) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_str_to_timestamp", vec![Arg(0)]),
+                ansi,
+            );
+        }
+        (T::String, T::Decimal(..)) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_str_to_decimal", vec![Arg(0)]),
+                ansi,
+            );
+        }
+        (f, T::Timestamp) if is_fractional(f) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_float_to_timestamp", vec![Arg(0)]),
+                ansi,
+            );
+        }
         (n, T::Decimal(p, s)) if is_numeric(n) => {
             class = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION";
             if let Some((digits, scale)) = crate::types::integral_decimal(n) {
@@ -1446,7 +1897,25 @@ impl FuncDef {
             return Err(self.kind.reject(self.name));
         }
         if !self.accepts(args.len()) {
-            if self.id == Func::RaiseError {
+            if self.id == Func::ConcatWs {
+                return Err(crate::errors::plain_analysis(
+                    "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                    [
+                        format!("`{}`", self.name),
+                        "> 0".into(),
+                        args.len().to_string(),
+                        "https://spark.apache.org/docs/latest".into(),
+                    ],
+                ));
+            }
+            if matches!(
+                self.id,
+                Func::RaiseError
+                    | Func::CurrentDate
+                    | Func::CurrentTimestamp
+                    | Func::LocalTimestamp
+                    | Func::Uuid
+            ) {
                 return Err(crate::errors::plain_analysis(
                     "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
                     [
@@ -1720,7 +2189,114 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
     let (n, ansi) = (d.name, ctx.mode == Mode::Ansi);
     promote_decimal(&mut a, ctx)?;
     let mode = params.mode(ctx);
-    if n == "/" && a.iter().any(|x| x.ty == T::Null) {
+    // Date +/- Byte|Short|Int -> Spark DateAdd / DateSub (including try_add(date, int)).
+    if n == "+" {
+        match (&a[0].ty, &a[1].ty) {
+            (T::Date, T::Byte | T::Short | T::Int) => {
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                let mut e = Func::DateAdd.definition().bind(a, ctx)?;
+                if mode == Mode::Try {
+                    e.nullable = true;
+                }
+                return Ok(e);
+            }
+            (T::Byte | T::Short | T::Int, T::Date) => {
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                a.swap(0, 1);
+                let mut e = Func::DateAdd.definition().bind(a, ctx)?;
+                if mode == Mode::Try {
+                    e.nullable = true;
+                }
+                return Ok(e);
+            }
+            (T::Date, T::Null) | (T::Null, T::Date) => {
+                return Ok(Expr::null(T::Timestamp));
+            }
+            (T::Date, T::Float | T::Double | T::Decimal(..) | T::Long) => {
+                return Err(mismatch("date_add", &a[1], 1, "(\"INT\" or \"SMALLINT\" or \"TINYINT\")"));
+            }
+            (T::Date, T::String) | (T::String, T::Date) => {
+                let bad_idx = if a[0].ty == T::String { 0 } else { 1 };
+                let input_sql = match &a[bad_idx].kind {
+                    Kind::Lit(Literal::String(s)) => format!("\"{s}\""),
+                    Kind::Ref(id) => format!("\"_{id}\""),
+                    Kind::Call(b, _) => format!("\"{}\"", b.def.name),
+                    _ => sql_type(&a[bad_idx].ty),
+                };
+                let actual = if ansi { "\"DATE\"" } else { "\"DOUBLE\"" };
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        "\"date_add\"".into(),
+                        "second".into(),
+                        "(\"INT\" or \"SMALLINT\" or \"TINYINT\")".into(),
+                        input_sql,
+                        actual.into(),
+                    ],
+                ));
+            }
+            (T::Timestamp | T::TimestampNtz, T::String) | (T::String, T::Timestamp | T::TimestampNtz) => {
+                if ansi {
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+                        [
+                            "\"(+)\"".into(),
+                            "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\")".into(),
+                            "\"TIMESTAMP\"".into(),
+                        ],
+                    ));
+                } else {
+                    let (left, right) = if matches!(a[0].ty, T::Timestamp | T::TimestampNtz) {
+                        ("\"TIMESTAMP\"", "\"DOUBLE\"")
+                    } else {
+                        ("\"DOUBLE\"", "\"TIMESTAMP\"")
+                    };
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+                        ["\"(+)\"".into(), left.into(), right.into()],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    } else if n == "-" && matches!((&a[0].ty, &a[1].ty), (T::Date, T::Byte | T::Short | T::Int)) {
+        if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+            return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+        }
+        let mut e = Func::DateSub.definition().bind(a, ctx)?;
+        if mode == Mode::Try {
+            e.nullable = true;
+        }
+        return Ok(e);
+    }
+    // Spark TryAdd/TrySubtract/TryMultiply/TryDivide/TryMod lower non-numeric operands to
+    // TryEval(Op(l, r, ANSI)), which enforces ANSI type rules BEFORE NULL widening
+    // (rejecting String op String and String op NULL under ANSI=true) AND catches child errors.
+    if mode == Mode::Try && matches!(n, "+" | "-" | "*" | "/" | "%") {
+        let str_with_str_or_null = (a[0].ty == T::String && matches!(a[1].ty, T::String | T::Null))
+            || (a[1].ty == T::String && matches!(a[0].ty, T::String | T::Null));
+        if ansi && str_with_str_or_null {
+            let expected = match n {
+                "/" => r#"("DOUBLE" or "DECIMAL")"#,
+                "%" => r#""NUMERIC""#,
+                _ => r#"("NUMERIC" or "INTERVAL DAY TO SECOND" or "INTERVAL YEAR TO MONTH" or "INTERVAL")"#,
+            };
+            return Err(analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+                [format!("\"({n})\""), expected.into(), "\"STRING\"".into()],
+            ));
+        }
+        if (a[0].ty == T::String || a[1].ty == T::String) && a.iter().any(|x| x.fallible()) {
+            return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+        }
+    }
+    if (n == "/" && a.iter().any(|x| x.ty == T::Null))
+        || (matches!(n, "%" | "pmod") && a[0].ty == T::Null && a[1].ty == T::Null)
+    {
         for x in &mut a {
             *x = cast(std::mem::replace(x, Expr::null(T::Null)), &T::Double, ctx)?;
         }
@@ -1733,10 +2309,33 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         let target = a[0].ty.clone();
         a[1] = cast(take(&mut a[1]), &target, ctx)?;
     }
-    if ansi && matches!(n, "+" | "-" | "*") {
+    let cast_arg = |x: Expr, target: &T| -> Result<Expr> {
+        if mode == Mode::Try {
+            Func::Cast.definition().bind_with(
+                vec![x],
+                Params { target: Some(target.clone()), eval_mode: Some(Mode::Try), ..Params::default() },
+                ctx,
+            )
+        } else {
+            cast(x, target, ctx)
+        }
+    };
+    if ansi && matches!(n, "+" | "-" | "*" | "/" | "%") {
         for i in 0..2 {
             if a[i].ty == T::String && is_integral(&a[1 - i].ty) {
-                a[i] = cast(a[i].clone(), &T::Long, ctx)?;
+                a[i] = cast_arg(a[i].clone(), &T::Long)?;
+            }
+        }
+    }
+    if mode == Mode::Try
+        && matches!(n, "+" | "-" | "*" | "/" | "%")
+        && (a[0].ty == T::String || a[1].ty == T::String)
+        && a.iter().all(|x| is_numeric(&x.ty) || x.ty == T::String)
+        && (!ansi || a.iter().any(|x| is_numeric(&x.ty)))
+    {
+        for x in &mut a {
+            if x.ty == T::String {
+                *x = cast_arg(std::mem::replace(x, Expr::null(T::Null)), &T::Double)?;
             }
         }
     }
@@ -2039,43 +2638,6 @@ fn bind_concat_ws(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
     d.finish(a, params, T::String, nullable, ctx, body, false)
 }
 
-// The supported DateTimeFormatter subset: fixed-width numeric fields and
-// literal punctuation. The regex enforces Spark's strict widths; strptime
-// validates the calendar.
-fn java_pattern(fmt: &str) -> Result<(String, String, bool)> {
-    let reject = || unsupported("datetime-pattern", "datetime pattern outside the supported subset");
-    let (mut regex, mut strptime) = (String::from("^"), String::new());
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_ascii_alphabetic() {
-            let run = chars[i..].iter().take_while(|&&x| x == c).count();
-            let (digits, spec) = match (c, run) {
-                ('y', 4) => (4, "%Y"),
-                ('M', 2) => (2, "%m"),
-                ('d', 2) => (2, "%d"),
-                ('H', 2) => (2, "%H"),
-                ('m', 2) => (2, "%M"),
-                ('s', 2) => (2, "%S"),
-                _ => return Err(reject()),
-            };
-            regex.push_str(&format!("[0-9]{{{digits}}}"));
-            strptime.push_str(spec);
-            i += run;
-        } else if matches!(c, '-' | '/' | ':' | '.' | ' ' | ',' | '_') {
-            regex.push_str(&format!("[{c}]"));
-            strptime.push(c);
-            i += 1;
-        } else {
-            return Err(reject());
-        }
-    }
-    regex.push('$');
-    let year = strptime.contains("%Y");
-    Ok((regex, strptime, year))
-}
-
 // GooseDB TimestampMicros stores the instant in UTC. Apply the session
 // zone before extracting any local calendar component.
 fn local_timestamp(ctx: &Ctx) -> Tpl {
@@ -2095,6 +2657,33 @@ fn bind_hour(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr
     d.finish(a, params, T::Int, nullable, ctx, body, false)
 }
 
+fn check_parse_dt_payload_size(
+    fmt: &str,
+    ansi: bool,
+    is_try: bool,
+    tz: &str,
+    return_kind: crate::spark_kernels::ParseDtReturnKind,
+    suggestion_func: &str,
+) -> Result<()> {
+    let encoded = crate::spark_kernels::ParseDtPatternPayload {
+        pattern: fmt.to_owned(),
+        ansi,
+        is_try,
+        tz: tz.to_owned(),
+        return_kind,
+        suggestion_func: suggestion_func.to_owned(),
+    }
+    .encode()
+    .map_err(Status::internal)?;
+    if encoded.len() > 4096 {
+        return Err(unsupported(
+            "datetime-pattern",
+            "datetime pattern serialized payload exceeds 4096 bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     // ParseToDate: Cast(GetTimestamp(s, fmt), DateType). The local date of a
     // parsed instant is its parsed wall date, so the session zone cancels.
@@ -2110,27 +2699,546 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
         T::Date => return Ok(a.remove(0)),
         _ => return Err(unsupported("to-date-input", "to_date input type")),
     }
-    let (regex, strptime, year) = java_pattern(&fmt)?;
-    // A pattern without a year field parses in 1970; month and day default to 1.
-    let (input, strptime) =
-        if year { (Arg(0), strptime) } else { (text("1970 ").op("||", Arg(0)), format!("%Y {strptime}")) };
-    let parsed = Fn("regexp_matches", vec![Arg(0), text(&regex)])
-        .branch(Fn("try_strptime", vec![input, text(&strptime)]).cast(&T::Date), null(&T::Date));
+    // Validate Spark DateTimeFormatter pattern rules first (including SparkUpgradeException).
+    let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
+    if compiled.has_zone {
+        return Err(unsupported("datetime-pattern", "to_date pattern with timezone specifier"));
+    }
     let ansi = ctx.mode == Mode::Ansi;
-    let body = if ansi {
-        Arg(0).post("IS NULL").branch(
-            null(&T::Date),
-            parsed.clone().post("IS NULL").branch(
-                raise("CANNOT_PARSE_TIMESTAMP", Ex::DateTime, vec![Arg(0), text("`try_to_date`")]),
-                parsed,
-            ),
-        )
-    } else {
-        parsed
-    };
-    // ToTimestamp.nullable: the children's nullability under ANSI, else true.
+    check_parse_dt_payload_size(
+        &fmt,
+        ansi,
+        false,
+        &ctx.tz,
+        crate::spark_kernels::ParseDtReturnKind::Date,
+        "`try_to_date`",
+    )?;
     let nullable = !ansi || a[0].nullable;
-    d.finish(a, params, T::Date, nullable, ctx, body, ansi)
+    d.finish(a, params, T::Date, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+}
+
+fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let is_try = d.id == Func::TryToTimestamp;
+    let fmt = match constant(&params)? {
+        None => {
+            if a[0].ty == T::Null {
+                return Ok(Expr::null(T::Timestamp));
+            }
+            if a[0].ty == T::Timestamp {
+                return Ok(a.remove(0));
+            }
+            if is_numeric(&a[0].ty) {
+                return Err(unsupported("literal-zone", "numeric to_timestamp depends on session timezone"));
+            }
+            if !matches!(a[0].ty, T::String | T::Date | T::TimestampNtz) {
+                return Err(mismatch(d.name, &a[0], 0, "STRING"));
+            }
+            return Func::Cast.definition().bind_with(
+                vec![a.remove(0)],
+                Params {
+                    target: Some(T::Timestamp),
+                    eval_mode: is_try.then_some(Mode::Try),
+                    ..Params::default()
+                },
+                ctx,
+            );
+        }
+        Some(Literal::String(f)) => f.clone(),
+        Some(Literal::Null(_)) => return Ok(Expr::null(T::Timestamp)),
+        Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
+    };
+    let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Timestamp));
+    }
+    if a[0].ty == T::Timestamp {
+        return Ok(a.remove(0));
+    }
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    if compiled.has_zone_name {
+        return Err(unsupported("literal-zone", "to_timestamp with named timezone pattern 'z'"));
+    }
+    let ansi = ctx.mode == Mode::Ansi && !is_try;
+    check_parse_dt_payload_size(
+        &fmt,
+        ansi,
+        is_try,
+        &ctx.tz,
+        crate::spark_kernels::ParseDtReturnKind::Timestamp,
+        "`try_to_timestamp`",
+    )?;
+    let nullable = !ansi || a[0].nullable;
+    d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+}
+
+fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.is_empty() {
+        return Expr::lit(Literal::Long(ctx.now.div_euclid(1_000_000)));
+    }
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Long));
+    }
+    // Spark UnixTimestamp ignores the format argument (even NULL) when input is Date or Timestamp.
+    if a[0].ty == T::Timestamp {
+        let nullable = a[0].nullable;
+        return d.finish(
+            a,
+            params,
+            T::Long,
+            nullable,
+            ctx,
+            Fn("spark_unix_ts_trunc", vec![Arg(0)]),
+            false,
+        );
+    }
+    if a[0].ty == T::Date {
+        a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
+        let nullable = a[0].nullable;
+        return d.finish(
+            a,
+            params,
+            T::Long,
+            nullable,
+            ctx,
+            Fn("spark_unix_ts_trunc", vec![Arg(0)]),
+            false,
+        );
+    }
+    let fmt = match constant(&params)? {
+        None => {
+            params.literals.push((1, Literal::String("yyyy-MM-dd HH:mm:ss".into())));
+            "yyyy-MM-dd HH:mm:ss".to_string()
+        }
+        Some(Literal::String(f)) => f.clone(),
+        Some(Literal::Null(_)) => return Ok(Expr::null(T::Long)),
+        Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
+    };
+    let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    if compiled.has_zone {
+        return Err(unsupported("literal-zone", "unix_timestamp with timezone specifier"));
+    }
+    let ansi = ctx.mode == Mode::Ansi;
+    check_parse_dt_payload_size(
+        &fmt,
+        ansi,
+        false,
+        &ctx.tz,
+        crate::spark_kernels::ParseDtReturnKind::UnixSeconds,
+        "`try_to_timestamp`",
+    )?;
+    let nullable = !ansi || a[0].nullable;
+    d.finish(a, params, T::Long, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+}
+
+fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let fmt = match constant(&params)? {
+        Some(Literal::String(f)) => f.clone(),
+        Some(Literal::Null(_)) => return Ok(Expr::null(T::String)),
+        _ => return Err(unsupported("datetime-pattern", "non-string date_format pattern")),
+    };
+    let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, false);
+    if matches!(compiled, Err(crate::spark_kernels::PatternError::UnsupportedLength)) {
+        return Err(crate::spark_kernels::PatternError::UnsupportedLength.into_status());
+    }
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::String));
+    }
+    if compiled.as_ref().is_ok_and(|c| c.has_zone) {
+        return Err(unsupported("literal-zone", "date_format with timezone specifier"));
+    }
+    if a[0].ty == T::String {
+        a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
+    }
+    if !matches!(a[0].ty, T::Date | T::Timestamp | T::TimestampNtz) {
+        return Err(mismatch(d.name, &a[0], 0, "TIMESTAMP"));
+    }
+    if compiled.is_ok() {
+        let encoded = crate::spark_kernels::DateFormatPayload {
+            pattern: fmt.clone(),
+            tz: ctx.tz.to_string(),
+            ntz: a[0].ty == T::TimestampNtz,
+            err: None,
+        }
+        .encode()
+        .map_err(Status::internal)?;
+        if encoded.len() > 4096 {
+            return Err(unsupported(
+                "datetime-pattern",
+                "date_format serialized payload exceeds 4096 bytes",
+            ));
+        }
+    }
+    let nullable = a[0].nullable;
+    let fallible = compiled.is_err();
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_date_format", vec![Arg(0)]), fallible)
+}
+
+fn check_literal_regex_pattern(arg: &Expr) -> Result<()> {
+    if let Kind::Lit(Literal::String(pat)) = &arg.kind
+        && let Err(crate::spark_kernels::RegexpTranslateErr::Unsupported(reason)) =
+            crate::spark_kernels::validate_java_regex_pattern(pat)
+    {
+        return Err(unsupported("regexp", reason));
+    }
+    Ok(())
+}
+
+fn bind_regexp_extract(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(1))?);
+    }
+    for i in [0, 1] {
+        if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_regexp_extract", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+/// Coerces a foldable `regexp_replace` position literal to `Option<i32>` using Spark's
+/// `CAST(pos AS INT)` semantics (ASCII-only whitespace trim, ANSI overflow/invalid errors,
+/// legacy wrapping for `Long`/`Decimal` and `NULL` for malformed strings).
+pub(crate) fn eval_regexp_replace_pos(lit: &Literal, ansi: bool) -> Result<Option<i32>> {
+    match lit {
+        Literal::Null(_) => Ok(None),
+        Literal::Byte(v) => Ok(Some(i32::from(*v))),
+        Literal::Short(v) => Ok(Some(i32::from(*v))),
+        Literal::Int(v) => Ok(Some(*v)),
+        Literal::Long(v) => {
+            if let Ok(i) = i32::try_from(*v) {
+                Ok(Some(i))
+            } else if ansi {
+                Err(crate::errors::SparkErrorSite::new(
+                    "CAST_OVERFLOW",
+                    crate::errors::SparkExceptionKind::Arithmetic,
+                )
+                .error(vec![format!("{v}L"), "\"BIGINT\"".into(), "\"INT\"".into(), ANSI.into()])
+                .into_status())
+            } else {
+                Ok(Some(*v as i32))
+            }
+        }
+        Literal::Float(v) => {
+            let f = *v;
+            if !f.is_finite() || f < (i32::MIN as f32) || f >= 2_147_483_648.0_f32 {
+                if ansi {
+                    Err(crate::errors::SparkErrorSite::new(
+                        "CAST_OVERFLOW",
+                        crate::errors::SparkExceptionKind::Arithmetic,
+                    )
+                    .error(vec![format!("{f}"), "\"FLOAT\"".into(), "\"INT\"".into(), ANSI.into()])
+                    .into_status())
+                } else if f.is_nan() {
+                    Ok(Some(0))
+                } else {
+                    Ok(Some(f as i32))
+                }
+            } else {
+                Ok(Some(f.trunc() as i32))
+            }
+        }
+        Literal::Double(v) => {
+            let d = *v;
+            if !d.is_finite() || d.trunc() < (i32::MIN as f64) || d.trunc() > (i32::MAX as f64) {
+                if ansi {
+                    Err(crate::errors::SparkErrorSite::new(
+                        "CAST_OVERFLOW",
+                        crate::errors::SparkExceptionKind::Arithmetic,
+                    )
+                    .error(vec![format!("{d}"), "\"DOUBLE\"".into(), "\"INT\"".into(), ANSI.into()])
+                    .into_status())
+                } else if d.is_nan() {
+                    Ok(Some(0))
+                } else {
+                    Ok(Some(d as i32))
+                }
+            } else {
+                Ok(Some(d.trunc() as i32))
+            }
+        }
+        Literal::Decimal { value, precision, scale } => {
+            let trunc: Option<i128> = if *scale >= 0 {
+                10_i128.checked_pow(*scale as u32).map(|div| *value / div)
+            } else {
+                10_i128
+                    .checked_pow((-*scale) as u32)
+                    .and_then(|mul| value.checked_mul(mul))
+            };
+            if let Some(iv) = trunc
+                && let Ok(i) = i32::try_from(iv)
+            {
+                Ok(Some(i))
+            } else if ansi {
+                Err(crate::errors::SparkErrorSite::new(
+                    "CAST_OVERFLOW",
+                    crate::errors::SparkExceptionKind::Arithmetic,
+                )
+                .error(vec![
+                    format!("{value}"),
+                    format!("\"DECIMAL({precision},{scale})\""),
+                    "\"INT\"".into(),
+                    ANSI.into(),
+                ])
+                .into_status())
+            } else {
+                Ok(Some(trunc.unwrap_or(0) as i32))
+            }
+        }
+        Literal::String(s) => {
+            // Exact Spark UTF8String.toInt / UTF8StringUtils.toIntExact semantics.
+            if let Some(v) = crate::spark_kernels::parse_spark_int_str(s, !ansi) {
+                Ok(Some(v))
+            } else if ansi {
+                Err(crate::errors::SparkErrorSite::new(
+                    "CAST_INVALID_INPUT",
+                    crate::errors::SparkExceptionKind::NumberFormat,
+                )
+                .error(vec![format!("'{s}'"), "\"STRING\"".into(), "\"INT\"".into(), ANSI.into()])
+                .into_status())
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(mismatch("regexp_replace", &Expr::lit(lit.clone())?, 3, "INT")),
+    }
+}
+
+fn bind_regexp_replace(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for i in [0, 1, 2] {
+        if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if let Some(pos_lit) = constant(&params)? {
+        let Some(pos) = eval_regexp_replace_pos(pos_lit, ctx.mode == Mode::Ansi)? else {
+            return Ok(Expr::null(T::String));
+        };
+        if pos <= 0 {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+                [
+                    "regexp_replace".into(),
+                    "position".into(),
+                    "(0, 2147483647]".into(),
+                    pos.to_string(),
+                ],
+            ));
+        }
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(
+        a,
+        params,
+        T::String,
+        nullable,
+        ctx,
+        Fn("spark_regexp_replace", vec![Arg(0), Arg(1), Arg(2)]),
+        true,
+    )
+}
+
+fn bind_regexp_like(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Boolean, nullable, ctx, Fn("spark_regexp_like", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_regexp_count(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_regexp_count", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_regexp_substr(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    check_literal_regex_pattern(&a[1])?;
+    d.finish(a, params, T::String, true, ctx, Fn("spark_regexp_substr", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_regexp_instr(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(0))?);
+    }
+    for i in [0, 1] {
+        if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_regexp_instr", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+fn bind_parse_url(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    if a.len() == 3 {
+        let is_non_query = matches!(&a[1].kind, Kind::Lit(Literal::String(p)) if p != "QUERY");
+        if !is_non_query
+            && let Kind::Lit(Literal::String(key)) = &a[2].kind
+        {
+            let pat = format!("(&|^){key}=([^&]*)");
+            if let Err(crate::spark_kernels::RegexpTranslateErr::Unsupported(reason)) =
+                crate::spark_kernels::validate_java_regex_pattern(&pat)
+            {
+                return Err(unsupported("regexp", reason));
+            }
+        }
+    }
+    let tpl_args = (0..a.len()).map(Arg).collect();
+    let fallible = ctx.mode == Mode::Ansi || a.len() == 3;
+    d.finish(a, params, T::String, true, ctx, Fn("spark_parse_url", tpl_args), fallible)
+}
+
+fn bind_url_encode(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_url_encode", vec![Arg(0)]), false)
+}
+
+fn bind_url_decode(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let is_try = d.id == Func::TryUrlDecode;
+    let nullable = is_try || a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_url_decode", vec![Arg(0)]), !is_try)
+}
+
+fn bind_encode(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    for x in &mut a {
+        if x.ty != T::String {
+            *x = cast(take(x), &T::String, ctx)?;
+        }
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Binary, nullable, ctx, Fn("spark_encode", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_locate(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(1))?);
+    }
+    for i in [0, 1] {
+        if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    // Spark StringLocate checks `pos` first; literal NULL pos short-circuits to 0
+    // without evaluating `substr` or `str`.
+    if matches!(a[2].kind, Kind::Lit(Literal::Null(_))) {
+        return Expr::lit(Literal::Int(0));
+    }
+    // Spark StringLocate returns NULL only when substr or str is NULL; NULL pos returns 0.
+    let nullable = a[0].nullable || a[1].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_locate", vec![Arg(0), Arg(1), Arg(2)]), false)
+}
+
+fn bind_case_convert(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_case_convert", vec![Arg(0)]), false)
+}
+
+fn bind_uuid(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    d.finish(a, params, T::String, false, ctx, Fn("spark_uuid", vec![]), false)
+}
+
+fn bind_randn(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let body = match params.seed {
+        Some(seed) => Seeded(seed),
+        None => Fn("spark_randn", vec![]),
+    };
+    d.finish(a, params, T::Double, false, ctx, body, false)
+}
+
+fn bind_bitwise_bin(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let target = match (&a[0].ty, &a[1].ty) {
+        (T::Null, T::Null) => T::Int,
+        (T::Null, t) | (t, T::Null) if is_integral(t) => t.clone(),
+        (l, r) if is_integral(l) && is_integral(r) => {
+            types::common_type(l, r, ctx.mode == Mode::Ansi)
+                .ok_or_else(|| mismatch(d.name, &a[0], 0, "INTEGRAL"))?
+        }
+        (l, _) if !is_integral(l) => {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+                [
+                    format!(r#""{}""#, d.name),
+                    r#""INTEGRAL""#.into(),
+                    format!(r#""{}""#, types::spark_sql_type(l)),
+                ],
+            ));
+        }
+        (_, r) => {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+                [
+                    format!(r#""{}""#, d.name),
+                    r#""INTEGRAL""#.into(),
+                    format!(r#""{}""#, types::spark_sql_type(r)),
+                ],
+            ));
+        }
+    };
+    for x in &mut a {
+        if x.ty != target {
+            *x = cast(take(x), &target, ctx)?;
+        }
+    }
+    let nullable = a[0].nullable || a[1].nullable;
+    d.finish(a, params, target, nullable, ctx, Fn(d.name, vec![Arg(0), Arg(1)]), false)
+}
+
+fn bind_bitwise_not(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let target = if a[0].ty == T::Null {
+        a[0] = cast(take(&mut a[0]), &T::Int, ctx)?;
+        T::Int
+    } else if is_integral(&a[0].ty) {
+        a[0].ty.clone()
+    } else {
+        return Err(mismatch(d.name, &a[0], 0, "INTEGRAL"));
+    };
+    let nullable = a[0].nullable;
+    d.finish(a, params, target, nullable, ctx, Fn("~", vec![Arg(0)]), false)
 }
 
 fn bind_date_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -2772,7 +3880,7 @@ fn bind_shift(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
     if a[0].ty != target_lhs {
         a[0] = cast(take(&mut a[0]), &target_lhs, ctx)?;
     }
-    if matches!(a[1].ty, T::Null | T::Byte | T::Short | T::Int) {
+    if matches!(a[1].ty, T::Null | T::Byte | T::Short | T::Int | T::Long) {
         if a[1].ty != T::Int {
             a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
         }
@@ -2789,12 +3897,160 @@ fn bind_now(d: FuncDef, _: Vec<Expr>, _: Params, ctx: &Ctx) -> Result<Expr> {
     if d.id == Func::CurrentTimestamp {
         return Expr::lit(Literal::Timestamp(ctx.now));
     }
+    if d.id == Func::LocalTimestamp {
+        let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz)
+            .ok_or_else(|| unsupported("literal-zone", "unknown session zone"))?;
+        let local_us = zone
+            .convert_ntz_ltz(ctx.now, true)
+            .ok_or_else(|| Status::internal("query localtimestamp"))?;
+        return Expr::lit(Literal::TimestampNtz(local_us));
+    }
     use chrono::TimeZone;
     let tz =
         ctx.tz.parse::<chrono_tz::Tz>().map_err(|_| unsupported("literal-zone", "unknown session zone"))?;
     let instant = tz.timestamp_micros(ctx.now).single().ok_or_else(|| Status::internal("query instant"))?;
     let days = instant.date_naive().signed_duration_since(chrono::NaiveDate::default()).num_days();
     Expr::lit(Literal::Date(i32::try_from(days).map_err(|_| Status::internal("query date"))?))
+}
+
+fn bind_date_from_unix_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Date));
+    }
+    if matches!(a[0].ty, T::Byte | T::Short | T::Int) {
+        a[0] = cast(take(&mut a[0]), &T::Int, ctx)?;
+    } else if a[0].ty == T::String && ctx.mode == Mode::Ansi {
+        a[0] = cast(take(&mut a[0]), &T::Int, ctx)?;
+    } else {
+        return Err(mismatch(d.name, &a[0], 0, "INT"));
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Date, nullable, ctx, Fn("spark_date_from_unix_date", vec![Arg(0)]), false)
+}
+
+fn bind_unix_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Int));
+    }
+    if !matches!(a[0].ty, T::Date | T::String | T::Timestamp | T::TimestampNtz) {
+        return Err(mismatch(d.name, &a[0], 0, "DATE"));
+    }
+    a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_unix_date", vec![Arg(0)]), false)
+}
+
+fn bind_weekday(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Int));
+    }
+    if !matches!(a[0].ty, T::Date | T::String | T::Timestamp | T::TimestampNtz) {
+        return Err(mismatch(d.name, &a[0], 0, "DATE"));
+    }
+    a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_weekday", vec![Arg(0)]), false)
+}
+
+fn bind_make_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let is_try = d.id == Func::TryMakeTimestamp;
+    match a.len() {
+        1 => {
+            if a[0].ty == T::Null {
+                return Ok(Expr::null(T::Timestamp));
+            }
+            if a[0].ty != T::Date {
+                return Err(mismatch(d.name, &a[0], 0, "DATE"));
+            }
+            cast(a.remove(0), &T::Timestamp, ctx)
+        }
+        2 | 3 => {
+            // make_timestamp(date, time[, tz]): TIME type is not yet supported, so accept only
+            // NULL in slot 1 (returning typed NULL) and diagnose non-NULL incompatible types.
+            if !matches!(a[0].ty, T::Date | T::Null) {
+                return Err(mismatch(d.name, &a[0], 0, "DATE"));
+            }
+            if a[1].ty != T::Null {
+                return Err(mismatch(d.name, &a[1], 1, "TIME"));
+            }
+            if a.len() == 3 && !matches!(a[2].ty, T::String | T::Null) {
+                return Err(mismatch(d.name, &a[2], 2, "STRING"));
+            }
+            Ok(Expr::null(T::Timestamp))
+        }
+        6 | 7 => {
+            if a.iter().any(|x| x.ty == T::Null) {
+                return Ok(Expr::null(T::Timestamp));
+            }
+            for i in 0..5 {
+                if !is_integral(&a[i].ty) {
+                    return Err(mismatch(d.name, &a[i], i, "INT"));
+                }
+                a[i] = cast(take(&mut a[i]), &T::Int, ctx)?;
+            }
+            if !(is_integral(&a[5].ty) || matches!(a[5].ty, T::Decimal(..))) {
+                return Err(mismatch(d.name, &a[5], 5, "DECIMAL(16,6)"));
+            }
+            a[5] = cast(take(&mut a[5]), &T::Decimal(16, 6), ctx)?;
+            if a.len() == 7 {
+                if a[6].ty != T::String {
+                    return Err(mismatch(d.name, &a[6], 6, "STRING"));
+                }
+                if !matches!(&a[6].kind, Kind::Lit(Literal::String(z)) if z.eq_ignore_ascii_case(&ctx.tz)) {
+                    return Err(unsupported("literal-zone", "make_timestamp explicit timezone"));
+                }
+            }
+            if let Kind::Lit(Literal::Int(y)) = a[0].kind
+                && !(1..=9999).contains(&y)
+                && (-290_307..=294_246).contains(&y)
+            {
+                return Err(unsupported("literal", "extended-year timestamp"));
+            }
+            let ansi = ctx.mode == Mode::Ansi && !is_try;
+            let nullable = !ansi || a.iter().any(|x| x.nullable);
+            let tpl_args = (0..a.len()).map(Arg).collect();
+            d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_make_timestamp", tpl_args), ansi)
+        }
+        _ => Err(plain_analysis(
+            "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+            [
+                format!("`{}`", d.name),
+                "[1, 2, 3, 6, 7]".into(),
+                a.len().to_string(),
+                "https://spark.apache.org/docs/latest".into(),
+            ],
+        )),
+    }
+}
+
+fn bind_timestamp_add(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !is_integral(&a[0].ty) && a[0].ty != T::Null {
+        return Err(mismatch(d.name, &a[0], 0, "BIGINT"));
+    }
+    a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+    let ret_ty = if a[1].ty == T::TimestampNtz { T::TimestampNtz } else { T::Timestamp };
+    if !matches!(a[1].ty, T::Timestamp | T::TimestampNtz | T::Date | T::String | T::Null) {
+        return Err(mismatch(d.name, &a[1], 1, "TIMESTAMP"));
+    }
+    a[1] = cast(take(&mut a[1]), &ret_ty, ctx)?;
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, ret_ty, nullable, ctx, Fn("spark_timestamp_add", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_timestamp_diff(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let ts_ty = if a[0].ty == T::TimestampNtz && a[1].ty == T::TimestampNtz {
+        T::TimestampNtz
+    } else {
+        T::Timestamp
+    };
+    for i in 0..2 {
+        if !matches!(a[i].ty, T::Timestamp | T::TimestampNtz | T::Date | T::String | T::Null) {
+            return Err(mismatch(d.name, &a[i], i, "TIMESTAMP"));
+        }
+        a[i] = cast(take(&mut a[i]), &ts_ty, ctx)?;
+    }
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, T::Long, nullable, ctx, Fn("spark_timestamp_diff", vec![Arg(0), Arg(1)]), true)
 }
 
 fn integral(op: &'static str, x: Tpl, y: Tpl, t: &T, ansi: bool, binary: bool) -> Tpl {

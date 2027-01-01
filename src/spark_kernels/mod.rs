@@ -12,26 +12,46 @@ use goose_function::{FunctionError, UdfRegistry, UdfRegistryBuilder};
 mod agg;
 mod arith;
 mod bitwise;
+mod cast;
 mod datetime;
 mod decimal;
+mod dt_format;
 mod math;
 mod raise_error;
+mod random;
+mod regexp;
 mod string;
+mod timestamp;
+mod url;
 pub(crate) mod vec_util;
 
 pub use agg::{SparkAggMode, SparkAggPayload};
 pub use bitwise::BitGetPayload;
+pub use cast::{
+    CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
+    SparkZone, parse_spark_date_str, parse_spark_decimal_str, parse_spark_int_str,
+    parse_spark_timestamp_ntz_str, parse_spark_timestamp_str, resolve_spark_zone,
+};
 pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
 #[doc(hidden)]
 pub use decimal::{
     decimal_add_sub, decimal_cast, decimal_div, decimal_int_div, decimal_mod_fold, decimal_mul,
 };
+pub use dt_format::{
+    DateFormatPayload, ParseDtPatternPayload, ParseDtReturnKind, PatternError, compile_dt_pattern,
+};
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
+pub use random::SeedPayload;
+pub use regexp::{RegexpTranslateErr, validate_java_regex_pattern};
 pub use string::{
     ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload,
     validate_like_pattern,
 };
+pub use timestamp::{
+    MakeTimestampPayload, TimestampUnitPayload, UnixEpochPayload, UnixEpochUnit,
+};
+pub use url::{CaseConvertPayload, TryPayload};
 
 /// Namespace shared by all Spark scalar kernels and UDAFs.
 pub const SPARK_NAMESPACE: &str = "spark";
@@ -44,9 +64,15 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     raise_error::register(builder)?;
     arith::register(builder)?;
     bitwise::register(builder)?;
+    cast::register(builder)?;
     datetime::register(builder)?;
+    dt_format::register(builder)?;
     math::register(builder)?;
+    random::register(builder)?;
+    regexp::register(builder)?;
     string::register(builder)?;
+    timestamp::register(builder)?;
+    url::register(builder)?;
     agg::register(builder)?;
     Ok(())
 }

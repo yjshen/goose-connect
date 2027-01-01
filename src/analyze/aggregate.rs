@@ -20,6 +20,7 @@ pub(super) struct Grouping {
     clause: Clause,
     plan_id: Option<i64>,
     key_inputs: std::collections::HashSet<Id>,
+    from_group_by_all: bool,
 }
 
 // Tuple arguments exist only while binding this SELECT. Each filter can
@@ -73,7 +74,7 @@ fn first(e: &E) -> Option<&E> {
                 .or_else(|| spec.order.iter().find_map(|o| first(&o.expr)))
         }
         // Do not descend across subquery boundaries.
-        E::InSubquery { expr, .. } => first(expr),
+        E::InSubquery { expr, .. } | E::NamedArg { value: expr, .. } => first(expr),
         _ => None,
     }
 }
@@ -83,6 +84,54 @@ fn contains_window(e: &E) -> bool {
         E::Window { .. } => true,
         E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).any(contains_window),
         E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => contains_window(expr),
+        _ => false,
+    }
+}
+
+// Spark `GROUP BY ALL` excludes SELECT items containing ANY aggregate function —
+// including aggregate window functions such as `sum(x) OVER (...)`, `count(*) OVER ()`,
+// or `sum(sum(v)) OVER ()`. Non-aggregate windows like `row_number() OVER (...)` are NOT
+// excluded and fail `CheckAnalysis` with `UNSUPPORTED_EXPR_FOR_OPERATOR`.
+fn contains_agg_for_group_by_all(e: &E) -> bool {
+    match e {
+        E::Function { name, args, filter, .. } => {
+            function(name).is_some()
+                || args.iter().chain(filter.as_deref()).any(contains_agg_for_group_by_all)
+        }
+        E::Window { function: wf, spec, .. } => {
+            contains_agg_for_group_by_all(wf)
+                || spec.partition.iter().any(contains_agg_for_group_by_all)
+                || spec.order.iter().any(|o| contains_agg_for_group_by_all(&o.expr))
+        }
+        E::Alias { expr, .. }
+        | E::MultiAlias { expr, .. }
+        | E::Cast { expr, .. }
+        | E::InSubquery { expr, .. }
+        | E::NamedArg { value: expr, .. } => contains_agg_for_group_by_all(expr),
+        _ => false,
+    }
+}
+
+// Spark `ResolveReferencesInAggregate.containsAttribute` (lines 179-187):
+// checks whether an expression references any input column outside of aggregate functions
+// (including aggregate window functions like `sum(x) OVER ()`, into which it does NOT recurse).
+fn contains_column_outside_agg(e: &E) -> bool {
+    match e {
+        E::Column { .. } => true,
+        E::Function { name, .. } if function(name).is_some() => false,
+        E::Function { args, filter, .. } => {
+            args.iter().chain(filter.as_deref()).any(contains_column_outside_agg)
+        }
+        E::Window { function: wf, spec, .. } => {
+            contains_column_outside_agg(wf)
+                || spec.partition.iter().any(contains_column_outside_agg)
+                || spec.order.iter().any(|o| contains_column_outside_agg(&o.expr))
+        }
+        E::Alias { expr, .. }
+        | E::MultiAlias { expr, .. }
+        | E::Cast { expr, .. }
+        | E::InSubquery { expr, .. }
+        | E::NamedArg { value: expr, .. } => contains_column_outside_agg(expr),
         _ => false,
     }
 }
@@ -552,6 +601,9 @@ impl Binder<'_> {
                 if g.clause != Clause::Select {
                     return Err(unsupported("aggregate-call", "ungrouped column outside SELECT"));
                 }
+                if g.from_group_by_all && g.keys.is_empty() {
+                    return Err(plain_analysis("UNRESOLVED_ALL_IN_GROUP_BY", []));
+                }
                 if g.keys.is_empty() {
                     return Err(analysis("MISSING_GROUP_BY", []));
                 }
@@ -621,14 +673,72 @@ impl Binder<'_> {
 
     pub(super) fn aggregate(
         &mut self,
-        group: Vec<E>,
-        select: Vec<E>,
+        mut group: Vec<E>,
+        mut select: Vec<E>,
         keep: bool,
         having: Option<E>,
+        mut group_by_all: bool,
         sort: Option<(Vec<ir::SortOrder>, bool)>,
         plan_id: Option<i64>,
     ) -> Result<()> {
-        let mut g = Grouping { plan_id, ..Default::default() };
+        let mut expanded_group_by_all = false;
+        if group_by_all {
+            let all_name = vec!["all".to_string()];
+            let has_select_alias_all = select.iter().any(|item| match item {
+                E::Alias { name, .. } => name.eq_ignore_ascii_case("all"),
+                _ => false,
+            });
+            // Spark ResolveReferencesInAggregate.scala:74-83:
+            // Resolve `all` as an input column OR a SELECT alias BEFORE expanding GROUP BY ALL.
+            if self.column(&all_name, None)?.is_some() || has_select_alias_all {
+                group = vec![E::Column { name: all_name, plan_id: None }];
+                group_by_all = false;
+            } else {
+                expanded_group_by_all = true;
+                let mut expanded_keys = Vec::new();
+                let mut expanded_select = Vec::with_capacity(select.len());
+                for item in select {
+                    match item {
+                        E::Star { target: None, plan_id: None } => {
+                            for col in &self.output {
+                                let col_expr = E::Column {
+                                    name: vec![col.name.clone()],
+                                    plan_id: None,
+                                };
+                                expanded_keys.push(col_expr.clone());
+                                expanded_select.push(col_expr);
+                            }
+                        }
+                        E::Star { .. } => {
+                            return Err(unsupported("group-all", "GROUP BY ALL with qualified star"));
+                        }
+                        other => {
+                            let inner = unalias(&other);
+                            if !contains_agg_for_group_by_all(inner) {
+                                if contains_window(inner) {
+                                    return Err(analysis(
+                                        "UNSUPPORTED_EXPR_FOR_OPERATOR",
+                                        ["Aggregate".into(), "window expression".into()],
+                                    ));
+                                }
+                                expanded_keys.push(inner.clone());
+                            }
+                            expanded_select.push(other);
+                        }
+                    }
+                }
+                select = expanded_select;
+                group = expanded_keys;
+            }
+        }
+        let unresolved_all_in_group_by = expanded_group_by_all
+            && group.is_empty()
+            && select.iter().any(contains_column_outside_agg);
+        let mut g = Grouping {
+            plan_id,
+            from_group_by_all: unresolved_all_in_group_by,
+            ..Default::default()
+        };
         let mut keys = vec![];
         let mut items = vec![];
         // Nested references to SELECT aliases in a key require a separate
@@ -638,7 +748,11 @@ impl Binder<'_> {
             _ => None,
         }));
         for original in &group {
-            let key = self.group_key(original, &select, if keep { &group } else { &[] })?;
+            let key = if group_by_all {
+                original
+            } else {
+                self.group_key(original, &select, if keep { &group } else { &[] })?
+            };
             let (mut name, x) = self.expr(key)?;
             if keep && let E::Alias { name: alias, .. } = original {
                 check_names([alias])?;
@@ -781,12 +895,28 @@ impl Binder<'_> {
         if let Some(tuple) = g.tuple {
             self.expand_tuple(&mut keys, &mut g.calls, tuple)?;
         }
+        let key_names: Vec<String> = g.keys.iter().map(|(_, a)| a.name.clone()).collect();
+        let dropped_inputs: Vec<String> = self
+            .output
+            .iter()
+            .filter(|a| !key_names.iter().any(|k| k.eq_ignore_ascii_case(&a.name)))
+            .map(|a| a.name.clone())
+            .collect();
         self.push_aggregate(
             keys,
             g.calls,
             g.output,
             AggregateStage { distinct_extrema: g.distinct_extrema, ..Default::default() },
         );
+        // Preserve grouping keys as hidden post-aggregate columns for QUALIFY / ORDER BY,
+        // and record dropped pre-aggregate inputs so QUALIFY cannot silently fall back to
+        // a SELECT alias of the same name when referencing an ungrouped column.
+        for (_, a) in &g.keys {
+            self.order_input.push(a.clone());
+        }
+        self.dropped_agg_inputs = dropped_inputs;
+        self.last_had_window = !extracted_windows.is_empty();
+        self.last_window_refs = collect_window_refs(&extracted_windows, &items);
         // Spark `Analyzer.scala:3758-3763`: Aggregate -> HAVING Filter -> Window -> Project.
         // Only non-window aliases referenced by HAVING are defined before the filter;
         // remaining SELECT items (including all window expressions) stay after Window.

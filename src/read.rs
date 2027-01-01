@@ -227,6 +227,7 @@ fn plan_stats(plan: &ir::Plan) -> (usize, usize) {
                 expr_stats(expr, nodes, bytes);
                 walk_plan(subquery, nodes, bytes);
             }
+            Expr::NamedArg { value, .. } => expr_stats(value, nodes, bytes),
         }
     }
 
@@ -264,7 +265,7 @@ fn plan_stats(plan: &ir::Plan) -> (usize, usize) {
                     expr_stats(e, nodes, bytes);
                 }
             }
-            Node::Filter { input, cond } => {
+            Node::Filter { input, cond } | Node::Qualify { input, cond } => {
                 walk_plan(input, nodes, bytes);
                 expr_stats(cond, nodes, bytes);
             }
@@ -426,6 +427,10 @@ fn resolve_views_with_expanding(
                 subquery: Box::new(expand_plan(*subquery, ctes, views, expanding, budget)?),
                 negated,
             },
+            Expr::NamedArg { name, value } => Expr::NamedArg {
+                name,
+                value: Box::new(expand_expr(*value, ctes, views, expanding, budget)?),
+            },
         })
     }
 
@@ -541,6 +546,10 @@ fn resolve_views_with_expanding(
                 input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
                 cond: expand_expr(cond, ctes, views, expanding, budget)?,
             },
+            Node::Qualify { input, cond } => Node::Qualify {
+                input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
+                cond: expand_expr(cond, ctes, views, expanding, budget)?,
+            },
             Node::Sort { input, mut order, global, sql_ordinals } => {
                 let input = Box::new(expand_plan(*input, ctes, views, expanding, budget)?);
                 for o in &mut order {
@@ -550,7 +559,7 @@ fn resolve_views_with_expanding(
                 }
                 Node::Sort { input, order, global, sql_ordinals }
             }
-            Node::Aggregate { input, group, aggs, keep_group, having } => Node::Aggregate {
+            Node::Aggregate { input, group, aggs, keep_group, having, group_by_all } => Node::Aggregate {
                 input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
                 group: group
                     .into_iter()
@@ -564,6 +573,7 @@ fn resolve_views_with_expanding(
                 having: having
                     .map(|h| expand_expr(h, ctes, views, expanding, budget))
                     .transpose()?,
+                group_by_all,
             },
             Node::WithColumns { input, exprs } => Node::WithColumns {
                 input: Box::new(expand_plan(*input, ctes, views, expanding, budget)?),
@@ -1659,9 +1669,13 @@ pub(crate) mod tests {
 
     #[test]
     fn valid_spark_syntax_stays_outside_analysis_errors() {
+        for q in [
+            "SELECT timestampdiff(MONTH, DATE '2023-01-01', DATE '2023-02-01')",
+            "SELECT timediff(HOUR, DATE '2023-01-01', DATE '2023-02-01')",
+        ] {
+            assert_eq!(run(q, &[]).unwrap()[0].num_rows(), 1);
+        }
         for (sql, reason) in [
-            ("SELECT timestampdiff(MONTH, DATE '2023-01-01', DATE '2023-02-01')", "timestamp-unit"),
-            ("SELECT timediff(HOUR, DATE '2023-01-01', DATE '2023-02-01')", "timestamp-unit"),
             ("SELECT DATE '+999999-03-18'", "literal"),
             ("SELECT TIMESTAMP '-000001'", "literal"),
             ("SELECT col.a FROM (SELECT NULL AS col) t", "field-extract"),
@@ -1677,8 +1691,14 @@ pub(crate) mod tests {
 
     #[test]
     fn unknown_syntax_is_a_numbered_rejection() {
+        assert_eq!(
+            run("SELECT 1 >> 2", &[]).unwrap()[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            0
+        );
         for q in [
-            "SELECT 1 >> 2",
             "FROM range(3) SELECT id",
             "SELECT 1 FROM",
             "SELECT id FROM IDENTIFIER('range')(3)",
@@ -2063,8 +2083,10 @@ pub(crate) mod tests {
         }
         let b = run("SELECT try_add(2147483647,1),try_divide(1,0),try_multiply(2147483647,3)", &[]).unwrap();
         assert!(b[0].columns().iter().all(|v| v.is_null(0)));
+        let b = run("SELECT try_add('bad',1)", &[]).unwrap();
+        assert!(b[0].column(0).is_null(0));
         for (sql, id) in [
-            ("SELECT try_add('bad',1)", "try-eval"),
+            ("SELECT try_add(true,1)", "try-eval"),
             ("SELECT id FROM range(0,9223372036854775807,9223372036854775806)", "range-overflow"),
         ] {
             let err = run(sql, &[]).unwrap_err();

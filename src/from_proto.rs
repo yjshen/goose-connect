@@ -283,6 +283,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                     aggs: self.exprs(&a.aggregate_expressions)?,
                     keep_group: true,
                     having: None,
+                    group_by_all: false,
                 }
             }
             R::Join(j) => {
