@@ -3144,6 +3144,40 @@ impl Binder<'_> {
         self.scoped_expr(e, None)
     }
 
+    #[inline(never)]
+    fn scoped_to_char_call(
+        &mut self,
+        name: &str,
+        args: &[E],
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        if args.len() != 2 {
+            return Err(plain_analysis(
+                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                [
+                    format!("`{name}`"),
+                    "2".into(),
+                    args.len().to_string(),
+                    "https://spark.apache.org/docs/latest".into(),
+                ],
+            ));
+        }
+        let (n0, x0) = self.scoped_expr(&args[0], group.as_deref_mut())?;
+        if matches!(x0.ty, T::Date | T::Timestamp | T::TimestampNtz) {
+            let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
+            let (fa, fp) = Func::DateFormat.definition().extract(vec![x0, x1])?;
+            let expr = Func::DateFormat.definition().bind_with(fa, fp, &self.rules.ctx)?;
+            return Ok((format!("date_format({n0}, {n1})"), expr));
+        }
+        if matches!(x0.ty, T::Null | T::Byte | T::Short | T::Int | T::Long | T::Decimal(..)) {
+            let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
+            let (fa, fp) = Func::ToCharNum.definition().extract(vec![x0, x1])?;
+            let expr = Func::ToCharNum.definition().bind_with(fa, fp, &self.rules.ctx)?;
+            return Ok((format!("to_char({n0}, {n1})"), expr));
+        }
+        Err(unsupported("function-name", format!("unbound Scalar {name}")))
+    }
+
     fn scoped_expr(&mut self, e: &E, group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.bind_expr(e, group)
     }
@@ -3714,16 +3748,11 @@ impl Binder<'_> {
                     )?;
                     return Ok((format!("{canonical_fn}({unit}, {n1}, {n2})"), expr));
                 }
-                // to_char(date/ts, fmt) and to_varchar(date/ts, fmt) lower to date_format.
-                if args.len() == 2 && matches!(name.as_str(), "to_char" | "to_varchar") {
-                    let (n0, x0) = self.scoped_expr(&args[0], group.as_deref_mut())?;
-                    if matches!(x0.ty, T::Date | T::Timestamp | T::TimestampNtz) {
-                        let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
-                        let (fa, fp) = Func::DateFormat.definition().extract(vec![x0, x1])?;
-                        let expr = Func::DateFormat.definition().bind_with(fa, fp, &self.rules.ctx)?;
-                        return Ok((format!("date_format({n0}, {n1})"), expr));
-                    }
-                    return Err(unsupported("function-name", format!("unbound Scalar {name}")));
+                // to_char / to_varchar dispatch:
+                // - Date/Timestamp/TimestampNtz -> date_format(x, fmt)
+                // - Integral/Decimal/Null -> ToCharacter (to_char(x, fmt))
+                if matches!(name.as_str(), "to_char" | "to_varchar") {
+                    return self.scoped_to_char_call(&name, args, group);
                 }
                 // An unsupported aggregate or generator owns its argument
                 // scope. Do not diagnose its inputs as ungrouped scalars.
@@ -3806,6 +3835,9 @@ impl Binder<'_> {
                     }
                     ("ilike", [s, p, ..]) => format!("ilike({s}, {p})"),
                     ("regexp_extract", [s, p]) => format!("regexp_extract({s}, {p}, 1)"),
+                    ("regexp_extract_all", [s, p]) => format!("regexp_extract_all({s}, {p}, 1)"),
+                    ("split", [s, p]) => format!("split({s}, {p}, -1)"),
+                    ("vector_norm" | "vector_normalize", [v]) => format!("{name}({v}, 2.0)"),
                     ("regexp_replace", [s, p, r]) => format!("regexp_replace({s}, {p}, {r}, 1)"),
                     ("regexp_instr", [s, p]) => format!("regexp_instr({s}, {p}, 0)"),
                     ("regexp_like" | "regexp" | "rlike", [s, p]) => {

@@ -43,8 +43,9 @@ use crate::spark_kernels::{
     KERNEL_VERSION, LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MapExtractPayload,
     MaskPayload, ParseDtPatternPayload, ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload,
     SPARK_NAMESPACE, SeedPayload, SparkAggMode, SparkAggPayload, StrLenMode, StrLenPayload,
-    StructExtractPayload, TimestampUnitPayload, TrimMode, TrimPayload, TryPayload,
-    UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
+    StructExtractPayload, TimestampUnitPayload, ToBinaryPayload, ToCharNumPayload, TrimMode,
+    TrimPayload, TryPayload, UnixEpochPayload, UnixEpochUnit, format_raise_param,
+    resolve_spark_zone,
 };
 use crate::types::Phys;
 
@@ -4556,6 +4557,18 @@ impl PlanBuilder<'_> {
                     args: lowered,
                 })
             }
+            Func::Split
+            | Func::RegexpExtractAll
+            | Func::ToBinary
+            | Func::TryToBinary
+            | Func::ToCharNum
+            | Func::VectorNorm
+            | Func::VectorNormalize
+            | Func::VectorCosineSimilarity
+            | Func::VectorInnerProduct
+            | Func::VectorL2Distance
+            | Func::JsonArrayLength
+            | Func::JsonObjectKeys => self.lower_wave3_scalar(bound, args, env),
             Func::RegexpReplace => {
                 let mut lowered = (0..3)
                     .map(|i| self.lower_call_arg(bound, args, i, env))
@@ -5054,6 +5067,69 @@ impl PlanBuilder<'_> {
             }
             _ => self.lower_tpl_as(bound, &bound.body, args, ret_ty, env),
         }
+    }
+
+    #[inline(never)]
+    fn lower_wave3_scalar(
+        &mut self,
+        bound: &crate::scalar::Bound,
+        args: &[Expr],
+        env: &[SlotEntry],
+    ) -> Result<ExprId, Status> {
+        let lowered = (0..args.len())
+            .map(|i| self.lower_call_arg(bound, args, i, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (name, payload) = match bound.def.id {
+            Func::Split => ("split", Vec::new()),
+            Func::RegexpExtractAll => ("regexp_extract_all", Vec::new()),
+            Func::ToBinary | Func::TryToBinary => {
+                let format = bound
+                    .params
+                    .options
+                    .iter()
+                    .find_map(|(k, v)| (k == "fmt").then(|| v.clone()));
+                let payload = ToBinaryPayload {
+                    format,
+                    fail_on_error: bound.def.id == Func::ToBinary,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                ("to_binary", payload)
+            }
+            Func::ToCharNum => {
+                let format = bound
+                    .params
+                    .options
+                    .iter()
+                    .find_map(|(k, v)| (k == "fmt").then(|| v.clone()))
+                    .ok_or_else(|| Status::internal("missing to_char_num format option"))?;
+                let payload = ToCharNumPayload { format }.encode().map_err(Status::internal)?;
+                if payload.len() > 4096 {
+                    return Err(crate::reject::unsupported(
+                        "format",
+                        "to_char serialized payload exceeds 4096 bytes",
+                    ));
+                }
+                ("to_char_num", payload)
+            }
+            Func::VectorNorm => ("vector_norm", Vec::new()),
+            Func::VectorNormalize => ("vector_normalize", Vec::new()),
+            Func::VectorCosineSimilarity => ("vector_cosine_similarity", Vec::new()),
+            Func::VectorInnerProduct => ("vector_inner_product", Vec::new()),
+            Func::VectorL2Distance => ("vector_l2_distance", Vec::new()),
+            Func::JsonArrayLength => ("json_array_length", Vec::new()),
+            Func::JsonObjectKeys => ("json_object_keys", Vec::new()),
+            _ => unreachable!(),
+        };
+        self.push_expr(ExprNode::ExternalScalar {
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: name.into(),
+                version: KERNEL_VERSION,
+                payload,
+            },
+            args: lowered,
+        })
     }
 
     fn guard_signed_zero_if_float(

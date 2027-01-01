@@ -11,6 +11,8 @@
 //! - `spark.concat@1` (`concat` / `||` for String and Binary)
 //! - `spark.trim@1` (`trim`/`btrim`/`ltrim`/`rtrim`)
 //! - `spark.str_len@1` (`bit_length`, `octet_length`, `length`/`char_length`/`character_length`)
+//! - `spark.to_binary@1` (`to_binary`, `try_to_binary`)
+//! - `spark.to_char_num@1` (`to_char`, `to_varchar` on decimal/numeric values)
 
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
+use super::vec_util::read_decimal_at;
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
@@ -46,6 +49,8 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkConcatUdf))?;
     builder.register_scalar(Arc::new(SparkTrimUdf))?;
     builder.register_scalar(Arc::new(SparkStrLenUdf))?;
+    builder.register_scalar(Arc::new(SparkToBinaryUdf))?;
+    builder.register_scalar(Arc::new(SparkToCharNumUdf))?;
     Ok(())
 }
 
@@ -1791,5 +1796,910 @@ impl UdfState for SparkStrLenState {
             values: out.freeze(),
             nulls: None,
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.to_binary@1 (`to_binary` and `try_to_binary`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToBinaryPayload {
+    /// Lowercased format when statically known (1-arg call); `None` when passed as arg 1.
+    pub format: Option<String>,
+    pub fail_on_error: bool,
+}
+
+impl ToBinaryPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize to_binary payload: {e}"))
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid to_binary payload: {e}"))
+    }
+}
+
+/// Java `Character.isWhitespace(char)` predicate matching Spark `UnBase64.isValidBase64`.
+fn is_java_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t'..='\r'
+            | '\u{001C}'..='\u{0020}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{2006}'
+            | '\u{2008}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+/// Exact port of Spark 4.3.0 `UnBase64.isValidBase64`.
+fn is_valid_base64_spark(s: &str) -> bool {
+    let mut position: usize = 0;
+    let mut pad_size: usize = 0;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '/' || c == '+' {
+            if pad_size != 0 {
+                return false;
+            }
+            position += 1;
+        } else if c == '=' {
+            pad_size += 1;
+            if pad_size > 2 || position % 4 < 2 {
+                return false;
+            }
+        } else if is_java_whitespace(c) {
+            if pad_size != 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if pad_size > 0 {
+        (position + pad_size) % 4 == 0
+    } else {
+        position % 4 != 1
+    }
+}
+
+/// Decodes a validated Spark base64 string (RFC 4648 standard alphabet, ignoring whitespace).
+fn decode_base64_spark(s: &str) -> Option<Vec<u8>> {
+    if !is_valid_base64_spark(s) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((s.len() * 3) / 4);
+    let mut buf = [0u8; 4];
+    let mut cnt = 0usize;
+    for b in s.bytes() {
+        if let Some(v) = val(b) {
+            buf[cnt] = v;
+            cnt += 1;
+            if cnt == 4 {
+                out.push((buf[0] << 2) | (buf[1] >> 4));
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+                out.push((buf[2] << 6) | buf[3]);
+                cnt = 0;
+            }
+        }
+    }
+    match cnt {
+        0 => {}
+        2 => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+        }
+        3 => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Formats a Spark string value matching Catalyst `toSQLValue` (`\` -> `\\`, `'` -> `\'`),
+/// truncated safely on UTF-8 char boundaries to stay well under GooseDB's 4096-byte detail cap.
+pub fn spark_sql_string_param(value: &str) -> String {
+    const MAX_BYTES: usize = 512;
+    let escape = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
+    };
+    let mut raw = if value.len() <= MAX_BYTES - 2 {
+        value.to_owned()
+    } else {
+        let cut = value.floor_char_boundary(MAX_BYTES.saturating_sub(5));
+        format!("{}...", &value[..cut])
+    };
+    let mut quoted = escape(&raw);
+    while quoted.len() > MAX_BYTES {
+        let next_len = raw.len().saturating_sub(4).min(raw.len() / 2);
+        let cut = raw.floor_char_boundary(next_len);
+        raw.truncate(cut);
+        raw.push_str("...");
+        quoted = escape(&raw);
+    }
+    quoted
+}
+
+fn conversion_invalid_input_error(str_val: &str, fmt: &str) -> UdfValueError {
+    let quoted_val = spark_sql_string_param(str_val);
+    let quoted_fmt = format!("'{fmt}'");
+    let spark = SparkErrorSite::new(
+        "CONVERSION_INVALID_INPUT",
+        SparkExceptionKind::SparkIllegalArgument,
+    )
+    .error(vec![
+        quoted_val,
+        quoted_fmt,
+        "\"BINARY\"".into(),
+        "`try_to_binary`".into(),
+    ]);
+    UdfValueError::Structured {
+        code: ErrorCode::UserError,
+        message: spark.to_string(),
+        detail: UserErrorDetail {
+            error_class: "CONVERSION_INVALID_INPUT".into(),
+            sqlstate: Some("22018".into()),
+            exception_kind: Some(SparkExceptionKind::SparkIllegalArgument.wire_name().into()),
+            parameters: spark.params.into_iter().map(|(k, v)| (k.into_owned(), v)).collect(),
+        },
+    }
+}
+
+struct SparkToBinaryUdf;
+
+impl ScalarUdf for SparkToBinaryUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "to_binary", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if !(1..=2).contains(&req.argument_types.len()) {
+            return Err(
+                UdfValueError::InvalidArgument("spark.to_binary expects 1 or 2 arguments".into())
+                    .into(),
+            );
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Utf8; req.argument_types.len()],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = ToBinaryPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        match arg_types {
+            [DataType::Utf8] => {
+                if !cfg
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| matches!(f, "hex" | "utf-8" | "utf8" | "base64"))
+                {
+                    return Err(UdfFatalError::InvalidPayload(
+                        "spark.to_binary with 1 arg requires valid static format in payload".into(),
+                    )
+                    .into());
+                }
+            }
+            [DataType::Utf8, DataType::Utf8] => {
+                if cfg.format.is_some() {
+                    return Err(UdfFatalError::InvalidPayload(
+                        "spark.to_binary with 2 args must not set static format in payload".into(),
+                    )
+                    .into());
+                }
+            }
+            _ => {
+                return Err(UdfFatalError::InvalidPayload(
+                    "spark.to_binary expects (Utf8) or (Utf8, Utf8)".into(),
+                )
+                .into());
+            }
+        }
+        let facts = UdfFacts {
+            return_type: DataType::Binary,
+            volatility: Volatility::Immutable,
+            fallibility: if cfg.fail_on_error {
+                Fallibility::Fallible
+            } else {
+                Fallibility::Infallible
+            },
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((
+            facts,
+            Arc::new(SparkToBinaryBound {
+                format: cfg.format,
+                fail_on_error: cfg.fail_on_error,
+                has_fmt_arg: arg_types.len() == 2,
+            }),
+        ))
+    }
+}
+
+struct SparkToBinaryBound {
+    format: Option<String>,
+    fail_on_error: bool,
+    has_fmt_arg: bool,
+}
+
+impl BoundUdf for SparkToBinaryBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkToBinaryState {
+            format: self.format.clone(),
+            fail_on_error: self.fail_on_error,
+            has_fmt_arg: self.has_fmt_arg,
+        }))
+    }
+}
+
+struct SparkToBinaryState {
+    format: Option<String>,
+    fail_on_error: bool,
+    has_fmt_arg: bool,
+}
+
+impl UdfState for SparkToBinaryState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Utf8 { views: sv, buffers: sb, nulls: sn, .. }) =
+            &batch.args()[0]
+        else {
+            return Err(
+                UdfFatalError::ContractViolation("spark.to_binary expected flat Utf8 arg0".into())
+                    .into(),
+            );
+        };
+        let fmt_vec = if self.has_fmt_arg { Some(&batch.args()[1]) } else { None };
+
+        let mut out = BinaryViewBuilder::with_capacity(n);
+        for i in 0..n {
+            if sn.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                out.append_null();
+                continue;
+            }
+            let fmt_owned: String;
+            let fmt: &str = if let Some(fv) = fmt_vec {
+                let Vector::Flat(FlatVector::Utf8 { views: fv_v, buffers: fv_b, nulls: fn_, .. }) =
+                    fv
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "spark.to_binary expected flat Utf8 arg1".into(),
+                    )
+                    .into());
+                };
+                if fn_.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                    out.append_null();
+                    continue;
+                }
+                fmt_owned = fv_v[i].as_str(fv_b).to_ascii_lowercase();
+                &fmt_owned
+            } else {
+                self.format.as_deref().unwrap_or("hex")
+            };
+
+            let s = sv[i].as_str(sb);
+            let decoded: Option<Vec<u8>> = match fmt {
+                "utf-8" | "utf8" => Some(s.as_bytes().to_vec()),
+                "hex" => match decode_hex_spark(s) {
+                    Some(b) => Some(b),
+                    None if self.fail_on_error => {
+                        return Err(conversion_invalid_input_error(s, "HEX").into());
+                    }
+                    None => None,
+                },
+                "base64" => match decode_base64_spark(s) {
+                    Some(b) => Some(b),
+                    None if self.fail_on_error => {
+                        return Err(conversion_invalid_input_error(s, "BASE64").into());
+                    }
+                    None => None,
+                },
+                _ => {
+                    // Invalid format string: for try_to_binary (`fail_on_error == false`),
+                    // Spark returns NULL.
+                    None
+                }
+            };
+            match decoded {
+                Some(bytes) => out
+                    .try_append(&bytes)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(format!("{e:?}")))?,
+                None => out.append_null(),
+            }
+        }
+        Ok(Vector::Flat(out.finish()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.to_char_num@1 (`to_char` / `to_varchar` on numeric / decimal values)
+// Exact port of Spark 4.3.0 `ToNumberParser` validation and `format()`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToCharNumPayload {
+    pub format: String,
+}
+
+impl ToCharNumPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize to_char_num payload: {e}"))
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid to_char_num payload: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumDigits {
+    Exact(usize),
+    AtMost(usize),
+}
+
+impl NumDigits {
+    fn count(self) -> usize {
+        match self {
+            Self::Exact(n) | Self::AtMost(n) => n,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NumGroupItem {
+    Digits(NumDigits),
+    ThousandsSep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NumFormatToken {
+    /// Stored in left-to-right display order (`tokens`).
+    DigitGroups(Vec<NumGroupItem>),
+    DecimalPoint,
+    DollarSign,
+    OptionalPlusOrMinusSign,
+    OptionalMinusSign,
+    OpeningAngleBracket,
+    ClosingAngleBracket,
+    InvalidChar(char),
+}
+
+impl NumFormatToken {
+    fn display_name(&self) -> String {
+        match self {
+            Self::DigitGroups(_) => "digit sequence".into(),
+            Self::DecimalPoint => ". or D".into(),
+            Self::DollarSign => "$".into(),
+            Self::OptionalPlusOrMinusSign => "S".into(),
+            Self::OptionalMinusSign => "MI".into(),
+            Self::OpeningAngleBracket | Self::ClosingAngleBracket => "PR".into(),
+            Self::InvalidChar(c) => format!("character '{c}''"),
+        }
+    }
+}
+
+struct CompiledNumberFormat {
+    tokens: Vec<NumFormatToken>,
+    digits_before_dec: usize,
+    digits_after_dec: usize,
+}
+
+fn tokenize_number_format(upper: &str) -> Vec<NumFormatToken> {
+    #[derive(Clone, PartialEq, Eq)]
+    enum RawTok {
+        Digits(NumDigits),
+        DecimalPoint,
+        ThousandsSep,
+        DollarSign,
+        OptPlusMinus,
+        OptMinus,
+        CloseAngle,
+        Invalid(char),
+    }
+    let chars: Vec<char> = upper.chars().collect();
+    let len = chars.len();
+    let mut raw: Vec<RawTok> = Vec::with_capacity(len);
+    let mut i = 0;
+    let mut reached_dec = false;
+    let mut seen_pr = false;
+    while i < len {
+        match chars[i] {
+            '0' => {
+                let start = i;
+                while i < len && matches!(chars[i], '0' | '9') {
+                    i += 1;
+                }
+                let n = i - start;
+                if reached_dec {
+                    raw.push(RawTok::Digits(NumDigits::AtMost(n)));
+                } else {
+                    raw.push(RawTok::Digits(NumDigits::Exact(n)));
+                }
+            }
+            '9' => {
+                let start = i;
+                while i < len && matches!(chars[i], '0' | '9') {
+                    i += 1;
+                }
+                raw.push(RawTok::Digits(NumDigits::AtMost(i - start)));
+            }
+            '.' | 'D' => {
+                raw.push(RawTok::DecimalPoint);
+                reached_dec = true;
+                i += 1;
+            }
+            ',' | 'G' => {
+                raw.push(RawTok::ThousandsSep);
+                i += 1;
+            }
+            '$' => {
+                raw.push(RawTok::DollarSign);
+                i += 1;
+            }
+            'S' => {
+                raw.push(RawTok::OptPlusMinus);
+                i += 1;
+            }
+            'M' if i + 1 < len && chars[i + 1] == 'I' => {
+                raw.push(RawTok::OptMinus);
+                i += 2;
+            }
+            'P' if i + 1 < len && chars[i + 1] == 'R' => {
+                seen_pr = true;
+                raw.push(RawTok::CloseAngle);
+                i += 2;
+            }
+            c => {
+                raw.push(RawTok::Invalid(c));
+                i += 1;
+            }
+        }
+    }
+    let mut grouped = Vec::with_capacity(raw.len() + usize::from(seen_pr));
+    if seen_pr {
+        grouped.push(NumFormatToken::OpeningAngleBracket);
+    }
+    let mut cur: Vec<NumGroupItem> = Vec::new();
+    for tok in raw {
+        match tok {
+            RawTok::Digits(d) => cur.push(NumGroupItem::Digits(d)),
+            RawTok::ThousandsSep => cur.push(NumGroupItem::ThousandsSep),
+            other => {
+                if !cur.is_empty() {
+                    grouped.push(NumFormatToken::DigitGroups(std::mem::take(&mut cur)));
+                }
+                grouped.push(match other {
+                    RawTok::DecimalPoint => NumFormatToken::DecimalPoint,
+                    RawTok::DollarSign => NumFormatToken::DollarSign,
+                    RawTok::OptPlusMinus => NumFormatToken::OptionalPlusOrMinusSign,
+                    RawTok::OptMinus => NumFormatToken::OptionalMinusSign,
+                    RawTok::CloseAngle => NumFormatToken::ClosingAngleBracket,
+                    RawTok::Invalid(c) => NumFormatToken::InvalidChar(c),
+                    RawTok::Digits(_) | RawTok::ThousandsSep => unreachable!(),
+                });
+            }
+        }
+    }
+    if !cur.is_empty() {
+        grouped.push(NumFormatToken::DigitGroups(cur));
+    }
+    grouped
+}
+
+/// Validates a Spark `to_char`/`to_varchar` number format string.
+/// Returns `Ok(())` if valid, or `Err((error_subclass, params))` matching `ToNumberParser.checkInputDataTypes`.
+pub fn validate_number_format(format: &str) -> Result<(), (&'static str, Vec<String>)> {
+    compile_number_format(format).map(|_| ())
+}
+
+fn compile_number_format(format: &str) -> Result<CompiledNumberFormat, (&'static str, Vec<String>)> {
+    // Match Spark `ToNumberParser` (`format.toUpperCase(Locale.ROOT)`): full Unicode uppercasing.
+    let upper = format.to_uppercase();
+    let fmt_sql = format!("'{upper}'");
+    if upper.is_empty() {
+        return Err(("INVALID_FORMAT.EMPTY", vec![fmt_sql]));
+    }
+    let tokens = tokenize_number_format(&upper);
+    let first_dollar = tokens.iter().position(|t| matches!(t, NumFormatToken::DollarSign));
+    let first_digit = tokens.iter().position(|t| matches!(t, NumFormatToken::DigitGroups(_)));
+    let first_dec = tokens.iter().position(|t| matches!(t, NumFormatToken::DecimalPoint));
+
+    if first_digit.is_none() {
+        return Err(("INVALID_FORMAT.WRONG_NUM_DIGIT", vec![fmt_sql]));
+    }
+    if let (Some(fd), Some(fdollar)) = (first_digit, first_dollar)
+        && fd < fdollar
+    {
+        return Err(("INVALID_FORMAT.CUR_MUST_BEFORE_DIGIT", vec![fmt_sql]));
+    }
+    if let (Some(fdec), Some(fdollar)) = (first_dec, first_dollar)
+        && fdec < fdollar
+    {
+        return Err(("INVALID_FORMAT.CUR_MUST_BEFORE_DEC", vec![fmt_sql]));
+    }
+    // Check thousands separators before decimal point (no leading/trailing/adjacent).
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let NumFormatToken::DigitGroups(items) = tok {
+            let after_dec = first_dec.is_some_and(|d| idx > d);
+            if after_dec {
+                if items.iter().any(|it| matches!(it, NumGroupItem::ThousandsSep)) {
+                    return Err(("INVALID_FORMAT.THOUSANDS_SEPS_MUST_BEFORE_DEC", vec![fmt_sql]));
+                }
+            } else {
+                for (j, it) in items.iter().enumerate() {
+                    if matches!(it, NumGroupItem::ThousandsSep)
+                        && (j == 0
+                            || j + 1 == items.len()
+                            || matches!(items[j - 1], NumGroupItem::ThousandsSep)
+                            || matches!(items[j + 1], NumGroupItem::ThousandsSep))
+                    {
+                        return Err(("INVALID_FORMAT.CONT_THOUSANDS_SEPS", vec![fmt_sql]));
+                    }
+                }
+            }
+        }
+    }
+    // Check duplicate prohibited tokens.
+    let singletons = [
+        NumFormatToken::DecimalPoint,
+        NumFormatToken::OptionalPlusOrMinusSign,
+        NumFormatToken::OptionalMinusSign,
+        NumFormatToken::DollarSign,
+        NumFormatToken::ClosingAngleBracket,
+    ];
+    for s in &singletons {
+        let count = tokens.iter().filter(|t| *t == s).count();
+        if count > 1 {
+            return Err(("INVALID_FORMAT.WRONG_NUM_TOKEN", vec![fmt_sql, s.display_name()]));
+        }
+    }
+    // Enforce exact token ordering:
+    // [PR-open] [MI|S] [$] [DigitGroups] [.] [DigitGroups] [$] [MI|S|PR-close]
+    let slots: &[&[fn(&NumFormatToken) -> bool]] = &[
+        &[|t| matches!(t, NumFormatToken::OpeningAngleBracket)],
+        &[
+            |t| matches!(t, NumFormatToken::OptionalMinusSign),
+            |t| matches!(t, NumFormatToken::OptionalPlusOrMinusSign),
+        ],
+        &[|t| matches!(t, NumFormatToken::DollarSign)],
+        &[|t| matches!(t, NumFormatToken::DigitGroups(_))],
+        &[|t| matches!(t, NumFormatToken::DecimalPoint)],
+        &[|t| matches!(t, NumFormatToken::DigitGroups(_))],
+        &[|t| matches!(t, NumFormatToken::DollarSign)],
+        &[
+            |t| matches!(t, NumFormatToken::OptionalMinusSign),
+            |t| matches!(t, NumFormatToken::OptionalPlusOrMinusSign),
+            |t| matches!(t, NumFormatToken::ClosingAngleBracket),
+        ],
+    ];
+    let mut ti = 0usize;
+    for allowed in slots {
+        if ti < tokens.len() && allowed.iter().any(|pred| pred(&tokens[ti])) {
+            ti += 1;
+        }
+    }
+    if ti < tokens.len() {
+        return Err((
+            "INVALID_FORMAT.UNEXPECTED_TOKEN",
+            vec![fmt_sql, tokens[ti].display_name()],
+        ));
+    }
+
+    let mut reached_dec = false;
+    let mut digits_before_dec = 0usize;
+    let mut digits_after_dec = 0usize;
+    for tok in &tokens {
+        match tok {
+            NumFormatToken::DigitGroups(items) => {
+                for it in items {
+                    if let NumGroupItem::Digits(d) = it {
+                        if !reached_dec {
+                            digits_before_dec += d.count();
+                        } else {
+                            digits_after_dec += d.count();
+                        }
+                    }
+                }
+            }
+            NumFormatToken::DecimalPoint => reached_dec = true,
+            _ => {}
+        }
+    }
+    Ok(CompiledNumberFormat { tokens, digits_before_dec, digits_after_dec })
+}
+
+fn decimal_plain_parts(unscaled: i128, scale: i8) -> (bool, String, String) {
+    let neg = unscaled < 0;
+    let abs = unscaled.unsigned_abs().to_string();
+    let (mut before, mut after) = if scale <= 0 {
+        let zeros = "0".repeat((-scale) as usize);
+        (format!("{abs}{zeros}"), String::new())
+    } else {
+        let s = scale as usize;
+        if abs.len() <= s {
+            let pad = "0".repeat(s - abs.len());
+            (String::new(), format!("{pad}{abs}"))
+        } else {
+            let split = abs.len() - s;
+            (abs[..split].to_string(), abs[split..].to_string())
+        }
+    };
+    before = before.trim_start_matches('0').to_string();
+    after = after.trim_end_matches('0').to_string();
+    (neg, before, after)
+}
+
+fn add_char_checking_trailing_spaces(res: &mut Vec<u8>, ch: u8) {
+    res.push(ch);
+    let mut i = res.len() - 1;
+    while i >= 1 && res[i - 1] == b' ' && res[i] == ch {
+        res[i] = b' ';
+        res[i - 1] = ch;
+        i -= 1;
+    }
+}
+
+fn add_space_checking_trailing_chars(res: &mut Vec<u8>) {
+    res.push(b' ');
+    let mut i = res.len() - 1;
+    while i >= 1 && matches!(res[i - 1], b'+' | b'-' | b'<') && res[i] == b' ' {
+        res[i] = res[i - 1];
+        res[i - 1] = b' ';
+        i -= 1;
+    }
+}
+
+fn strip_trailing_lone_decimal_point(res: &mut [u8]) {
+    if let Some(i) = res.iter().position(|&b| b == b'.')
+        && (i + 1 == res.len() || res[i + 1] == b' ')
+    {
+        res[i] = b' ';
+    }
+}
+
+fn format_decimal_with_compiled(compiled: &CompiledNumberFormat, unscaled: i128, scale: i8) -> String {
+    let (neg, mut before, mut after) = decimal_plain_parts(unscaled, scale);
+    let nf_before = compiled.digits_before_dec;
+    let nf_after = compiled.digits_after_dec;
+    if nf_before < before.len() || nf_after < after.len() {
+        before = "#".repeat(nf_before);
+        after = "#".repeat(nf_after);
+    }
+    let in_before: Vec<u8> = " "
+        .repeat(nf_before - before.len())
+        .into_bytes()
+        .into_iter()
+        .chain(before.into_bytes())
+        .collect();
+    let pad_after = nf_after - after.len();
+    let in_after: Vec<u8> = after
+        .into_bytes()
+        .into_iter()
+        .chain(std::iter::repeat_n(b'0', pad_after))
+        .collect();
+
+    let mut res: Vec<u8> = Vec::new();
+    let mut bi = 0usize;
+    let mut ai = 0usize;
+    let mut reached_dec = false;
+
+    for tok in &compiled.tokens {
+        match tok {
+            NumFormatToken::DigitGroups(items) => {
+                for item in items {
+                    match item {
+                        NumGroupItem::Digits(d) if !reached_dec => {
+                            let is_exact = matches!(d, NumDigits::Exact(_));
+                            for _ in 0..d.count() {
+                                match in_before[bi] {
+                                    b' ' if is_exact => res.push(b'0'),
+                                    b' ' => add_space_checking_trailing_chars(&mut res),
+                                    c => res.push(c),
+                                }
+                                bi += 1;
+                            }
+                        }
+                        NumGroupItem::Digits(d) => {
+                            for _ in 0..d.count() {
+                                res.push(in_after[ai]);
+                                ai += 1;
+                            }
+                        }
+                        NumGroupItem::ThousandsSep => {
+                            if res.last().is_some_and(u8::is_ascii_digit) {
+                                res.push(b',');
+                            } else {
+                                add_space_checking_trailing_chars(&mut res);
+                            }
+                        }
+                    }
+                }
+            }
+            NumFormatToken::DecimalPoint => {
+                if res.last() == Some(&b' ') {
+                    let last = res.len() - 1;
+                    res[last] = b'0';
+                }
+                res.push(b'.');
+                reached_dec = true;
+            }
+            NumFormatToken::DollarSign => res.push(b'$'),
+            NumFormatToken::OptionalPlusOrMinusSign => {
+                strip_trailing_lone_decimal_point(&mut res);
+                add_char_checking_trailing_spaces(&mut res, if neg { b'-' } else { b'+' });
+            }
+            NumFormatToken::OptionalMinusSign => {
+                if neg {
+                    strip_trailing_lone_decimal_point(&mut res);
+                    add_char_checking_trailing_spaces(&mut res, b'-');
+                } else {
+                    res.push(b' ');
+                }
+            }
+            NumFormatToken::OpeningAngleBracket => {
+                if neg {
+                    res.push(b'<');
+                }
+            }
+            NumFormatToken::ClosingAngleBracket => {
+                strip_trailing_lone_decimal_point(&mut res);
+                if neg {
+                    add_char_checking_trailing_spaces(&mut res, b'>');
+                } else {
+                    res.push(b' ');
+                    res.push(b' ');
+                }
+            }
+            NumFormatToken::InvalidChar(_) => {}
+        }
+    }
+
+    strip_trailing_lone_decimal_point(&mut res);
+    let s = String::from_utf8(res).unwrap_or_default();
+    if s.is_empty() || s == "+" || s == "-" {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+struct SparkToCharNumUdf;
+
+impl ScalarUdf for SparkToCharNumUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "to_char_num", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        let [arg] = req.argument_types else {
+            return Err(
+                UdfValueError::InvalidArgument("spark.to_char_num expects 1 argument".into())
+                    .into(),
+            );
+        };
+        if !matches!(arg, DataType::Decimal(_, _)) {
+            return Err(UdfValueError::InvalidArgument(
+                "spark.to_char_num expects Decimal argument".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![arg.clone()] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = ToCharNumPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let compiled = compile_number_format(&cfg.format).map_err(|(cond, _)| {
+            UdfError::Fatal(UdfFatalError::InvalidPayload(format!(
+                "invalid number format in payload: {cond}"
+            )))
+        })?;
+        let scale = match arg_types {
+            [DataType::Decimal(_, s)] => *s,
+            _ => {
+                return Err(UdfFatalError::InvalidPayload(
+                    "spark.to_char_num expects (Decimal)".into(),
+                )
+                .into());
+            }
+        };
+        Ok((
+            UdfFacts {
+                return_type: DataType::Utf8,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkToCharNumBound {
+                compiled: Arc::new(compiled),
+                scale,
+            }),
+        ))
+    }
+}
+
+struct SparkToCharNumBound {
+    compiled: Arc<CompiledNumberFormat>,
+    scale: i8,
+}
+
+impl BoundUdf for SparkToCharNumBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkToCharNumState {
+            compiled: Arc::clone(&self.compiled),
+            scale: self.scale,
+        }))
+    }
+}
+
+struct SparkToCharNumState {
+    compiled: Arc<CompiledNumberFormat>,
+    scale: i8,
+}
+
+impl UdfState for SparkToCharNumState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let arg = &batch.args()[0];
+        let mut out = StringViewBuilder::with_capacity(n);
+        for i in 0..n {
+            match read_decimal_at(arg, i) {
+                Some(unscaled) => {
+                    let s = format_decimal_with_compiled(&self.compiled, unscaled, self.scale);
+                    out.try_append_str(&s)
+                        .map_err(|e| UdfFatalError::ResourceExhausted(format!("{e:?}")))?;
+                }
+                None => out.append_null(),
+            }
+        }
+        Ok(Vector::Flat(out.finish()))
     }
 }

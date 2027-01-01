@@ -330,7 +330,7 @@ fn eval_parse_url(
                 // and returns capture group 2.
                 if key_cache.as_ref().is_none_or(|(cached_k, _)| cached_k != k) {
                     let pat = format!("(&|^){k}=([^&]*)");
-                    let compiled = super::regexp::compile_parse_url_query_regex(&pat)
+                    let compiled = super::regexp::compile_java_plain_regex(&pat)
                         .map_err(ParseUrlErr::Regex)?;
                     *key_cache = Some((k.to_owned(), compiled));
                 }

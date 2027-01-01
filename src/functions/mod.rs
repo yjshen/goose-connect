@@ -142,6 +142,18 @@ pub enum Func {
     ArraySize,
     StructExtract,
     ArrayStructExtract,
+    ToBinary,
+    TryToBinary,
+    ToCharNum,
+    VectorNorm,
+    VectorNormalize,
+    VectorCosineSimilarity,
+    VectorInnerProduct,
+    VectorL2Distance,
+    Split,
+    RegexpExtractAll,
+    JsonArrayLength,
+    JsonObjectKeys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +368,13 @@ const fn scalar(
             | Func::RegexpExtract
             | Func::RegexpReplace
             | Func::RegexpInstr
+            | Func::RegexpExtractAll
+            | Func::Split
+            | Func::ToBinary
+            | Func::TryToBinary
+            | Func::ToCharNum
+            | Func::VectorNorm
+            | Func::VectorNormalize
             | Func::ParseUrl
             | Func::Locate => (arity, arity + 1),
             Func::Rand | Func::Randn => (0, 1),
@@ -472,6 +491,18 @@ const fn scalar(
                 | Func::Map
                 | Func::StructExtract
                 | Func::ArrayStructExtract
+                | Func::ToBinary
+                | Func::TryToBinary
+                | Func::ToCharNum
+                | Func::VectorNorm
+                | Func::VectorNormalize
+                | Func::VectorCosineSimilarity
+                | Func::VectorInnerProduct
+                | Func::VectorL2Distance
+                | Func::Split
+                | Func::RegexpExtractAll
+                | Func::JsonArrayLength
+                | Func::JsonObjectKeys
                 | Func::BitCount
                 | Func::BitGet
                 | Func::ShiftLeft
@@ -556,7 +587,10 @@ const fn scalar(
             | Func::RegexpCount
             | Func::RegexpSubstr
             | Func::RegexpInstr
+            | Func::RegexpExtractAll
+            | Func::Split
             | Func::ParseUrl => &["U-regexp"],
+            Func::VectorNormalize => &["U-signed-zero"],
             _ => &[],
         },
         null_intolerant,
@@ -1012,6 +1046,111 @@ const TABLE: &[FuncDef] = {
                 ("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime),
                 ("INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", Ex::Runtime),
             ],
+        ),
+        scalar(
+            bind_split,
+            F::Split,
+            "split",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime)],
+        ),
+        scalar(
+            bind_regexp_extract_all,
+            F::RegexpExtractAll,
+            "regexp_extract_all",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.PATTERN", Ex::Runtime),
+                ("INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX", Ex::Runtime),
+            ],
+        ),
+        scalar(
+            bind_to_binary,
+            F::ToBinary,
+            "to_binary",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[("CONVERSION_INVALID_INPUT", Ex::SparkIllegalArgument)],
+        ),
+        scalar(bind_to_binary, F::TryToBinary, "try_to_binary", 1, false, Always, Never, &[]),
+        scalar(bind_to_char_num, F::ToCharNum, "to_char", 1, true, StrictRight, Never, &[]),
+        scalar(
+            bind_vector_norm,
+            F::VectorNorm,
+            "vector_norm",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_VECTOR_NORM_DEGREE", Ex::Runtime)],
+        ),
+        scalar(
+            bind_vector_norm,
+            F::VectorNormalize,
+            "vector_normalize",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_VECTOR_NORM_DEGREE", Ex::Runtime)],
+        ),
+        scalar(
+            bind_vector_binary,
+            F::VectorCosineSimilarity,
+            "vector_cosine_similarity",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("VECTOR_DIMENSION_MISMATCH", Ex::Runtime)],
+        ),
+        scalar(
+            bind_vector_binary,
+            F::VectorInnerProduct,
+            "vector_inner_product",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("VECTOR_DIMENSION_MISMATCH", Ex::Runtime)],
+        ),
+        scalar(
+            bind_vector_binary,
+            F::VectorL2Distance,
+            "vector_l2_distance",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("VECTOR_DIMENSION_MISMATCH", Ex::Runtime)],
+        ),
+        scalar(
+            bind_json_array_length,
+            F::JsonArrayLength,
+            "json_array_length",
+            1,
+            true,
+            Always,
+            Never,
+            &[],
+        ),
+        scalar(
+            bind_json_object_keys,
+            F::JsonObjectKeys,
+            "json_object_keys",
+            1,
+            true,
+            Always,
+            Never,
+            &[],
         ),
         scalar(
             bind_parse_url,
@@ -2079,12 +2218,37 @@ impl FuncDef {
                     | Func::CurrentTimestamp
                     | Func::LocalTimestamp
                     | Func::Uuid
+                    | Func::JsonArrayLength
+                    | Func::JsonObjectKeys
+                    | Func::VectorCosineSimilarity
+                    | Func::VectorInnerProduct
+                    | Func::VectorL2Distance
+                    | Func::ToCharNum
             ) {
                 return Err(crate::errors::plain_analysis(
                     "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
                     [
                         format!("`{}`", self.name),
                         self.arity.0.to_string(),
+                        args.len().to_string(),
+                        "https://spark.apache.org/docs/latest".into(),
+                    ],
+                ));
+            }
+            if matches!(
+                self.id,
+                Func::ToBinary
+                    | Func::TryToBinary
+                    | Func::VectorNorm
+                    | Func::VectorNormalize
+                    | Func::Split
+                    | Func::RegexpExtractAll
+            ) {
+                return Err(crate::errors::plain_analysis(
+                    "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                    [
+                        format!("`{}`", self.name),
+                        format!("[{}, {}]", self.arity.0, self.arity.1),
                         args.len().to_string(),
                         "https://spark.apache.org/docs/latest".into(),
                     ],
@@ -2193,6 +2357,9 @@ impl FuncDef {
                         | Func::Get
                         | Func::ElementAt
                         | Func::TryElementAt
+                        | Func::ToBinary
+                        | Func::TryToBinary
+                        | Func::ToCharNum
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -3106,6 +3273,395 @@ fn bind_regexp_extract(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
     check_literal_regex_pattern(&a[1])?;
     let nullable = a.iter().any(|x| x.nullable);
     d.finish(a, params, T::String, nullable, ctx, Fn("spark_regexp_extract", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+fn can_implicit_cast_to_string(ty: &T) -> bool {
+    *ty == T::Null || is_atomic(ty)
+}
+
+fn can_implicit_cast_to_int(ty: &T) -> bool {
+    *ty == T::Null || is_numeric(ty) || *ty == T::String
+}
+
+fn bind_split(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(-1))?);
+    }
+    for i in [0, 1] {
+        if !can_implicit_cast_to_string(&a[i].ty) {
+            return Err(mismatch(d.name, &a[i], i, "STRING"));
+        }
+        if is_null_lit(&a[i]) {
+            a[i] = Expr::null(T::String);
+        } else if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch(d.name, &a[2], 2, "INT"));
+    }
+    if is_null_lit(&a[2]) {
+        a[2] = Expr::null(T::Int);
+    } else if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let ret = T::Array(Box::new(T::String), false);
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(a, params, ret, nullable, ctx, Fn("spark_split", vec![Arg(0), Arg(1), Arg(2)]), true)
+}
+
+fn bind_regexp_extract_all(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 2 {
+        a.push(Expr::lit(Literal::Int(1))?);
+    }
+    for i in [0, 1] {
+        if !can_implicit_cast_to_string(&a[i].ty) {
+            return Err(mismatch(d.name, &a[i], i, "STRING"));
+        }
+        if is_null_lit(&a[i]) {
+            a[i] = Expr::null(T::String);
+        } else if a[i].ty != T::String {
+            a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
+        }
+    }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch(d.name, &a[2], 2, "INT"));
+    }
+    if is_null_lit(&a[2]) {
+        a[2] = Expr::null(T::Int);
+    } else if a[2].ty != T::Int {
+        a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
+    }
+    check_literal_regex_pattern(&a[1])?;
+    let ret = T::Array(Box::new(T::String), true);
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(
+        a,
+        params,
+        ret,
+        nullable,
+        ctx,
+        Fn("spark_regexp_extract_all", vec![Arg(0), Arg(1), Arg(2)]),
+        true,
+    )
+}
+
+/// Evaluates simple statically-foldable string expressions (`Literal`, `concat`, `lower`, `upper`,
+/// `trim`) at bind time so `to_binary` matches Spark's exact `INVALID_ARG_VALUE` vs
+/// `UNEXPECTED_INPUT_TYPE` error priority without guessing.
+fn eval_foldable_str(e: &Expr) -> Option<Option<String>> {
+    const MAX_FOLD_BYTES: usize = 64 * 1024;
+    if e.ty != T::String || e.fallible() {
+        return None;
+    }
+    match &e.kind {
+        Kind::Lit(Literal::Null(_)) => Some(None),
+        Kind::Lit(Literal::String(s)) => (s.len() <= MAX_FOLD_BYTES).then(|| Some(s.clone())),
+        Kind::Call(b, args) => match b.def.id {
+            Func::Concat => {
+                // Evaluate EVERY argument before returning NULL so an earlier NULL never masks
+                // a later fallible or non-folded argument (e.g. `concat(NULL, CAST('x' AS INT))`).
+                let mut saw_null = false;
+                let mut out = String::new();
+                for arg in args {
+                    match eval_foldable_str(arg)? {
+                        None => saw_null = true,
+                        Some(part) => {
+                            if !saw_null {
+                                if out.len().saturating_add(part.len()) > MAX_FOLD_BYTES {
+                                    return None;
+                                }
+                                out.push_str(&part);
+                            }
+                        }
+                    }
+                }
+                if saw_null { Some(None) } else { Some(Some(out)) }
+            }
+            Func::Lower if args.len() == 1 => match eval_foldable_str(&args[0])? {
+                None => Some(None),
+                Some(s) => {
+                    let out = s.to_lowercase();
+                    (out.len() <= MAX_FOLD_BYTES).then_some(Some(out))
+                }
+            },
+            Func::Upper if args.len() == 1 => match eval_foldable_str(&args[0])? {
+                None => Some(None),
+                Some(s) => {
+                    let out = s.to_uppercase();
+                    (out.len() <= MAX_FOLD_BYTES).then_some(Some(out))
+                }
+            },
+            Func::Trim if args.len() == 1 => match eval_foldable_str(&args[0])? {
+                None => Some(None),
+                Some(s) => {
+                    let out = s.trim_matches(' ').to_owned();
+                    (out.len() <= MAX_FOLD_BYTES).then_some(Some(out))
+                }
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn bind_to_binary(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    let is_try = d.id == Func::TryToBinary;
+    let already_validated_foldable = params.options.iter().any(|(k, _)| k == "foldable_fmt");
+    let already_has_fmt = params.options.iter().any(|(k, _)| k == "fmt");
+    // Match Spark 4.3.0 `ToBinary.checkInputDataTypes()` exact error priority:
+    // 1) Check `fmt` foldability (`NON_FOLDABLE_INPUT`) and format validity (`INVALID_ARG_VALUE`
+    //    for strict `to_binary` BEFORE checking `a[0]`, so `to_binary(array(1), 'bad')` and
+    //    `to_binary(array(1), concat('b', 'ad'))` raise `INVALID_ARG_VALUE`, while unevaluable
+    //    foldable formats fail closed with `U-constant-fold` before guessing an error class).
+    // 2) Validate `a[0]` type (`UNEXPECTED_INPUT_TYPE`) BEFORE any NULL or invalid-format
+    //    short-circuit so `to_binary(array(1), concat('he', 'x'))`, `try_to_binary(array(1), 'bad')`,
+    //    and `to_binary(array(1), NULL)` raise `UNEXPECTED_INPUT_TYPE`.
+    let mut pass_fmt_arg = false;
+    let mut fold_to_null = false;
+    if a.len() == 2 {
+        if !already_validated_foldable && !a[1].foldable() {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                [
+                    format!("\"to_binary(...)\""),
+                    "`fmt`".into(),
+                    "\"STRING\"".into(),
+                    format!("\"{}\"", types::spark_sql_type(&a[1].ty)),
+                ],
+            ));
+        }
+        if !can_implicit_cast_to_string(&a[1].ty) {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.INVALID_ARG_VALUE",
+                [
+                    format!("\"to_binary(...)\""),
+                    "fmt".into(),
+                    "case-insensitive \"STRING\"".into(),
+                    "'hex', 'utf-8', 'utf8', or 'base64'".into(),
+                    if is_null_lit(&a[1]) {
+                        "NULL".into()
+                    } else {
+                        format!("\"{}\"", types::spark_sql_type(&a[1].ty))
+                    },
+                ],
+            ));
+        }
+        if is_null_lit(&a[1]) {
+            fold_to_null = true;
+        } else {
+            if a[1].ty != T::String {
+                a[1] = cast(take(&mut a[1]), &T::String, ctx)?;
+            }
+            match eval_foldable_str(&a[1]) {
+                Some(None) => fold_to_null = true,
+                Some(Some(fmt)) => {
+                    let lower = fmt.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "hex" | "utf-8" | "utf8" | "base64") {
+                        if !already_has_fmt {
+                            params.options.push(("fmt".into(), lower));
+                        }
+                        a.pop();
+                    } else if is_try {
+                        fold_to_null = true;
+                    } else {
+                        return Err(analysis(
+                            "DATATYPE_MISMATCH.INVALID_ARG_VALUE",
+                            [
+                                format!("\"to_binary(...)\""),
+                                "fmt".into(),
+                                "case-insensitive \"STRING\"".into(),
+                                "'hex', 'utf-8', 'utf8', or 'base64'".into(),
+                                crate::spark_kernels::spark_sql_string_param(&lower),
+                            ],
+                        ));
+                    }
+                }
+                None => {
+                    // Unevaluable foldable non-literal format (e.g. substr(...), replace(...),
+                    // CAST(1 AS STRING)). Spark evaluates `fmt` at analysis time BEFORE checking
+                    // `a[0]`: fail closed on strict `to_binary` (cannot distinguish INVALID_ARG_VALUE
+                    // vs UNEXPECTED_INPUT_TYPE) and on fallible `try_to_binary` formats.
+                    if is_try && !a[1].fallible() {
+                        if !already_validated_foldable {
+                            params.options.push(("foldable_fmt".into(), "1".into()));
+                        }
+                        pass_fmt_arg = true;
+                    } else {
+                        return Err(unsupported(
+                            "constant-fold",
+                            "foldable non-literal to_binary format",
+                        ));
+                    }
+                }
+            }
+        }
+    } else if !already_has_fmt {
+        params.options.push(("fmt".into(), "hex".into()));
+    }
+    if !can_implicit_cast_to_string(&a[0].ty) {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    if fold_to_null {
+        return Ok(Expr::null(T::Binary));
+    }
+    // Spark's `try_to_binary` wraps the entire `ToBinary` (including evaluating `a[0]`) in `TryEval`.
+    // Fail closed when `a[0]` can itself fail so we never leak an uncaught runtime error.
+    if is_try && a[0].fallible() {
+        return Err(unsupported(
+            "try-eval",
+            "try_to_binary with fallible input expression",
+        ));
+    }
+    if is_null_lit(&a[0]) {
+        if pass_fmt_arg {
+            a[0] = Expr::null(T::String);
+        } else {
+            return Ok(Expr::null(T::Binary));
+        }
+    } else if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+        if is_try && a[0].fallible() {
+            return Err(unsupported(
+                "try-eval",
+                "try_to_binary with fallible input expression",
+            ));
+        }
+    }
+    let tpl_args = if pass_fmt_arg { vec![Arg(0), Arg(1)] } else { vec![Arg(0)] };
+    // Match Spark ToBinary.replacement nullability:
+    // - try_to_binary: always nullable
+    // - to_binary(..., 'base64'): UnBase64.nullable == expr.nullable
+    // - to_binary(..., 'hex'|'utf-8'|'utf8'): Unhex.nullable == true, Encode.nullable == true
+    let static_fmt = params
+        .options
+        .iter()
+        .find_map(|(k, v)| (k == "fmt").then(|| v.as_str()));
+    let nullable = if is_try {
+        true
+    } else if static_fmt == Some("base64") {
+        a[0].nullable
+    } else {
+        true
+    };
+    d.finish(a, params, T::Binary, nullable, ctx, Fn("spark_to_binary", tpl_args), !is_try)
+}
+
+fn bind_to_char_num(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    let already_has_fmt = params.options.iter().any(|(k, _)| k == "fmt");
+    if a.len() == 2 {
+        if !a[1].foldable() {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                [
+                    "\"to_char(...)\"".into(),
+                    "`format`".into(),
+                    "\"STRING\"".into(),
+                    format!("\"{}\"", types::spark_sql_type(&a[1].ty)),
+                ],
+            ));
+        }
+        if !can_implicit_cast_to_string(&a[1].ty) {
+            return Err(mismatch(d.name, &a[1], 1, "STRING"));
+        }
+        if is_null_lit(&a[1]) {
+            return Ok(Expr::null(T::String));
+        }
+        if a[1].ty != T::String {
+            a[1] = cast(take(&mut a[1]), &T::String, ctx)?;
+        }
+        let fmt = match &a[1].kind {
+            Kind::Lit(Literal::Null(_)) => return Ok(Expr::null(T::String)),
+            Kind::Lit(Literal::String(f)) => f.clone(),
+            _ => return Err(unsupported("constant-fold", "foldable non-literal to_char format")),
+        };
+        if let Err((cond, err_params)) = crate::spark_kernels::validate_number_format(&fmt) {
+            return Err(analysis(cond, err_params));
+        }
+        if !already_has_fmt {
+            params.options.push(("fmt".into(), fmt));
+        }
+        a.pop();
+    } else if !already_has_fmt {
+        return Err(Status::internal("to_char_num missing format option"));
+    }
+    let target_dec = match a[0].ty {
+        T::Decimal(p, s) => T::Decimal(p, s),
+        T::Byte => T::Decimal(3, 0),
+        T::Short => T::Decimal(5, 0),
+        T::Int | T::Null => T::Decimal(10, 0),
+        T::Long => T::Decimal(20, 0),
+        _ => return Err(mismatch(d.name, &a[0], 0, "DECIMAL")),
+    };
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::String));
+    }
+    if a[0].ty != target_dec {
+        a[0] = cast(take(&mut a[0]), &target_dec, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_to_char_num", vec![Arg(0)]), false)
+}
+
+fn is_float_array(ty: &T) -> bool {
+    matches!(ty, T::Array(elem, _) if **elem == T::Float)
+}
+
+fn bind_vector_norm(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.len() == 1 {
+        a.push(Expr::lit(Literal::Float(2.0_f32))?);
+    }
+    if !is_float_array(&a[0].ty) {
+        return Err(mismatch(d.name, &a[0], 0, "ARRAY<FLOAT>"));
+    }
+    if a[1].ty != T::Float {
+        return Err(mismatch(d.name, &a[1], 1, "FLOAT"));
+    }
+    let is_normalize = d.id == Func::VectorNormalize;
+    let ret = if is_normalize { T::Array(Box::new(T::Float), true) } else { T::Float };
+    let kname = if is_normalize { "spark_vector_normalize" } else { "spark_vector_norm" };
+    d.finish(a, params, ret, true, ctx, Fn(kname, vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_vector_binary(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !is_float_array(&a[0].ty) {
+        return Err(mismatch(d.name, &a[0], 0, "ARRAY<FLOAT>"));
+    }
+    if !is_float_array(&a[1].ty) {
+        return Err(mismatch(d.name, &a[1], 1, "ARRAY<FLOAT>"));
+    }
+    let kname = match d.id {
+        Func::VectorCosineSimilarity => "spark_vector_cosine_similarity",
+        Func::VectorInnerProduct => "spark_vector_inner_product",
+        Func::VectorL2Distance => "spark_vector_l2_distance",
+        _ => unreachable!(),
+    };
+    d.finish(a, params, T::Float, true, ctx, Fn(kname, vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_json_array_length(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Match Spark 4.3.0 `LengthOfJsonArray` (ExpectsInputTypes): `T::Null` (including
+    // `raise_error('x')`) folds to `NULL`, while typed non-string NULLs (e.g. `CAST(NULL AS INT)`)
+    // raise `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Int));
+    }
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    d.finish(a, params, T::Int, true, ctx, Fn("spark_json_array_length", vec![Arg(0)]), false)
+}
+
+fn bind_json_object_keys(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let ret = T::Array(Box::new(T::String), true);
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(ret));
+    }
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    d.finish(a, params, ret, true, ctx, Fn("spark_json_object_keys", vec![Arg(0)]), false)
 }
 
 /// Coerces a foldable `regexp_replace` position literal to `Option<i32>` using Spark's

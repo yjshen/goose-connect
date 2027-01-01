@@ -18,6 +18,7 @@ pub use complex::{float32_name, float_name, is_valid_decimal_precision};
 mod datetime;
 mod decimal;
 mod dt_format;
+mod json;
 mod math;
 mod raise_error;
 mod random;
@@ -26,6 +27,7 @@ mod string;
 mod timestamp;
 mod url;
 pub(crate) mod vec_util;
+mod vector;
 
 pub use agg::{SparkAggMode, SparkAggPayload};
 pub use bitwise::BitGetPayload;
@@ -51,8 +53,9 @@ pub use raise_error::{RaiseErrorPayload, format_raise_param};
 pub use random::{BarrierPayload, SeedPayload};
 pub use regexp::{RegexpTranslateErr, validate_java_regex_pattern};
 pub use string::{
-    ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, TrimMode, TrimPayload,
-    validate_like_pattern,
+    ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, ToBinaryPayload,
+    ToCharNumPayload, TrimMode, TrimPayload, spark_sql_string_param, validate_like_pattern,
+    validate_number_format,
 };
 pub use timestamp::{
     MakeTimestampPayload, TimestampUnitPayload, UnixEpochPayload, UnixEpochUnit,
@@ -74,12 +77,14 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     complex::register(builder)?;
     datetime::register(builder)?;
     dt_format::register(builder)?;
+    json::register(builder)?;
     math::register(builder)?;
     random::register(builder)?;
     regexp::register(builder)?;
     string::register(builder)?;
     timestamp::register(builder)?;
     url::register(builder)?;
+    vector::register(builder)?;
     agg::register(builder)?;
     Ok(())
 }

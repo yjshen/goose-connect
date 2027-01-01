@@ -5,6 +5,8 @@
 //! - `spark.regexp_count@1` (`regexp_count`)
 //! - `spark.regexp_substr@1` (`regexp_substr`)
 //! - `spark.regexp_instr@1` (`regexp_instr(str, regexp[, idx])`)
+//! - `spark.split@1` (`split(str, pattern[, limit]) -> array<string>`)
+//! - `spark.regexp_extract_all@1` (`regexp_extract_all(str, regexp[, idx]) -> array<string>`)
 
 use std::sync::Arc;
 
@@ -16,7 +18,10 @@ use goose_function::{
 };
 use goose_ir::{Fallibility, Volatility};
 use goose_types::DataType;
-use goose_vector::{FlatVector, MutableBitmap, MutableBuffer, StringViewBuilder, Vector};
+use goose_variant::VariantBuilder;
+use goose_vector::{
+    FlatVector, MutableBitmap, MutableBuffer, StringViewBuilder, VariantVectorBuilder, Vector,
+};
 use regex::{Captures, Regex, RegexBuilder};
 
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
@@ -38,6 +43,8 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkRegexpCountUdf))?;
     builder.register_scalar(Arc::new(SparkRegexpSubstrUdf))?;
     builder.register_scalar(Arc::new(SparkRegexpInstrUdf))?;
+    builder.register_scalar(Arc::new(SparkSplitUdf))?;
+    builder.register_scalar(Arc::new(SparkRegexpExtractAllUdf))?;
     Ok(())
 }
 
@@ -307,6 +314,8 @@ pub fn translate_java_regex(pattern: &str) -> Result<TranslatedJavaRegex, Regexp
     let mut flag_stack: Vec<JavaFlags> = vec![JavaFlags::default()];
     let mut class_depth = 0usize;
     let mut class_start = false;
+    let mut class_negated = false;
+    let mut saw_nested_class = false;
     let mut has_non_multiline_dollar = false;
     let mut unix_lines_on_dollar = false;
     let mut can_match_line_terminator = false;
@@ -354,9 +363,8 @@ pub fn translate_java_regex(pattern: &str) -> Result<TranslatedJavaRegex, Regexp
                 continue;
             }
             if next == 'E' {
-                // Stray \E outside \Q is a no-op in Java.
-                i += 2;
-                continue;
+                // Lone \E outside \Q...\E is rejected by Java Pattern.compile (PatternSyntaxException).
+                return Err(RegexpTranslateErr::InvalidPattern);
             }
             if next == '0' {
                 return Err(RegexpTranslateErr::Unsupported(
@@ -583,19 +591,23 @@ pub fn translate_java_regex(pattern: &str) -> Result<TranslatedJavaRegex, Regexp
 
         if class_depth > 0 {
             if ch == '[' {
+                saw_nested_class = true;
                 class_depth += 1;
                 class_start = true;
+                class_negated = false;
                 out.push('[');
                 i += 1;
                 continue;
             }
             if ch == ']' && !class_start {
                 class_depth -= 1;
+                class_negated = false;
                 out.push(']');
                 i += 1;
                 continue;
             }
-            if class_start && ch == '^' {
+            if class_start && !class_negated && ch == '^' {
+                class_negated = true;
                 can_match_line_terminator = true;
                 out.push('^');
                 i += 1;
@@ -670,6 +682,7 @@ pub fn translate_java_regex(pattern: &str) -> Result<TranslatedJavaRegex, Regexp
                 prev_was_quantifier = false;
                 class_depth = 1;
                 class_start = true;
+                class_negated = false;
                 out.push('[');
                 i += 1;
             }
@@ -927,6 +940,15 @@ pub fn translate_java_regex(pattern: &str) -> Result<TranslatedJavaRegex, Regexp
         }
     }
 
+    if class_depth > 0 {
+        return Err(RegexpTranslateErr::InvalidPattern);
+    }
+    if saw_nested_class {
+        return Err(RegexpTranslateErr::Unsupported(
+            "nested or POSIX character classes inside [...] are not supported".into(),
+        ));
+    }
+
     Ok(TranslatedJavaRegex {
         rust_pattern: out,
         has_non_multiline_dollar,
@@ -972,10 +994,10 @@ fn compile_spark_regex(func_name: &str, pattern: &str) -> Result<CompiledSparkRe
     })
 }
 
-/// Compiles a Java regex for `parse_url` QUERY key extraction.
-/// Unsupported Java regex constructs fail closed with `U-regexp`; invalid syntax raises
-/// Java `PatternSyntaxException` (plain `IllegalArgumentException`) matching Spark 4.3.0.
-pub(crate) fn compile_parse_url_query_regex(pattern: &str) -> Result<CompiledSparkRegex, UdfValueError> {
+/// Compiles a Java regex for Spark functions whose invalid-pattern path raises Java
+/// `PatternSyntaxException` (plain `IllegalArgumentException`, e.g. `split` and `parse_url`).
+/// Unsupported Java regex constructs fail closed with `U-regexp`.
+pub(crate) fn compile_java_plain_regex(pattern: &str) -> Result<CompiledSparkRegex, UdfValueError> {
     let translated = translate_java_regex(pattern).map_err(|e| match e {
         RegexpTranslateErr::Unsupported(reason) => unsupported_regexp_error(&reason),
         RegexpTranslateErr::InvalidPattern => UdfValueError::Structured {
@@ -1958,5 +1980,485 @@ impl UdfState for SparkRegexpInstrState {
             values: out.freeze(),
             nulls: nulls.map(MutableBitmap::freeze),
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. spark.split@1 (`split(str, pattern[, limit]) -> array<string>`)
+// ---------------------------------------------------------------------------
+
+fn push_variant_string_budgeted(
+    builder: &mut VariantBuilder,
+    piece: &str,
+    row_bytes: &mut usize,
+    row_cap: usize,
+    ctx: &str,
+) -> Result<(), UdfError> {
+    // GooseDB Variant encoding: 12-byte string entry overhead + payload bytes.
+    *row_bytes = row_bytes.saturating_add(piece.len().saturating_add(12));
+    if *row_bytes > row_cap {
+        return Err(
+            UdfFatalError::ResourceExhausted(format!("{ctx} output exceeded memory budget")).into(),
+        );
+    }
+    builder
+        .add_string(piece)
+        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()).into())
+}
+
+impl CompiledSparkRegex {
+    /// Streams `target` splits directly into `builder` using exact Java `Pattern.split(input, limit)`
+    /// semantics (with Spark's `limit == 0 -> -1` normalization already applied so trailing
+    /// empty strings are preserved), enforcing explicit per-row / per-batch memory budgets.
+    fn split_java_into(
+        &self,
+        target: &str,
+        limit: i32,
+        builder: &mut VariantBuilder,
+        row_cap: usize,
+    ) -> Result<usize, UdfError> {
+        let match_limited = limit > 0;
+        if row_cap < 16 {
+            return Err(
+                UdfFatalError::ResourceExhausted("split output exceeded memory budget".into())
+                    .into(),
+            );
+        }
+        builder.clear();
+        builder.begin_array();
+        // GooseDB Variant array header overhead = 16 bytes.
+        let mut row_bytes = 16usize;
+        if limit == 1 {
+            push_variant_string_budgeted(builder, target, &mut row_bytes, row_cap, "split")?;
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            return Ok(row_bytes);
+        }
+        let max_splits = if match_limited { (limit - 1) as usize } else { usize::MAX };
+        let mut emitted = 0usize;
+        let mut index = 0usize;
+        let mut search_pos = 0usize;
+        while search_pos <= target.len() {
+            let Some(m) = self.re.find_at(target, search_pos) else {
+                break;
+            };
+            if emitted < max_splits {
+                // Java 8+ Pattern.split skips a zero-width match at the start of input.
+                if index == 0 && index == m.start() && m.start() == m.end() {
+                    if m.end() >= target.len() {
+                        break;
+                    }
+                    let next_ch = target[m.end()..].chars().next().unwrap();
+                    if next_ch as u32 > 0xFFFF {
+                        return Err(unsupported_regexp_error(
+                            "zero-length regex match stepping across non-BMP surrogate pairs",
+                        )
+                        .into());
+                    }
+                    search_pos = m.end() + next_ch.len_utf8();
+                    continue;
+                }
+                push_variant_string_budgeted(
+                    builder,
+                    &target[index..m.start()],
+                    &mut row_bytes,
+                    row_cap,
+                    "split",
+                )?;
+                emitted += 1;
+                index = m.end();
+                if m.end() > m.start() {
+                    search_pos = m.end();
+                } else {
+                    if m.end() >= target.len() {
+                        break;
+                    }
+                    let next_ch = target[m.end()..].chars().next().unwrap();
+                    if next_ch as u32 > 0xFFFF {
+                        return Err(unsupported_regexp_error(
+                            "zero-length regex match stepping across non-BMP surrogate pairs",
+                        )
+                        .into());
+                    }
+                    search_pos = m.end() + next_ch.len_utf8();
+                }
+            } else {
+                push_variant_string_budgeted(
+                    builder,
+                    &target[index..],
+                    &mut row_bytes,
+                    row_cap,
+                    "split",
+                )?;
+                emitted += 1;
+                index = target.len();
+                break;
+            }
+        }
+        if index == 0 && emitted == 0 {
+            push_variant_string_budgeted(builder, target, &mut row_bytes, row_cap, "split")?;
+        } else if !match_limited || emitted < limit as usize {
+            push_variant_string_budgeted(
+                builder,
+                &target[index..],
+                &mut row_bytes,
+                row_cap,
+                "split",
+            )?;
+        }
+        builder
+            .end_array()
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        Ok(row_bytes)
+    }
+
+    fn split_spark_into(
+        &self,
+        s: &str,
+        limit: i32,
+        builder: &mut VariantBuilder,
+        row_cap: usize,
+    ) -> Result<usize, UdfError> {
+        if let Some(_cut) = self.trailing_dollar_cut(s)? {
+            return Err(unsupported_regexp_error(
+                "split with non-multiline `$` on a newline-terminated string",
+            )
+            .into());
+        }
+        self.split_java_into(s, limit, builder, row_cap)
+    }
+
+    /// Streams group `idx` from every match directly into `builder` using exact Java
+    /// `Matcher.find()` stepping, enforcing explicit per-row / per-batch memory budgets.
+    fn extract_all_java_into(
+        &self,
+        target: &str,
+        idx: i32,
+        func_name: &str,
+        builder: &mut VariantBuilder,
+        row_cap: usize,
+    ) -> Result<usize, UdfError> {
+        let group_count = self.re.captures_len().saturating_sub(1);
+        if row_cap < 16 {
+            return Err(UdfFatalError::ResourceExhausted(format!(
+                "{func_name} output exceeded memory budget"
+            ))
+            .into());
+        }
+        builder.clear();
+        builder.begin_array();
+        let mut row_bytes = 16usize;
+        let mut pos = 0usize;
+        while pos <= target.len() {
+            let Some(caps) = self.re.captures_at(target, pos) else {
+                break;
+            };
+            // Spark RegExpExtractBase.extractAll checks group index after each matcher.find().
+            if idx < 0 || (idx as usize) > group_count {
+                return Err(invalid_group_index_error(func_name, idx, group_count).into());
+            }
+            let m0 = caps.get(0).unwrap();
+            let piece = caps.get(idx as usize).map(|m| m.as_str()).unwrap_or("");
+            push_variant_string_budgeted(builder, piece, &mut row_bytes, row_cap, func_name)?;
+            if m0.end() > m0.start() {
+                pos = m0.end();
+            } else {
+                if m0.end() >= target.len() {
+                    break;
+                }
+                let next_ch = target[m0.end()..].chars().next().unwrap();
+                if next_ch as u32 > 0xFFFF {
+                    return Err(unsupported_regexp_error(
+                        "zero-length regex match stepping across non-BMP surrogate pairs",
+                    )
+                    .into());
+                }
+                pos = m0.end() + next_ch.len_utf8();
+            }
+        }
+        builder
+            .end_array()
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        Ok(row_bytes)
+    }
+
+    fn extract_all_into(
+        &self,
+        s: &str,
+        idx: i32,
+        func_name: &str,
+        builder: &mut VariantBuilder,
+        row_cap: usize,
+    ) -> Result<usize, UdfError> {
+        if let Some(_cut) = self.trailing_dollar_cut(s)? {
+            return Err(unsupported_regexp_error(
+                "regexp_extract_all with non-multiline `$` on a newline-terminated string",
+            )
+            .into());
+        }
+        self.extract_all_java_into(s, idx, func_name, builder, row_cap)
+    }
+}
+
+/// Exact port of Spark 4.3.0 `UTF8String.split(UTF8String, int)` empty-pattern branch,
+/// streamed directly into `builder` with explicit memory-budget accounting.
+fn split_empty_pattern_into(
+    s: &str,
+    limit: i32,
+    builder: &mut VariantBuilder,
+    row_cap: usize,
+) -> Result<usize, UdfError> {
+    if row_cap < 16 {
+        return Err(
+            UdfFatalError::ResourceExhausted("split output exceeded memory budget".into()).into(),
+        );
+    }
+    builder.clear();
+    builder.begin_array();
+    let mut row_bytes = 16usize;
+    if s.is_empty() {
+        push_variant_string_budgeted(builder, "", &mut row_bytes, row_cap, "split")?;
+        builder
+            .end_array()
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        return Ok(row_bytes);
+    }
+    let num_chars = s.chars().count();
+    let new_limit = if limit <= 0 || (limit as usize) > num_chars {
+        num_chars
+    } else {
+        limit as usize
+    };
+    let mut byte_idx = 0usize;
+    let mut chars = s.chars();
+    for _ in 0..(new_limit - 1) {
+        let ch = chars.next().unwrap();
+        let next = byte_idx + ch.len_utf8();
+        push_variant_string_budgeted(builder, &s[byte_idx..next], &mut row_bytes, row_cap, "split")?;
+        byte_idx = next;
+    }
+    push_variant_string_budgeted(builder, &s[byte_idx..], &mut row_bytes, row_cap, "split")?;
+    builder
+        .end_array()
+        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+    Ok(row_bytes)
+}
+
+struct SparkSplitUdf;
+
+impl ScalarUdf for SparkSplitUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "split", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 3 {
+            return Err(UdfValueError::InvalidArgument("split expects 3 args".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Utf8, DataType::Utf8, DataType::Int32],
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Utf8, DataType::Utf8, DataType::Int32] {
+            return Err(
+                UdfFatalError::InvalidPayload("split expects (Utf8, Utf8, Int32)".into()).into(),
+            );
+        }
+        Ok((
+            UdfFacts {
+                return_type: DataType::Variant,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkSplitBound),
+        ))
+    }
+}
+
+struct SparkSplitBound;
+impl BoundUdf for SparkSplitBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkSplitState { cache: None }))
+    }
+}
+struct SparkSplitState {
+    cache: Option<(String, CompiledSparkRegex)>,
+}
+impl UdfState for SparkSplitState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Utf8 { views: sv, buffers: sb, nulls: sn, .. }) = &batch.args()[0]
+        else {
+            return Err(UdfFatalError::ContractViolation("split expected Utf8 arg0".into()).into());
+        };
+        let Vector::Flat(FlatVector::Utf8 { views: pv, buffers: pb, nulls: pn, .. }) = &batch.args()[1]
+        else {
+            return Err(UdfFatalError::ContractViolation("split expected Utf8 arg1".into()).into());
+        };
+        let Vector::Flat(FlatVector::Int32 { values: limits, nulls: ln }) = &batch.args()[2] else {
+            return Err(UdfFatalError::ContractViolation("split expected Int32 arg2".into()).into());
+        };
+
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        let mut builder = VariantBuilder::new();
+        let mut batch_bytes = 0usize;
+        for i in 0..n {
+            if sn.as_ref().is_some_and(|bm| !bm.is_set(i))
+                || pn.as_ref().is_some_and(|bm| !bm.is_set(i))
+                || ln.as_ref().is_some_and(|bm| !bm.is_set(i))
+            {
+                out.append_null();
+                continue;
+            }
+            let s = sv[i].as_str(sb);
+            let pat = pv[i].as_str(pb);
+            let limit = limits[i];
+            let row_cap = MAX_REPLACE_ROW_BYTES.min(MAX_REPLACE_BATCH_BYTES.saturating_sub(batch_bytes));
+            let row_bytes = if pat.is_empty() {
+                split_empty_pattern_into(s, limit, &mut builder, row_cap)?
+            } else {
+                if self.cache.as_ref().is_none_or(|(k, _)| k != pat) {
+                    // Spark 4.3.0 `split` throws Java PatternSyntaxException (plain IllegalArgumentException).
+                    let compiled = compile_java_plain_regex(pat)?;
+                    self.cache = Some((pat.to_owned(), compiled));
+                }
+                let compiled = &self.cache.as_ref().unwrap().1;
+                let norm_limit = if limit == 0 { -1 } else { limit };
+                compiled.split_spark_into(s, norm_limit, &mut builder, row_cap)?
+            };
+            batch_bytes = batch_bytes.saturating_add(row_bytes);
+            out.try_append_builder(&mut builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. spark.regexp_extract_all@1 (`regexp_extract_all(str, regexp[, idx]) -> array<string>`)
+// ---------------------------------------------------------------------------
+
+struct SparkRegexpExtractAllUdf;
+
+impl ScalarUdf for SparkRegexpExtractAllUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "regexp_extract_all", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 3 {
+            return Err(
+                UdfValueError::InvalidArgument("regexp_extract_all expects 3 args".into()).into(),
+            );
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Utf8, DataType::Utf8, DataType::Int32],
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Utf8, DataType::Utf8, DataType::Int32] {
+            return Err(UdfFatalError::InvalidPayload(
+                "regexp_extract_all expects (Utf8, Utf8, Int32)".into(),
+            )
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: DataType::Variant,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkRegexpExtractAllBound),
+        ))
+    }
+}
+
+struct SparkRegexpExtractAllBound;
+impl BoundUdf for SparkRegexpExtractAllBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkRegexpExtractAllState { cache: None }))
+    }
+}
+struct SparkRegexpExtractAllState {
+    cache: Option<(String, CompiledSparkRegex)>,
+}
+impl UdfState for SparkRegexpExtractAllState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Utf8 { views: sv, buffers: sb, nulls: sn, .. }) = &batch.args()[0]
+        else {
+            return Err(
+                UdfFatalError::ContractViolation("regexp_extract_all expected Utf8 arg0".into())
+                    .into(),
+            );
+        };
+        let Vector::Flat(FlatVector::Utf8 { views: pv, buffers: pb, nulls: pn, .. }) = &batch.args()[1]
+        else {
+            return Err(
+                UdfFatalError::ContractViolation("regexp_extract_all expected Utf8 arg1".into())
+                    .into(),
+            );
+        };
+        let Vector::Flat(FlatVector::Int32 { values: idxs, nulls: in_nulls }) = &batch.args()[2]
+        else {
+            return Err(
+                UdfFatalError::ContractViolation("regexp_extract_all expected Int32 arg2".into())
+                    .into(),
+            );
+        };
+
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        let mut builder = VariantBuilder::new();
+        let mut batch_bytes = 0usize;
+        for i in 0..n {
+            if sn.as_ref().is_some_and(|bm| !bm.is_set(i))
+                || pn.as_ref().is_some_and(|bm| !bm.is_set(i))
+                || in_nulls.as_ref().is_some_and(|bm| !bm.is_set(i))
+            {
+                out.append_null();
+                continue;
+            }
+            let s = sv[i].as_str(sb);
+            let pat = pv[i].as_str(pb);
+            let idx = idxs[i];
+            if self.cache.as_ref().is_none_or(|(k, _)| k != pat) {
+                let compiled = compile_spark_regex("regexp_extract_all", pat)?;
+                self.cache = Some((pat.to_owned(), compiled));
+            }
+            let compiled = &self.cache.as_ref().unwrap().1;
+            let row_cap = MAX_REPLACE_ROW_BYTES.min(MAX_REPLACE_BATCH_BYTES.saturating_sub(batch_bytes));
+            let row_bytes =
+                compiled.extract_all_into(s, idx, "regexp_extract_all", &mut builder, row_cap)?;
+            batch_bytes = batch_bytes.saturating_add(row_bytes);
+            out.try_append_builder(&mut builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
     }
 }

@@ -21,6 +21,8 @@ mod tpch22_tests;
 mod wave1_tests;
 #[cfg(test)]
 mod wave2_tests;
+#[cfg(test)]
+mod wave3_tests;
 
 use std::sync::Arc;
 use std::time::Duration;
