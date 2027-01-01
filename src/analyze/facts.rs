@@ -527,7 +527,7 @@ pub(super) fn aggregate(
             }
             AggFunc::Min | AggFunc::Max => input.range,
             AggFunc::Sum => integral_sum_range(c, rows, cols),
-            AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg => None,
+            AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg | AggFunc::First { .. } | AggFunc::Last { .. } => None,
         };
         let volatile = input.volatile || c.filter.as_ref().is_some_and(|p| infer(p, cols).volatile);
         let mut fact = Fact { range, nonnull: !c.nullable, volatile, ..Fact::default() };

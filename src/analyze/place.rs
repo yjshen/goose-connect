@@ -3030,13 +3030,14 @@ fn boundary(
     }))
 }
 
-// Columns of a comparable flat scalar type, compared by value in Spark and
-// stock Goose alike. Floating keys additionally need canonical comparison.
+// Columns of a comparable type, compared by value in Spark and stock Goose
+// alike. Floating keys additionally need canonical comparison.
 pub(super) fn join_key_type(ty: &T) -> bool {
     matches!(
         ty,
         T::Boolean | T::Byte | T::Short | T::Int | T::Long | T::Float | T::Double | T::String
     ) || matches!(ty, T::Decimal(..)) && super::aggregate::key_type(ty)
+        || (types::is_complex(ty) && types::is_orderable_type(ty))
 }
 
 // Exports a fresh column per visible child position (left only for SEMI/ANTI).
@@ -5403,7 +5404,7 @@ fn verify_pipeline(
                     || stage.tuple_keys == 1
                     || keys.iter().enumerate().any(|(idx, (_, x))| {
                         x.id().is_none()
-                            || !(super::aggregate::key_type(&x.ty)
+                            || !(super::aggregate::groupable_key_type(&x.ty)
                                 || idx >= keys.len() - stage.tuple_keys && x.ty == T::Null)
                     })
                 {
@@ -5423,7 +5424,9 @@ fn verify_pipeline(
                                     | AggFunc::Avg
                                     | AggFunc::TrySum
                                     | AggFunc::TryAvg
-                            ) || arg.is_none_or(|x| !super::aggregate::key_type(&x.ty) && x.ty != T::Null))
+                                    | AggFunc::First { .. }
+                                    | AggFunc::Last { .. }
+                            ) || arg.is_none_or(|x| !super::aggregate::groupable_key_type(&x.ty) && x.ty != T::Null))
                     {
                         return Err(Status::internal("invalid aggregate signature or operand"));
                     }

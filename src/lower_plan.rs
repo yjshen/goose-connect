@@ -36,15 +36,16 @@ use crate::logical::{
 use crate::scalar::{Func, Test, Tpl};
 use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
-    AnsiPayload, ArrayExtractMode, ArrayExtractPayload, ArrayStructExtractPayload, BRoundPayload,
-    BarrierPayload, BitGetPayload, CaseConvertPayload, CastDateTsPayload, CastStrDecPayload,
-    CastStrTsPayload, CastTsTzPayload, CeilFloorPayload, CollectionSizePayload, ConvPayload,
-    CreateMapPayload, DateFormatPayload, DatePartField, DatePartPayload, ILikePayload,
-    KERNEL_VERSION, LegacyNarrowPayload, LikePayload, MakeTimestampPayload, MapExtractPayload,
-    MaskPayload, ParseDtPatternPayload, ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload,
-    SPARK_NAMESPACE, SeedPayload, SparkAggMode, SparkAggPayload, StrLenMode, StrLenPayload,
-    StructExtractPayload, TimestampUnitPayload, ToBinaryPayload, ToCharNumPayload, TrimMode,
-    TrimPayload, TryPayload, UnixEpochPayload, UnixEpochUnit, format_raise_param,
+    AnsiPayload, ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload,
+    ArrayStructExtractPayload, BRoundPayload, BarrierPayload, BitGetPayload, CaseConvertPayload,
+    CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload,
+    CollectionSizePayload, ComplexWidenPayload, ConvPayload, CreateMapPayload, DateFormatPayload,
+    DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION, LegacyNarrowPayload, LikePayload,
+    MakeTimestampPayload, MapExtractPayload, MapSortPayload, MaskPayload, ParseDtPatternPayload,
+    ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload,
+    SortArrayPayload, SparkAggMode, SparkAggPayload, SparkFirstLastPayload, StrLenMode,
+    StrLenPayload, StructExtractPayload, TimestampUnitPayload, ToBinaryPayload, ToCharNumPayload,
+    TrimMode, TrimPayload, TryPayload, UnixEpochPayload, UnixEpochUnit, format_raise_param,
     resolve_spark_zone,
 };
 use crate::types::Phys;
@@ -186,6 +187,7 @@ pub fn compile(
         .then(|| read.rules.ctx.tz.to_string());
     let statement_timestamp_micros = Some(read.rules.ctx.now);
 
+    let insert_map_sort_in_distinct = read.rules.ctx.insert_map_sort_in_distinct_aggregates;
     let mut builder = PlanBuilder {
         nodes: Vec::new(),
         exprs: Vec::new(),
@@ -199,6 +201,7 @@ pub fn compile(
         local_scans: 0,
         pending_uploads: Vec::new(),
         import_bytes: 0,
+        insert_map_sort_in_distinct,
         enforce_contract: false,
         outer_envs: Vec::new(),
         guard_aliases: HashMap::new(),
@@ -206,6 +209,7 @@ pub fn compile(
         inlined_guards: HashMap::new(),
         fallible_ids: HashSet::new(),
         cte_fallible_cols: HashMap::new(),
+        next_hoist_id: DUMMY_ROW_ID - 1,
     };
 
     let (root, _) = builder.lower_stage(&read.plan, 1, StageTarget::Root)?;
@@ -327,6 +331,7 @@ struct PlanBuilder<'a> {
     local_scans: usize,
     pending_uploads: Vec<(u32, Import)>,
     import_bytes: usize,
+    insert_map_sort_in_distinct: bool,
     enforce_contract: bool,
     /// Stack of enclosing operator schemas for lowering `Kind::OuterRef`.
     outer_envs: Vec<Vec<SlotEntry>>,
@@ -341,9 +346,173 @@ struct PlanBuilder<'a> {
     fallible_ids: HashSet<Id>,
     /// Per-CTE output fallibility bitmap (`cte_id -> vec![col_is_fallible]`) for inlined CTEs.
     cte_fallible_cols: HashMap<CteId, Vec<bool>>,
+    /// Descending synthetic slot IDs for hoisted `InSubquery` LHS projections.
+    next_hoist_id: Id,
 }
 
 impl PlanBuilder<'_> {
+    fn alloc_hoist_id(&mut self) -> Id {
+        let id = self.next_hoist_id;
+        self.next_hoist_id = self.next_hoist_id.saturating_sub(1);
+        id
+    }
+
+    /// Materializes non-column `Kind::InSubquery` LHS expressions (such as `spark.map_keys@1(m)`)
+    /// into a pre-`Project` on `node` so GooseDB's decorrelator sees a plain `Column` as the
+    /// `HashJoin`/`LeftMarkJoin` equi-join key (GooseDB forbids `ExternalScalar` in join keys).
+    fn hoist_in_subquery_lhs(
+        &mut self,
+        node: &mut NodeId,
+        env: &mut Vec<SlotEntry>,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, Status> {
+        fn has_hoistable(e: &Expr, bound: &mut Vec<Id>) -> bool {
+            match &e.kind {
+                Kind::InSubquery { expr: lhs, .. } => {
+                    let mut refs = HashSet::new();
+                    lhs.refs(&mut refs);
+                    let uses_bound = bound.iter().any(|b| refs.contains(b));
+                    (!matches!(lhs.kind, Kind::Ref(_) | Kind::Lit(_))
+                        && !lhs.fallible()
+                        && !uses_bound)
+                        || has_hoistable(lhs, bound)
+                }
+                Kind::Call(_, args) => args.iter().any(|a| has_hoistable(a, bound)),
+                Kind::Guard(_, _, body) => has_hoistable(body, bound),
+                Kind::With(id, val, body) => {
+                    if has_hoistable(val, bound) {
+                        return true;
+                    }
+                    bound.push(*id);
+                    let r = has_hoistable(body, bound);
+                    bound.pop();
+                    r
+                }
+                _ => false,
+            }
+        }
+        if !has_hoistable(expr, &mut Vec::new()) {
+            return Ok(None);
+        }
+        fn hoist_one(
+            pb: &mut PlanBuilder<'_>,
+            node: &mut NodeId,
+            env: &mut Vec<SlotEntry>,
+            lexpr: Expr,
+        ) -> Result<Expr, Status> {
+            let id = pb.alloc_hoist_id();
+            if expr_refs_any(&lexpr, &pb.fallible_ids) {
+                pb.fallible_ids.insert(id);
+            }
+            let mut items = Vec::with_capacity(env.len() + 1);
+            let mut next_env = Vec::with_capacity(env.len() + 1);
+            for (idx, slot) in env.iter().enumerate() {
+                let col_expr = pb.push_col_index(idx)?;
+                items.push(ProjectItem {
+                    expr: col_expr,
+                    alias: slot.name.clone(),
+                });
+                next_env.push(slot.clone());
+            }
+            let expr_id = pb.lower_expr(&lexpr, env)?;
+            let alias = format!("_insub_lhs_{id}");
+            items.push(ProjectItem {
+                expr: expr_id,
+                alias: alias.clone(),
+            });
+            let ty = lexpr.ty.clone();
+            let nullable = lexpr.nullable;
+            next_env.push(SlotEntry {
+                id,
+                name: alias,
+                ty: ty.clone(),
+            });
+            *node = pb.push_node(PlanNode::Project { input: *node, items })?;
+            *env = next_env;
+            Ok(Expr {
+                kind: Kind::Ref(id),
+                ty,
+                nullable,
+            })
+        }
+        fn rewrite(
+            pb: &mut PlanBuilder<'_>,
+            node: &mut NodeId,
+            env: &mut Vec<SlotEntry>,
+            e: &Expr,
+            bound: &mut Vec<Id>,
+            did_hoist: &mut bool,
+        ) -> Result<Expr, Status> {
+            match &e.kind {
+                Kind::InSubquery {
+                    expr: lhs,
+                    subquery,
+                    negated,
+                    outer_refs,
+                    body_fallible,
+                } => {
+                    let lhs_rw = rewrite(pb, node, env, lhs, bound, did_hoist)?;
+                    let mut refs = HashSet::new();
+                    lhs_rw.refs(&mut refs);
+                    let uses_bound = bound.iter().any(|b| refs.contains(b));
+                    let new_lhs = if !matches!(lhs_rw.kind, Kind::Ref(_) | Kind::Lit(_))
+                        && !lhs_rw.fallible()
+                        && !uses_bound
+                    {
+                        *did_hoist = true;
+                        hoist_one(pb, node, env, lhs_rw)?
+                    } else {
+                        lhs_rw
+                    };
+                    Ok(Expr {
+                        kind: Kind::InSubquery {
+                            expr: Box::new(new_lhs),
+                            subquery: subquery.clone(),
+                            negated: *negated,
+                            outer_refs: outer_refs.clone(),
+                            body_fallible: *body_fallible,
+                        },
+                        ty: e.ty.clone(),
+                        nullable: e.nullable,
+                    })
+                }
+                Kind::Call(b, args) => {
+                    let mut new_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        new_args.push(rewrite(pb, node, env, a, bound, did_hoist)?);
+                    }
+                    Ok(Expr {
+                        kind: Kind::Call(b.clone(), new_args),
+                        ty: e.ty.clone(),
+                        nullable: e.nullable,
+                    })
+                }
+                Kind::Guard(gid, test, body) => {
+                    let b = rewrite(pb, node, env, body, bound, did_hoist)?;
+                    Ok(Expr {
+                        kind: Kind::Guard(*gid, *test, Box::new(b)),
+                        ty: e.ty.clone(),
+                        nullable: e.nullable,
+                    })
+                }
+                Kind::With(wid, val, body) => {
+                    let v = rewrite(pb, node, env, val, bound, did_hoist)?;
+                    bound.push(*wid);
+                    let b = rewrite(pb, node, env, body, bound, did_hoist)?;
+                    bound.pop();
+                    Ok(Expr {
+                        kind: Kind::With(*wid, Box::new(v), Box::new(b)),
+                        ty: e.ty.clone(),
+                        nullable: e.nullable,
+                    })
+                }
+                _ => Ok(e.clone()),
+            }
+        }
+        let mut did_hoist = false;
+        let rewritten = rewrite(self, node, env, expr, &mut Vec::new(), &mut did_hoist)?;
+        Ok(did_hoist.then_some(rewritten))
+    }
     fn push_node(&mut self, node: PlanNode) -> Result<NodeId, Status> {
         self.budget.charge(1)?;
         if self.nodes.len() >= MAX_PLAN_NODES {
@@ -778,6 +947,7 @@ impl PlanBuilder<'_> {
         let mut barrier_filter_col: Option<Id> = None;
         let mut barrier_seq: u32 = 0;
         let mut agg_group_key_ids: HashSet<Id> = HashSet::new();
+        let mut agg_stages = stage.aggregates.iter();
         let has_later_filter_in_segment = |start: usize| -> bool {
             for op in &stage.ops[start..] {
                 match op {
@@ -1099,6 +1269,8 @@ impl PlanBuilder<'_> {
             let op = &stage.ops[op_idx];
             match op {
                 Op::Filter(cond) => {
+                    let hoisted_cond = self.hoist_in_subquery_lhs(&mut node, &mut env, cond)?;
+                    let cond = hoisted_cond.as_ref().unwrap_or(cond);
                     let mut pred = self.lower_expr(cond, &env)?;
                     let cond_touches_fallible = expr_refs_any(cond, &self.fallible_ids)
                         || (cond.fallible() && !cond.has_subquery());
@@ -1157,6 +1329,8 @@ impl PlanBuilder<'_> {
                     expr,
                     materialize,
                 }) => {
+                    let hoisted_expr = self.hoist_in_subquery_lhs(&mut node, &mut env, expr)?;
+                    let expr = hoisted_expr.as_ref().unwrap_or(expr);
                     let live = &live_after[op_idx];
                     let mut items = Vec::new();
                     let mut next_env = Vec::new();
@@ -1221,6 +1395,10 @@ impl PlanBuilder<'_> {
                     }
                 }
                 Op::Let(Binding::Project(proj_items)) => {
+                    let mut hoisted_items: Vec<Option<Expr>> = Vec::with_capacity(proj_items.len());
+                    for (_, expr) in proj_items {
+                        hoisted_items.push(self.hoist_in_subquery_lhs(&mut node, &mut env, expr)?);
+                    }
                     let live = &live_after[op_idx];
                     let mut items = Vec::new();
                     let mut next_env = Vec::new();
@@ -1235,7 +1413,8 @@ impl PlanBuilder<'_> {
                         }
                     }
                     let mut proj_fallible = false;
-                    for (id, expr) in proj_items {
+                    for ((id, raw_expr), hoisted_expr) in proj_items.iter().zip(hoisted_items.iter()) {
+                        let expr = hoisted_expr.as_ref().unwrap_or(raw_expr);
                         let own_f = expr.fallible() && !expr.has_subquery();
                         proj_fallible |= own_f;
                         if own_f || expr_refs_any(expr, &self.fallible_ids) {
@@ -1316,7 +1495,12 @@ impl PlanBuilder<'_> {
                             self.fallible_ids.insert(*id);
                         }
                     }
-                    let (agg_node, agg_env) = self.lower_aggregate(node, keys, calls, &env)?;
+                    let tuple_keys = agg_stages
+                        .next()
+                        .ok_or_else(|| Status::internal("missing aggregate stage metadata"))?
+                        .tuple_keys;
+                    let (agg_node, agg_env) =
+                        self.lower_aggregate(node, keys, calls, tuple_keys, &env)?;
                     node = agg_node;
                     env = agg_env;
                     has_ordinal = false;
@@ -2562,18 +2746,73 @@ impl PlanBuilder<'_> {
         Ok((proj, env, scan_id))
     }
 
+    fn wrap_map_sort(&mut self, expr_id: ExprId, ty: &T) -> Result<ExprId, Status> {
+        if !crate::types::contains_map(ty) {
+            return Ok(expr_id);
+        }
+        let payload = MapSortPayload {
+            tree: crate::types::map_sort_node(ty),
+        }
+        .encode()
+        .map_err(Status::internal)?;
+        if payload.len() > goose_ir::ExternalScalarRef::MAX_PAYLOAD_BYTES {
+            return Err(crate::unsupported(
+                "expansion",
+                "map_sort type descriptor exceeds ExternalScalar payload limit",
+            ));
+        }
+        self.push_expr(ExprNode::ExternalScalar {
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: "map_sort".into(),
+                version: KERNEL_VERSION,
+                payload,
+            },
+            args: vec![expr_id],
+        })
+    }
+
     fn lower_aggregate(
         &mut self,
         mut input: NodeId,
         keys: &[(Id, Expr)],
         calls: &[(Id, AggCall)],
+        tuple_keys: usize,
         env: &[SlotEntry],
     ) -> Result<(NodeId, Vec<SlotEntry>), Status> {
         // Lower all group keys with floating-point canonicalization (`-0.0 -> 0.0`,
-        // `-NaN -> NaN`) so grouping matches Spark.
+        // `-NaN -> NaN`) so grouping matches Spark. Regular GROUP BY keys containing MAP
+        // are already normalized by logical `Func::MapSort` in `analyze/aggregate.rs`
+        // (so aggregate arguments and FILTERs observe the same sorted map). Tuple DISTINCT
+        // keys (`idx >= group_key_count`) are sorted here when
+        // `insertMapSortInDistinctAggregates.enabled` is true.
+        let mut env_owned = env.to_vec();
+        let mut hoisted_args: Vec<Option<Expr>> = Vec::with_capacity(calls.len());
+        let mut hoisted_filters: Vec<Option<Expr>> = Vec::with_capacity(calls.len());
+        for (_, call) in calls {
+            let ha = match &call.arg {
+                Some(a) => self.hoist_in_subquery_lhs(&mut input, &mut env_owned, a)?,
+                None => None,
+            };
+            let hf = match &call.filter {
+                Some(f) => self.hoist_in_subquery_lhs(&mut input, &mut env_owned, f)?,
+                None => None,
+            };
+            hoisted_args.push(ha);
+            hoisted_filters.push(hf);
+        }
+        let env: &[SlotEntry] = &env_owned;
+        let group_key_count = keys.len().saturating_sub(tuple_keys);
         let mut lowered_keys = Vec::with_capacity(keys.len());
-        for (id, expr) in keys {
-            let key_expr = self.lower_canonical_float(expr, env)?;
+        for (idx, (id, expr)) in keys.iter().enumerate() {
+            let mut key_expr = self.lower_canonical_float(expr, env)?;
+            let is_tuple_key = idx >= group_key_count;
+            if is_tuple_key
+                && self.insert_map_sort_in_distinct
+                && crate::types::contains_map(&expr.ty)
+            {
+                key_expr = self.wrap_map_sort(key_expr, &expr.ty)?;
+            }
             lowered_keys.push((*id, key_expr, expr.ty.clone()));
         }
 
@@ -2585,18 +2824,45 @@ impl PlanBuilder<'_> {
             filter: Option<ExprId>,
             ty: T,
             ansi: bool,
+            unwrap_struct0: bool,
         }
+        let is_var_width = |t: &T| {
+            matches!(t, T::String | T::Binary | T::Array(..) | T::Struct(_) | T::Map(..))
+        };
         let mut lowered_calls = Vec::with_capacity(calls.len());
-        for (id, call) in calls {
-            let arg = match &call.arg {
+        for (call_idx, (id, call)) in calls.iter().enumerate() {
+            let mut unwrap_struct0 = false;
+            let is_first_last = matches!(call.func, AggFunc::First { .. } | AggFunc::Last { .. });
+            let arg = match hoisted_args[call_idx].as_ref().or(call.arg.as_ref()) {
                 Some(a) => {
-                    // Canonicalize fractional DISTINCT aggregate args (leaving non-distinct
-                    // MIN/MAX raw so original signed zeros / NaNs survive).
-                    let mut expr_id = if call.distinct {
+                    // Canonicalize fractional DISTINCT aggregate args, EXCEPT on FIRST/LAST/ANY_VALUE
+                    // (Spark Optimizer.scala:603-621 strips DISTINCT from FIRST/LAST so `-0.0` is
+                    // preserved rather than canonicalized!).
+                    let mut expr_id = if call.distinct && !is_first_last {
                         self.lower_canonical_float(a, env)?
                     } else {
                         self.lower_expr(a, env)?
                     };
+                    if call.distinct
+                        && self.insert_map_sort_in_distinct
+                        && crate::types::contains_map(&a.ty)
+                    {
+                        expr_id = self.wrap_map_sort(expr_id, &a.ty)?;
+                    }
+                    // GooseDB `ExternalAggregateRef::valid` restricts state fields to fixed-width
+                    // primitives. For variable-width / complex types (`String`, `Binary`, `Variant`),
+                    // lower `FIRST`/`ANY_VALUE` in O(1) via native GooseDB `any_value`:
+                    // - `FIRST(..., ignore_nulls=true)`  -> `any_value(x)`
+                    // - `FIRST(..., ignore_nulls=false)` -> `any_value(make_array(x))` + unwrap[0]
+                    if is_var_width(&call.ty)
+                        && matches!(call.func, AggFunc::First { ignore_nulls: false })
+                    {
+                        expr_id = self.push_expr(ExprNode::ScalarFunction {
+                            name: "make_array".into(),
+                            args: vec![expr_id],
+                        })?;
+                        unwrap_struct0 = true;
+                    }
                     // Match Spark VOID -> DOUBLE widening for `sum(NULL)` / `avg(NULL)` /
                     // `try_sum(NULL)` / `try_avg(NULL)`.
                     if matches!(
@@ -2614,9 +2880,9 @@ impl PlanBuilder<'_> {
                 }
                 None => None,
             };
-            let filter = call
-                .filter
+            let filter = hoisted_filters[call_idx]
                 .as_ref()
+                .or(call.filter.as_ref())
                 .map(|f| self.lower_expr(f, env))
                 .transpose()?;
             lowered_calls.push(LoweredCall {
@@ -2627,6 +2893,7 @@ impl PlanBuilder<'_> {
                 filter,
                 ty: call.ty.clone(),
                 ansi: call.ansi,
+                unwrap_struct0,
             });
         }
 
@@ -2698,8 +2965,13 @@ impl PlanBuilder<'_> {
             });
         }
 
+        let mut post_unwraps: Vec<(usize, T)> = Vec::new();
         for call in lowered_calls {
             let alias = format!("_{}", call.id);
+            let out_col_idx = out_env.len();
+            if call.unwrap_struct0 {
+                post_unwraps.push((out_col_idx, call.ty.clone()));
+            }
             let plan_agg = match call.func {
                 AggFunc::CountStar => PlanAggExpr::Builtin {
                     func: "COUNT".into(),
@@ -2788,6 +3060,55 @@ impl PlanBuilder<'_> {
                         alias: alias.clone(),
                     }
                 }
+                AggFunc::First { ignore_nulls } | AggFunc::Last { ignore_nulls } => {
+                    let arg_id = call.arg.ok_or_else(|| {
+                        Status::internal("FIRST/LAST aggregate missing argument")
+                    })?;
+                    if is_var_width(&call.ty) {
+                        match call.func {
+                            AggFunc::First { .. } => PlanAggExpr::Builtin {
+                                func: "any_value".into(),
+                                args: vec![arg_id],
+                                // Spark Optimizer.scala:603-621 strips DISTINCT from FIRST/LAST
+                                // (map_sort already ran in pre-Project when enabled).
+                                distinct: false,
+                                filter: call.filter,
+                                ignore_nulls: false,
+                                alias: alias.clone(),
+                            },
+                            AggFunc::Last { .. } => {
+                                return Err(crate::unsupported(
+                                    "aggregate-call",
+                                    "LAST on variable-width or complex type",
+                                ));
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let name = if matches!(call.func, AggFunc::Last { .. }) {
+                            "last"
+                        } else {
+                            "first"
+                        };
+                        let payload = SparkFirstLastPayload { ignore_nulls }
+                            .encode()
+                            .map_err(Status::internal)?;
+                        PlanAggExpr::External {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: name.into(),
+                                version: KERNEL_VERSION,
+                                payload,
+                            },
+                            args: vec![arg_id],
+                            // Spark Optimizer.scala:603-621: FIRST/LAST are duplicate-insensitive,
+                            // so physical DISTINCT is always false (preserving order for LAST).
+                            distinct: false,
+                            filter: call.filter,
+                            alias: alias.clone(),
+                        }
+                    }
+                }
             };
             aggr_exprs.push(plan_agg);
             out_env.push(SlotEntry {
@@ -2805,7 +3126,40 @@ impl PlanBuilder<'_> {
             default_groups: Vec::new(),
         })?;
 
-        Ok((agg_node, out_env))
+        if post_unwraps.is_empty() {
+            return Ok((agg_node, out_env));
+        }
+
+        let mut items = Vec::with_capacity(out_env.len());
+        for (idx, slot) in out_env.iter().enumerate() {
+            let col_ref = self.push_col_index(idx)?;
+            let expr = if let Some((_, ty)) = post_unwraps.iter().find(|(i, _)| *i == idx) {
+                let ret_type = phys_type_tag(ty);
+                let payload = StructExtractPayload { ordinal: 0, ret_type }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "struct_extract".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![col_ref],
+                })?
+            } else {
+                col_ref
+            };
+            items.push(ProjectItem {
+                expr,
+                alias: slot.name.clone(),
+            });
+        }
+        let proj = self.push_node(PlanNode::Project {
+            input: agg_node,
+            items,
+        })?;
+        Ok((proj, out_env))
     }
 
     fn lower_window(
@@ -3660,6 +4014,25 @@ impl PlanBuilder<'_> {
                     let ansi = mode == Mode::Ansi;
                     let (kernel, payload) = match *kname {
                         "spark_cast_to_binary" => ("cast_to_binary", Vec::new()),
+                        "spark_complex_widen" => {
+                            let tree = crate::types::complex_widen_node(&args[0].ty, ret_ty, false)
+                                .ok_or_else(|| {
+                                    Status::internal(format!(
+                                        "invalid spark_complex_widen {:?} -> {ret_ty:?}",
+                                        args[0].ty
+                                    ))
+                                })?;
+                            let p = ComplexWidenPayload { tree }
+                                .encode()
+                                .map_err(Status::internal)?;
+                            if p.len() > goose_ir::ExternalScalarRef::MAX_PAYLOAD_BYTES {
+                                return Err(crate::unsupported(
+                                    "expansion",
+                                    "complex_widen type descriptor exceeds ExternalScalar payload limit",
+                                ));
+                            }
+                            ("complex_widen", p)
+                        }
                         "spark_cast_bool_to_str" => ("cast_bool_to_str", Vec::new()),
                         "spark_cast_str_to_date" => (
                             "cast_str_to_date",
@@ -4228,13 +4601,18 @@ impl PlanBuilder<'_> {
                 let lowered = (0..args.len())
                     .map(|i| self.lower_call_arg(bound, args, i, env))
                     .collect::<Result<Vec<_>, _>>()?;
+                let kernel_name = if matches!(ret_ty, T::Array(..)) {
+                    "array_concat"
+                } else {
+                    "concat"
+                };
                 // GooseDB's ExternalScalar ABI caps arguments at 16; chunk left-to-right
                 // while preserving strict NULL propagation and evaluation order.
                 if lowered.len() <= 16 {
                     self.push_expr(ExprNode::ExternalScalar {
                         func: PlanExternalFunc {
                             namespace: SPARK_NAMESPACE.into(),
-                            name: "concat".into(),
+                            name: kernel_name.into(),
                             version: KERNEL_VERSION,
                             payload: Vec::new(),
                         },
@@ -4244,7 +4622,7 @@ impl PlanBuilder<'_> {
                     let mut acc = self.push_expr(ExprNode::ExternalScalar {
                         func: PlanExternalFunc {
                             namespace: SPARK_NAMESPACE.into(),
-                            name: "concat".into(),
+                            name: kernel_name.into(),
                             version: KERNEL_VERSION,
                             payload: Vec::new(),
                         },
@@ -4257,7 +4635,7 @@ impl PlanBuilder<'_> {
                         acc = self.push_expr(ExprNode::ExternalScalar {
                             func: PlanExternalFunc {
                                 namespace: SPARK_NAMESPACE.into(),
-                                name: "concat".into(),
+                                name: kernel_name.into(),
                                 version: KERNEL_VERSION,
                                 payload: Vec::new(),
                             },
@@ -4975,6 +5353,149 @@ impl PlanBuilder<'_> {
                         payload,
                     },
                     args: vec![a0],
+                })
+            }
+            Func::MapContainsKey => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "map_contains_key".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::MapSort => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.wrap_map_sort(a0, ret_ty)
+            }
+            Func::MapKeys => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "map_keys".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::MapValues => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "map_values".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::MapEntries => {
+                // Positional Variant encoding of MAP ([[k, v], ...]) is identical to ARRAY<STRUCT<key, value>>.
+                self.lower_call_arg(bound, args, 0, env)
+            }
+            Func::ArrayContains => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "array_contains".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1],
+                })
+            }
+            Func::Reverse => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "reverse".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::SortArray => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let asc = bound
+                    .params
+                    .options
+                    .iter()
+                    .find(|(k, _)| k == "asc")
+                    .map(|(_, v)| v != "false")
+                    .unwrap_or(true);
+                let payload = SortArrayPayload { asc }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "sort_array".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0],
+                })
+            }
+            Func::Slice => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "slice".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::ArrayInsert => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                let a1 = self.lower_call_arg(bound, args, 1, env)?;
+                let a2 = self.lower_call_arg(bound, args, 2, env)?;
+                let a2 = self.guard_signed_zero_if_float(&args[2], a2)?;
+                let payload = ArrayInsertPayload {
+                    legacy_negative_index: bound.ctx.legacy_negative_index_in_array_insert,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "array_insert".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![a0, a1, a2],
+                })
+            }
+            Func::ArraysZip => {
+                if args.len() > 16 {
+                    return Err(crate::unsupported("expansion", "arrays_zip with more than 16 arguments"));
+                }
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "arrays_zip".into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
                 })
             }
             Func::MakeTimestamp | Func::TryMakeTimestamp => {
@@ -6946,6 +7467,7 @@ mod tests {
             local_scans: 0,
             pending_uploads: Vec::new(),
             import_bytes: 0,
+            insert_map_sort_in_distinct: true,
             enforce_contract: false,
             outer_envs: Vec::new(),
             guard_aliases: HashMap::new(),
@@ -6953,6 +7475,7 @@ mod tests {
             inlined_guards: HashMap::new(),
             fallible_ids: HashSet::new(),
             cte_fallible_cols: HashMap::new(),
+            next_hoist_id: DUMMY_ROW_ID - 1,
         };
         let leaf = builder
             .push_node(PlanNode::Values {

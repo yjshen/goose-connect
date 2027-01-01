@@ -29,7 +29,7 @@ mod url;
 pub(crate) mod vec_util;
 mod vector;
 
-pub use agg::{SparkAggMode, SparkAggPayload};
+pub use agg::{SparkAggMode, SparkAggPayload, SparkFirstLastPayload};
 pub use bitwise::BitGetPayload;
 pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
@@ -37,8 +37,10 @@ pub use cast::{
     parse_spark_timestamp_ntz_str, parse_spark_timestamp_str, resolve_spark_zone,
 };
 pub use complex::{
-    ArrayExtractMode, ArrayExtractPayload, ArrayStructExtractPayload, CollectionSizePayload,
-    CreateMapPayload, MapExtractPayload, PhysTypeTag, StructExtractPayload,
+    ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload, ArrayStructExtractPayload,
+    CollectionSizePayload, ComplexWidenNode, ComplexWidenPayload, CreateMapPayload,
+    MapExtractPayload, MapSortNode, MapSortPayload, PhysTypeTag, SortArrayPayload,
+    StructExtractPayload,
 };
 pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
 #[doc(hidden)]

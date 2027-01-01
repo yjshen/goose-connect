@@ -1,9 +1,9 @@
 {
-  "U-aggregate-call": 11,
+  "U-aggregate-call": 6,
   "U-arithmetic-operands": 32,
   "U-distinct-call": 1,
   "U-field-extract": 1,
-  "U-function-name": 771,
+  "U-function-name": 716,
   "U-generator": 84,
   "U-interval": 651,
   "U-lateral-alias": 15,

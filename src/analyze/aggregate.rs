@@ -13,6 +13,11 @@ enum Clause {
 #[derive(Default)]
 pub(super) struct Grouping {
     pub(super) keys: Vec<(E, Attr)>,
+    key_aliases: Vec<(String, Attr)>,
+    /// Spark `InsertMapSortExpression`: maps each raw GROUP BY key expression whose type
+    /// contains `MAP` to its pre-projected `Func::MapSort` reference, applied to all
+    /// aggregate arguments and FILTER predicates.
+    map_sort_replacements: Vec<(Expr, Expr)>,
     calls: Vec<(Id, AggCall)>,
     tuple: Option<TupleCount>,
     distinct_extrema: Vec<Id>,
@@ -53,6 +58,8 @@ fn function(name: &str) -> Option<AggFunc> {
         "avg" | "mean" => AggFunc::Avg,
         "try_sum" => AggFunc::TrySum,
         "try_avg" => AggFunc::TryAvg,
+        "first" | "first_value" | "any_value" => AggFunc::First { ignore_nulls: false },
+        "last" | "last_value" => AggFunc::Last { ignore_nulls: false },
         _ => return None,
     })
 }
@@ -147,11 +154,30 @@ pub(super) fn key_type(t: &T) -> bool {
         || matches!(t, T::Decimal(p @ 1..=38, s) if *s >= 0 && *s <= *p as i8)
 }
 
+pub(super) fn orderable_key_type(t: &T) -> bool {
+    key_type(t) || (types::is_complex(t) && types::is_orderable_type(t))
+}
+
+pub(super) fn groupable_key_type(t: &T) -> bool {
+    key_type(t) || (types::is_complex(t) && types::is_groupable_type(t))
+}
+
 impl AggFunc {
     pub(super) fn signature(self, arg: Option<&Expr>) -> Option<(T, bool)> {
         match (self, arg) {
             (Self::CountStar, None) | (Self::Count, Some(_)) => Some((T::Long, false)),
-            (Self::Min | Self::Max, Some(x)) if key_type(&x.ty) => Some((x.ty.clone(), true)),
+            (Self::Min | Self::Max, Some(x)) if orderable_key_type(&x.ty) => Some((x.ty.clone(), true)),
+            (Self::First { .. }, Some(x)) => Some((x.ty.clone(), true)),
+            // O(1) fixed-width `spark.last@1`; variable-width / complex `LAST` would require
+            // unbounded O(n) buffering and fails closed as unsupported.
+            (Self::Last { .. }, Some(x))
+                if !matches!(
+                    x.ty,
+                    T::String | T::Binary | T::Array(..) | T::Struct(_) | T::Map(..)
+                ) =>
+            {
+                Some((x.ty.clone(), true))
+            }
             (Self::Sum | Self::TrySum, Some(x)) if types::is_integral(&x.ty) => Some((T::Long, true)),
             (Self::Avg | Self::TryAvg, Some(x)) if types::is_integral(&x.ty) => Some((T::Double, true)),
             (Self::Sum | Self::Avg | Self::TrySum | Self::TryAvg, Some(x)) if types::is_fractional(&x.ty) => {
@@ -204,20 +230,78 @@ fn unalias(e: &E) -> &E {
     if let E::Alias { expr, .. } = e { expr } else { e }
 }
 
+// Replace every subexpression matching a pre-projected GROUP BY `MapSort` key with
+// its sorted slot reference (matching Spark `InsertMapSortExpression.scala:89-108`).
+fn replace_map_sort_expr(e: Expr, repls: &[(Expr, Expr)]) -> Result<Expr> {
+    if repls.is_empty() {
+        return Ok(e);
+    }
+    if let Some((_, target)) = repls.iter().find(|(raw, _)| raw == &e) {
+        return Ok(target.clone());
+    }
+    match e.kind {
+        Kind::Call(b, args) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                let r = replace_map_sort_expr(a.clone(), repls)?;
+                if r != a {
+                    changed = true;
+                }
+                out.push(r);
+            }
+            if changed {
+                b.rebind(out)
+            } else {
+                Ok(Expr { kind: Kind::Call(b, out), ..e })
+            }
+        }
+        Kind::With(id, value, body) => {
+            let v = replace_map_sort_expr(*value, repls)?;
+            let b = replace_map_sort_expr(*body, repls)?;
+            Ok(Expr { kind: Kind::With(id, Box::new(v), Box::new(b)), ..e })
+        }
+        Kind::Guard(id, test, body) => {
+            let b = replace_map_sort_expr(*body, repls)?;
+            Ok(Expr { kind: Kind::Guard(id, test, Box::new(b)), ..e })
+        }
+        Kind::InSubquery { expr, subquery, negated, outer_refs, body_fallible } => {
+            let expr = replace_map_sort_expr(*expr, repls)?;
+            Ok(Expr {
+                kind: Kind::InSubquery {
+                    expr: Box::new(expr),
+                    subquery,
+                    negated,
+                    outer_refs,
+                    body_fallible,
+                },
+                ..e
+            })
+        }
+        _ => Ok(e),
+    }
+}
+
 // A separate COUNT DISTINCT must be determined by the deduplication keys.
 // A direct floating key is valid for COUNT DISTINCT. Do not substitute its
 // normalized zero into a scalar expression that could observe the sign.
-fn from_keys(x: &Expr, keys: &Items, nested: bool) -> Result<Expr> {
-    if let Some((id, _)) = keys.iter().find(|(_, key)| key == x)
-        && !(nested && types::is_fractional(&x.ty))
+// Likewise, never reconstruct a nested expression (e.g. `map_keys(m)`) from
+// a normalized MAP tuple DISTINCT key (`idx >= n_group_keys`).
+fn from_keys(x: &Expr, keys: &Items, n_group_keys: usize, nested: bool) -> Result<Expr> {
+    if let Some((idx, (id, _))) = keys.iter().enumerate().find(|(_, (_, key))| key == x)
+        && !(nested
+            && (types::is_fractional(&x.ty)
+                || (idx >= n_group_keys && types::contains_map(&x.ty))))
     {
         return Ok(Expr { kind: Kind::Ref(*id), ..x.clone() });
     }
     match &x.kind {
         Kind::Lit(_) => Ok(x.clone()),
-        Kind::Call(b, args) => {
-            b.rebind(args.iter().map(|a| from_keys(a, keys, true)).collect::<Result<_>>()?)
-        }
+        Kind::Call(b, args) => b.rebind(
+            args.iter()
+                .map(|a| from_keys(a, keys, n_group_keys, true))
+                .collect::<Result<_>>()?,
+        ),
         _ => Err(unsupported("distinct-call", "aggregate input is not determined by tuple keys")),
     }
 }
@@ -262,6 +346,7 @@ impl Binder<'_> {
             let slot = Expr { kind: Kind::Ref(id), ty: x.ty.clone(), nullable: x.nullable };
             inner.push((id, std::mem::replace(x, slot)));
         }
+        let n_group_keys = inner.len();
         let mut refs = vec![];
         for x in tuple.args {
             let id = self.budget.id()?;
@@ -277,7 +362,7 @@ impl Binder<'_> {
         for (_, c) in calls.iter_mut() {
             match c.func {
                 AggFunc::Count if c.distinct => {
-                    c.arg = Some(from_keys(c.arg.as_ref().unwrap(), &inner, false)?);
+                    c.arg = Some(from_keys(c.arg.as_ref().unwrap(), &inner, n_group_keys, false)?);
                     if let Some(pred) = c.filter.take() {
                         c.filter =
                             Some(partial(AggCall::new(AggFunc::Max, Some(pred), false, None, false)?)?);
@@ -327,7 +412,7 @@ impl Binder<'_> {
                     [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
                 ));
             }
-            if !key_type(&a.ty) {
+            if !orderable_key_type(&a.ty) {
                 return Err(unsupported("aggregate-call", "DISTINCT key type"));
             }
             let x = a.reference();
@@ -412,23 +497,43 @@ impl Binder<'_> {
         let E::Function { name, args, distinct, filter } = e else { unreachable!() };
         let name = name.to_ascii_lowercase();
         let mut func = function(&name).expect("ordinary aggregate");
+        let is_first_last = matches!(func, AggFunc::First { .. } | AggFunc::Last { .. });
         let tuple = *distinct && func == AggFunc::Count && args.len() > 1;
-        if !tuple && args.len() != 1 {
+        if is_first_last {
+            if args.is_empty() || args.len() > 2 {
+                return Err(unsupported("aggregate-call", "expected one or two first/last arguments"));
+            }
+            if args.len() == 2 {
+                match &args[1] {
+                    E::Literal(L::Boolean(b)) => {
+                        func = match func {
+                            AggFunc::First { .. } => AggFunc::First { ignore_nulls: *b },
+                            AggFunc::Last { .. } => AggFunc::Last { ignore_nulls: *b },
+                            other => other,
+                        };
+                    }
+                    _ => {
+                        return Err(plain_analysis("_LEGACY_ERROR_TEMP_1210", [name.clone()]));
+                    }
+                }
+            }
+        } else if !tuple && args.len() != 1 {
             return Err(unsupported("aggregate-call", "expected one aggregate argument"));
         }
-        if args.iter().any(contains) {
+        let value_args = if is_first_last { &args[..1] } else { args.as_slice() };
+        if value_args.iter().any(contains) {
             return Err(analysis("NESTED_AGGREGATE_FUNCTION", []));
         }
         let mut labels = vec![];
         let mut inputs = vec![];
-        if func == AggFunc::Count && matches!(args.as_slice(), [E::Star { target: None, plan_id: None }]) {
+        if func == AggFunc::Count && matches!(value_args, [E::Star { target: None, plan_id: None }]) {
             if *distinct {
                 return Err(unsupported("distinct-call", "COUNT(DISTINCT *)"));
             }
             func = AggFunc::CountStar;
             labels.push("1".into());
         } else {
-            for arg in args {
+            for arg in value_args {
                 let (label, mut x) = self.bind_expr(arg, None)?;
                 labels.push(label);
                 // Use the scalar Spark parser, including its ANSI and hex-float
@@ -437,6 +542,9 @@ impl Binder<'_> {
                     && x.ty == T::String
                 {
                     x = types::implicit_cast(x, &T::Double, &self.rules.ctx)?;
+                }
+                if is_first_last && x.fallible() {
+                    return Err(unsupported("first-last", "fallible first/last input"));
                 }
                 if matches!(func, AggFunc::Min | AggFunc::Max) && types::contains_map(&x.ty) {
                     return Err(analysis(
@@ -448,8 +556,11 @@ impl Binder<'_> {
                         ],
                     ));
                 }
-                if *distinct && !key_type(&x.ty) && x.ty != T::Null {
+                if *distinct && !groupable_key_type(&x.ty) && x.ty != T::Null {
                     return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
+                }
+                if !g.map_sort_replacements.is_empty() {
+                    x = replace_map_sort_expr(x, &g.map_sort_replacements)?;
                 }
                 inputs.push(x);
             }
@@ -466,12 +577,15 @@ impl Binder<'_> {
             if contains(pred) || contains_window(pred) {
                 return Err(unsupported("agg-filter", "aggregate or window in FILTER"));
             }
-            let (text, x) = self.expr(pred)?;
+            let (text, mut x) = self.expr(pred)?;
             if x.produces_draw() {
                 return Err(analysis("INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC", [format!("\"{text}\"")]));
             }
             if x.ty != T::Boolean {
                 return Err(analysis("INVALID_AGGREGATE_FILTER.NOT_BOOLEAN", [format!("\"{text}\"")]));
+            }
+            if !g.map_sort_replacements.is_empty() {
+                x = replace_map_sort_expr(x, &g.map_sort_replacements)?;
             }
             label.push_str(&format!(" FILTER (WHERE {text})"));
             Some(x)
@@ -601,6 +715,14 @@ impl Binder<'_> {
                 let label = if e == key { a.name.clone() } else { self.expr(e)?.0 };
                 return Ok(Some((label, a.reference())));
             }
+        }
+        if g.clause == Clause::Select
+            && let E::Column { name, plan_id: None } = e
+            && let [col] = name.as_slice()
+            && self.lateral.iter().any(|l| l.eq_ignore_ascii_case(col))
+            && let Some((_, a)) = g.key_aliases.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+        {
+            return Ok(Some((col.clone(), a.reference())));
         }
         if let E::Column { name, plan_id } = e {
             let input = self.column(name, *plan_id)?;
@@ -761,6 +883,7 @@ impl Binder<'_> {
             ..Default::default()
         };
         let mut keys = vec![];
+        let mut pre_map_sorts: Vec<(Id, Expr)> = vec![];
         let mut items = vec![];
         // Nested references to SELECT aliases in a key require a separate
         // lateral-alias pass. Direct aliases are handled by group_key.
@@ -779,7 +902,7 @@ impl Binder<'_> {
                 check_names([alias])?;
                 name = alias.clone();
             }
-            if !key_type(&x.ty) || x.produces_draw() {
+            if !groupable_key_type(&x.ty) || x.produces_draw() {
                 return Err(unsupported("aggregate-call", "unsupported grouping key"));
             }
             let mut a = self.attr(name, x.ty.clone(), x.nullable)?;
@@ -787,7 +910,31 @@ impl Binder<'_> {
                 a.qualifier = self.column(name, *plan_id)?.and_then(|c| c.qualifier.clone());
             }
             x.refs(&mut g.key_inputs);
-            keys.push((a.id, x));
+            // Spark `InsertMapSortExpression.scala:89-108`: pre-project `MapSort` on any
+            // GROUP BY key containing `MAP` and propagate its alias into all aggregate
+            // arguments and FILTER predicates.
+            let key_expr = if types::contains_map(&x.ty) {
+                if let Some((_, existing)) =
+                    g.map_sort_replacements.iter().find(|(raw, _)| raw == &x)
+                {
+                    existing.clone()
+                } else {
+                    let raw = x.clone();
+                    let sorted = Func::MapSort.bind(vec![x], &self.rules.ctx)?;
+                    let sorted_id = self.budget.id()?;
+                    let sorted_ref = Expr {
+                        kind: Kind::Ref(sorted_id),
+                        ty: sorted.ty.clone(),
+                        nullable: sorted.nullable,
+                    };
+                    pre_map_sorts.push((sorted_id, sorted));
+                    g.map_sort_replacements.push((raw, sorted_ref.clone()));
+                    sorted_ref
+                }
+            } else {
+                x
+            };
+            keys.push((a.id, key_expr));
             if keep && matches!(unalias(original), E::Literal(L::Int(_))) {
                 // An ordinal changes the GROUP BY key, never the retained SELECT literal.
                 let (label, literal) = self.expr(original)?;
@@ -796,6 +943,13 @@ impl Binder<'_> {
                 g.output.push(output);
             } else if keep {
                 g.output.push(a.clone());
+            }
+            if !group_by_all
+                && let E::Column { name: alias_parts, plan_id: None } = unalias(original)
+                && let [alias_name] = alias_parts.as_slice()
+                && unalias(original) != key
+            {
+                g.key_aliases.push((alias_name.clone(), a.clone()));
             }
             g.keys.push((key.clone(), a));
         }
@@ -912,6 +1066,9 @@ impl Binder<'_> {
                 }
                 self.forbid_subquery = prev_forbid;
             }
+        }
+        if !pre_map_sorts.is_empty() {
+            self.ops.push(Op::Let(Binding::Project(pre_map_sorts)));
         }
         if let Some(tuple) = g.tuple {
             self.expand_tuple(&mut keys, &mut g.calls, tuple)?;

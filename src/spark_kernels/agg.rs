@@ -8,7 +8,7 @@ use goose_function::{
     GroupsAccumulator, ResolveRequest, ResolvedSignature, StateField, UdfArg, UdfError,
     UdfFatalError, UdfRegistryBuilder, UdfValueError,
 };
-use goose_ir::ExternalScalarRef;
+use goose_ir::{ExternalScalarRef, ScalarValue};
 use goose_types::DataType;
 use goose_vector::{AlignedBuffer, FlatVector, MutableBitmap, SelectivityVector, Vector};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
     builder.register_aggregate(Arc::new(SparkSumUdf))?;
     builder.register_aggregate(Arc::new(SparkAvgUdf))?;
+    builder.register_aggregate(Arc::new(SparkFirstUdf))?;
+    builder.register_aggregate(Arc::new(SparkLastUdf))?;
     Ok(())
 }
 
@@ -1367,5 +1369,278 @@ impl GroupsAccumulator for SparkAvgDecimalAcc {
         self.sums.capacity() * size_of::<i128>()
             + self.counts.capacity() * size_of::<i64>()
             + self.overflowed.capacity()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.first@1 and spark.last@1 (ANY type including Variant, respect/ignore nulls)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkFirstLastPayload {
+    pub ignore_nulls: bool,
+}
+
+impl SparkFirstLastPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("serialize first/last payload: {e}"))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("spark.first/last requires non-empty SparkFirstLastPayload".into());
+        }
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid first/last payload: {e}"))
+    }
+}
+
+struct SparkFirstUdf;
+struct SparkLastUdf;
+
+fn restore_first_last(
+    is_last: bool,
+    arg_types: &[DataType],
+    payload: &[u8],
+) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+    let spec = SparkFirstLastPayload::decode(payload)
+        .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+    let [arg] = arg_types else {
+        return Err(UdfFatalError::InvalidPayload(format!(
+            "spark.first/last expects 1 argument, got {}",
+            arg_types.len()
+        ))
+        .into());
+    };
+    let state_ty = if *arg == DataType::Null {
+        DataType::Int32
+    } else {
+        arg.clone()
+    };
+    let facts = AggregateFacts {
+        return_type: state_ty.clone(),
+        nullable: true,
+        state_fields: vec![
+            StateField {
+                name: "val".into(),
+                data_type: state_ty.clone(),
+                nullable: true,
+            },
+            StateField {
+                name: "value_set".into(),
+                data_type: DataType::Boolean,
+                nullable: false,
+            },
+        ],
+        bytes_per_group: 48,
+    };
+    Ok((
+        facts,
+        Arc::new(SparkFirstLastBound {
+            data_type: state_ty,
+            is_last,
+            ignore_nulls: spec.ignore_nulls,
+        }),
+    ))
+}
+
+impl AggregateUdf for SparkFirstUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "first", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        let [arg] = req.argument_types else {
+            return Err(UdfValueError::InvalidArgument(format!(
+                "spark.first expects 1 argument, got {}",
+                req.argument_types.len()
+            ))
+            .into());
+        };
+        let target = if *arg == DataType::Null {
+            DataType::Int32
+        } else {
+            arg.clone()
+        };
+        Ok(ResolvedSignature { argument_types: vec![target] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+            "spark.first requires explicit SparkFirstLastPayload".into(),
+        )))
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        restore_first_last(false, arg_types, payload)
+    }
+}
+
+impl AggregateUdf for SparkLastUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "last", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        let [arg] = req.argument_types else {
+            return Err(UdfValueError::InvalidArgument(format!(
+                "spark.last expects 1 argument, got {}",
+                req.argument_types.len()
+            ))
+            .into());
+        };
+        let target = if *arg == DataType::Null {
+            DataType::Int32
+        } else {
+            arg.clone()
+        };
+        Ok(ResolvedSignature { argument_types: vec![target] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+            "spark.last requires explicit SparkFirstLastPayload".into(),
+        )))
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        restore_first_last(true, arg_types, payload)
+    }
+}
+
+struct SparkFirstLastBound {
+    data_type: DataType,
+    is_last: bool,
+    ignore_nulls: bool,
+}
+
+impl BoundAggregate for SparkFirstLastBound {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(SparkFirstLastAcc {
+            data_type: self.data_type.clone(),
+            is_last: self.is_last,
+            ignore_nulls: self.ignore_nulls,
+            values: Vec::new(),
+            value_set: Vec::new(),
+        })
+    }
+}
+
+struct SparkFirstLastAcc {
+    data_type: DataType,
+    is_last: bool,
+    ignore_nulls: bool,
+    values: Vec<ScalarValue>,
+    value_set: Vec<bool>,
+}
+
+impl GroupsAccumulator for SparkFirstLastAcc {
+    fn resize(&mut self, total_groups: usize) {
+        if total_groups > self.values.len() {
+            let null = ScalarValue::Null(self.data_type.clone());
+            self.values.resize(total_groups, null);
+            self.value_set.resize(total_groups, false);
+        }
+    }
+
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_indices: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let [vec] = args else {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "spark.first/last expected 1 input column, got {}",
+                args.len()
+            ))
+            .into());
+        };
+        let mut step = |row: usize, g: usize| {
+            if !self.is_last && self.value_set[g] {
+                return;
+            }
+            if self.ignore_nulls && vec.is_null(row) {
+                return;
+            }
+            self.values[g] = vec.get_scalar(row);
+            self.value_set[g] = true;
+        };
+        match active {
+            None => {
+                for (row, &gid) in group_indices.iter().enumerate() {
+                    step(row, gid as usize);
+                }
+            }
+            Some(mask) => {
+                for row in mask.iter_selected() {
+                    step(row, group_indices[row] as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_indices: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let [val_vec, set_vec] = states else {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "spark.first/last expected 2 state columns, got {}",
+                states.len()
+            ))
+            .into());
+        };
+        let mut step = |row: usize, g: usize| {
+            let other_set = read_bool_at(set_vec, row);
+            if !other_set {
+                return;
+            }
+            if !self.is_last && self.value_set[g] {
+                return;
+            }
+            self.values[g] = val_vec.get_scalar(row);
+            self.value_set[g] = true;
+        };
+        match active {
+            None => {
+                for (row, &gid) in group_indices.iter().enumerate() {
+                    step(row, gid as usize);
+                }
+            }
+            Some(mask) => {
+                for row in mask.iter_selected() {
+                    step(row, group_indices[row] as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        let val_vec = Vector::from_scalars(&self.data_type, &self.values)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        Ok(vec![val_vec, bool_flat_vector(&self.value_set)])
+    }
+
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        Vector::from_scalars(&self.data_type, &self.values)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()).into())
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<ScalarValue>() + self.value_set.capacity()
     }
 }

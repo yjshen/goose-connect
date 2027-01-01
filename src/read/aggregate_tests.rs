@@ -246,7 +246,7 @@ fn aggregate_admission() {
         ("SELECT count(*) FROM range(3) GROUP BY ROLLUP(id)", "sql-clause"),
         ("SELECT count(DISTINCT id,id),sum(id) FROM range(2)", "distinct-call"),
         ("SELECT count(t.*) FROM range(2) t", "star"),
-        ("SELECT id,first(x) FROM VALUES(1,2) t(id,x) GROUP BY id", "first-last"),
+        ("SELECT id,first(1 DIV x) FROM VALUES(1,2) t(id,x) GROUP BY id", "first-last"),
         ("SELECT count()", "aggregate-call"),
         ("SELECT count(1,2)", "aggregate-call"),
         ("SELECT 1 DIV id FROM range(4) GROUP BY id LIMIT 2", "peer-limit"),

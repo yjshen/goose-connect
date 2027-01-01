@@ -112,6 +112,8 @@ fn default_conf() -> HashMap<String, String> {
         ("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED"),
         ("spark.sql.parquet.int96RebaseModeInRead", "CORRECTED"),
         ("spark.sql.legacy.sizeOfNull", "true"),
+        ("spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled", "true"),
+        ("spark.sql.legacy.negativeIndexInArrayInsert", "false"),
         ("spark.sql.execution.pandas.structHandlingMode", "legacy"),
         ("spark.sql.execution.pandas.convertToArrowArraySafely", "true"),
         ("spark.sql.execution.arrow.enabled", "true"),

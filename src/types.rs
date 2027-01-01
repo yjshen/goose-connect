@@ -84,6 +84,135 @@ pub fn integral_decimal(t: &T) -> Option<(u8, i8)> {
     })
 }
 
+/// Spark `DataType.asNullable`: recursively marks container elements, map values, and struct fields nullable.
+pub fn as_nullable(t: &T) -> T {
+    match t {
+        T::Array(e, _) => T::Array(Box::new(as_nullable(e)), true),
+        T::Map(k, v, _) => T::Map(Box::new(as_nullable(k)), Box::new(as_nullable(v)), true),
+        T::Struct(fields) => T::Struct(
+            fields
+                .iter()
+                .map(|f| crate::ir::Field {
+                    name: f.name.clone(),
+                    ty: as_nullable(&f.ty),
+                    nullable: true,
+                })
+                .collect(),
+        ),
+        _ => t.clone(),
+    }
+}
+
+/// Spark `findTightestCommonType` (NO decimal-vs-decimal or decimal-vs-int/float widening;
+/// struct field names must match case-insensitively).
+/// Under `ansi == true`, `Float` + `Int`/`Long` widens to `Double`; under `ansi == false`,
+/// `Float` + `Int`/`Long` widens to `Float` (matching Spark `TypeCoercionBase.findTightestCommonType`).
+pub fn tightest_common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
+    if a == b {
+        return Some(a.clone());
+    }
+    let rank = |t: &T| match t {
+        T::Byte => Some(1),
+        T::Short => Some(2),
+        T::Int => Some(3),
+        T::Long => Some(4),
+        T::Float => Some(6),
+        T::Double => Some(7),
+        _ => None,
+    };
+    Some(match (a, b) {
+        (T::Null, t) | (t, T::Null) => t.clone(),
+        (T::Array(x, nx), T::Array(y, ny)) => {
+            T::Array(Box::new(tightest_common_type(x, y, ansi)?), *nx || *ny)
+        }
+        (T::Map(k, x, nx), T::Map(l, y, ny)) => T::Map(
+            Box::new(tightest_common_type(k, l, ansi)?),
+            Box::new(tightest_common_type(x, y, ansi)?),
+            *nx || *ny,
+        ),
+        (T::Struct(f1), T::Struct(f2)) if f1.len() == f2.len() => {
+            let mut fields = Vec::with_capacity(f1.len());
+            for (x, y) in f1.iter().zip(f2) {
+                if !x.name.eq_ignore_ascii_case(&y.name) {
+                    return None;
+                }
+                fields.push(crate::ir::Field {
+                    name: x.name.clone(),
+                    ty: tightest_common_type(&x.ty, &y.ty, ansi)?,
+                    nullable: x.nullable || y.nullable,
+                });
+            }
+            T::Struct(fields)
+        }
+        (T::Float, i) | (i, T::Float) if ansi && is_integral(i) => T::Double,
+        // Spark `TypeCoercionHelper.findTightestCommonType`: Integral + Decimal(p, s) -> Decimal(p, s)
+        // when Decimal(p, s) can hold the integral type without precision loss (`p - s >= int_digits`,
+        // where Byte=3, Short=5, Int=10, Long=20).
+        (i, T::Decimal(p, s)) | (T::Decimal(p, s), i)
+            if is_integral(i) && can_upcast(i, &T::Decimal(*p, *s)) =>
+        {
+            T::Decimal(*p, *s)
+        }
+        (x, y) if rank(x).is_some() && rank(y).is_some() => {
+            if rank(x) > rank(y) {
+                x.clone()
+            } else {
+                y.clone()
+            }
+        }
+        (T::Date, T::Timestamp | T::TimestampNtz) => b.clone(),
+        (T::Timestamp | T::TimestampNtz, T::Date) => a.clone(),
+        _ => return None,
+    })
+}
+
+/// Returns true if Spark's `findWiderTypeForTwo` (which promotes strings in Legacy or coerces
+/// string-to-numeric/temporal in ANSI) would coerce `(a, b)` even though our `common_type` cannot.
+pub fn spark_would_coerce_with_string(a: &T, b: &T, ansi: bool) -> bool {
+    if a == b || *a == T::Null || *b == T::Null {
+        return true;
+    }
+    match (a, b) {
+        (T::Array(x, _), T::Array(y, _)) => spark_would_coerce_with_string(x, y, ansi),
+        (T::Map(k1, v1, _), T::Map(k2, v2, _)) => {
+            spark_would_coerce_with_string(k1, k2, ansi)
+                && spark_would_coerce_with_string(v1, v2, ansi)
+        }
+        (T::Struct(f1), T::Struct(f2)) if f1.len() == f2.len() => f1.iter().zip(f2).all(|(x, y)| {
+            x.name.eq_ignore_ascii_case(&y.name)
+                && spark_would_coerce_with_string(&x.ty, &y.ty, ansi)
+        }),
+        (T::String, other) | (other, T::String) => {
+            if ansi {
+                is_numeric(other)
+                    || matches!(other, T::Date | T::Timestamp | T::TimestampNtz | T::Boolean)
+            } else {
+                !is_complex(other) && !matches!(other, T::Binary)
+            }
+        }
+        _ => common_type(a, b, ansi).is_some(),
+    }
+}
+
+/// Structural equality requiring matching struct field names (case-insensitive) while ignoring
+/// container/field nullability flags.
+pub fn same_type_ignore_nullability(a: &T, b: &T) -> bool {
+    match (a, b) {
+        (T::Array(x, _), T::Array(y, _)) => same_type_ignore_nullability(x, y),
+        (T::Map(k1, v1, _), T::Map(k2, v2, _)) => {
+            same_type_ignore_nullability(k1, k2) && same_type_ignore_nullability(v1, v2)
+        }
+        (T::Struct(f1), T::Struct(f2)) => {
+            f1.len() == f2.len()
+                && f1.iter().zip(f2).all(|(x, y)| {
+                    x.name.eq_ignore_ascii_case(&y.name)
+                        && same_type_ignore_nullability(&x.ty, &y.ty)
+                })
+        }
+        _ => a == b,
+    }
+}
+
 /// Spark `findTightestCommonType` + decimal widening, for set ops, CASE and coalesce.
 pub fn common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
     if a == b {
@@ -103,6 +232,20 @@ pub fn common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
         (T::Array(x, nx), T::Array(y, ny)) => T::Array(Box::new(common_type(x, y, ansi)?), *nx || *ny),
         (T::Map(k, x, nx), T::Map(l, y, ny)) => {
             T::Map(Box::new(common_type(k, l, ansi)?), Box::new(common_type(x, y, ansi)?), *nx || *ny)
+        }
+        (T::Struct(f1), T::Struct(f2)) if f1.len() == f2.len() => {
+            let mut fields = Vec::with_capacity(f1.len());
+            for (a, b) in f1.iter().zip(f2) {
+                if !a.name.eq_ignore_ascii_case(&b.name) {
+                    return None;
+                }
+                fields.push(crate::ir::Field {
+                    name: a.name.clone(),
+                    ty: common_type(&a.ty, &b.ty, ansi)?,
+                    nullable: a.nullable || b.nullable,
+                });
+            }
+            T::Struct(fields)
         }
         (T::Float, i) | (i, T::Float) if ansi && is_integral(i) => T::Double,
         (T::Decimal(..), f) | (f, T::Decimal(..)) if is_fractional(f) => T::Double,
@@ -257,6 +400,11 @@ pub fn from_arrow(t: &A) -> Result<T, Status> {
     })
 }
 
+/// Returns true if `t` is a complex (`ARRAY`, `STRUCT`, or `MAP`) type.
+pub fn is_complex(t: &T) -> bool {
+    matches!(t, T::Array(..) | T::Struct(_) | T::Map(..))
+}
+
 /// Returns true if `t` is a `MAP` or recursively contains a `MAP` type.
 pub fn contains_map(t: &T) -> bool {
     match t {
@@ -265,6 +413,186 @@ pub fn contains_map(t: &T) -> bool {
         T::Struct(fields) => fields.iter().any(|f| contains_map(&f.ty)),
         _ => false,
     }
+}
+
+/// Spark `OrderUtils.isOrderable` / `RowOrdering.isOrderable`:
+/// recursively orderable (scalars with valid decimal precision/scale, and `ARRAY`/`STRUCT`
+/// containing no `MAP` anywhere inside).
+pub fn is_orderable_type(t: &T) -> bool {
+    match t {
+        T::Map(..) => false,
+        T::Array(e, _) => is_orderable_type(e),
+        T::Struct(fields) => fields.iter().all(|f| is_orderable_type(&f.ty)),
+        T::Decimal(p, s) => (1..=38).contains(p) && *s >= 0 && *s <= *p as i8,
+        _ => true,
+    }
+}
+
+/// Spark equatable types (`=`, `!=`, `<=>`, `IN`, `JOIN`, `DISTINCT`, `UNION DISTINCT`,
+/// `INTERSECT`, `EXCEPT`, `MIN`, `MAX`): identical to `is_orderable_type` in Spark 4.3.0.
+pub fn is_equatable_type(t: &T) -> bool {
+    is_orderable_type(t)
+}
+
+/// Spark groupable types (`GROUP BY`, `COUNT(DISTINCT ...)`, etc.):
+/// orderable types PLUS `MAP` (and `ARRAY`/`STRUCT` containing `MAP`), provided map keys are orderable.
+pub fn is_groupable_type(t: &T) -> bool {
+    match t {
+        T::Map(k, v, _) => is_orderable_type(k) && is_groupable_type(v),
+        T::Array(e, _) => is_groupable_type(e),
+        T::Struct(fields) => fields.iter().all(|f| is_groupable_type(&f.ty)),
+        T::Decimal(p, s) => (1..=38).contains(p) && *s >= 0 && *s <= *p as i8,
+        _ => true,
+    }
+}
+
+/// Spark `DataType.equalsIgnoreNameAndCompatibleNullability` / positional structural equality
+/// ignoring struct field names and container nullability flags.
+pub fn same_type_ignore_names(a: &T, b: &T) -> bool {
+    match (a, b) {
+        (T::Array(x, _), T::Array(y, _)) => same_type_ignore_names(x, y),
+        (T::Map(k1, v1, _), T::Map(k2, v2, _)) => {
+            same_type_ignore_names(k1, k2) && same_type_ignore_names(v1, v2)
+        }
+        (T::Struct(f1), T::Struct(f2)) => {
+            f1.len() == f2.len()
+                && f1.iter().zip(f2).all(|(x, y)| same_type_ignore_names(&x.ty, &y.ty))
+        }
+        _ => a == b,
+    }
+}
+
+/// Builds a recursive `MapSortNode` descriptor for a Spark type.
+pub fn map_sort_node(ty: &T) -> crate::spark_kernels::MapSortNode {
+    use crate::spark_kernels::MapSortNode;
+    if !contains_map(ty) {
+        return MapSortNode::Pass;
+    }
+    match ty {
+        T::Map(_, v, _) => MapSortNode::Map {
+            value: Box::new(map_sort_node(v)),
+        },
+        T::Array(e, _) => MapSortNode::Array(Box::new(map_sort_node(e))),
+        T::Struct(fields) => MapSortNode::Struct(fields.iter().map(|f| map_sort_node(&f.ty)).collect()),
+        _ => MapSortNode::Pass,
+    }
+}
+
+/// Returns `Some(node)` if `from -> to` is a safe, infallible Spark complex upcast
+/// (checking `resolvableNullability` and forbidding lossy key conversions inside `MAP` keys).
+pub fn complex_widen_node(
+    from: &T,
+    to: &T,
+    in_map_key: bool,
+) -> Option<crate::spark_kernels::ComplexWidenNode> {
+    use crate::spark_kernels::ComplexWidenNode;
+    if from == to || *from == T::Null {
+        return Some(ComplexWidenNode::Pass);
+    }
+    match (from, to) {
+        (T::Array(e1, n1), T::Array(e2, n2)) => {
+            if *n1 && !*n2 {
+                return None;
+            }
+            if **e1 == T::Null {
+                return Some(ComplexWidenNode::Pass);
+            }
+            Some(ComplexWidenNode::Array(Box::new(complex_widen_node(e1, e2, in_map_key)?)))
+        }
+        (T::Struct(f1), T::Struct(f2)) => {
+            if f1.len() != f2.len() {
+                return None;
+            }
+            let mut nodes = Vec::with_capacity(f1.len());
+            for (a, b) in f1.iter().zip(f2) {
+                if a.nullable && !b.nullable {
+                    return None;
+                }
+                nodes.push(complex_widen_node(&a.ty, &b.ty, in_map_key)?);
+            }
+            Some(ComplexWidenNode::Struct(nodes))
+        }
+        (T::Map(k1, v1, n1), T::Map(k2, v2, n2)) => {
+            if *n1 && !*n2 {
+                return None;
+            }
+            if **k1 == T::Null && **v1 == T::Null {
+                return Some(ComplexWidenNode::Pass);
+            }
+            let key = complex_widen_node(k1, k2, true)?;
+            let value = complex_widen_node(v1, v2, in_map_key)?;
+            Some(ComplexWidenNode::Map {
+                key: Box::new(key),
+                value: Box::new(value),
+            })
+        }
+        (T::Byte, T::Short | T::Int | T::Long)
+        | (T::Short, T::Int | T::Long)
+        | (T::Int, T::Long)
+        | (T::Float, T::Double) => Some(ComplexWidenNode::Pass),
+        (T::Byte | T::Short, T::Float) => Some(ComplexWidenNode::IntToFloat32),
+        (T::Int | T::Long, T::Float) if !in_map_key => Some(ComplexWidenNode::IntToFloat32),
+        (T::Byte | T::Short | T::Int, T::Double) => Some(ComplexWidenNode::IntToFloat64),
+        (T::Long, T::Double) if !in_map_key => Some(ComplexWidenNode::IntToFloat64),
+        (T::Byte | T::Short | T::Int | T::Long, T::Decimal(p, s))
+            if (1..=38).contains(p) && *s >= 0 && can_upcast(from, to) =>
+        {
+            Some(ComplexWidenNode::IntToDecimal(*s))
+        }
+        (T::Decimal(p1, s1), T::Decimal(p2, s2))
+            if (1..=38).contains(p1)
+                && (1..=38).contains(p2)
+                && *s1 >= 0
+                && *s2 >= *s1
+                && (*p1 as i16 - *s1 as i16) <= (*p2 as i16 - *s2 as i16) =>
+        {
+            if s1 == s2 {
+                Some(ComplexWidenNode::Pass)
+            } else {
+                Some(ComplexWidenNode::DecimalToDecimal {
+                    from_scale: *s1,
+                    to_scale: *s2,
+                })
+            }
+        }
+        (T::Decimal(p, s), T::Double)
+            if !in_map_key && (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
+        {
+            Some(ComplexWidenNode::DecimalToFloat64)
+        }
+        _ => None,
+    }
+}
+
+/// Merge nullability flags of two structurally identical types (`same_type_ignore_names(a, b)`),
+/// keeping `a`'s struct field names.
+pub fn merge_same_type_nullability(a: &T, b: &T) -> Option<T> {
+    if !same_type_ignore_names(a, b) {
+        return None;
+    }
+    Some(match (a, b) {
+        (T::Array(x, nx), T::Array(y, ny)) => {
+            T::Array(Box::new(merge_same_type_nullability(x, y)?), *nx || *ny)
+        }
+        (T::Map(k1, v1, n1), T::Map(k2, v2, n2)) => T::Map(
+            Box::new(merge_same_type_nullability(k1, k2)?),
+            Box::new(merge_same_type_nullability(v1, v2)?),
+            *n1 || *n2,
+        ),
+        (T::Struct(f1), T::Struct(f2)) => T::Struct(
+            f1.iter()
+                .zip(f2)
+                .map(|(x, y)| {
+                    Some(crate::ir::Field {
+                        name: x.name.clone(),
+                        ty: merge_same_type_nullability(&x.ty, &y.ty)?,
+                        nullable: x.nullable || y.nullable,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        _ => a.clone(),
+    })
 }
 
 /// Arrow type PySpark expects for a Spark type (preserving logical struct field names).
@@ -513,8 +841,15 @@ pub(crate) fn arith_type(op: &str, a: &T, b: &T, ansi: bool) -> Option<T> {
     common_type(a, b, ansi)
 }
 
-/// Common type for comparison operands (Spark ANSI: string vs number/temporal casts the string).
+/// Common type for comparison operands (Spark ANSI: string vs number/temporal casts the string;
+/// complex types use positional sameType or recursive `findTightestCommonType` with NO decimal widening).
 pub(crate) fn compare_type(a: &T, b: &T, ansi: bool) -> Option<T> {
+    if is_complex(a) || is_complex(b) {
+        if is_complex(a) && is_complex(b) && same_type_ignore_names(a, b) {
+            return merge_same_type_nullability(a, b);
+        }
+        return tightest_common_type(a, b, ansi);
+    }
     match (a, b) {
         (s, n) | (n, s) if is_string(s) && is_numeric(n) => {
             Some(if is_integral(n) { T::Long } else { T::Double })

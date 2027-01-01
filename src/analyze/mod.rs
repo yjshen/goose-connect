@@ -34,7 +34,9 @@ impl Rules {
                 "spark.sql.ansi.enabled"
                 | "spark.sql.legacy.sizeOfNull"
                 | "spark.sql.session.timeZone"
-                | "spark.sql.mapKeyDedupPolicy" => {}
+                | "spark.sql.mapKeyDedupPolicy"
+                | "spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled"
+                | "spark.sql.legacy.negativeIndexInArrayInsert" => {}
                 // Accepted for Spark clients. None change logical demand.
                 "spark.sql.optimizer.collapseProjectAlwaysInline"
                 | "spark.sql.optimizer.avoidDoubleFilterEval"
@@ -67,6 +69,14 @@ impl Rules {
                 now,
                 legacy_size_of_null: flag("spark.sql.legacy.sizeOfNull", true)? && mode != Mode::Ansi,
                 map_key_dedup_last_win,
+                insert_map_sort_in_distinct_aggregates: flag(
+                    "spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled",
+                    true,
+                )?,
+                legacy_negative_index_in_array_insert: flag(
+                    "spark.sql.legacy.negativeIndexInArrayInsert",
+                    false,
+                )?,
             },
         })
     }
@@ -898,12 +908,75 @@ fn extract_field(base: Expr, field_name: &str, ctx: &Ctx) -> Result<Expr> {
 }
 
 fn set_scalar(ty: &T) -> bool {
-    aggregate::key_type(ty) || matches!(ty, T::Null | T::Binary)
+    aggregate::groupable_key_type(ty) || matches!(ty, T::Null | T::Binary)
 }
 
-fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
+fn set_ordinal(idx: usize) -> String {
+    match idx + 1 {
+        1 => "first".into(),
+        2 => "second".into(),
+        3 => "third".into(),
+        n => format!("{n}th"),
+    }
+}
+
+fn incompatible_set_col(op: &str, idx: usize, l: &T, r: &T) -> Status {
+    analysis(
+        "INCOMPATIBLE_COLUMN_TYPE",
+        [
+            op.into(),
+            set_ordinal(idx),
+            "second".into(),
+            format!("\"{}\"", types::spark_sql_type(r)),
+            format!("\"{}\"", types::spark_sql_type(l)),
+            String::new(),
+        ],
+    )
+}
+
+fn set_column_type(
+    left: &Stage,
+    right: &Stage,
+    i: usize,
+    op: &str,
+    allow_ignore_struct_names: bool,
+    mode: Mode,
+) -> Result<T> {
     let (l, r) = (&left.output[i], &right.output[i]);
-    let unproved = || unsupported("multi", "unproved UNION column types");
+    let unproved = || unsupported("multi", "unproved set operation column types");
+    let ansi = mode == Mode::Ansi;
+    if types::is_complex(&l.ty) || types::is_complex(&r.ty) {
+        if l.ty == T::Null {
+            return Ok(r.ty.clone());
+        }
+        if r.ty == T::Null {
+            return Ok(l.ty.clone());
+        }
+        if allow_ignore_struct_names && types::same_type_ignore_names(&l.ty, &r.ty) {
+            return Ok(types::merge_same_type_nullability(&l.ty, &r.ty).unwrap());
+        }
+        if !allow_ignore_struct_names && types::same_type_ignore_nullability(&l.ty, &r.ty) {
+            return Ok(types::merge_same_type_nullability(&l.ty, &r.ty).unwrap());
+        }
+        let ty = match types::common_type(&l.ty, &r.ty, ansi) {
+            Some(t) => t,
+            None => {
+                if types::spark_would_coerce_with_string(&l.ty, &r.ty, ansi) {
+                    return Err(unsupported(
+                        "cast-pair",
+                        format!("string coercion between {:?} and {:?} in {op}", l.ty, r.ty),
+                    ));
+                }
+                return Err(incompatible_set_col(op, i, &l.ty, &r.ty));
+            }
+        };
+        if types::complex_widen_node(&l.ty, &ty, false).is_none()
+            || types::complex_widen_node(&r.ty, &ty, false).is_none()
+        {
+            return Err(unsupported("cast-pair", format!("widen {:?} and {:?} in {op}", l.ty, r.ty)));
+        }
+        return Ok(ty);
+    }
     if !set_scalar(&l.ty) || !set_scalar(&r.ty) {
         return Err(unproved());
     }
@@ -912,7 +985,7 @@ fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
     {
         return Ok(if mode == Mode::Ansi { T::Long } else { T::String });
     }
-    let ty = types::common_type(&l.ty, &r.ty, mode == Mode::Ansi).ok_or_else(unproved)?;
+    let ty = types::common_type(&l.ty, &r.ty, ansi).ok_or_else(unproved)?;
     if l.ty != r.ty && l.ty != T::Null && r.ty != T::Null {
         match &ty {
             // Only exact decimal widening; never reduce scale at precision 38.
@@ -924,6 +997,10 @@ fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
         }
     }
     Ok(ty)
+}
+
+fn union_type(left: &Stage, right: &Stage, i: usize, mode: Mode) -> Result<T> {
+    set_column_type(left, right, i, "UNION", true, mode)
 }
 
 impl Binder<'_> {
@@ -995,10 +1072,10 @@ impl Binder<'_> {
                     let children = self.children(left, right, depth, false)?;
                     self.set_node(children, all, by_name, allow_missing, plan_id, spine.sort.take())?;
                 }
-                Node::SetOp { op: op @ (ir::SetOpKind::Intersect | ir::SetOpKind::Except), left, right, .. } => {
-                    let op_name = if op == ir::SetOpKind::Intersect { "INTERSECT" } else { "EXCEPT" };
+                Node::SetOp { op: op @ (ir::SetOpKind::Intersect | ir::SetOpKind::Except), all, left, right, .. } => {
+                    let is_intersect = op == ir::SetOpKind::Intersect;
                     let children = self.children(left, right, depth, false)?;
-                    self.reject_intersect_except(op_name, children)?;
+                    self.intersect_except(is_intersect, all, children, plan_id, spine.sort.take())?;
                 }
                 Node::Join { left, right, kind, on, using, natural } => {
                     let children = self.children(left, right, depth, true)?;
@@ -1557,47 +1634,206 @@ impl Binder<'_> {
         }
         let ansi = self.rules.ctx.mode == Mode::Ansi;
         for (idx, (l, r)) in left.iter().zip(right).enumerate() {
+            let allow_ignore = op == "UNION" && types::same_type_ignore_names(&l.ty, &r.ty);
             if (types::contains_map(&l.ty) || types::contains_map(&r.ty))
+                && !allow_ignore
                 && scalar::collection_common_type(&l.ty, &r.ty, ansi).is_none()
             {
-                let ord = match idx + 1 {
-                    1 => "first".into(),
-                    2 => "second".into(),
-                    3 => "third".into(),
-                    n => format!("{n}th"),
-                };
-                return Err(analysis(
-                    "INCOMPATIBLE_COLUMN_TYPE",
-                    [
-                        op.into(),
-                        ord,
-                        "second".into(),
-                        format!("\"{}\"", types::spark_sql_type(&r.ty)),
-                        format!("\"{}\"", types::spark_sql_type(&l.ty)),
-                        String::new(),
-                    ],
-                ));
+                return Err(incompatible_set_col(op, idx, &l.ty, &r.ty));
             }
         }
         Ok(())
     }
 
     #[inline(never)]
-    fn reject_intersect_except(&self, op: &str, children: Box<[Analyzed; 2]>) -> Result<()> {
-        let [l, r] = *children;
-        let has_map = l.stage.output.iter().chain(&r.stage.output).any(|a| types::contains_map(&a.ty));
-        if has_map {
-            self.check_set_map_compat(op, &l.stage.output, &r.stage.output)?;
-            for a in l.stage.output.iter().chain(&r.stage.output) {
-                if types::contains_map(&a.ty) {
-                    return Err(analysis(
-                        "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE",
-                        [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
-                    ));
+    fn intersect_except(
+        &mut self,
+        is_intersect: bool,
+        all: bool,
+        children: Box<[Analyzed; 2]>,
+        plan_id: Option<i64>,
+        sort: Option<Sort>,
+    ) -> Result<()> {
+        let op = if is_intersect { "INTERSECT" } else { "EXCEPT" };
+        let [left_a, right_a] = *children;
+        let (mut left, mut right) = (Box::new(left_a.stage), Box::new(right_a.stage));
+        if left.output.len() != right.output.len() {
+            return Err(analysis(
+                "NUM_COLUMNS_MISMATCH",
+                [op.into(), left.output.len().to_string(), "second".into(), right.output.len().to_string()],
+            ));
+        }
+        if left.output.is_empty() {
+            return Err(unsupported("empty-project", "zero-width set operation"));
+        }
+        self.check_set_map_compat(op, &left.output, &right.output)?;
+        for a in left.output.iter().chain(&right.output) {
+            if types::contains_map(&a.ty) {
+                return Err(analysis(
+                    "UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE",
+                    [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
+                ));
+            }
+        }
+        let types = (0..left.output.len())
+            .map(|i| set_column_type(&left, &right, i, op, false, self.rules.ctx.mode))
+            .collect::<Result<Vec<_>>>()?;
+        if types.iter().any(|t| !place::join_key_type(t)) {
+            return Err(unsupported("multi", "set or CTE"));
+        }
+        let vis_len = left.output.len();
+        // Spark `Intersect.output` sets `nullable = left.nullable && right.nullable` (for any
+        // non-nullable right column, left NULLs can never match under `<=>`). Filter left with
+        // `IS NOT NULL` and refine `left.output[i].nullable = false` before the LeftSemi join.
+        if is_intersect {
+            for i in 0..vis_len {
+                if left.output[i].nullable && !right.output[i].nullable {
+                    let pred = Func::IsNotNull
+                        .bind(vec![left.output[i].reference()], &self.rules.ctx)?;
+                    left.ops.push(Op::Filter(pred));
+                    left.output[i].nullable = false;
                 }
             }
         }
-        Err(unsupported("multi", "set or CTE"))
+        // Separate internal comparison widening from visible result schema when left and right
+        // only differ in nested nullability (e.g. `array(1,2) EXCEPT array(1,NULL)` preserves
+        // left's `containsNull = false`). When true widening occurs (e.g. `INT -> BIGINT`),
+        // cast the visible column itself to match Spark.
+        let mut left_key_ids = Vec::with_capacity(vis_len);
+        let mut left_casts = vec![];
+        let mut left_suffix_keys = vec![];
+        for (i, ty) in types.iter().enumerate() {
+            let attr = &mut left.output[i];
+            if attr.ty == *ty {
+                left_key_ids.push(attr.id);
+            } else if types::same_type_ignore_nullability(&attr.ty, ty) {
+                let cast = types::implicit_cast(attr.reference(), ty, &self.rules.ctx)?;
+                let key_id = self.budget.id()?;
+                left_casts.push((key_id, cast));
+                left_suffix_keys.push(Attr {
+                    id: key_id,
+                    name: format!("_setop_lk{i}"),
+                    ty: ty.clone(),
+                    nullable: attr.nullable,
+                    qualifier: None,
+                });
+                left_key_ids.push(key_id);
+            } else {
+                let cast = types::implicit_cast(attr.reference(), ty, &self.rules.ctx)?;
+                attr.id = self.budget.id()?;
+                attr.ty = ty.clone();
+                attr.nullable = cast.nullable;
+                attr.qualifier = None;
+                left_casts.push((attr.id, cast));
+                left_key_ids.push(attr.id);
+            }
+        }
+        if !left_casts.is_empty() {
+            left.ops.push(Op::Let(Binding::Project(left_casts)));
+            left.output.extend(left_suffix_keys);
+        }
+        let mut right_casts = vec![];
+        for (attr, ty) in right.output.iter_mut().zip(&types) {
+            if attr.ty != *ty {
+                let cast = types::implicit_cast(attr.reference(), ty, &self.rules.ctx)?;
+                attr.id = self.budget.id()?;
+                attr.ty = ty.clone();
+                attr.nullable = cast.nullable;
+                attr.qualifier = None;
+                right_casts.push((attr.id, cast));
+            }
+        }
+        if !right_casts.is_empty() {
+            right.ops.push(Op::Let(Binding::Project(right_casts)));
+        }
+        let mut on = Vec::with_capacity(vis_len + usize::from(all));
+        for i in 0..vis_len {
+            on.push(JoinCond {
+                left: left_key_ids[i],
+                right: right.output[i].id,
+                null_safe: true,
+                ty: types[i].clone(),
+            });
+        }
+        if all {
+            let mut rn_ids = [0; 2];
+            for (side, child) in [&mut left, &mut right].into_iter().enumerate() {
+                let part: Vec<Expr> = if side == 0 {
+                    left_key_ids
+                        .iter()
+                        .zip(&types)
+                        .enumerate()
+                        .map(|(i, (&id, ty))| Expr {
+                            kind: Kind::Ref(id),
+                            ty: ty.clone(),
+                            nullable: child.output[i].nullable,
+                        })
+                        .collect()
+                } else {
+                    child.output[..vis_len].iter().map(Attr::reference).collect()
+                };
+                let rn_id = self.budget.id()?;
+                child.ops.push(Op::Window {
+                    partition: part,
+                    order: vec![],
+                    calls: vec![(
+                        rn_id,
+                        WindowCall {
+                            func: WindowFunc::RowNumber,
+                            args: vec![],
+                            frame: None,
+                            filter: None,
+                            ignore_nulls: false,
+                            ty: T::Long,
+                            nullable: false,
+                        },
+                    )],
+                });
+                child.output.push(Attr {
+                    id: rn_id,
+                    name: "_setop_rn".into(),
+                    ty: T::Long,
+                    nullable: false,
+                    qualifier: None,
+                });
+                rn_ids[side] = rn_id;
+            }
+            on.push(JoinCond {
+                left: rn_ids[0],
+                right: rn_ids[1],
+                null_safe: false,
+                ty: T::Long,
+            });
+        }
+        let mut remapped: HashMap<Id, Id> = HashMap::new();
+        let mut columns = Vec::with_capacity(vis_len);
+        for a in &left.output[..vis_len] {
+            let id = match remapped.get(&a.id) {
+                Some(&id) => id,
+                None => {
+                    let id = self.budget.id()?;
+                    remapped.insert(a.id, id);
+                    id
+                }
+            };
+            columns.push(Attr { id, ..a.clone() });
+        }
+        let kind = if is_intersect { JoinKind::LeftSemi } else { JoinKind::LeftAnti };
+        self.output = columns.clone();
+        self.input = Some(Input::Join {
+            kind,
+            left,
+            right,
+            on,
+            filter: None,
+            columns,
+            split: vis_len,
+            rows: None,
+        });
+        if !all {
+            self.distinct()?;
+        }
+        self.finish_node(plan_id, sort, false)
     }
 
     fn set_node(
@@ -2068,7 +2304,12 @@ impl Binder<'_> {
             }
         }
         // Spark merges nested fields by name; only flat scalars are aligned here.
-        if left.output.iter().chain(&right.output).any(|a| !set_scalar(&a.ty)) {
+        if left
+            .output
+            .iter()
+            .chain(&right.output)
+            .any(|a| types::is_complex(&a.ty) || !set_scalar(&a.ty))
+        {
             return Err(unsupported("multi", "unionByName with a non-scalar column"));
         }
         let mut matched = vec![false; right.output.len()];
@@ -2911,9 +3152,6 @@ impl Binder<'_> {
                     ],
                 ));
             }
-            if matches!(key_ty, T::Array(..) | T::Struct(_)) {
-                return Err(unsupported("sort-key", "ORDER BY on complex type"));
-            }
             keys.push(SortKey { id, desc: k.desc, first: k.nulls_first.unwrap_or(!k.desc) });
         }
         Ok(())
@@ -3369,6 +3607,63 @@ impl Binder<'_> {
         Ok((label, expr))
     }
 
+    #[inline(never)]
+    fn bind_arrays_zip_call(
+        &mut self,
+        args: &[E],
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        let mut bound_args = Vec::with_capacity(args.len());
+        let mut arg_labels = Vec::with_capacity(args.len());
+        let mut options = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let (expr_label, x) = self.scoped_expr(arg, group.as_deref_mut())?;
+            let derived = match arg {
+                E::Column { name, .. } => name.last().cloned().unwrap_or_else(|| i.to_string()),
+                E::Alias { name, .. } => name.clone(),
+                E::Function { name, args: fargs, .. } if name == "$dot" && fargs.len() == 2 => {
+                    match &fargs[1] {
+                        E::Literal(L::String(f)) => f.clone(),
+                        _ => i.to_string(),
+                    }
+                }
+                _ => match &x.kind {
+                    Kind::Call(b, _)
+                        if matches!(b.def.id, Func::StructExtract | Func::ArrayStructExtract) =>
+                    {
+                        b.params
+                            .options
+                            .iter()
+                            .find(|(k, _)| k == "name")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| i.to_string())
+                    }
+                    Kind::Call(b, cargs)
+                        if b.def.id == Func::Subscript
+                            && cargs.len() == 2
+                            && matches!(cargs[0].ty, T::Map(..)) =>
+                    {
+                        match &cargs[1].kind {
+                            Kind::Lit(L::String(k)) => k.clone(),
+                            _ => i.to_string(),
+                        }
+                    }
+                    _ => i.to_string(),
+                },
+            };
+            options.push(("field".into(), derived));
+            arg_labels.push(expr_label);
+            bound_args.push(x);
+        }
+        let label = format!("arrays_zip({})", arg_labels.join(", "));
+        let expr = Func::ArraysZip.definition().bind_with(
+            bound_args,
+            Params { options, ..Params::default() },
+            &self.rules.ctx,
+        )?;
+        Ok((label, expr))
+    }
+
     fn bind_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
@@ -3680,6 +3975,9 @@ impl Binder<'_> {
                 if name == "named_struct" {
                     return self.bind_named_struct_call(args, group);
                 }
+                if name == "arrays_zip" {
+                    return self.bind_arrays_zip_call(args, group);
+                }
                 if name == "format_string" && args.is_empty() {
                     return Err(plain_analysis(
                         "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -3857,6 +4155,7 @@ impl Binder<'_> {
                     ("round", [x]) => format!("round({x}, 0)"),
                     ("substring" | "substr", [s, p]) => format!("{name}({s}, {p}, 2147483647)"),
                     ("unary_minus", [a]) => format!("(- {a})"),
+                    ("sort_array", [a]) => format!("sort_array({a}, true)"),
                     ("[]", [base, key]) => format!("{base}[{key}]"),
                     _ => format!("{name}({})", names.join(", ")),
                 };
@@ -3942,8 +4241,38 @@ impl Binder<'_> {
                     return Err(unsupported("in-subquery", "IN subquery must return 1 column"));
                 }
                 let rhs_ty = sub.output[0].ty.clone();
-                let common = types::common_type(&lhs.ty, &rhs_ty, self.rules.ctx.mode == Mode::Ansi)
-                    .ok_or_else(|| unsupported("in-subquery", "incompatible IN subquery types"))?;
+                let ansi = self.rules.ctx.mode == Mode::Ansi;
+                let common = if types::is_complex(&lhs.ty) || types::is_complex(&rhs_ty) {
+                    types::compare_type(&lhs.ty, &rhs_ty, ansi)
+                        .or_else(|| types::common_type(&lhs.ty, &rhs_ty, ansi))
+                } else if !ansi
+                    && ((types::is_string(&lhs.ty)
+                        && (types::is_numeric(&rhs_ty)
+                            || matches!(rhs_ty, T::Date | T::Timestamp | T::TimestampNtz)))
+                        || (types::is_string(&rhs_ty)
+                            && (types::is_numeric(&lhs.ty)
+                                || matches!(lhs.ty, T::Date | T::Timestamp | T::TimestampNtz))))
+                {
+                    // Legacy Spark `InConversion` promotes string+numeric/temporal to String
+                    // (`'01' IN (SELECT 1)` -> `'01' IN ('1')` -> false;
+                    //  `'2024-01-01' IN (SELECT DATE '2024-01-01')` -> true).
+                    Some(T::String)
+                } else if ansi {
+                    types::compare_type(&lhs.ty, &rhs_ty, true)
+                } else {
+                    types::common_type(&lhs.ty, &rhs_ty, false)
+                }
+                .ok_or_else(|| unsupported("in-subquery", "incompatible IN subquery types"))?;
+                if types::contains_map(&common) {
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+                        [
+                            format!("\"({lhs_lbl} IN (listquery()))\""),
+                            "`insubquery`".into(),
+                            format!("\"{}\"", types::spark_sql_type(&common)),
+                        ],
+                    ));
+                }
                 if !place::join_key_type(&common) && !matches!(common, T::Date | T::Timestamp | T::Null) {
                     return Err(unsupported("in-subquery", "unsupported IN subquery key type"));
                 }
@@ -4490,15 +4819,53 @@ fn expand(
         }
         budget.charge(a.len())?;
         if name == "in" {
-            // IN coerces the whole list together before sharing its search key.
+            // IN validates type compatibility across the whole list BEFORE checking MAP ordering,
+            // matching Spark (`map(1,1) IN (1)` -> `DATA_DIFF_TYPES`; `map(1,1) IN (map(1,1))` ->
+            // `INVALID_ORDERING_TYPE`). When Spark allows string coercion we don't execute yet
+            // (e.g. `array(1) IN (array('1'))`), fail closed as `unsupported`, never a fake error.
+            let ansi = ctx.mode == Mode::Ansi;
+            let any_complex = a.iter().any(|x| types::is_complex(&x.ty));
             let ty = a.iter().try_fold(T::Null, |t, x| {
-                let common = if ctx.mode == Mode::Ansi {
+                let common = if types::is_complex(&t) || types::is_complex(&x.ty) {
+                    // Spark `InConversion` uses `findWiderTypeWithoutStringPromotion` (which
+                    // includes Decimal widening, e.g. `array(1.1) IN (array(1.10))`), plus
+                    // positional sameType for identical struct element types.
+                    types::compare_type(&t, &x.ty, ansi)
+                        .or_else(|| types::common_type(&t, &x.ty, ansi))
+                } else if ansi {
                     types::compare_type(&t, &x.ty, true)
                 } else {
                     types::common_type(&t, &x.ty, false)
                 };
-                common.ok_or_else(|| unsupported("comparison", "IN list types"))
+                match common {
+                    Some(c) => Ok(c),
+                    None if any_complex && types::spark_would_coerce_with_string(&t, &x.ty, ansi) => {
+                        Err(unsupported("cast-pair", "IN list complex string coercion"))
+                    }
+                    None if any_complex => {
+                        let list = a
+                            .iter()
+                            .map(|e| format!("\"{}\"", types::spark_sql_type(&e.ty)))
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        Err(analysis(
+                            "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                            [format!("\"{call_label}\""), "`in`".into(), format!("({list})")],
+                        ))
+                    }
+                    None => Err(unsupported("comparison", "IN list types")),
+                }
             })?;
+            if types::contains_map(&ty) {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+                    [
+                        format!("\"{call_label}\""),
+                        "`in`".into(),
+                        format!("\"{}\"", types::spark_sql_type(&ty)),
+                    ],
+                ));
+            }
             a = a.into_iter().map(|x| types::implicit_cast(x, &ty, ctx)).collect::<Result<_>>()?;
         }
         let id = budget.id()?;
@@ -4741,13 +5108,17 @@ mod tests {
             "SELECT '1' UNION ALL SELECT 2",
             "SELECT CAST(NULL AS DECIMAL(38, 20)) UNION ALL SELECT CAST(NULL AS DECIMAL(38, 0))",
             "SELECT 1.0 UNION ALL SELECT 1e0",
+        ] {
+            let err = bind(sql).err().expect(sql);
+            assert_eq!(err.code(), tonic::Code::Unimplemented, "{sql}: {err}");
+        }
+        for sql in [
             "SELECT array(1) UNION ALL SELECT array(2)",
             "SELECT array(1) UNION SELECT array(2)",
             "SELECT 1 INTERSECT SELECT 1",
             "SELECT 1 EXCEPT ALL SELECT 1",
         ] {
-            let err = bind(sql).err().expect(sql);
-            assert_eq!(err.code(), tonic::Code::Unimplemented, "{sql}: {err}");
+            assert!(bind(sql).is_ok(), "{sql}: {:?}", bind(sql).err());
         }
     }
 

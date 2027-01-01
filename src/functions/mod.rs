@@ -154,6 +154,17 @@ pub enum Func {
     RegexpExtractAll,
     JsonArrayLength,
     JsonObjectKeys,
+    MapContainsKey,
+    MapKeys,
+    MapValues,
+    MapEntries,
+    ArrayContains,
+    Reverse,
+    SortArray,
+    Slice,
+    ArrayInsert,
+    ArraysZip,
+    MapSort,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,7 +358,8 @@ const fn scalar(
             | Func::Concat
             | Func::Array
             | Func::Struct
-            | Func::Map => (arity, usize::MAX),
+            | Func::Map
+            | Func::ArraysZip => (arity, usize::MAX),
             Func::Round
             | Func::BRound
             | Func::Ceil
@@ -376,7 +388,8 @@ const fn scalar(
             | Func::VectorNorm
             | Func::VectorNormalize
             | Func::ParseUrl
-            | Func::Locate => (arity, arity + 1),
+            | Func::Locate
+            | Func::SortArray => (arity, arity + 1),
             Func::Rand | Func::Randn => (0, 1),
             Func::UnixTimestamp => (0, 2),
             Func::MakeTimestamp | Func::TryMakeTimestamp => (1, 7),
@@ -503,6 +516,16 @@ const fn scalar(
                 | Func::RegexpExtractAll
                 | Func::JsonArrayLength
                 | Func::JsonObjectKeys
+                | Func::MapContainsKey
+                | Func::MapKeys
+                | Func::MapValues
+                | Func::MapEntries
+                | Func::ArrayContains
+                | Func::Reverse
+                | Func::SortArray
+                | Func::Slice
+                | Func::ArrayInsert
+                | Func::ArraysZip
                 | Func::BitCount
                 | Func::BitGet
                 | Func::ShiftLeft
@@ -786,6 +809,41 @@ const TABLE: &[FuncDef] = {
             Never,
             &[],
         ),
+        scalar(bind_map_contains_key, F::MapContainsKey, "map_contains_key", 2, true, StrictRight, Never, &[]),
+        scalar(bind_map_keys, F::MapKeys, "map_keys", 1, true, Always, Never, &[]),
+        scalar(bind_map_values, F::MapValues, "map_values", 1, true, Always, Never, &[]),
+        scalar(bind_map_entries, F::MapEntries, "map_entries", 1, true, Always, Never, &[]),
+        scalar(bind_array_contains, F::ArrayContains, "array_contains", 2, true, StrictRight, Never, &[]),
+        scalar(bind_reverse, F::Reverse, "reverse", 1, true, Always, Never, &[]),
+        scalar(bind_sort_array, F::SortArray, "sort_array", 1, true, StrictRight, Never, &[]),
+        scalar(
+            bind_slice,
+            F::Slice,
+            "slice",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_PARAMETER_VALUE.START", Ex::Runtime),
+                ("INVALID_PARAMETER_VALUE.LENGTH", Ex::Runtime),
+            ],
+        ),
+        scalar(
+            bind_array_insert,
+            F::ArrayInsert,
+            "array_insert",
+            3,
+            false,
+            StrictRight,
+            Bound,
+            &[
+                ("INVALID_INDEX_OF_ZERO", Ex::Runtime),
+                ("COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION", Ex::Runtime),
+            ],
+        ),
+        scalar(bind_arrays_zip, F::ArraysZip, "arrays_zip", 0, false, Always, Never, &[]),
+        scalar(bind_map_sort, F::MapSort, "$map_sort", 1, true, Always, Never, &[]),
         scalar(bind_now, F::CurrentTimestamp, "current_timestamp", 0, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentDate, "current_date", 0, false, Always, Never, &[]),
         scalar(bind_bit_count, F::BitCount, "bit_count", 1, true, Always, Never, &[]),
@@ -893,7 +951,16 @@ const TABLE: &[FuncDef] = {
         scalar(bind_left_right, F::Left, "left", 2, true, StrictRight, Never, &[]),
         scalar(bind_left_right, F::Right, "right", 2, true, StrictRight, Never, &[]),
         scalar(bind_replace, F::Replace, "replace", 2, true, StrictRight, Never, &[]),
-        scalar(bind_concat, F::Concat, "concat", 0, true, StrictRight, Never, &[]),
+        scalar(
+            bind_concat,
+            F::Concat,
+            "concat",
+            0,
+            false,
+            StrictRight,
+            Bound,
+            &[("COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION", Ex::Runtime)],
+        ),
         scalar(bind_trim, F::Trim, "trim", 1, true, StrictRight, Never, &[]),
         scalar(bind_trim, F::BTrim, "btrim", 1, true, StrictRight, Never, &[]),
         scalar(bind_trim, F::LTrim, "ltrim", 1, true, StrictRight, Never, &[]),
@@ -1200,6 +1267,7 @@ const TABLE: &[FuncDef] = {
         operator("last", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("first_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("last_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
+        operator("any_value", FuncKind::Aggregate(AggregateKind::FirstLast)),
         operator("sum", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("try_sum", FuncKind::Aggregate(AggregateKind::Ordinary)),
         operator("count", FuncKind::Aggregate(AggregateKind::Ordinary)),
@@ -1760,6 +1828,23 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
         }
         // Check Spark `Cast.canCast` / `resolvableNullability` (`Cast.scala:173-220`) recursively.
+        if let Some(widen) = types::complex_widen_node(&x.ty, t, false) {
+            let nullable = x.nullable;
+            let body = if widen.is_noop() {
+                Arg(0)
+            } else {
+                Fn("spark_complex_widen", vec![Arg(0)])
+            };
+            return Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                body,
+                false,
+            );
+        }
         enum ComplexCastCheck {
             Noop,
             Disallowed,
@@ -2180,9 +2265,7 @@ pub fn lookup(name: &str) -> Result<FuncDef> {
     }
     let message = format!("function {name}");
     Err(match name {
-        "array_repeat" | "array_contains" | "map_keys" | "map_values" => {
-            unsupported("collection-call", message)
-        }
+        "array_repeat" => unsupported("collection-call", message),
         _ => FuncKind::Scalar.reject(name),
     })
 }
@@ -2360,6 +2443,8 @@ impl FuncDef {
                         | Func::ToBinary
                         | Func::TryToBinary
                         | Func::ToCharNum
+                        | Func::SortArray
+                        | Func::ArraysZip
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -2512,7 +2597,7 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 
     if types::contains_map(&a[0].ty) || types::contains_map(&a[1].ty) {
         let fn_name = if n == "==" { "=" } else { n };
-        if find_tightest_common_type(&a[0].ty, &a[1].ty, ansi).is_none() {
+        if types::compare_type(&a[0].ty, &a[1].ty, ansi).is_none() {
             return Err(analysis(
                 "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
                 [
@@ -2533,15 +2618,34 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
         ));
     }
 
-    let t = types::compare_type(&a[0].ty, &a[1].ty, ansi)
-        .ok_or_else(|| unsupported("comparison", "comparison"))?;
+    let t = match types::compare_type(&a[0].ty, &a[1].ty, ansi) {
+        Some(t) => t,
+        None if types::is_complex(&a[0].ty) || types::is_complex(&a[1].ty) => {
+            let fn_name = if n == "==" { "=" } else { n };
+            return Err(analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+                [
+                    format!("\"{fn_name}\""),
+                    format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+                    format!("\"{}\"", types::spark_sql_type(&a[1].ty)),
+                ],
+            ));
+        }
+        None => return Err(unsupported("comparison", "comparison")),
+    };
+    let complex_ok = if matches!(d.id, Func::Eq | Func::Ne | Func::NullSafe) {
+        types::is_equatable_type(&t)
+    } else {
+        types::is_orderable_type(&t)
+    };
     if !is_numeric(&t)
         && !matches!(
             t,
             T::Null | T::String | T::Binary | T::Boolean | T::Date | T::Timestamp | T::TimestampNtz
         )
+        && !complex_ok
     {
-        return Err(unsupported("comparison-type", "comparison type"));
+        return Err(unsupported("comparison", "comparison type"));
     }
     for x in &mut a {
         *x = cast(std::mem::replace(x, Expr::null(T::Null)), &t, ctx)?
@@ -4375,6 +4479,7 @@ fn can_implicit_cast_to(from: &T, to: &T, ansi: bool) -> bool {
     if ansi {
         match (from, to) {
             (T::String, other) if is_atomic(other) => true,
+            (other, T::String) if is_atomic(other) && !matches!(other, T::Binary) => true,
             (a, b) if is_numeric(a) && is_numeric(b) => true,
             (a, b) if is_datetime(a) && is_datetime(b) => true,
             _ => false,
@@ -5073,6 +5178,412 @@ fn bind_array_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx
     d.finish(a, params, ty, nullable, ctx, Fn("spark_array_struct_extract", vec![Arg(0)]), false)
 }
 
+fn find_wider_type_without_string_promotion(a: &T, b: &T, ansi: bool) -> Option<T> {
+    if let Some(t) = find_tightest_common_type(a, b, ansi) {
+        return Some(t);
+    }
+    if let Some(t) = find_wider_type_for_decimal(a, b) {
+        return Some(t);
+    }
+    match (a, b) {
+        (T::Array(x, nx), T::Array(y, ny)) => Some(T::Array(
+            Box::new(find_wider_type_without_string_promotion(x, y, ansi)?),
+            *nx || *ny,
+        )),
+        (T::Map(k1, v1, n1), T::Map(k2, v2, n2)) => Some(T::Map(
+            Box::new(find_wider_type_without_string_promotion(k1, k2, ansi)?),
+            Box::new(find_wider_type_without_string_promotion(v1, v2, ansi)?),
+            *n1 || *n2,
+        )),
+        (T::Struct(f1), T::Struct(f2)) if f1.len() == f2.len() => {
+            let mut fields = Vec::with_capacity(f1.len());
+            for (x, y) in f1.iter().zip(f2) {
+                if !x.name.eq_ignore_ascii_case(&y.name) {
+                    return None;
+                }
+                fields.push(crate::ir::Field {
+                    name: x.name.clone(),
+                    ty: find_wider_type_without_string_promotion(&x.ty, &y.ty, ansi)?,
+                    nullable: x.nullable || y.nullable,
+                });
+            }
+            Some(T::Struct(fields))
+        }
+        _ => None,
+    }
+}
+
+fn bind_map_sort(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !types::contains_map(&a[0].ty) {
+        return Err(Status::internal("map_sort requires a type containing MAP"));
+    }
+    let ty = a[0].ty.clone();
+    let nullable = a[0].nullable;
+    d.finish(a, params, ty, nullable, ctx, Fn("spark_map_sort", vec![Arg(0)]), false)
+}
+
+fn bind_map_contains_key(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[1].ty == T::Null {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.NULL_TYPE",
+            ["\"map_contains_key\"".into(), "`map_contains_key`".into()],
+        ));
+    }
+    let T::Map(kt, vt, vcn) = a[0].ty.clone() else {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES",
+            [
+                "\"map_contains_key\"".into(),
+                "`map_contains_key`".into(),
+                "\"MAP\"".into(),
+                sql_type(&a[0].ty),
+                sql_type(&a[1].ty),
+            ],
+        ));
+    };
+    // Spark MapContainsKey uses non-ANSI TypeCoercion.findWiderTypeWithoutStringPromotionForTwo
+    // (Int + Float -> Float even under ANSI, Decimal widening allowed, struct field names must match).
+    let Some(common_k) = find_wider_type_without_string_promotion(&kt, &a[1].ty, false) else {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES",
+            [
+                "\"map_contains_key\"".into(),
+                "`map_contains_key`".into(),
+                "\"MAP\"".into(),
+                sql_type(&a[0].ty),
+                sql_type(&a[1].ty),
+            ],
+        ));
+    };
+    if types::contains_map(&common_k) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+            [
+                "\"map_contains_key\"".into(),
+                "`map_contains_key`".into(),
+                sql_type(&common_k),
+            ],
+        ));
+    }
+    let target_map = T::Map(Box::new(common_k.clone()), vt, vcn);
+    if a[0].ty != target_map && types::complex_widen_node(&a[0].ty, &target_map, false).is_none() {
+        // When key widening is lossy (e.g. MAP<INT, V> vs FLOAT key), follow Spark's exact
+        // `MapContainsKey.replacement = ArrayContains(MapKeys(left), right)` so map key
+        // uniqueness is never violated by widening.
+        let keys = Func::MapKeys.bind(vec![take(&mut a[0])], ctx)?;
+        return Func::ArrayContains.bind(vec![keys, take(&mut a[1])], ctx);
+    }
+    if a[0].ty != target_map {
+        a[0] = cast(take(&mut a[0]), &target_map, ctx)?;
+    }
+    if a[1].ty != common_k {
+        a[1] = cast(take(&mut a[1]), &common_k, ctx)?;
+    }
+    // Spark MapContainsKey replaces with ArrayContains(MapKeys(left), right), where MapKeys
+    // produces ArrayType(keyType, containsNull = true), so nullable is always true.
+    d.finish(a, params, T::Boolean, true, ctx, Fn("spark_map_contains_key", vec![Arg(0), Arg(1)]), false)
+}
+
+fn bind_map_keys(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // Spark MapKeys extends ExpectsInputTypes (AbstractMapType): NullType (including
+    // `raise_error`) is replaced with `Literal(null, MapType(NullType, NullType))` during analysis.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Array(Box::new(T::Null), true)));
+    }
+    let T::Map(kt, _, _) = a[0].ty.clone() else {
+        return Err(mismatch("map_keys", &a[0], 0, "MAP"));
+    };
+    let nullable = a[0].nullable;
+    // Spark MapKeys.dataType = ArrayType(keyType) where containsNull defaults to true.
+    let ty = T::Array(kt, true);
+    d.finish(a, params, ty, nullable, ctx, Fn("spark_map_keys", vec![Arg(0)]), false)
+}
+
+fn bind_map_values(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Array(Box::new(T::Null), true)));
+    }
+    let T::Map(_, vt, _) = a[0].ty.clone() else {
+        return Err(mismatch("map_values", &a[0], 0, "MAP"));
+    };
+    let nullable = a[0].nullable;
+    // Spark MapValues.dataType = ArrayType(valueType) where containsNull defaults to true.
+    let ty = T::Array(vt, true);
+    d.finish(a, params, ty, nullable, ctx, Fn("spark_map_values", vec![Arg(0)]), false)
+}
+
+fn bind_map_entries(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        let entry_struct = T::Struct(vec![
+            crate::ir::Field { name: "key".into(), ty: T::Null, nullable: false },
+            crate::ir::Field { name: "value".into(), ty: T::Null, nullable: true },
+        ]);
+        return Ok(Expr::null(T::Array(Box::new(entry_struct), false)));
+    }
+    let T::Map(kt, vt, vcn) = a[0].ty.clone() else {
+        return Err(mismatch("map_entries", &a[0], 0, "MAP"));
+    };
+    let nullable = a[0].nullable;
+    let entry_struct = T::Struct(vec![
+        crate::ir::Field { name: "key".into(), ty: *kt, nullable: false },
+        crate::ir::Field { name: "value".into(), ty: *vt, nullable: vcn },
+    ]);
+    let ty = T::Array(Box::new(entry_struct), false);
+    // Positional Variant encoding of MAP ([[k, v], ...]) is identical to ARRAY<STRUCT<key, value>>.
+    d.finish(a, params, ty, nullable, ctx, Arg(0), false)
+}
+
+fn bind_array_contains(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null || a[1].ty == T::Null {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.NULL_TYPE",
+            ["\"array_contains\"".into(), "`array_contains`".into()],
+        ));
+    }
+    let T::Array(et, cn) = a[0].ty.clone() else {
+        return Err(mismatch("array_contains", &a[0], 0, "ARRAY"));
+    };
+    // Spark ArrayContains uses non-ANSI TypeCoercion.findWiderTypeWithoutStringPromotionForTwo
+    // (Int + Float -> Float even under ANSI, Decimal widening allowed, struct field names must match).
+    let Some(common_e) = find_wider_type_without_string_promotion(&et, &a[1].ty, false) else {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES",
+            [
+                "\"array_contains\"".into(),
+                "`array_contains`".into(),
+                "\"ARRAY\"".into(),
+                sql_type(&a[0].ty),
+                sql_type(&a[1].ty),
+            ],
+        ));
+    };
+    if types::contains_map(&common_e) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+            [
+                "\"array_contains\"".into(),
+                "`array_contains`".into(),
+                sql_type(&common_e),
+            ],
+        ));
+    }
+    let target_arr = T::Array(Box::new(common_e.clone()), cn);
+    if a[0].ty != target_arr {
+        a[0] = cast(take(&mut a[0]), &target_arr, ctx)?;
+    }
+    if a[1].ty != common_e {
+        a[1] = cast(take(&mut a[1]), &common_e, ctx)?;
+    }
+    let nullable = a[0].nullable || a[1].nullable || cn;
+    d.finish(a, params, T::Boolean, nullable, ctx, Fn("spark_array_contains", vec![Arg(0), Arg(1)]), false)
+}
+
+fn bind_reverse(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null && is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::String));
+    }
+    match &a[0].ty {
+        T::Array(..) | T::String | T::Binary => {}
+        T::Map(..) | T::Struct(_) => {
+            return Err(mismatch("reverse", &a[0], 0, "(\"STRING\" or \"BINARY\" or \"ARRAY\")"));
+        }
+        _ => {
+            a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+        }
+    }
+    let ty = a[0].ty.clone();
+    let nullable = a[0].nullable;
+    d.finish(a, params, ty, nullable, ctx, Fn("spark_reverse", vec![Arg(0)]), false)
+}
+
+fn eval_const_bool(e: &Expr) -> Option<Option<bool>> {
+    match &e.kind {
+        Kind::Lit(Literal::Boolean(b)) => Some(Some(*b)),
+        Kind::Lit(Literal::Null(_)) => Some(None),
+        Kind::Call(b, args) => match b.def.id {
+            Func::Not if args.len() == 1 => eval_const_bool(&args[0]).map(|o| o.map(|v| !v)),
+            Func::Cast if args.len() == 1 && e.ty == T::Boolean => eval_const_bool(&args[0]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn bind_sort_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        let null_arr = T::Array(Box::new(T::Null), true);
+        a[0] = cast(take(&mut a[0]), &null_arr, ctx)?;
+    }
+    let T::Array(et, _) = a[0].ty.clone() else {
+        return Err(mismatch("sort_array", &a[0], 0, "ARRAY"));
+    };
+    if types::contains_map(&et) || !types::is_orderable_type(&et) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+            [
+                "\"sort_array\"".into(),
+                "`sort_array`".into(),
+                sql_type(&a[0].ty),
+            ],
+        ));
+    }
+    if a.len() == 2 {
+        let arg1 = a.pop().unwrap();
+        if !arg1.foldable() {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+                [
+                    "\"sort_array\"".into(),
+                    "`ascendingOrder`".into(),
+                    sql_type(&arg1.ty),
+                    format!("\"argument 1\""),
+                ],
+            ));
+        }
+        if arg1.ty != T::Boolean && arg1.ty != T::Null {
+            return Err(mismatch("sort_array", &arg1, 1, "BOOLEAN"));
+        }
+        let asc = match eval_const_bool(&arg1) {
+            Some(Some(b)) => b,
+            Some(None) => return Ok(Expr::null(a[0].ty.clone())),
+            None => {
+                return Err(unsupported(
+                    "constant-fold",
+                    "foldable non-literal sort_array ascendingOrder",
+                ));
+            }
+        };
+        params.options.retain(|(k, _)| k != "asc");
+        params.options.push(("asc".into(), if asc { "true" } else { "false" }.into()));
+    } else if !params.options.iter().any(|(k, _)| k == "asc") {
+        params.options.push(("asc".into(), "true".into()));
+    }
+    let ty = a[0].ty.clone();
+    let nullable = a[0].nullable;
+    d.finish(a, params, ty, nullable, ctx, Fn("spark_sort_array", vec![Arg(0)]), false)
+}
+
+fn bind_slice(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let ansi = ctx.mode == Mode::Ansi;
+    if a[0].ty == T::Null {
+        let null_arr = T::Array(Box::new(T::Null), true);
+        a[0] = cast(take(&mut a[0]), &null_arr, ctx)?;
+    }
+    if !matches!(a[0].ty, T::Array(..)) {
+        return Err(mismatch("slice", &a[0], 0, "ARRAY"));
+    }
+    for idx in [1, 2] {
+        if a[idx].ty != T::Int {
+            if can_implicit_cast_to(&a[idx].ty, &T::Int, ansi) {
+                a[idx] = cast(take(&mut a[idx]), &T::Int, ctx)?;
+            } else {
+                return Err(mismatch("slice", &a[idx], idx, "INT"));
+            }
+        }
+    }
+    let ty = a[0].ty.clone();
+    let nullable = a.iter().any(|x| x.nullable);
+    let fallible = !(matches!(&a[1].kind, Kind::Lit(Literal::Int(s)) if *s != 0)
+        && matches!(&a[2].kind, Kind::Lit(Literal::Int(l)) if *l >= 0));
+    d.finish(
+        a,
+        params,
+        ty,
+        nullable,
+        ctx,
+        Fn("spark_slice", vec![Arg(0), Arg(1), Arg(2)]),
+        fallible,
+    )
+}
+
+fn bind_array_insert(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let T::Array(et, cn) = a[0].ty.clone() else {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES",
+            [
+                "\"array_insert\"".into(),
+                "`array_insert`".into(),
+                "\"ARRAY\"".into(),
+                sql_type(&a[0].ty),
+                sql_type(&a[2].ty),
+            ],
+        ));
+    };
+    match &a[1].ty {
+        T::Int => {}
+        T::Byte | T::Short => {
+            a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
+        }
+        _ => return Err(mismatch("array_insert", &a[1], 1, "INT")),
+    }
+    // Spark ArrayInsert uses non-ANSI TypeCoercion.findTightestCommonType
+    // (Int + Float -> Float even under ANSI, no Decimal widening, struct field names must match).
+    let Some(common_e) = types::tightest_common_type(&et, &a[2].ty, false) else {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES",
+            [
+                "\"array_insert\"".into(),
+                "`array_insert`".into(),
+                "\"ARRAY\"".into(),
+                sql_type(&a[0].ty),
+                sql_type(&a[2].ty),
+            ],
+        ));
+    };
+    let target_arr = T::Array(Box::new(common_e.clone()), cn);
+    if a[0].ty != target_arr {
+        a[0] = cast(take(&mut a[0]), &target_arr, ctx)?;
+    }
+    if a[2].ty != common_e {
+        a[2] = cast(take(&mut a[2]), &common_e, ctx)?;
+    }
+    // Spark ArrayInsert.dataType = ArrayType(elementType.asNullable, containsNull = true),
+    // and nullable = src.nullable || pos.nullable (NULL item inserts NULL into the array).
+    let out_ty = T::Array(Box::new(types::as_nullable(&common_e)), true);
+    let nullable = a[0].nullable || a[1].nullable;
+    let fallible = true;
+    d.finish(
+        a,
+        params,
+        out_ty,
+        nullable,
+        ctx,
+        Fn("spark_array_insert", vec![Arg(0), Arg(1), Arg(2)]),
+        fallible,
+    )
+}
+
+fn bind_arrays_zip(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let field_names: Vec<String> = params
+        .options
+        .iter()
+        .filter(|(k, _)| k == "field")
+        .map(|(_, v)| v.clone())
+        .collect();
+    let mut fields = Vec::with_capacity(a.len());
+    for (i, x) in a.iter_mut().enumerate() {
+        if x.ty == T::Null {
+            *x = cast(take(x), &T::Array(Box::new(T::Null), true), ctx)?;
+        }
+        let T::Array(et, _) = &x.ty else {
+            return Err(mismatch("arrays_zip", x, i, "ARRAY"));
+        };
+        let fname = field_names
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| i.to_string());
+        fields.push(crate::ir::Field {
+            name: fname,
+            ty: (**et).clone(),
+            nullable: true,
+        });
+    }
+    let out_ty = T::Array(Box::new(T::Struct(fields)), false);
+    let nullable = a.iter().any(|x| x.nullable);
+    let tpl_args = (0..a.len()).map(Arg).collect();
+    d.finish(a, params, out_ty, nullable, ctx, Fn("spark_arrays_zip", tpl_args), false)
+}
+
 fn bind_mask(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     // Spark `Mask` extends `ExpectsInputTypes` (not `ImplicitCastInputTypes`):
     // `TypeCoercionHelper.scala:652-662` replaces NullType (including `raise_error`)
@@ -5222,6 +5733,53 @@ fn bind_replace(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 fn bind_concat(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     if a.is_empty() {
         return Expr::lit(Literal::String(String::new()));
+    }
+    if let Some((i, x)) = a
+        .iter()
+        .enumerate()
+        .find(|(_, x)| matches!(x.ty, T::Map(..) | T::Struct(_)))
+    {
+        return Err(mismatch("concat", x, i, "(\"STRING\" or \"BINARY\" or \"ARRAY\")"));
+    }
+    if a.iter().any(|x| matches!(x.ty, T::Array(..))) {
+        let ansi = ctx.mode == Mode::Ansi;
+        if a.iter().any(|x| !matches!(x.ty, T::Array(..))) {
+            let list = a
+                .iter()
+                .map(|e| sql_type(&e.ty))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            return Err(analysis(
+                "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                ["\"concat\"".into(), "`concat`".into(), format!("({list})")],
+            ));
+        }
+        let tys: Vec<&T> = a.iter().map(|x| &x.ty).collect();
+        let target = match collection_wider_common_type(&tys, ansi) {
+            Some(t) => t,
+            None => {
+                if tys.windows(2).all(|w| types::spark_would_coerce_with_string(w[0], w[1], ansi)) {
+                    return Err(unsupported("cast-pair", "array concat with string coercion"));
+                }
+                let list = a
+                    .iter()
+                    .map(|e| sql_type(&e.ty))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                    ["\"concat\"".into(), "`concat`".into(), format!("({list})")],
+                ));
+            }
+        };
+        for x in &mut a {
+            if x.ty != target {
+                *x = cast(take(x), &target, ctx)?;
+            }
+        }
+        let nullable = a.iter().any(|x| x.nullable);
+        let tpl_args = (0..a.len()).map(Arg).collect();
+        return d.finish(a, params, target, nullable, ctx, Fn("spark_array_concat", tpl_args), false);
     }
     let all_binary = a.iter().any(|x| x.ty == T::Binary)
         && a.iter().all(|x| matches!(x.ty, T::Binary | T::Null));
@@ -5813,6 +6371,8 @@ mod tests {
             now: 0,
             legacy_size_of_null: false,
             map_key_dedup_last_win: false,
+            insert_map_sort_in_distinct_aggregates: true,
+            legacy_negative_index_in_array_insert: false,
         }
     }
     #[test]

@@ -37,6 +37,18 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkStructExtractUdf))?;
     builder.register_scalar(Arc::new(SparkArrayStructExtractUdf))?;
     builder.register_scalar(Arc::new(SparkCollectionSizeUdf))?;
+    builder.register_scalar(Arc::new(SparkMapSortUdf))?;
+    builder.register_scalar(Arc::new(SparkComplexWidenUdf))?;
+    builder.register_scalar(Arc::new(SparkMapContainsKeyUdf))?;
+    builder.register_scalar(Arc::new(SparkMapKeysUdf))?;
+    builder.register_scalar(Arc::new(SparkMapValuesUdf))?;
+    builder.register_scalar(Arc::new(SparkArrayContainsUdf))?;
+    builder.register_scalar(Arc::new(SparkArrayConcatUdf))?;
+    builder.register_scalar(Arc::new(SparkReverseUdf))?;
+    builder.register_scalar(Arc::new(SparkSortArrayUdf))?;
+    builder.register_scalar(Arc::new(SparkSliceUdf))?;
+    builder.register_scalar(Arc::new(SparkArrayInsertUdf))?;
+    builder.register_scalar(Arc::new(SparkArraysZipUdf))?;
     Ok(())
 }
 
@@ -701,6 +713,9 @@ fn variant_refs_to_vector(
 /// Appends row `row` of `vec` into `builder` (returning `false` if the row is SQL NULL).
 fn encode_lookup_key(vec: &Vector, row: usize, builder: &mut VariantBuilder) -> Result<bool, UdfError> {
     builder.clear();
+    if vec.is_null(row) {
+        return Ok(false);
+    }
     let Vector::Flat(flat) = vec else {
         return Err(UdfFatalError::ContractViolation("expected flat key vector".into()).into());
     };
@@ -1682,5 +1697,1951 @@ impl UdfState for SparkCollectionSizeState {
             values: out.freeze(),
             nulls: nulls.map(MutableBitmap::freeze),
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Batch 1B payload definitions & helpers
+// ---------------------------------------------------------------------------
+
+const MAX_SPARK_ARRAY_LEN: i64 = 2_147_483_632; // ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+const MAX_LOCAL_ARRAY_LEN: usize = 16_777_216;
+
+fn collection_size_limit_error(func: &str, count: i64) -> UdfValueError {
+    spark_user_error(
+        "COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION",
+        SparkExceptionKind::Runtime,
+        vec![
+            count.to_string(),
+            MAX_SPARK_ARRAY_LEN.to_string(),
+            format!("`{func}`"),
+        ],
+    )
+}
+
+fn append_vector_value_to_builder(
+    vec: &Vector,
+    row: usize,
+    builder: &mut VariantBuilder,
+) -> Result<(), UdfError> {
+    if vec.is_null(row) {
+        builder.add_json_null();
+        return Ok(());
+    }
+    let Vector::Flat(flat) = vec else {
+        return Err(UdfFatalError::ContractViolation("expected flat value vector".into()).into());
+    };
+    match flat {
+        FlatVector::Boolean { values, .. } => builder.add_bool(values.is_set(row)),
+        FlatVector::Int8 { values, .. } => builder.add_i64(i64::from(values[row])),
+        FlatVector::Int16 { values, .. } => builder.add_i64(i64::from(values[row])),
+        FlatVector::Int32 { values, .. } => builder.add_i64(i64::from(values[row])),
+        FlatVector::Int64 { values, .. } => builder.add_i64(values[row]),
+        FlatVector::Float32 { values, .. } => {
+            let f = values[row];
+            if f == 0.0 && f.is_sign_negative() {
+                return Err(refusal_error("U-signed-zero", "negative zero in nested Variant value").into());
+            }
+            builder.add_f32(f);
+        }
+        FlatVector::Float64 { values, .. } => {
+            let f = values[row];
+            if f == 0.0 && f.is_sign_negative() {
+                return Err(refusal_error("U-signed-zero", "negative zero in nested Variant value").into());
+            }
+            builder.add_f64(f);
+        }
+        FlatVector::Decimal128 { values, scale, .. } => builder.add_decimal128(values[row], *scale),
+        FlatVector::Date32 { values, .. } => builder.add_date32(values[row]),
+        FlatVector::TimestampMicros { values, .. } => builder.add_timestamp_micros(values[row]),
+        FlatVector::Utf8 { views, buffers, .. } => builder
+            .add_string(views[row].as_str(buffers))
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        FlatVector::Binary { views, buffers, .. } => builder
+            .add_binary(views[row].0.as_bytes(buffers))
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        FlatVector::Variant { .. } => {
+            let Some(vref) = flat.variant_at(row) else {
+                builder.add_json_null();
+                return Ok(());
+            };
+            builder
+                .add_value(vref)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        other => {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "unsupported vector type {} for Variant element insertion",
+                other.data_type()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn read_i32_at(vec: &Vector, row: usize) -> Result<Option<i32>, UdfError> {
+    if vec.is_null(row) {
+        return Ok(None);
+    }
+    let Vector::Flat(flat) = vec else {
+        return Err(UdfFatalError::ContractViolation("expected flat int32 vector".into()).into());
+    };
+    match flat {
+        FlatVector::Int32 { values, .. } => Ok(Some(values[row])),
+        FlatVector::Int16 { values, .. } => Ok(Some(i32::from(values[row]))),
+        FlatVector::Int8 { values, .. } => Ok(Some(i32::from(values[row]))),
+        other => Err(UdfFatalError::ContractViolation(format!(
+            "expected Int32 vector, got {}",
+            other.data_type()
+        ))
+        .into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. spark.map_sort@1 (recursive MapSort for GROUP BY & DISTINCT aggs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapSortNode {
+    Pass,
+    Array(Box<MapSortNode>),
+    Struct(Vec<MapSortNode>),
+    Map { value: Box<MapSortNode> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapSortPayload {
+    pub tree: MapSortNode,
+}
+
+impl MapSortPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+const MAX_COMPLEX_TREE_DEPTH: usize = 64;
+
+fn validate_map_sort_node(node: &MapSortNode, depth: usize) -> Result<(), String> {
+    if depth > MAX_COMPLEX_TREE_DEPTH {
+        return Err(format!("map_sort tree depth exceeds {MAX_COMPLEX_TREE_DEPTH}"));
+    }
+    match node {
+        MapSortNode::Pass => Ok(()),
+        MapSortNode::Array(e) => validate_map_sort_node(e, depth + 1),
+        MapSortNode::Struct(fs) => {
+            for f in fs {
+                validate_map_sort_node(f, depth + 1)?;
+            }
+            Ok(())
+        }
+        MapSortNode::Map { value } => validate_map_sort_node(value, depth + 1),
+    }
+}
+
+fn validate_complex_widen_node(node: &ComplexWidenNode, depth: usize) -> Result<(), String> {
+    if depth > MAX_COMPLEX_TREE_DEPTH {
+        return Err(format!("complex_widen tree depth exceeds {MAX_COMPLEX_TREE_DEPTH}"));
+    }
+    match node {
+        ComplexWidenNode::Pass
+        | ComplexWidenNode::IntToFloat32
+        | ComplexWidenNode::IntToFloat64
+        | ComplexWidenNode::DecimalToFloat64 => Ok(()),
+        ComplexWidenNode::IntToDecimal(s) => {
+            if !(0..=38).contains(s) {
+                return Err(format!("invalid IntToDecimal scale {s}"));
+            }
+            Ok(())
+        }
+        ComplexWidenNode::DecimalToDecimal { from_scale, to_scale } => {
+            if !(0..=38).contains(from_scale) || !(0..=38).contains(to_scale) || to_scale < from_scale
+            {
+                return Err(format!(
+                    "invalid DecimalToDecimal scale transition {from_scale} -> {to_scale}"
+                ));
+            }
+            Ok(())
+        }
+        ComplexWidenNode::Array(e) => validate_complex_widen_node(e, depth + 1),
+        ComplexWidenNode::Struct(fs) => {
+            for f in fs {
+                validate_complex_widen_node(f, depth + 1)?;
+            }
+            Ok(())
+        }
+        ComplexWidenNode::Map { key, value } => {
+            validate_complex_widen_node(key, depth + 1)?;
+            validate_complex_widen_node(value, depth + 1)
+        }
+    }
+}
+
+fn estimate_item_bytes(vec: &Vector, row: usize) -> usize {
+    if vec.is_null(row) {
+        return 2;
+    }
+    match vec {
+        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+            views[row].as_str(buffers).len().saturating_add(8)
+        }
+        Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+            views[row].0.as_bytes(buffers).len().saturating_add(8)
+        }
+        Vector::Flat(FlatVector::Variant { .. }) => vec
+            .variant_at(row)
+            .map_or(2, |v| v.encoded_size_upper_bound()),
+        _ => 24,
+    }
+}
+
+fn map_sort_variant(
+    vref: VariantRef<'_>,
+    node: &MapSortNode,
+    builder: &mut VariantBuilder,
+) -> Result<(), UdfError> {
+    if matches!(vref, VariantRef::JsonNull) {
+        builder.add_json_null();
+        return Ok(());
+    }
+    match node {
+        MapSortNode::Pass => {
+            builder
+                .add_value(vref)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        MapSortNode::Array(elem_node) => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "map_sort expected Variant::Array for ARRAY".into(),
+                )
+                .into());
+            };
+            builder.begin_array();
+            for elem in arr.iter() {
+                map_sort_variant(elem, elem_node, builder)?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        MapSortNode::Struct(field_nodes) => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "map_sort expected Variant::Array for STRUCT".into(),
+                )
+                .into());
+            };
+            if arr.len() != field_nodes.len() {
+                return Err(UdfFatalError::ContractViolation(format!(
+                    "map_sort struct arity mismatch: {} vs {}",
+                    arr.len(),
+                    field_nodes.len()
+                ))
+                .into());
+            }
+            builder.begin_array();
+            for (elem, fnode) in arr.iter().zip(field_nodes) {
+                map_sort_variant(elem, fnode, builder)?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        MapSortNode::Map { value: val_node } => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "map_sort expected Variant::Array for MAP".into(),
+                )
+                .into());
+            };
+            let mut entries: Vec<(VariantRef<'_>, VariantRef<'_>)> = Vec::with_capacity(arr.len());
+            for entry in arr.iter() {
+                let VariantRef::Array(pair) = entry else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_sort expected [k, v] pair inside MAP".into(),
+                    )
+                    .into());
+                };
+                if pair.len() != 2 {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_sort expected 2-element [k, v] pair inside MAP".into(),
+                    )
+                    .into());
+                }
+                entries.push((pair.get(0).unwrap(), pair.get(1).unwrap()));
+            }
+            entries.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+            builder.begin_array();
+            for (k, v) in entries {
+                builder.begin_array();
+                builder
+                    .add_value(k)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                map_sort_variant(v, val_node, builder)?;
+                builder
+                    .end_array()
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+struct SparkMapSortUdf;
+
+impl ScalarUdf for SparkMapSortUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "map_sort", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument("map_sort expects 1 Variant arg".into()).into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Variant] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Variant] {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "map_sort expects 1 Variant arg".into(),
+            )));
+        }
+        let cfg = MapSortPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        validate_map_sort_node(&cfg.tree, 0)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkMapSortBound { tree: cfg.tree })))
+    }
+}
+
+struct SparkMapSortBound {
+    tree: MapSortNode,
+}
+
+impl BoundUdf for SparkMapSortBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkMapSortState {
+            tree: self.tree.clone(),
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkMapSortState {
+    tree: MapSortNode,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkMapSortState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let vec = &batch.args()[0];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(vref) = vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let est_bytes = vref.encoded_size_upper_bound();
+            let est_entries = match vref {
+                VariantRef::Array(a) => a.len().saturating_add(1),
+                _ => 1,
+            };
+            // Account for output VariantBuilder + sort scratch vector entries.
+            let scratch_bytes = est_entries.saturating_mul(std::mem::size_of::<(VariantRef<'_>, VariantRef<'_>)>());
+            out.try_reserve_row(est_bytes.saturating_add(scratch_bytes), est_entries)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            map_sort_variant(vref, &self.tree, &mut self.builder)?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. spark.complex_widen@1 (recursive safe numeric widening inside Variant)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComplexWidenNode {
+    Pass,
+    IntToFloat32,
+    IntToFloat64,
+    IntToDecimal(i8),
+    DecimalToDecimal { from_scale: i8, to_scale: i8 },
+    DecimalToFloat64,
+    Array(Box<ComplexWidenNode>),
+    Struct(Vec<ComplexWidenNode>),
+    Map {
+        key: Box<ComplexWidenNode>,
+        value: Box<ComplexWidenNode>,
+    },
+}
+
+impl ComplexWidenNode {
+    pub fn is_noop(&self) -> bool {
+        match self {
+            Self::Pass => true,
+            Self::Array(e) => e.is_noop(),
+            Self::Struct(fs) => fs.iter().all(Self::is_noop),
+            Self::Map { key, value } => key.is_noop() && value.is_noop(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplexWidenPayload {
+    pub tree: ComplexWidenNode,
+}
+
+impl ComplexWidenPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+fn decimal_to_f64(val: i128, scale: i8) -> f64 {
+    let text = if scale <= 0 {
+        if val == 0 {
+            "0".into()
+        } else {
+            format!("{val}{}", "0".repeat(scale.unsigned_abs() as usize))
+        }
+    } else {
+        let neg = val < 0;
+        let digits = val.unsigned_abs().to_string();
+        let s = scale as usize;
+        let digits = format!("{digits:0>width$}", width = s + 1);
+        let (i, f) = digits.split_at(digits.len() - s);
+        format!("{}{i}.{f}", if neg { "-" } else { "" })
+    };
+    text.parse::<f64>().unwrap_or(val as f64 / 10f64.powi(i32::from(scale)))
+}
+
+fn widen_variant(
+    vref: VariantRef<'_>,
+    node: &ComplexWidenNode,
+    builder: &mut VariantBuilder,
+) -> Result<(), UdfError> {
+    if matches!(vref, VariantRef::JsonNull) {
+        builder.add_json_null();
+        return Ok(());
+    }
+    match node {
+        ComplexWidenNode::Pass => {
+            builder
+                .add_value(vref)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        ComplexWidenNode::IntToFloat32 => {
+            let VariantRef::Int(i) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen IntToFloat32 expected Variant::Int".into(),
+                )
+                .into());
+            };
+            builder.add_f32(i as f32);
+            Ok(())
+        }
+        ComplexWidenNode::IntToFloat64 => {
+            let VariantRef::Int(i) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen IntToFloat64 expected Variant::Int".into(),
+                )
+                .into());
+            };
+            builder.add_f64(i as f64);
+            Ok(())
+        }
+        ComplexWidenNode::IntToDecimal(scale) => {
+            let VariantRef::Int(i) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen IntToDecimal expected Variant::Int".into(),
+                )
+                .into());
+            };
+            let exp = u32::try_from(*scale).map_err(|_| {
+                UdfFatalError::ContractViolation("complex_widen negative IntToDecimal scale".into())
+            })?;
+            let factor = 10i128.checked_pow(exp).ok_or_else(|| {
+                UdfFatalError::ContractViolation("complex_widen IntToDecimal pow overflow".into())
+            })?;
+            let scaled = i128::from(i).checked_mul(factor).ok_or_else(|| {
+                UdfFatalError::ContractViolation("complex_widen IntToDecimal overflow".into())
+            })?;
+            builder.add_decimal128(scaled, *scale);
+            Ok(())
+        }
+        ComplexWidenNode::DecimalToDecimal { from_scale, to_scale } => {
+            let VariantRef::Decimal(v, s) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen DecimalToDecimal expected Variant::Decimal".into(),
+                )
+                .into());
+            };
+            if s != *from_scale || *to_scale < s {
+                return Err(UdfFatalError::ContractViolation(format!(
+                    "complex_widen DecimalToDecimal scale mismatch: got {s}, expected {from_scale} -> {to_scale}"
+                ))
+                .into());
+            }
+            let diff = u32::try_from(i32::from(*to_scale) - i32::from(s)).map_err(|_| {
+                UdfFatalError::ContractViolation("complex_widen negative scale diff".into())
+            })?;
+            let factor = 10i128.checked_pow(diff).ok_or_else(|| {
+                UdfFatalError::ContractViolation("complex_widen DecimalToDecimal pow overflow".into())
+            })?;
+            let scaled = v.checked_mul(factor).ok_or_else(|| {
+                UdfFatalError::ContractViolation("complex_widen DecimalToDecimal overflow".into())
+            })?;
+            builder.add_decimal128(scaled, *to_scale);
+            Ok(())
+        }
+        ComplexWidenNode::DecimalToFloat64 => {
+            let VariantRef::Decimal(v, s) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen DecimalToFloat64 expected Variant::Decimal".into(),
+                )
+                .into());
+            };
+            builder.add_f64(decimal_to_f64(v, s));
+            Ok(())
+        }
+        ComplexWidenNode::Array(elem_node) => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen expected Variant::Array".into(),
+                )
+                .into());
+            };
+            builder.begin_array();
+            for elem in arr.iter() {
+                widen_variant(elem, elem_node, builder)?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        ComplexWidenNode::Struct(field_nodes) => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen expected Variant::Array for STRUCT".into(),
+                )
+                .into());
+            };
+            if arr.len() != field_nodes.len() {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen struct arity mismatch".into(),
+                )
+                .into());
+            }
+            builder.begin_array();
+            for (elem, fnode) in arr.iter().zip(field_nodes) {
+                widen_variant(elem, fnode, builder)?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+        ComplexWidenNode::Map { key: knode, value: vnode } => {
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen expected Variant::Array for MAP".into(),
+                )
+                .into());
+            };
+            builder.begin_array();
+            for entry in arr.iter() {
+                let VariantRef::Array(pair) = entry else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "complex_widen expected [k, v] pair inside MAP".into(),
+                    )
+                    .into());
+                };
+                if pair.len() != 2 {
+                    return Err(UdfFatalError::ContractViolation(
+                        "complex_widen expected 2-element [k, v] pair inside MAP".into(),
+                    )
+                    .into());
+                }
+                builder.begin_array();
+                widen_variant(pair.get(0).unwrap(), knode, builder)?;
+                widen_variant(pair.get(1).unwrap(), vnode, builder)?;
+                builder
+                    .end_array()
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+struct SparkComplexWidenUdf;
+
+impl ScalarUdf for SparkComplexWidenUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "complex_widen", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 || req.argument_types[0] != DataType::Variant {
+            return Err(
+                UdfValueError::InvalidArgument("complex_widen expects 1 Variant arg".into()).into(),
+            );
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Variant] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Variant] {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "complex_widen expects 1 Variant arg".into(),
+            )));
+        }
+        let cfg = ComplexWidenPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        validate_complex_widen_node(&cfg.tree, 0)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkComplexWidenBound { tree: cfg.tree })))
+    }
+}
+
+struct SparkComplexWidenBound {
+    tree: ComplexWidenNode,
+}
+
+impl BoundUdf for SparkComplexWidenBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkComplexWidenState {
+            tree: self.tree.clone(),
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkComplexWidenState {
+    tree: ComplexWidenNode,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkComplexWidenState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let vec = &batch.args()[0];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(vref) = vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let est_entries = match vref {
+                VariantRef::Array(a) => a.len().saturating_add(1),
+                _ => 1,
+            };
+            // Widening Int -> Decimal128/Float64 can expand payload up to ~3x.
+            let est_bytes = vref.encoded_size_upper_bound().saturating_mul(3);
+            out.try_reserve_row(est_bytes, est_entries)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            widen_variant(vref, &self.tree, &mut self.builder)?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. spark.map_contains_key@1
+// ---------------------------------------------------------------------------
+
+struct SparkMapContainsKeyUdf;
+
+impl ScalarUdf for SparkMapContainsKeyUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "map_contains_key", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument(
+                "map_contains_key expects (Variant, key)".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Boolean,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::CalledOnNullInput,
+        };
+        Ok((facts, Arc::new(SparkMapContainsKeyBound)))
+    }
+}
+
+struct SparkMapContainsKeyBound;
+
+impl BoundUdf for SparkMapContainsKeyBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkMapContainsKeyState {
+            key_builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkMapContainsKeyState {
+    key_builder: VariantBuilder,
+}
+
+impl UdfState for SparkMapContainsKeyState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let map_vec = &batch.args()[0];
+        let key_vec = &batch.args()[1];
+        let mut out = MutableBitmap::new_all_unset(n);
+        let mut nulls: Option<MutableBitmap> = None;
+        for row in 0..n {
+            let Some(mref) = map_vec.variant_at(row) else {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(row);
+                continue;
+            };
+            let VariantRef::Array(entries) = mref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "map_contains_key expected Variant::Array for MAP".into(),
+                )
+                .into());
+            };
+            if !encode_lookup_key(key_vec, row, &mut self.key_builder)? {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(row);
+                continue;
+            }
+            let target_bytes = self
+                .key_builder
+                .finish_into_vec()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            let target = VariantRef::from_trusted_bytes(&target_bytes);
+            let mut found = false;
+            for entry in entries.iter() {
+                let VariantRef::Array(pair) = entry else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_contains_key expected [k, v] pair".into(),
+                    )
+                    .into());
+                };
+                if pair.len() != 2 {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_contains_key expected 2-element [k, v] pair".into(),
+                    )
+                    .into());
+                }
+                if pair.get(0).unwrap() == target {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                out.set(row);
+            }
+        }
+        Ok(Vector::Flat(FlatVector::Boolean {
+            values: out.freeze(),
+            nulls: nulls.map(MutableBitmap::freeze),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. spark.map_keys@1 & 12. spark.map_values@1
+// ---------------------------------------------------------------------------
+
+struct SparkMapKeysUdf;
+
+impl ScalarUdf for SparkMapKeysUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "map_keys", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument("map_keys expects 1 Variant arg".into()).into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Variant] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkMapProjectBound { pair_idx: 0 })))
+    }
+}
+
+struct SparkMapValuesUdf;
+
+impl ScalarUdf for SparkMapValuesUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "map_values", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument("map_values expects 1 Variant arg".into()).into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Variant] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkMapProjectBound { pair_idx: 1 })))
+    }
+}
+
+struct SparkMapProjectBound {
+    pair_idx: usize,
+}
+
+impl BoundUdf for SparkMapProjectBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkMapProjectState {
+            pair_idx: self.pair_idx,
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkMapProjectState {
+    pair_idx: usize,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkMapProjectState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let map_vec = &batch.args()[0];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(mref) = map_vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let VariantRef::Array(entries) = mref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "map_keys/map_values expected Variant::Array for MAP".into(),
+                )
+                .into());
+            };
+            out.try_reserve_row(mref.encoded_size_upper_bound(), entries.len().saturating_add(1))
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            self.builder.begin_array();
+            for entry in entries.iter() {
+                let VariantRef::Array(pair) = entry else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_keys/map_values expected [k, v] pair".into(),
+                    )
+                    .into());
+                };
+                let Some(val) = pair.get(self.pair_idx) else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "map_keys/map_values expected 2-element [k, v] pair".into(),
+                    )
+                    .into());
+                };
+                self.builder
+                    .add_value(val)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. spark.array_contains@1 (exact Spark 3-valued NULL semantics)
+// ---------------------------------------------------------------------------
+
+struct SparkArrayContainsUdf;
+
+impl ScalarUdf for SparkArrayContainsUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "array_contains", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument(
+                "array_contains expects (Variant, value)".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Boolean,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::CalledOnNullInput,
+        };
+        Ok((facts, Arc::new(SparkArrayContainsBound)))
+    }
+}
+
+struct SparkArrayContainsBound;
+
+impl BoundUdf for SparkArrayContainsBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkArrayContainsState {
+            val_builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkArrayContainsState {
+    val_builder: VariantBuilder,
+}
+
+impl UdfState for SparkArrayContainsState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let arr_vec = &batch.args()[0];
+        let val_vec = &batch.args()[1];
+        let mut out = MutableBitmap::new_all_unset(n);
+        let mut nulls: Option<MutableBitmap> = None;
+        for row in 0..n {
+            let Some(aref) = arr_vec.variant_at(row) else {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(row);
+                continue;
+            };
+            let VariantRef::Array(elems) = aref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "array_contains expected Variant::Array".into(),
+                )
+                .into());
+            };
+            if !encode_lookup_key(val_vec, row, &mut self.val_builder)? {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(row);
+                continue;
+            }
+            let target_bytes = self
+                .val_builder
+                .finish_into_vec()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            let target = VariantRef::from_trusted_bytes(&target_bytes);
+            let mut found = false;
+            let mut has_null = false;
+            for elem in elems.iter() {
+                if matches!(elem, VariantRef::JsonNull) {
+                    has_null = true;
+                } else if elem == target {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                out.set(row);
+            } else if has_null {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(row);
+            }
+        }
+        Ok(Vector::Flat(FlatVector::Boolean {
+            values: out.freeze(),
+            nulls: nulls.map(MutableBitmap::freeze),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. spark.array_concat@1
+// ---------------------------------------------------------------------------
+
+struct SparkArrayConcatUdf;
+
+impl ScalarUdf for SparkArrayConcatUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "array_concat", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.is_empty()
+            || req.argument_types.iter().any(|t| *t != DataType::Variant)
+        {
+            return Err(UdfValueError::InvalidArgument(
+                "array_concat expects 1+ Variant args".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Fallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkArrayConcatBound)))
+    }
+}
+
+struct SparkArrayConcatBound;
+
+impl BoundUdf for SparkArrayConcatBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkArrayConcatState {
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkArrayConcatState {
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkArrayConcatState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let args = batch.args();
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        let mut row_arrs = Vec::with_capacity(args.len());
+        for row in 0..n {
+            row_arrs.clear();
+            let mut any_null = false;
+            let mut total_len: i64 = 0;
+            for vec in args {
+                let Some(vref) = vec.variant_at(row) else {
+                    any_null = true;
+                    break;
+                };
+                let VariantRef::Array(arr) = vref else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "array_concat expected Variant::Array".into(),
+                    )
+                    .into());
+                };
+                total_len = total_len.saturating_add(arr.len() as i64);
+                row_arrs.push(arr);
+            }
+            if any_null {
+                out.append_null();
+                continue;
+            }
+            if total_len > MAX_SPARK_ARRAY_LEN {
+                return Err(collection_size_limit_error("concat", total_len).into());
+            }
+            if total_len as usize > MAX_LOCAL_ARRAY_LEN {
+                return Err(UdfFatalError::ResourceExhausted(format!(
+                    "concat result length {total_len} exceeds memory cap"
+                ))
+                .into());
+            }
+            let est_bytes: usize = row_arrs
+                .iter()
+                .fold(0usize, |acc, a| acc.saturating_add(VariantRef::Array(*a).encoded_size_upper_bound()));
+            out.try_reserve_row(est_bytes, (total_len as usize).saturating_add(1))
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            self.builder.begin_array();
+            for arr in &row_arrs {
+                for elem in arr.iter() {
+                    self.builder
+                        .add_value(elem)
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. spark.reverse@1 (ARRAY, STRING, BINARY)
+// ---------------------------------------------------------------------------
+
+struct SparkReverseUdf;
+
+impl ScalarUdf for SparkReverseUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "reverse", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1
+            || !matches!(
+                req.argument_types[0],
+                DataType::Variant | DataType::Utf8 | DataType::Binary
+            )
+        {
+            return Err(UdfValueError::InvalidArgument(
+                "reverse expects 1 Variant, Utf8, or Binary arg".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let ty = arg_types
+            .first()
+            .cloned()
+            .filter(|t| matches!(t, DataType::Variant | DataType::Utf8 | DataType::Binary))
+            .ok_or_else(|| {
+                UdfError::Fatal(UdfFatalError::InvalidPayload(
+                    "reverse requires Variant, Utf8, or Binary".into(),
+                ))
+            })?;
+        let facts = UdfFacts {
+            return_type: ty.clone(),
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkReverseBound { ty })))
+    }
+}
+
+struct SparkReverseBound {
+    ty: DataType,
+}
+
+impl BoundUdf for SparkReverseBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkReverseState {
+            ty: self.ty.clone(),
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkReverseState {
+    ty: DataType,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkReverseState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let vec = &batch.args()[0];
+        match self.ty {
+            DataType::Variant => {
+                let mut out = VariantVectorBuilder::try_with_capacity(n)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                for row in 0..n {
+                    let Some(vref) = vec.variant_at(row) else {
+                        out.append_null();
+                        continue;
+                    };
+                    let VariantRef::Array(arr) = vref else {
+                        return Err(UdfFatalError::ContractViolation(
+                            "reverse expected Variant::Array".into(),
+                        )
+                        .into());
+                    };
+                    out.try_reserve_row(vref.encoded_size_upper_bound(), arr.len().saturating_add(1))
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                    self.builder.clear();
+                    self.builder.begin_array();
+                    for i in (0..arr.len()).rev() {
+                        self.builder
+                            .add_value(arr.get(i).unwrap())
+                            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                    }
+                    self.builder
+                        .end_array()
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                    out.try_append_builder(&mut self.builder)
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+                Ok(Vector::Flat(
+                    out.try_finish()
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+                ))
+            }
+            DataType::Utf8 => {
+                let Vector::Flat(FlatVector::Utf8 { views, buffers, nulls, .. }) = vec else {
+                    return Err(UdfFatalError::ContractViolation("expected flat Utf8".into()).into());
+                };
+                let mut out = StringViewBuilder::with_capacity(n);
+                let mut scratch = String::new();
+                for row in 0..n {
+                    if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
+                        out.append_null();
+                        continue;
+                    }
+                    scratch.clear();
+                    for ch in views[row].as_str(buffers).chars().rev() {
+                        scratch.push(ch);
+                    }
+                    out.append_str(&scratch);
+                }
+                Ok(Vector::Flat(out.finish()))
+            }
+            DataType::Binary => {
+                let Vector::Flat(FlatVector::Binary { views, buffers, nulls, .. }) = vec else {
+                    return Err(UdfFatalError::ContractViolation("expected flat Binary".into()).into());
+                };
+                let mut out = BinaryViewBuilder::with_capacity(n);
+                let mut scratch = Vec::new();
+                for row in 0..n {
+                    if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
+                        out.append_null();
+                        continue;
+                    }
+                    scratch.clear();
+                    let bytes = views[row].0.as_bytes(buffers);
+                    scratch.extend(bytes.iter().rev().copied());
+                    out.try_append(&scratch)
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+                Ok(Vector::Flat(out.finish()))
+            }
+            _ => Err(UdfFatalError::ContractViolation("unexpected reverse type".into()).into()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. spark.sort_array@1
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortArrayPayload {
+    pub asc: bool,
+}
+
+impl SortArrayPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+struct SparkSortArrayUdf;
+
+impl ScalarUdf for SparkSortArrayUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "sort_array", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument("sort_array expects 1 Variant arg".into()).into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Variant] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = SortArrayPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkSortArrayBound { asc: cfg.asc })))
+    }
+}
+
+struct SparkSortArrayBound {
+    asc: bool,
+}
+
+impl BoundUdf for SparkSortArrayBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkSortArrayState {
+            asc: self.asc,
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkSortArrayState {
+    asc: bool,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkSortArrayState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let vec = &batch.args()[0];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(vref) = vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let VariantRef::Array(arr) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "sort_array expected Variant::Array".into(),
+                )
+                .into());
+            };
+            let scratch_bytes = arr.len().saturating_mul(std::mem::size_of::<VariantRef<'_>>());
+            out.try_reserve_row(
+                vref.encoded_size_upper_bound().saturating_add(scratch_bytes),
+                arr.len().saturating_add(1),
+            )
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            let mut elems: Vec<VariantRef<'_>> = arr.iter().collect();
+            if self.asc {
+                elems.sort_by(|a, b| a.cmp(b));
+            } else {
+                elems.sort_by(|a, b| b.cmp(a));
+            }
+            self.builder.clear();
+            self.builder.begin_array();
+            for elem in elems {
+                self.builder
+                    .add_value(elem)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. spark.slice@1
+// ---------------------------------------------------------------------------
+
+struct SparkSliceUdf;
+
+impl ScalarUdf for SparkSliceUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "slice", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 3 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument(
+                "slice expects (Variant, Int32, Int32)".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![DataType::Variant, DataType::Int32, DataType::Int32],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Fallible,
+            nullable: true,
+            null_handling: NullHandling::CalledOnNullInput,
+        };
+        Ok((facts, Arc::new(SparkSliceBound)))
+    }
+}
+
+struct SparkSliceBound;
+
+impl BoundUdf for SparkSliceBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkSliceState {
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkSliceState {
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkSliceState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let arr_vec = &batch.args()[0];
+        let start_vec = &batch.args()[1];
+        let len_vec = &batch.args()[2];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(aref) = arr_vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let Some(start) = read_i32_at(start_vec, row)? else {
+                out.append_null();
+                continue;
+            };
+            let Some(length) = read_i32_at(len_vec, row)? else {
+                out.append_null();
+                continue;
+            };
+            let VariantRef::Array(arr) = aref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "slice expected Variant::Array".into(),
+                )
+                .into());
+            };
+            if start == 0 {
+                return Err(spark_user_error(
+                    "INVALID_PARAMETER_VALUE.START",
+                    SparkExceptionKind::Runtime,
+                    vec!["`start`".into(), "`slice`".into()],
+                )
+                .into());
+            }
+            if length < 0 {
+                return Err(spark_user_error(
+                    "INVALID_PARAMETER_VALUE.LENGTH",
+                    SparkExceptionKind::Runtime,
+                    vec!["`length`".into(), length.to_string(), "`slice`".into()],
+                )
+                .into());
+            }
+            let num = arr.len() as i64;
+            let start_idx = if start > 0 {
+                i64::from(start) - 1
+            } else {
+                i64::from(start) + num
+            };
+            let res_len = if start_idx >= 0 && start_idx < num && length > 0 {
+                i64::from(length).min(num - start_idx) as usize
+            } else {
+                0
+            };
+            out.try_reserve_row(aref.encoded_size_upper_bound(), res_len.saturating_add(1))
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            self.builder.begin_array();
+            if res_len > 0 {
+                let s = start_idx as usize;
+                for i in s..(s + res_len) {
+                    self.builder
+                        .add_value(arr.get(i).unwrap())
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. spark.array_insert@1
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrayInsertPayload {
+    pub legacy_negative_index: bool,
+}
+
+impl ArrayInsertPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| e.to_string())
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+struct SparkArrayInsertUdf;
+
+impl ScalarUdf for SparkArrayInsertUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "array_insert", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 3 || req.argument_types[0] != DataType::Variant {
+            return Err(UdfValueError::InvalidArgument(
+                "array_insert expects (Variant, Int32, item)".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![
+                DataType::Variant,
+                DataType::Int32,
+                req.argument_types[2].clone(),
+            ],
+        })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg = ArrayInsertPayload::decode(payload)
+            .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Fallible,
+            nullable: true,
+            null_handling: NullHandling::CalledOnNullInput,
+        };
+        Ok((
+            facts,
+            Arc::new(SparkArrayInsertBound {
+                legacy_negative_index: cfg.legacy_negative_index,
+            }),
+        ))
+    }
+}
+
+struct SparkArrayInsertBound {
+    legacy_negative_index: bool,
+}
+
+impl BoundUdf for SparkArrayInsertBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkArrayInsertState {
+            legacy_negative_index: self.legacy_negative_index,
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkArrayInsertState {
+    legacy_negative_index: bool,
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkArrayInsertState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let arr_vec = &batch.args()[0];
+        let pos_vec = &batch.args()[1];
+        let item_vec = &batch.args()[2];
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        for row in 0..n {
+            let Some(aref) = arr_vec.variant_at(row) else {
+                out.append_null();
+                continue;
+            };
+            let Some(pos) = read_i32_at(pos_vec, row)? else {
+                out.append_null();
+                continue;
+            };
+            let VariantRef::Array(arr) = aref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "array_insert expected Variant::Array".into(),
+                )
+                .into());
+            };
+            let pos_long = i64::from(pos);
+            if pos_long == 0 {
+                return Err(spark_user_error(
+                    "INVALID_INDEX_OF_ZERO",
+                    SparkExceptionKind::Runtime,
+                    vec![],
+                )
+                .into());
+            }
+            let num = arr.len() as i64;
+            let new_len: i64 = if pos_long > 0 {
+                (num + 1).max(pos_long)
+            } else if -pos_long > num {
+                let base_offset: i64 = if self.legacy_negative_index { 1 } else { 0 };
+                -pos_long + base_offset
+            } else {
+                num + 1
+            };
+            if new_len > MAX_SPARK_ARRAY_LEN {
+                return Err(collection_size_limit_error("array_insert", new_len).into());
+            }
+            if new_len as usize > MAX_LOCAL_ARRAY_LEN {
+                return Err(UdfFatalError::ResourceExhausted(format!(
+                    "array_insert result length {new_len} exceeds memory cap"
+                ))
+                .into());
+            }
+            let pad_count = (new_len - num - 1).max(0) as usize;
+            let est_bytes = aref
+                .encoded_size_upper_bound()
+                .saturating_add(estimate_item_bytes(item_vec, row))
+                .saturating_add(pad_count.saturating_mul(8));
+            out.try_reserve_row(est_bytes, (new_len as usize).saturating_add(1))
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            self.builder.begin_array();
+            if pos_long > 0 {
+                let pos_idx = (pos_long - 1) as usize;
+                let prefix = pos_idx.min(arr.len());
+                for i in 0..prefix {
+                    self.builder
+                        .add_value(arr.get(i).unwrap())
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+                if pos_idx > arr.len() {
+                    for _ in arr.len()..pos_idx {
+                        self.builder.add_json_null();
+                    }
+                }
+                append_vector_value_to_builder(item_vec, row, &mut self.builder)?;
+                for i in prefix..arr.len() {
+                    self.builder
+                        .add_value(arr.get(i).unwrap())
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+            } else if -pos_long > num {
+                let pad_nulls = (new_len - num - 1) as usize;
+                append_vector_value_to_builder(item_vec, row, &mut self.builder)?;
+                for _ in 0..pad_nulls {
+                    self.builder.add_json_null();
+                }
+                for elem in arr.iter() {
+                    self.builder
+                        .add_value(elem)
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+            } else {
+                let pos_idx =
+                    (pos_long + num + if self.legacy_negative_index { 0 } else { 1 }) as usize;
+                for i in 0..pos_idx {
+                    self.builder
+                        .add_value(arr.get(i).unwrap())
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+                append_vector_value_to_builder(item_vec, row, &mut self.builder)?;
+                for i in pos_idx..arr.len() {
+                    self.builder
+                        .add_value(arr.get(i).unwrap())
+                        .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                }
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. spark.arrays_zip@1
+// ---------------------------------------------------------------------------
+
+struct SparkArraysZipUdf;
+
+impl ScalarUdf for SparkArraysZipUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "arrays_zip", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.iter().any(|t| *t != DataType::Variant) {
+            return Err(UdfValueError::InvalidArgument(
+                "arrays_zip expects Variant args".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let facts = UdfFacts {
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: NullHandling::CalledOnNullInput,
+        };
+        Ok((facts, Arc::new(SparkArraysZipBound)))
+    }
+}
+
+struct SparkArraysZipBound;
+
+impl BoundUdf for SparkArraysZipBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkArraysZipState {
+            builder: VariantBuilder::new(),
+        }))
+    }
+}
+
+struct SparkArraysZipState {
+    builder: VariantBuilder,
+}
+
+impl UdfState for SparkArraysZipState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let args = batch.args();
+        let mut out = VariantVectorBuilder::try_with_capacity(n)
+            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        if args.is_empty() {
+            for _ in 0..n {
+                out.try_reserve_row(16, 1)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                self.builder.clear();
+                self.builder.begin_array();
+                self.builder
+                    .end_array()
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                out.try_append_builder(&mut self.builder)
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            return Ok(Vector::Flat(
+                out.try_finish()
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+            ));
+        }
+        let mut row_arrs = Vec::with_capacity(args.len());
+        for row in 0..n {
+            row_arrs.clear();
+            let mut any_null = false;
+            let mut max_len = 0usize;
+            let mut input_bytes = 0usize;
+            for vec in args {
+                let Some(vref) = vec.variant_at(row) else {
+                    any_null = true;
+                    break;
+                };
+                let VariantRef::Array(arr) = vref else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "arrays_zip expected Variant::Array".into(),
+                    )
+                    .into());
+                };
+                input_bytes = input_bytes.saturating_add(vref.encoded_size_upper_bound());
+                max_len = max_len.max(arr.len());
+                row_arrs.push(arr);
+            }
+            if any_null {
+                out.append_null();
+                continue;
+            }
+            let total_entries = max_len.saturating_mul(row_arrs.len().saturating_add(1)).saturating_add(1);
+            let est_bytes = input_bytes.saturating_add(total_entries.saturating_mul(8));
+            out.try_reserve_row(est_bytes, total_entries)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            self.builder.clear();
+            self.builder.begin_array();
+            for i in 0..max_len {
+                self.builder.begin_array();
+                for arr in &row_arrs {
+                    if let Some(elem) = arr.get(i) {
+                        self.builder
+                            .add_value(elem)
+                            .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+                    } else {
+                        self.builder.add_json_null();
+                    }
+                }
+                self.builder
+                    .end_array()
+                    .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            }
+            self.builder
+                .end_array()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+            out.try_append_builder(&mut self.builder)
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
+        }
+        Ok(Vector::Flat(
+            out.try_finish()
+                .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?,
+        ))
     }
 }

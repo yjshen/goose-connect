@@ -42,6 +42,10 @@ pub struct Ctx {
     pub legacy_size_of_null: bool,
     // spark.sql.mapKeyDedupPolicy == "LAST_WIN" (default: false -> "EXCEPTION").
     pub map_key_dedup_last_win: bool,
+    // spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled (default: true).
+    pub insert_map_sort_in_distinct_aggregates: bool,
+    // spark.sql.legacy.negativeIndexInArrayInsert (default: false).
+    pub legacy_negative_index_in_array_insert: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +226,8 @@ pub enum AggFunc {
     Avg,
     TrySum,
     TryAvg,
+    First { ignore_nulls: bool },
+    Last { ignore_nulls: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
