@@ -1815,10 +1815,15 @@ fn parse_number(t: &T, legacy: bool) -> Tpl {
 }
 
 fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if (types::is_complex(&x.ty) || types::is_complex(t))
+        && (types::contains_temporal_foundation(&x.ty) || types::contains_temporal_foundation(t))
+    {
+        return Err(unsupported("type", "interval/time inside complex types"));
+    }
     let mode = params.mode(ctx);
     if matches!(t, T::Array(..) | T::Struct(_) | T::Map(..)) {
         if x.ty == *t {
-            let nullable = x.nullable;
+            let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
             return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
         }
         if x.ty == T::Null {
@@ -1932,6 +1937,17 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             return Ok(Expr::null(t.clone()));
         }
         return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
+    }
+    if types::is_temporal_foundation(&x.ty) || types::is_temporal_foundation(t) {
+        if matches!((&x.ty, t), (T::Time(_), T::Time(_)))
+            || (types::is_temporal_foundation(&x.ty)
+                && types::is_temporal_foundation(t)
+                && types::can_upcast(&x.ty, t))
+        {
+            let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
+            return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
+        }
+        return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
     }
     // A canonical ISO date literal has no time zone or parsing ambiguity.
     // Spark's string-to-date cast remains nullable even on a valid literal.
@@ -2556,6 +2572,9 @@ fn bind_branches(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
 }
 
 fn bind_unary(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if matches!(a[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
+        return Err(unsupported("type", "interval unary arithmetic"));
+    }
     if d.id == Func::Positive {
         if matches!(a[0].ty, T::String | T::Null) {
             a = vec![cast(a.remove(0), &T::Double, ctx)?];
@@ -2580,7 +2599,16 @@ fn bind_unary(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
         return Err(unsupported("unary-minus", "unary minus"));
     }
     if !is_numeric(&ty) {
-        return Err(mismatch("unary minus", &a[0], 0, "NUMERIC"));
+        return Err(analysis(
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+            [
+                format!("\"(- {})\"", types::spark_sql_type(&ty)),
+                "first".into(),
+                r#"("NUMERIC" or "INTERVAL DAY TO SECOND" or "INTERVAL YEAR TO MONTH" or "INTERVAL")"#.into(),
+                format!("\"{}\"", types::spark_sql_type(&ty)),
+                sql_type(&ty),
+            ],
+        ));
     }
     let nullable = a[0].nullable;
     let body = if is_integral(&ty) {
@@ -2618,9 +2646,19 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
         ));
     }
 
+    if matches!(
+        (&a[0].ty, &a[1].ty),
+        (T::Time(..), T::String) | (T::String, T::Time(..))
+    ) {
+        return Err(unsupported("type", "time vs string comparison"));
+    }
     let t = match types::compare_type(&a[0].ty, &a[1].ty, ansi) {
         Some(t) => t,
-        None if types::is_complex(&a[0].ty) || types::is_complex(&a[1].ty) => {
+        None if types::is_complex(&a[0].ty)
+            || types::is_complex(&a[1].ty)
+            || types::is_temporal_foundation(&a[0].ty)
+            || types::is_temporal_foundation(&a[1].ty) =>
+        {
             let fn_name = if n == "==" { "=" } else { n };
             return Err(analysis(
                 "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
@@ -2641,7 +2679,16 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     if !is_numeric(&t)
         && !matches!(
             t,
-            T::Null | T::String | T::Binary | T::Boolean | T::Date | T::Timestamp | T::TimestampNtz
+            T::Null
+                | T::String
+                | T::Binary
+                | T::Boolean
+                | T::Date
+                | T::Timestamp
+                | T::TimestampNtz
+                | T::YearMonthInterval(..)
+                | T::DayTimeInterval(..)
+                | T::Time(..)
         )
         && !complex_ok
     {
@@ -2661,6 +2708,43 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 
 fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     let (n, ansi) = (d.name, ctx.mode == Mode::Ansi);
+    if types::is_temporal_foundation(&a[0].ty) || types::is_temporal_foundation(&a[1].ty) {
+        let is_interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
+        let is_dt_or_ts = |t: &T| matches!(t, T::Date | T::Timestamp | T::TimestampNtz);
+        let valid_in_spark = match (n, &a[0].ty, &a[1].ty) {
+            ("+" | "-" | "div", T::YearMonthInterval(..), T::YearMonthInterval(..))
+            | ("+" | "-" | "div", T::DayTimeInterval(..), T::DayTimeInterval(..))
+            | ("-", T::Time(..), T::Time(..))
+            | ("+" | "-", T::Time(..), T::DayTimeInterval(..))
+            | ("+", T::DayTimeInterval(..), T::Time(..)) => true,
+            ("+" | "-", l, r) if is_dt_or_ts(l) && is_interval(r) => true,
+            ("+", l, r) if is_interval(l) && is_dt_or_ts(r) => true,
+            ("*", l, r) if (is_interval(l) && is_numeric(r)) || (is_numeric(l) && is_interval(r)) => true,
+            ("/", l, r) if is_interval(l) && is_numeric(r) => true,
+            ("+" | "-" | "*" | "/" | "div", l, T::Null) if is_interval(l) => true,
+            ("+" | "-" | "*" | "div", T::Null, r) if is_interval(r) => true,
+            ("-" | "+", T::Time(..), T::Null) | ("-" | "+", T::Null, T::Time(..)) => true,
+            _ => false,
+        };
+        if valid_in_spark {
+            return Err(unsupported("type", format!("temporal arithmetic ({n})")));
+        }
+        if a[0].ty != a[1].ty {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+                [format!("\"({n})\""), sql_type(&a[0].ty), sql_type(&a[1].ty)],
+            ));
+        }
+        let expected = match n {
+            "/" => r#"("DOUBLE" or "DECIMAL")"#,
+            "*" | "%" | "pmod" => r#""NUMERIC""#,
+            _ => r#"("NUMERIC" or "INTERVAL DAY TO SECOND" or "INTERVAL YEAR TO MONTH" or "INTERVAL")"#,
+        };
+        return Err(analysis(
+            "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
+            [format!("\"({n})\""), expected.into(), sql_type(&a[0].ty)],
+        ));
+    }
     promote_decimal(&mut a, ctx)?;
     let mode = params.mode(ctx);
     // Date +/- Byte|Short|Int -> Spark DateAdd / DateSub (including try_add(date, int)).
@@ -2924,8 +3008,11 @@ fn wrap(v: Tpl, t: &T) -> Tpl {
 }
 
 fn bind_abs(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    // Abs.scala: numeric input, same result type; integral MIN overflows
+    // Abs.scala: numeric or ANSI interval input, same result type; integral MIN overflows
     // under ANSI and stays MIN otherwise (Math.abs).
+    if matches!(a[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
+        return Err(unsupported("type", "abs(interval)"));
+    }
     if matches!(a[0].ty, T::String | T::Null) {
         a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
     }
@@ -4326,6 +4413,13 @@ pub fn find_tightest_common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
             }
         }
         (x, y) if is_datetime(x) && is_datetime(y) => wider_datetime(x, y),
+        (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => {
+            Some(T::YearMonthInterval((*s1).min(*s2), (*e1).max(*e2)))
+        }
+        (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => {
+            Some(T::DayTimeInterval((*s1).min(*s2), (*e1).max(*e2)))
+        }
+        (T::Time(p1), T::Time(p2)) => Some(T::Time((*p1).max(*p2))),
         (T::Array(x, nx), T::Array(y, ny)) => {
             Some(T::Array(Box::new(find_tightest_common_type(x, y, ansi)?), *nx || *ny))
         }
@@ -4539,6 +4633,9 @@ fn may_carry_signed_zero(e: &Expr) -> bool {
 }
 
 fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
+        return Err(unsupported("type", "interval/time inside ARRAY"));
+    }
     if a.is_empty() {
         let ty = T::Array(Box::new(T::Null), false);
         return d.finish(a, params, ty, false, ctx, Fn("make_array", vec![]), false);
@@ -4573,6 +4670,9 @@ fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Re
 }
 
 fn bind_struct(d: FuncDef, a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
+        return Err(unsupported("type", "interval/time inside STRUCT"));
+    }
     let explicit_names: Vec<String> = params
         .options
         .iter()
@@ -4657,7 +4757,12 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
             Literal::Date(d) => StaticMapKey::Date(*d),
             Literal::Timestamp(us) => StaticMapKey::Ts(*us),
             Literal::LocalTimestamp(us) | Literal::TimestampNtz(us) => StaticMapKey::TsNtz(*us),
-            Literal::Null(_) | Literal::Float(_) | Literal::Double(_) => return false,
+            Literal::Null(_)
+            | Literal::Float(_)
+            | Literal::Double(_)
+            | Literal::YearMonthInterval { .. }
+            | Literal::DayTimeInterval { .. }
+            | Literal::Time { .. } => return false,
         };
         if keys.contains(&key) {
             return false;
@@ -4668,6 +4773,9 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
 }
 
 fn bind_map(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
+        return Err(unsupported("type", "interval/time inside MAP"));
+    }
     if a.len() % 2 != 0 {
         return Err(plain_analysis(
             "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -5023,6 +5131,9 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
 }
 
 fn bind_get(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
+        return Err(unsupported("type", "interval/time inside complex accessor"));
+    }
     let ansi = ctx.mode == Mode::Ansi;
     let (elem, contains_null) = match &a[0].ty {
         T::Array(e, cn) => ((**e).clone(), *cn),
@@ -5041,6 +5152,9 @@ fn bind_get(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
 }
 
 fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
+        return Err(unsupported("type", "interval/time inside complex accessor"));
+    }
     let is_try = d.id == Func::TryElementAt;
     let ansi = ctx.mode == Mode::Ansi;
     match a[0].ty.clone() {
@@ -5142,6 +5256,9 @@ fn bind_array_size(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resul
 }
 
 fn bind_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if types::contains_temporal_foundation(&a[0].ty) {
+        return Err(unsupported("type", "interval/time inside complex accessor"));
+    }
     let T::Struct(fields) = &a[0].ty else {
         return Err(Status::internal("struct_extract requires Struct input"));
     };
@@ -5159,6 +5276,9 @@ fn bind_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
 }
 
 fn bind_array_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if types::contains_temporal_foundation(&a[0].ty) {
+        return Err(unsupported("type", "interval/time inside complex accessor"));
+    }
     let T::Array(elem, elem_null) = &a[0].ty else {
         return Err(Status::internal("array_struct_extract requires Array<Struct> input"));
     };
@@ -5599,7 +5719,7 @@ fn bind_mask(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
 }
 
 fn bind_unhex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if is_null_lit(&a[0]) {
+    if a[0].ty == T::Null && is_null_lit(&a[0]) {
         return Ok(Expr::null(T::Binary));
     }
     if a[0].ty != T::String {
@@ -5609,17 +5729,27 @@ fn bind_unhex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
 }
 
 fn bind_hex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if is_null_lit(&a[0]) {
-        return Ok(Expr::null(T::String));
-    }
-    match a[0].ty {
+    match &a[0].ty {
         T::Null => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::String));
+            }
             a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
         }
         T::Byte | T::Short | T::Int => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::String));
+            }
             a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
         }
-        T::Long | T::String | T::Binary => {}
+        T::Long | T::String | T::Binary => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::String));
+            }
+        }
+        T::Float | T::Double | T::Decimal(..) if is_null_lit(&a[0]) => {
+            return Ok(Expr::null(T::String));
+        }
         _ => return Err(mismatch("hex", &a[0], 0, "(\"BIGINT\" or \"BINARY\" or \"STRING\")")),
     }
     let nullable = a[0].nullable;
@@ -5806,11 +5936,15 @@ fn bind_trim(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
 }
 
 fn bind_str_len(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if is_null_lit(&a[0]) {
+    if a[0].ty == T::Null && is_null_lit(&a[0]) {
         return Ok(Expr::null(T::Int));
     }
     match a[0].ty {
-        T::String | T::Binary => {}
+        T::String | T::Binary => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::Int));
+            }
+        }
         _ => a[0] = cast(take(&mut a[0]), &T::String, ctx)?,
     }
     let nullable = a[0].nullable;
@@ -5873,7 +6007,7 @@ fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
     };
     if let Some(n) = scale {
         // 2-arg RoundCeil / RoundFloor: input coerces to DecimalType.forType.
-        let (p, s, is_float) = if is_null_lit(&a[0]) {
+        let (p, s, is_float) = if a[0].ty == T::Null && is_null_lit(&a[0]) {
             let least = 38i64 - 18 + 1;
             let (out_p, out_s) = if n < 0 {
                 (least.max(1 - i64::from(n)).min(38) as u8, 0i8)
@@ -5896,6 +6030,8 @@ fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         } else if a[0].ty == T::Double {
             // Spark `DecimalType.forType(DoubleType) = Decimal(30, 15)`; coerced inside kernel.
             (30u8, 15i8, true)
+        } else if types::is_temporal_foundation(&a[0].ty) {
+            return Err(mismatch(d.name, &a[0], 0, "NUMERIC"));
         } else {
             return Err(unsupported("cast-pair", "2-arg ceil/floor requires numeric input"));
         };
@@ -5919,33 +6055,45 @@ fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             fallible,
         );
     }
-    // 1-arg Ceil / Floor
-    if is_null_lit(&a[0]) {
-        return Ok(Expr::null(T::Long));
-    }
+    // 1-arg Ceil / Floor: validate input type BEFORE null-literal folding.
     match &a[0].ty {
         T::Null => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::Long));
+            }
             a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
             let fallible = ctx.mode == Mode::Ansi;
             d.finish(a, params, T::Long, true, ctx, Fn(d.name, vec![Arg(0)]), fallible)
         }
         T::Decimal(p, 0) => {
             let ty = T::Decimal(*p, 0);
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(ty));
+            }
             let nullable = a[0].nullable;
             d.finish(a, params, ty, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
         }
         T::Decimal(p, s) => {
             let out_p = (i32::from(*p) - i32::from(*s) + 1).clamp(1, 38) as u8;
             let ty = T::Decimal(out_p, 0);
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(ty));
+            }
             let nullable = a[0].nullable;
             d.finish(a, params, ty, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
         }
         i if is_integral(i) => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::Long));
+            }
             a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
             let nullable = a[0].nullable;
             d.finish(a, params, T::Long, nullable, ctx, Fn(d.name, vec![Arg(0)]), false)
         }
         T::Float | T::Double | T::String => {
+            if is_null_lit(&a[0]) {
+                return Ok(Expr::null(T::Long));
+            }
             a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
             let nullable = a[0].nullable;
             let fallible = ctx.mode == Mode::Ansi;
@@ -5956,11 +6104,11 @@ fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
 }
 
 fn bind_bin(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if is_null_lit(&a[0]) {
-        return Ok(Expr::null(T::String));
-    }
     if a[0].ty != T::Null && a[0].ty != T::String && !is_numeric(&a[0].ty) {
         return Err(mismatch("bin", &a[0], 0, "BIGINT"));
+    }
+    if is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::String));
     }
     // Always use Spark's standard `bind_cast` to `BIGINT` in ANSI mode (preserving
     // `CAST_OVERFLOW` 22003 for `bin(1e30D)` and `bin(18446744073709551616BD)`) and
@@ -6373,6 +6521,7 @@ mod tests {
             map_key_dedup_last_win: false,
             insert_map_sort_in_distinct_aggregates: true,
             legacy_negative_index_in_array_insert: false,
+            time_type_enabled: true,
         }
     }
     #[test]

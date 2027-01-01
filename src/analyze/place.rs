@@ -3035,7 +3035,17 @@ fn boundary(
 pub(super) fn join_key_type(ty: &T) -> bool {
     matches!(
         ty,
-        T::Boolean | T::Byte | T::Short | T::Int | T::Long | T::Float | T::Double | T::String
+        T::Boolean
+            | T::Byte
+            | T::Short
+            | T::Int
+            | T::Long
+            | T::Float
+            | T::Double
+            | T::String
+            | T::YearMonthInterval(..)
+            | T::DayTimeInterval(..)
+            | T::Time(..)
     ) || matches!(ty, T::Decimal(..)) && super::aggregate::key_type(ty)
         || (types::is_complex(ty) && types::is_orderable_type(ty))
 }

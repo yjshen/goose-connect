@@ -39,8 +39,12 @@ pub async fn analyze_plan(
             };
             let op = Operation::snapshot(&sess).map_err(numbered)?;
             self::analyze(&server.backend, &op, rel, |read, preview| {
-                let schema = if preview.is_some() { preview::schema() } else { lower_plan::schema(&read)? };
-                Ok(aresp::Result::Schema(aresp::Schema { schema: Some(spark_struct(schema.fields())?) }))
+                let schema = if preview.is_some() {
+                    spark_struct(preview::schema().fields())?
+                } else {
+                    spark_struct_from_ir(&lower_plan::output_fields(&read))
+                };
+                Ok(aresp::Result::Schema(aresp::Schema { schema: Some(schema) }))
             })
             .await
             .map_err(numbered)?
@@ -90,12 +94,11 @@ pub fn numbered(s: Status) -> Status {
     s
 }
 
-pub fn metadata(sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, Status> {
+pub fn metadata(_sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, Status> {
     Ok(match request {
         areq::Analyze::DdlParse(d) => {
             let t = ir::parse_ddl(&d.ddl_string)?;
-            let a = types::to_arrow(&t, &sess.time_zone())?;
-            aresp::Result::DdlParse(aresp::DdlParse { parsed: Some(spark_type(&a)?) })
+            aresp::Result::DdlParse(aresp::DdlParse { parsed: Some(spark_type_from_ir(&t)) })
         }
         areq::Analyze::SparkVersion(_) => {
             aresp::Result::SparkVersion(aresp::SparkVersion { version: SPARK_VERSION.into() })
@@ -917,8 +920,8 @@ pub(crate) async fn stream_batches<F: Future<Output = Result<(), Status>>>(
     mut send: impl FnMut(ResponseType, Option<pb::DataType>) -> F,
 ) -> Result<(), Status> {
     let mut sent = false;
-    let mut pending_schema = if preview.is_none() && running.logical_schema() != running.schema() {
-        Some(spark_struct(running.logical_schema().fields())?)
+    let mut pending_schema = if preview.is_none() {
+        Some(spark_struct_from_ir(running.output_fields()))
     } else {
         None
     };

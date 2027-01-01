@@ -124,6 +124,9 @@ fn check_schema(fields: &[Field]) -> Result<()> {
     }
     for field in fields {
         check_name(&field.name)?;
+        if crate::types::contains_temporal_foundation(&field.ty) {
+            return Err(unsupported("type", "interval/time in Parquet"));
+        }
         if !matches!(
             field.ty,
             T::Boolean

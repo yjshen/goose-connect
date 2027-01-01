@@ -46,6 +46,8 @@ pub struct Ctx {
     pub insert_map_sort_in_distinct_aggregates: bool,
     // spark.sql.legacy.negativeIndexInArrayInsert (default: false).
     pub legacy_negative_index_in_array_insert: bool,
+    // spark.sql.timeType.enabled (default: true, matching Spark testing mode / Golden).
+    pub time_type_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,9 +1,11 @@
 //! Spark data types, literal serialization and signature helpers.
 pub use crate::ir::DataType as T;
-use crate::ir::Literal;
-use arrow_schema::{DataType as A, TimeUnit as ATU};
+use crate::ir::{DayTimeField, Literal, YearMonthField};
+use arrow_schema::{DataType as A, IntervalUnit, TimeUnit as ATU};
 pub use goose_dataframe::internal::DataType as Phys;
 use tonic::Status;
+
+pub const TIME_PRECISION_METADATA_KEY: &str = "SPARK::time::precision";
 
 pub(crate) struct RExpr {
     pub(crate) ty: T,
@@ -39,6 +41,10 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         | (T::Timestamp, T::Long)
         | (T::Long, T::Timestamp)
         | (T::Date | T::Timestamp | T::TimestampNtz, T::Timestamp | T::TimestampNtz) => true,
+        (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
+        (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
+        (T::Time(p1), T::Time(p2)) => p1 <= p2,
+        (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), _) => false,
         (T::Array(a, n), T::Array(b, m)) => (!n || *m) && can_upcast(a, b),
         (T::Map(k, a, n), T::Map(l, b, m)) => (!n || *m) && can_upcast(k, l) && can_upcast(a, b),
         (T::Struct(a), T::Struct(b)) => {
@@ -70,6 +76,30 @@ pub fn is_fractional(t: &T) -> bool {
 
 pub fn is_numeric(t: &T) -> bool {
     is_integral(t) || is_fractional(t) || matches!(t, T::Decimal(..))
+}
+
+pub fn is_temporal_foundation(t: &T) -> bool {
+    matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..))
+}
+
+pub fn contains_temporal_foundation(t: &T) -> bool {
+    match t {
+        T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..) => true,
+        T::Array(e, _) => contains_temporal_foundation(e),
+        T::Map(k, v, _) => contains_temporal_foundation(k) || contains_temporal_foundation(v),
+        T::Struct(fields) => fields.iter().any(|f| contains_temporal_foundation(&f.ty)),
+        _ => false,
+    }
+}
+
+pub fn contains_time(t: &T) -> bool {
+    match t {
+        T::Time(..) => true,
+        T::Array(e, _) => contains_time(e),
+        T::Map(k, v, _) => contains_time(k) || contains_time(v),
+        T::Struct(fields) => fields.iter().any(|f| contains_time(&f.ty)),
+        _ => false,
+    }
 }
 
 /// Decimal precision/scale an integral type converts to (Spark `DecimalType.forType`).
@@ -162,6 +192,13 @@ pub fn tightest_common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
         }
         (T::Date, T::Timestamp | T::TimestampNtz) => b.clone(),
         (T::Timestamp | T::TimestampNtz, T::Date) => a.clone(),
+        (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => {
+            T::YearMonthInterval((*s1).min(*s2), (*e1).max(*e2))
+        }
+        (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => {
+            T::DayTimeInterval((*s1).min(*s2), (*e1).max(*e2))
+        }
+        (T::Time(p1), T::Time(p2)) => T::Time((*p1).max(*p2)),
         _ => return None,
     })
 }
@@ -266,6 +303,13 @@ pub fn common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
         }
         (T::Date, T::Timestamp | T::TimestampNtz) => b.clone(),
         (T::Timestamp | T::TimestampNtz, T::Date) => a.clone(),
+        (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => {
+            T::YearMonthInterval((*s1).min(*s2), (*e1).max(*e2))
+        }
+        (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => {
+            T::DayTimeInterval((*s1).min(*s2), (*e1).max(*e2))
+        }
+        (T::Time(p1), T::Time(p2)) => T::Time((*p1).max(*p2)),
         _ => return None,
     })
 }
@@ -287,6 +331,8 @@ pub fn goose_type(t: &T) -> Result<String, Status> {
         T::Date => "DATE".into(),
         T::Timestamp => "TIMESTAMPTZ".into(),
         T::TimestampNtz => "TIMESTAMP".into(),
+        T::YearMonthInterval(..) => "INTEGER".into(),
+        T::DayTimeInterval(..) | T::Time(..) => "BIGINT".into(),
         T::Array(..) | T::Map(..) | T::Struct(_) => "VARIANT".into(),
     })
 }
@@ -308,6 +354,21 @@ pub fn spark_simple_type(t: &T) -> String {
         T::Date => "date".into(),
         T::Timestamp => "timestamp".into(),
         T::TimestampNtz => "timestamp_ntz".into(),
+        T::YearMonthInterval(s, e) => {
+            if s == e {
+                format!("interval {}", s.as_str())
+            } else {
+                format!("interval {} to {}", s.as_str(), e.as_str())
+            }
+        }
+        T::DayTimeInterval(s, e) => {
+            if s == e {
+                format!("interval {}", s.as_str())
+            } else {
+                format!("interval {} to {}", s.as_str(), e.as_str())
+            }
+        }
+        T::Time(p) => format!("time({p})"),
         T::Array(e, _) => format!("array<{}>", spark_simple_type(e)),
         T::Map(k, v, _) => format!("map<{},{}>", spark_simple_type(k), spark_simple_type(v)),
         T::Struct(fields) => format!(
@@ -338,6 +399,29 @@ pub fn spark_sql_type(t: &T) -> String {
         T::Date => "DATE".into(),
         T::Timestamp => "TIMESTAMP".into(),
         T::TimestampNtz => "TIMESTAMP_NTZ".into(),
+        T::YearMonthInterval(s, e) => {
+            if s == e {
+                format!("INTERVAL {}", s.as_str().to_ascii_uppercase())
+            } else {
+                format!(
+                    "INTERVAL {} TO {}",
+                    s.as_str().to_ascii_uppercase(),
+                    e.as_str().to_ascii_uppercase()
+                )
+            }
+        }
+        T::DayTimeInterval(s, e) => {
+            if s == e {
+                format!("INTERVAL {}", s.as_str().to_ascii_uppercase())
+            } else {
+                format!(
+                    "INTERVAL {} TO {}",
+                    s.as_str().to_ascii_uppercase(),
+                    e.as_str().to_ascii_uppercase()
+                )
+            }
+        }
+        T::Time(p) => format!("TIME({p})"),
         T::Array(e, _) => format!("ARRAY<{}>", spark_sql_type(e)),
         T::Map(k, v, _) => format!("MAP<{}, {}>", spark_sql_type(k), spark_sql_type(v)),
         T::Struct(fields) => format!(
@@ -373,6 +457,13 @@ pub fn from_arrow(t: &A) -> Result<T, Status> {
         A::Date32 => T::Date,
         A::Timestamp(_, Some(_)) => T::Timestamp,
         A::Timestamp(_, None) => T::TimestampNtz,
+        A::Interval(IntervalUnit::YearMonth) => {
+            T::YearMonthInterval(YearMonthField::Year, YearMonthField::Month)
+        }
+        A::Duration(ATU::Microsecond) => {
+            T::DayTimeInterval(DayTimeField::Day, DayTimeField::Second)
+        }
+        A::Time64(ATU::Nanosecond) => T::Time(6),
         A::List(f) | A::LargeList(f) | A::FixedSizeList(f, _) => {
             T::Array(Box::new(from_arrow(f.data_type())?), f.is_nullable())
         }
@@ -600,10 +691,46 @@ pub fn to_arrow(t: &T, session_tz: &str) -> Result<A, Status> {
     to_arrow_inner(t, session_tz, false)
 }
 
-/// Physical Arrow type matching Spark `ArrowUtils.toArrowSchema(..., errorOnDuplicatedFieldNames = false)`:
-/// disambiguates duplicate field names inside nested `STRUCT`s as `{name}_0, {name}_1, ...`.
-pub fn to_arrow_physical(t: &T, session_tz: &str) -> Result<A, Status> {
-    to_arrow_inner(t, session_tz, true)
+/// Arrow `Field` preserving Spark field metadata (including `SPARK::time::precision` for `Time(p)`).
+pub fn to_arrow_field(
+    name: impl Into<String>,
+    t: &T,
+    nullable: bool,
+    session_tz: &str,
+) -> Result<arrow_schema::Field, Status> {
+    to_arrow_field_inner(name, t, nullable, session_tz, false)
+}
+
+/// Physical Arrow `Field` with deduplicated nested struct names and Spark field metadata.
+pub fn to_arrow_field_physical(
+    name: impl Into<String>,
+    t: &T,
+    nullable: bool,
+    session_tz: &str,
+) -> Result<arrow_schema::Field, Status> {
+    to_arrow_field_inner(name, t, nullable, session_tz, true)
+}
+
+fn to_arrow_field_inner(
+    name: impl Into<String>,
+    t: &T,
+    nullable: bool,
+    session_tz: &str,
+    dedup_struct_fields: bool,
+) -> Result<arrow_schema::Field, Status> {
+    let field = arrow_schema::Field::new(
+        name,
+        to_arrow_inner(t, session_tz, dedup_struct_fields)?,
+        nullable,
+    );
+    if let T::Time(p) = t {
+        Ok(field.with_metadata(std::collections::HashMap::from([(
+            TIME_PRECISION_METADATA_KEY.to_string(),
+            p.to_string(),
+        )])))
+    } else {
+        Ok(field)
+    }
 }
 
 fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<A, Status> {
@@ -623,11 +750,16 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
         T::Date => A::Date32,
         T::Timestamp => A::Timestamp(ATU::Microsecond, Some(session_tz.into())),
         T::TimestampNtz => A::Timestamp(ATU::Microsecond, None),
-        T::Array(e, null) => A::List(std::sync::Arc::new(F::new(
+        T::YearMonthInterval(..) => A::Interval(IntervalUnit::YearMonth),
+        T::DayTimeInterval(..) => A::Duration(ATU::Microsecond),
+        T::Time(_) => A::Time64(ATU::Nanosecond),
+        T::Array(e, null) => A::List(std::sync::Arc::new(to_arrow_field_inner(
             "element",
-            to_arrow_inner(e, session_tz, dedup_struct_fields)?,
+            e,
             *null,
-        ))),
+            session_tz,
+            dedup_struct_fields,
+        )?)),
         T::Struct(fields) => {
             let names: Vec<String> = if dedup_struct_fields {
                 let mut counts: std::collections::HashMap<&str, usize> =
@@ -658,11 +790,7 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
                     .iter()
                     .zip(names)
                     .map(|(f, name)| {
-                        Ok(F::new(
-                            name,
-                            to_arrow_inner(&f.ty, session_tz, dedup_struct_fields)?,
-                            f.nullable,
-                        ))
+                        to_arrow_field_inner(name, &f.ty, f.nullable, session_tz, dedup_struct_fields)
                     })
                     .collect::<Result<Vec<_>, Status>>()?
                     .into(),
@@ -673,8 +801,8 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
                 "entries",
                 A::Struct(
                     vec![
-                        F::new("key", to_arrow_inner(k, session_tz, dedup_struct_fields)?, false),
-                        F::new("value", to_arrow_inner(v, session_tz, dedup_struct_fields)?, *null),
+                        to_arrow_field_inner("key", k, false, session_tz, dedup_struct_fields)?,
+                        to_arrow_field_inner("value", v, *null, session_tz, dedup_struct_fields)?,
                     ]
                     .into(),
                 ),
@@ -739,6 +867,119 @@ pub(crate) fn literal(l: &Literal) -> Result<RExpr, Status> {
             let s = civil_ts(*us);
             typed(T::TimestampNtz, format!("TIMESTAMP_NTZ '{s}'"))
         }
+        L::YearMonthInterval { months, start, end } => {
+            typed(T::YearMonthInterval(*start, *end), format_ym_ansi(*months, *start, *end))
+        }
+        L::DayTimeInterval { micros, start, end } => {
+            typed(T::DayTimeInterval(*start, *end), format_dt_ansi(*micros, *start, *end))
+        }
+        L::Time { nanos, precision } => {
+            typed(T::Time(*precision), format!("TIME '{}'", format_time_sql(*nanos, *precision)))
+        }
+    }
+}
+
+pub(crate) fn format_ym_ansi(months: i32, start: YearMonthField, end: YearMonthField) -> String {
+    let sign = if months < 0 { "-" } else { "" };
+    let abs = months.unsigned_abs();
+    match (start, end) {
+        (YearMonthField::Year, YearMonthField::Year) => {
+            format!("INTERVAL '{sign}{}' YEAR", abs / 12)
+        }
+        (YearMonthField::Month, YearMonthField::Month) => {
+            format!("INTERVAL '{months}' MONTH")
+        }
+        _ => format!("INTERVAL '{sign}{}-{}' YEAR TO MONTH", abs / 12, abs % 12),
+    }
+}
+
+pub(crate) fn format_dt_ansi(micros: i64, start: DayTimeField, end: DayTimeField) -> String {
+    const US_PER_SEC: u64 = 1_000_000;
+    const US_PER_MIN: u64 = 60 * US_PER_SEC;
+    const US_PER_HOUR: u64 = 60 * US_PER_MIN;
+    const US_PER_DAY: u64 = 24 * US_PER_HOUR;
+
+    let sign = if micros < 0 { "-" } else { "" };
+    let mut rest = micros.unsigned_abs();
+    let mut body = String::from(sign);
+    let fmt_sec = |us: u64| -> String {
+        let secs = us / US_PER_SEC;
+        let frac = us % US_PER_SEC;
+        if frac == 0 {
+            format!("{secs:02}")
+        } else {
+            let f = format!("{frac:06}");
+            format!("{secs:02}.{}", f.trim_end_matches('0'))
+        }
+    };
+    match start {
+        DayTimeField::Day => {
+            body.push_str(&(rest / US_PER_DAY).to_string());
+            rest %= US_PER_DAY;
+        }
+        DayTimeField::Hour => {
+            body.push_str(&format!("{:02}", rest / US_PER_HOUR));
+            rest %= US_PER_HOUR;
+        }
+        DayTimeField::Minute => {
+            body.push_str(&format!("{:02}", rest / US_PER_MIN));
+            rest %= US_PER_MIN;
+        }
+        DayTimeField::Second => {
+            body.push_str(&fmt_sec(rest));
+            rest = 0;
+        }
+    }
+    if start < DayTimeField::Hour && DayTimeField::Hour <= end {
+        body.push_str(&format!(" {:02}", rest / US_PER_HOUR));
+        rest %= US_PER_HOUR;
+    }
+    if start < DayTimeField::Minute && DayTimeField::Minute <= end {
+        body.push_str(&format!(":{:02}", rest / US_PER_MIN));
+        rest %= US_PER_MIN;
+    }
+    if start < DayTimeField::Second && DayTimeField::Second <= end {
+        body.push(':');
+        body.push_str(&fmt_sec(rest));
+    }
+    let from = start.as_str().to_ascii_uppercase();
+    let to = end.as_str().to_ascii_uppercase();
+    let suffix = if start == end { from } else { format!("{from} TO {to}") };
+    format!("INTERVAL '{body}' {suffix}")
+}
+
+/// Spark 4.3.0 `Literal.sql` formatting for `TimeType` (`literals.scala:691-698`):
+/// for `precision > 6` (`TIME(7)..TIME(9)`), truncate to `precision` and pad fractional digits
+/// to exact `precision` so the SQL literal preserves its precision; for `precision <= 6`, strip
+/// trailing fractional zeros (`FractionTimeFormatter`).
+pub(crate) fn format_time_sql(nanos: i64, precision: u8) -> String {
+    if precision > 6 {
+        let factor = 10_i64.pow(u32::from(9 - precision));
+        let truncated = (nanos / factor) * factor;
+        let total_secs = truncated.div_euclid(1_000_000_000);
+        let frac = truncated.rem_euclid(1_000_000_000);
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        let frac_full = format!("{frac:09}");
+        let frac_padded = &frac_full[..usize::from(precision)];
+        format!("{h:02}:{m:02}:{s:02}.{frac_padded}")
+    } else {
+        format_time_fraction(nanos)
+    }
+}
+
+pub(crate) fn format_time_fraction(nanos: i64) -> String {
+    let total_secs = nanos.div_euclid(1_000_000_000);
+    let frac = nanos.rem_euclid(1_000_000_000);
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if frac == 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        let f = format!("{frac:09}");
+        format!("{h:02}:{m:02}:{s:02}.{}", f.trim_end_matches('0'))
     }
 }
 

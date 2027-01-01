@@ -3,6 +3,62 @@
 
 use tonic::Status;
 
+/// Spark ANSI year-month interval boundary fields (`YearMonthIntervalType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum YearMonthField {
+    Year = 0,
+    Month = 1,
+}
+
+impl YearMonthField {
+    pub fn from_proto(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Year),
+            1 => Some(Self::Month),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Month => "month",
+        }
+    }
+}
+
+/// Spark ANSI day-time interval boundary fields (`DayTimeIntervalType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum DayTimeField {
+    Day = 0,
+    Hour = 1,
+    Minute = 2,
+    Second = 3,
+}
+
+impl DayTimeField {
+    pub fn from_proto(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Day),
+            1 => Some(Self::Hour),
+            2 => Some(Self::Minute),
+            3 => Some(Self::Second),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+            Self::Second => "second",
+        }
+    }
+}
+
 /// Spark data types (Spark's names, not Arrow's).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
@@ -21,6 +77,12 @@ pub enum DataType {
     /// TIMESTAMP (session time zone, Spark's TimestampType).
     Timestamp,
     TimestampNtz,
+    /// ANSI year-month interval; invariant: `start <= end`.
+    YearMonthInterval(YearMonthField, YearMonthField),
+    /// ANSI day-time interval; invariant: `start <= end`.
+    DayTimeInterval(DayTimeField, DayTimeField),
+    /// Spark `TimeType(precision)`; invariant: `precision <= 9` (default 6).
+    Time(u8),
     /// Element type, contains_null.
     Array(Box<DataType>, bool),
     /// Key type, value type, value_contains_null.
@@ -61,6 +123,23 @@ pub enum Literal {
     LocalTimestamp(i64),
     /// Microseconds since 1970-01-01 00:00:00, wall clock.
     TimestampNtz(i64),
+    /// ANSI year-month interval (signed months).
+    YearMonthInterval {
+        months: i32,
+        start: YearMonthField,
+        end: YearMonthField,
+    },
+    /// ANSI day-time interval (signed microseconds).
+    DayTimeInterval {
+        micros: i64,
+        start: DayTimeField,
+        end: DayTimeField,
+    },
+    /// Time of day (nanoseconds since midnight in `[0, 86_400_000_000_000)`).
+    Time {
+        nanos: i64,
+        precision: u8,
+    },
 }
 
 // Plan identity is reflexive for NaNs and distinguishes signed zero.
@@ -78,6 +157,17 @@ impl PartialEq for Literal {
             | (Timestamp(a), Timestamp(b))
             | (TimestampNtz(a), TimestampNtz(b))
             | (LocalTimestamp(a), LocalTimestamp(b)) => a == b,
+            (
+                YearMonthInterval { months: m1, start: s1, end: e1 },
+                YearMonthInterval { months: m2, start: s2, end: e2 },
+            ) => (m1, s1, e1) == (m2, s2, e2),
+            (
+                DayTimeInterval { micros: m1, start: s1, end: e1 },
+                DayTimeInterval { micros: m2, start: s2, end: e2 },
+            ) => (m1, s1, e1) == (m2, s2, e2),
+            (Time { nanos: n1, precision: p1 }, Time { nanos: n2, precision: p2 }) => {
+                (n1, p1) == (n2, p2)
+            }
             (Double(a), Double(b)) => a.to_bits() == b.to_bits(),
             (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
             (String(a), String(b)) => a == b,
@@ -507,19 +597,21 @@ pub fn parse_ddl(s: &str) -> Result<DataType, Status> {
 /// caller can apply the reader's schema policy after syntax validation.
 pub(crate) fn parse_ddl_type(s: &str) -> Result<(DataType, bool), Status> {
     let toks = tokenize(s)?;
-    if toks.windows(2).any(|w| matches!(w, [Tok::Word(a), Tok::Word(b)]
-        if a.eq_ignore_ascii_case("interval") && matches!(b.to_ascii_lowercase().as_str(), "year" | "month" | "day" | "hour" | "minute" | "second"))) {
-        return Err(crate::unsupported("type", "interval DDL requires interval storage"));
-    }
     let mut p = DdlParser { toks: &toks, i: 0, has_annotations: false };
     // A field starts with a name followed by ':' or its type. Once that
     // prefix is present, report errors in the field type at their source.
     let ty = match toks.as_slice() {
-        // Multi-word standalone Spark types (TIME/TIMESTAMP WITH|WITHOUT TIME ZONE,
-        // STRING/CHAR/VARCHAR/CHARACTER COLLATE ..., CHARACTER VARYING, DOUBLE PRECISION).
+        // Multi-word standalone Spark types (INTERVAL <unit> [TO <unit>],
+        // TIME/TIMESTAMP WITH|WITHOUT TIME ZONE, STRING/CHAR/VARCHAR/CHARACTER COLLATE ...,
+        // CHARACTER VARYING, DOUBLE PRECISION).
         [Tok::Word(t), Tok::Word(w), ..]
-            if ((t.eq_ignore_ascii_case("time") || t.eq_ignore_ascii_case("timestamp"))
-                && (w.eq_ignore_ascii_case("with") || w.eq_ignore_ascii_case("without")))
+            if (t.eq_ignore_ascii_case("interval")
+                && matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "year" | "month" | "day" | "hour" | "minute" | "second"
+                ))
+                || ((t.eq_ignore_ascii_case("time") || t.eq_ignore_ascii_case("timestamp"))
+                    && (w.eq_ignore_ascii_case("with") || w.eq_ignore_ascii_case("without")))
                 || ((t.eq_ignore_ascii_case("string")
                     || t.eq_ignore_ascii_case("char")
                     || t.eq_ignore_ascii_case("varchar")
@@ -548,7 +640,7 @@ enum Tok {
     Word(String),
     Quoted(String),
     Str(String),
-    Num(i64),
+    Num(i64, bool),
     P(char),
 }
 
@@ -574,6 +666,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, Status> {
             }
             out.push(if ch == '`' { Tok::Quoted(v) } else { Tok::Str(v) });
         } else if ch.is_ascii_digit() || ch == '-' {
+            let neg = ch == '-';
             let mut v = String::new();
             v.push(ch);
             it.next();
@@ -581,7 +674,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, Status> {
                 v.push(d);
                 it.next();
             }
-            out.push(Tok::Num(v.parse().map_err(|_| ddl_err(s))?));
+            out.push(Tok::Num(v.parse().map_err(|_| ddl_err(s))?, neg));
         } else if ch.is_alphanumeric() || ch == '_' {
             let mut v = String::new();
             while let Some(&c) = it.peek().filter(|c| c.is_alphanumeric() || **c == '_') {
@@ -613,6 +706,14 @@ impl DdlParser<'_> {
         ))
     }
 
+    fn spark_syntax_err(&self, near: &str) -> Status {
+        crate::errors::frontend(
+            crate::errors::SparkExceptionKind::Parse,
+            "PARSE_SYNTAX_ERROR",
+            [format!("'{near}'"), String::new()],
+        )
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i)
     }
@@ -635,11 +736,24 @@ impl DdlParser<'_> {
 
     fn num(&mut self) -> Result<i64, Status> {
         match self.peek() {
-            Some(Tok::Num(n)) => {
+            Some(Tok::Num(n, _)) => {
                 let n = *n;
                 self.i += 1;
                 Ok(n)
             }
+            _ => Err(self.err()),
+        }
+    }
+
+    /// Spark grammar `INTEGER_VALUE : DIGIT+` (rejects leading `-`, including `-0`).
+    fn unsigned_num(&mut self) -> Result<i64, Status> {
+        match self.peek() {
+            Some(Tok::Num(n, false)) => {
+                let n = *n;
+                self.i += 1;
+                Ok(n)
+            }
+            Some(Tok::Num(_, true)) => Err(self.spark_syntax_err("-")),
             _ => Err(self.err()),
         }
     }
@@ -733,7 +847,112 @@ impl DdlParser<'_> {
             }
             "binary" => T::Binary,
             "date" => T::Date,
-            "time" | "interval" | "geography" | "geometry" | "variant" => {
+            "time" => {
+                let precision = if self.eat_p('(') {
+                    let p = self.unsigned_num()?;
+                    self.expect_p(')')?;
+                    if !(0..=9).contains(&p) {
+                        return Err(crate::errors::frontend(
+                            crate::errors::SparkExceptionKind::SparkException,
+                            "UNSUPPORTED_TIME_PRECISION",
+                            [p.to_string()],
+                        ));
+                    }
+                    p as u8
+                } else {
+                    6
+                };
+                if self.eat_word("WITHOUT") {
+                    if !self.eat_word("TIME") || !self.eat_word("ZONE") {
+                        return Err(self.err());
+                    }
+                } else if self.eat_word("WITH") {
+                    return Err(self.spark_syntax_err("with"));
+                }
+                T::Time(precision)
+            }
+            "interval" => {
+                // Spark 4.3.0 SqlBaseParser.g4:1609-1611:
+                //   INTERVAL (fromYearMonth=(YEAR|MONTH) (TO to=MONTH)?
+                //           | fromDayTime=(DAY|HOUR|MINUTE|SECOND) (TO to=(HOUR|MINUTE|SECOND))?)?
+                // Tokens outside the grammar's `to` set (e.g. MONTH TO YEAR, YEAR TO SECOND,
+                // SECOND TO DAY) are PARSE_SYNTAX_ERROR; grammar-valid pairs with end <= start
+                // (e.g. MONTH TO MONTH, MINUTE TO HOUR) fail in AstBuilder with
+                // INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION.
+                let next_word = match self.peek() {
+                    Some(Tok::Word(w)) => Some(w.to_ascii_lowercase()),
+                    _ => None,
+                };
+                let parse_ym = |w: &str| match w {
+                    "year" => Some(YearMonthField::Year),
+                    "month" => Some(YearMonthField::Month),
+                    _ => None,
+                };
+                let parse_dt = |w: &str| match w {
+                    "day" => Some(DayTimeField::Day),
+                    "hour" => Some(DayTimeField::Hour),
+                    "minute" => Some(DayTimeField::Minute),
+                    "second" => Some(DayTimeField::Second),
+                    _ => None,
+                };
+                let bad_from_to = |from: &str, to: &str| {
+                    crate::errors::frontend(
+                        crate::errors::SparkExceptionKind::Parse,
+                        "INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION",
+                        [String::new(), from.to_string(), to.to_string()],
+                    )
+                };
+                match next_word.as_deref() {
+                    Some(w) if parse_ym(w).is_some() => {
+                        let start = parse_ym(w).unwrap();
+                        let start_str = w.to_string();
+                        self.i += 1;
+                        if self.eat_word("TO") {
+                            let end_word = match self.peek() {
+                                Some(Tok::Word(ew)) => ew.to_ascii_lowercase(),
+                                _ => return Err(self.spark_syntax_err("to")),
+                            };
+                            if end_word != "month" {
+                                return Err(self.spark_syntax_err("to"));
+                            }
+                            self.i += 1;
+                            let end = YearMonthField::Month;
+                            if end <= start {
+                                return Err(bad_from_to(&start_str, &end_word));
+                            }
+                            T::YearMonthInterval(start, end)
+                        } else {
+                            T::YearMonthInterval(start, start)
+                        }
+                    }
+                    Some(w) if parse_dt(w).is_some() => {
+                        let start = parse_dt(w).unwrap();
+                        let start_str = w.to_string();
+                        self.i += 1;
+                        if self.eat_word("TO") {
+                            let end_word = match self.peek() {
+                                Some(Tok::Word(ew)) => ew.to_ascii_lowercase(),
+                                _ => return Err(self.spark_syntax_err("to")),
+                            };
+                            let end = match end_word.as_str() {
+                                "hour" => DayTimeField::Hour,
+                                "minute" => DayTimeField::Minute,
+                                "second" => DayTimeField::Second,
+                                _ => return Err(self.spark_syntax_err("to")),
+                            };
+                            self.i += 1;
+                            if end <= start {
+                                return Err(bad_from_to(&start_str, &end_word));
+                            }
+                            T::DayTimeInterval(start, end)
+                        } else {
+                            T::DayTimeInterval(start, start)
+                        }
+                    }
+                    _ => return Err(crate::unsupported("type", "interval")),
+                }
+            }
+            "geography" | "geometry" | "variant" => {
                 return Err(crate::unsupported("type", word));
             }
             "timestamp" | "timestamp_ltz" | "timestamp_ntz" if self.eat_p('(') => {
@@ -784,10 +1003,7 @@ mod tests {
     #[test]
     fn spark_types_missing_from_the_ir_are_numbered() {
         for ddl in [
-            "time",
-            "time(6)",
-            "interval year to month",
-            "interval day to second",
+            "interval",
             "geography(4326)",
             "geometry",
             "variant",
@@ -798,6 +1014,66 @@ mod tests {
             assert!(status.message().contains("[U-type]"), "{ddl}: {status}");
         }
         assert!(parse_ddl("bint").unwrap_err().message().starts_with("[UNSUPPORTED_DATATYPE]"));
+
+        // Wave 0 temporal DDL types
+        assert_eq!(parse_ddl("time").unwrap(), T::Time(6));
+        assert_eq!(parse_ddl("TIME(0)").unwrap(), T::Time(0));
+        assert_eq!(parse_ddl("time(9)").unwrap(), T::Time(9));
+        assert_eq!(parse_ddl("TIME(3) WITHOUT TIME ZONE").unwrap(), T::Time(3));
+        assert_eq!(parse_ddl("TIME WITHOUT TIME ZONE").unwrap(), T::Time(6));
+        assert_eq!(
+            parse_ddl("interval year").unwrap(),
+            T::YearMonthInterval(YearMonthField::Year, YearMonthField::Year)
+        );
+        assert_eq!(
+            parse_ddl("interval month").unwrap(),
+            T::YearMonthInterval(YearMonthField::Month, YearMonthField::Month)
+        );
+        assert_eq!(
+            parse_ddl("interval year to month").unwrap(),
+            T::YearMonthInterval(YearMonthField::Year, YearMonthField::Month)
+        );
+        assert_eq!(
+            parse_ddl("interval day to second").unwrap(),
+            T::DayTimeInterval(DayTimeField::Day, DayTimeField::Second)
+        );
+        assert_eq!(
+            parse_ddl("interval hour to minute").unwrap(),
+            T::DayTimeInterval(DayTimeField::Hour, DayTimeField::Minute)
+        );
+        assert_eq!(
+            parse_ddl("a interval year to month, b time(3)").unwrap(),
+            T::Struct(vec![
+                f("a", T::YearMonthInterval(YearMonthField::Year, YearMonthField::Month), true),
+                f("b", T::Time(3), true),
+            ])
+        );
+        assert!(
+            parse_ddl("time(10)").unwrap_err().message().contains("UNSUPPORTED_TIME_PRECISION")
+        );
+        // Grammar-rejected forms in Spark 4.3.0 SqlBaseParser.g4 -> PARSE_SYNTAX_ERROR
+        for syntax_bad in [
+            "time(-0)",
+            "time(-1)",
+            "interval month to year",
+            "interval year to second",
+            "interval second to day",
+            "interval minute to day",
+        ] {
+            let err = parse_ddl(syntax_bad).unwrap_err();
+            assert!(
+                err.message().contains("[PARSE_SYNTAX_ERROR]"),
+                "{syntax_bad}: expected PARSE_SYNTAX_ERROR, got {err}"
+            );
+        }
+        // Grammar-accepted but AstBuilder-rejected reversed/equal from-to pairs
+        for ast_bad in ["interval month to month", "interval minute to hour", "interval second to hour"] {
+            let err = parse_ddl(ast_bad).unwrap_err();
+            assert!(
+                err.message().contains("INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION"),
+                "{ast_bad}: expected UNSUPPORTED_FROM_TO_EXPRESSION, got {err}"
+            );
+        }
     }
 
     #[test]
@@ -806,8 +1082,9 @@ mod tests {
             ("a decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
             ("`a`: decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
             ("k int, d variant", "U-type"),
-            ("k int, d time", "U-type"),
-            ("time without time zone", "U-type"),
+            ("k int, d interval", "U-type"),
+            ("k int, d time(10)", "UNSUPPORTED_TIME_PRECISION"),
+            ("time with time zone", "PARSE_SYNTAX_ERROR"),
             ("timestamp without time zone", "PARSE_SYNTAX_ERROR"),
             ("timestamp with local time zone", "PARSE_SYNTAX_ERROR"),
             ("string collate UTF8_BINARY", "PARSE_SYNTAX_ERROR"),

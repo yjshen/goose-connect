@@ -282,6 +282,212 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(hive(encode({float("nan"): 2}), "map<double,int>"), "{NaN:2}")
         self.assertEqual(hive(encode({Decimal("0.0000001"): 2}), "map<decimal(10,7),int>"), "{0.0000001:2}")
 
+    def test_temporal_interval_and_time_hive_formatting_and_classify(self):
+        from golden import compare_rows, parse_type, type_supported
+
+        # All 13 ANSI interval types and time(0..9) are supported; bare interval & time(10) are not.
+        for typ in (
+            "interval year",
+            "interval month",
+            "interval year to month",
+            "interval day",
+            "interval hour",
+            "interval minute",
+            "interval second",
+            "interval day to hour",
+            "interval day to minute",
+            "interval day to second",
+            "interval hour to minute",
+            "interval hour to second",
+            "interval minute to second",
+            *(f"time({p})" for p in range(10)),
+        ):
+            self.assertTrue(type_supported(parse_type(typ)), typ)
+        for bad in ("interval", "time", "time(10)", "time(-1)"):
+            self.assertFalse(type_supported(parse_type(bad)), bad)
+
+        # YearMonthInterval HiveResult formatting (strictly aligned; unaligned values fail loudly).
+        self.assertEqual(hive({"ym_interval": 37}, "interval year to month"), "3-1")
+        self.assertEqual(hive({"ym_interval": -10}, "interval year to month"), "-0-10")
+        self.assertEqual(hive({"ym_interval": 0}, "interval year to month"), "0-0")
+        self.assertEqual(hive({"ym_interval": 1000}, "interval month"), "83-4")
+        self.assertEqual(hive({"ym_interval": 24}, "interval year"), "2-0")
+        self.assertEqual(hive({"ym_interval": -12}, "interval year"), "-1-0")
+        self.assertEqual(hive({"ym_interval": -(1 << 31)}, "interval year to month"), "-178956970-8")
+        self.assertEqual(hive({"ym_interval": -2147483640}, "interval year"), "-178956970-0")
+        for unaligned_ym in (25, -13, -(1 << 31)):
+            with self.assertRaisesRegex(ValueError, "unaligned ym_interval"):
+                hive({"ym_interval": unaligned_ym}, "interval year")
+
+        # DayTimeInterval HiveResult formatting (strictly aligned; unaligned values fail loudly).
+        self.assertEqual(hive({"dt_interval": 0}, "interval day to second"), "0 00:00:00.000000000")
+        self.assertEqual(hive({"dt_interval": -10_000_000}, "interval second"), "-0 00:00:10.000000000")
+        self.assertEqual(hive({"dt_interval": -1}, "interval day to second"), "-0 00:00:00.000001000")
+        self.assertEqual(
+            hive({"dt_interval": 13_123_456}, "interval day to second"),
+            "0 00:00:13.123456000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": 4_800_000_000}, "interval hour to minute"),
+            "0 01:20:00.000000000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -4_800_000_000}, "interval hour to minute"),
+            "-0 01:20:00.000000000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -(1 << 63)}, "interval day to second"),
+            "-106751991 04:00:54.775808000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -9_223_372_036_800_000_000}, "interval day to minute"),
+            "-106751991 04:00:00.000000000",
+        )
+        for unaligned_dt, typ in (
+            (4_839_259_260, "interval hour to minute"),
+            (-60_000_001, "interval day to minute"),
+            (-(1 << 63), "interval day to minute"),
+            (1, "interval day"),
+        ):
+            with self.assertRaisesRegex(ValueError, "unaligned dt_interval"):
+                hive({"dt_interval": unaligned_dt}, typ)
+
+        # Time(0..9) HiveResult formatting (midnight, trimmed fractional seconds, nanoseconds).
+        self.assertEqual(hive({"time_ns": 0}, "time(0)"), "00:00:00")
+        self.assertEqual(hive({"time_ns": 0}, "time(6)"), "00:00:00")
+        self.assertEqual(hive({"time_ns": 19_870_000_000}, "time(6)"), "00:00:19.87")
+        self.assertEqual(hive({"time_ns": 123_456_000}, "time(6)"), "00:00:00.123456")
+        self.assertEqual(hive({"time_ns": 123_456_789}, "time(9)"), "00:00:00.123456789")
+        self.assertEqual(hive({"time_ns": 86_399_999_999_999}, "time(9)"), "23:59:59.999999999")
+
+        # Full classify/compare_rows round-trip including NULL and strict schema checks.
+        ym_case = reference("interval year to month", ["3-1", "-0-10", "NULL"])
+        ym_obs = {
+            "schema": "struct<x:interval year to month>",
+            "fields": [["x", "interval year to month", True]],
+            "rows": [[{"ym_interval": 37}], [{"ym_interval": -10}], [None]],
+        }
+        self.assertEqual(compare_rows(ym_case, ym_obs), "equal")
+        self.assertEqual(
+            compare_rows(reference("interval month", ["3-1"]), ym_obs),
+            "mismatch",
+        )
+
+        dt_case = reference("interval day to second", ["-106751991 04:00:54.775808000", "NULL"])
+        dt_obs = {
+            "schema": "struct<x:interval day to second>",
+            "fields": [["x", "interval day to second", True]],
+            "rows": [[{"dt_interval": -(1 << 63)}], [None]],
+        }
+        self.assertEqual(compare_rows(dt_case, dt_obs), "equal")
+
+        time_case = reference("time(9)", ["00:00:00", "00:00:00.123456789", "NULL"])
+        time_obs = {
+            "schema": "struct<x:time(9)>",
+            "fields": [["x", "time(9)", True]],
+            "rows": [[{"time_ns": 0}], [{"time_ns": 123_456_789}], [None]],
+        }
+        self.assertEqual(compare_rows(time_case, time_obs), "equal")
+        self.assertEqual(
+            compare_rows(reference("time(6)", ["00:00:00", "00:00:00.123456789", "NULL"]), time_obs),
+            "mismatch",
+        )
+
+        # Invalid ranges / shapes raise ValueError rather than silently stringifying.
+        with self.assertRaises(ValueError):
+            hive({"time_ns": 86_400_000_000_000}, "time(9)")
+        with self.assertRaises(ValueError):
+            hive("00:00:00", "time(6)")
+        with self.assertRaises(ValueError):
+            hive({"ym_interval": 1 << 31}, "interval year to month")
+
+    def test_runner_extract_mixed_temporal_and_complex_columns(self):
+        import pyarrow as pa
+        from golden import compare_rows
+
+        # Lightweight synthetic schema types (ZERO pyspark import dependency).
+        class TimeType:
+            def __init__(self, precision):
+                self.precision = precision
+            def simpleString(self):
+                return f"time({self.precision})"
+
+        class IntegerType:
+            def simpleString(self):
+                return "int"
+
+        class StringType:
+            def simpleString(self):
+                return "string"
+
+        class DecimalType:
+            def __init__(self, p, s):
+                self.p, self.s = p, s
+            def simpleString(self):
+                return f"decimal({self.p},{self.s})"
+
+        class ArrayType:
+            def __init__(self, elementType):
+                self.elementType = elementType
+            def simpleString(self):
+                return f"array<{self.elementType.simpleString()}>"
+
+        class MapType:
+            def __init__(self, keyType, valueType):
+                self.keyType, self.valueType = keyType, valueType
+            def simpleString(self):
+                return f"map<{self.keyType.simpleString()},{self.valueType.simpleString()}>"
+
+        class StructField:
+            def __init__(self, name, dataType, nullable=True):
+                self.name, self.dataType, self.nullable = name, dataType, nullable
+
+        class StructType:
+            def __init__(self, fields):
+                self.fields = fields
+            def simpleString(self):
+                return "struct<" + ",".join(f"{f.name}:{f.dataType.simpleString()}" for f in self.fields) + ">"
+
+        schema = StructType([
+            StructField("t", TimeType(9), True),
+            StructField("s", StructType([StructField("v", IntegerType(), True)]), True),
+            StructField("m", MapType(StringType(), IntegerType()), True),
+            StructField("a", ArrayType(IntegerType()), True),
+            StructField("d", DecimalType(10, 2), True),
+        ])
+        self.assertTrue(runner._has_temporal_arrow_type(schema))
+        pa_schema = pa.schema([
+            pa.field("t", pa.time64("ns"), nullable=True, metadata={b"SPARK::time::precision": b"9"}),
+            pa.field("s", pa.struct([pa.field("v", pa.int32(), nullable=True)]), nullable=True),
+            pa.field("m", pa.map_(pa.string(), pa.int32()), nullable=True),
+            pa.field("a", pa.list_(pa.int32()), nullable=True),
+            pa.field("d", pa.decimal128(10, 2), nullable=True),
+        ])
+        t_arr = pa.array([123_456_789, None], type=pa.int64()).view(pa.time64("ns"))
+        s_arr = pa.array([{"v": 42}, None], type=pa_schema.field("s").type)
+        m_arr = pa.array([[("b", 2), ("a", 1)], None], type=pa_schema.field("m").type)
+        a_arr = pa.array([[1, None, 3], None], type=pa_schema.field("a").type)
+        d_arr = pa.array([Decimal("12.30"), None], type=pa.decimal128(10, 2))
+        table = pa.Table.from_arrays([t_arr, s_arr, m_arr, a_arr, d_arr], schema=pa_schema)
+
+        rows = runner.extract_arrow_table(table, schema)
+        obs = {
+            "schema": schema.simpleString(),
+            "fields": [[f.name, f.dataType.simpleString(), f.nullable] for f in schema.fields],
+            "rows": rows,
+        }
+        case = {
+            "query": "SELECT t, s, m, a, d",
+            "schema": schema.simpleString(),
+            "expected": {
+                "rows": [
+                    '00:00:00.123456789\t{"v":42}\t{"a":1,"b":2}\t[1,null,3]\t12.30',
+                    "NULL\tNULL\tNULL\tNULL\tNULL",
+                ]
+            },
+        }
+        self.assertEqual(compare_rows(case, obs), "equal")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,12 @@ impl Rules {
                 | "spark.sql.session.timeZone"
                 | "spark.sql.mapKeyDedupPolicy"
                 | "spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled"
-                | "spark.sql.legacy.negativeIndexInArrayInsert" => {}
+                | "spark.sql.legacy.negativeIndexInArrayInsert"
+                | "spark.sql.timeType.enabled" => {}
+                "spark.sql.legacy.interval.enabled" if v.eq_ignore_ascii_case("false") => {}
+                "spark.sql.legacy.interval.enabled" => {
+                    return Err(unsupported("configuration", "spark.sql.legacy.interval.enabled"));
+                }
                 // Accepted for Spark clients. None change logical demand.
                 "spark.sql.optimizer.collapseProjectAlwaysInline"
                 | "spark.sql.optimizer.avoidDoubleFilterEval"
@@ -77,6 +82,7 @@ impl Rules {
                     "spark.sql.legacy.negativeIndexInArrayInsert",
                     false,
                 )?,
+                time_type_enabled: flag("spark.sql.timeType.enabled", true)?,
             },
         })
     }
@@ -115,6 +121,11 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         forbid_subquery: false,
     };
     let analyzed = *b.analyze_stage(p, 1)?;
+    if !b.rules.ctx.time_type_enabled
+        && analyzed.stage.output.iter().any(|a| types::contains_time(&a.ty))
+    {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
     Ok(Read { plan: analyzed.stage, imports: b.imports, rules: b.rules, budget: b.budget })
 }
 
@@ -985,11 +996,23 @@ fn set_column_type(
     {
         return Ok(if mode == Mode::Ansi { T::Long } else { T::String });
     }
-    let ty = types::common_type(&l.ty, &r.ty, ansi).ok_or_else(unproved)?;
+    let ty = match types::common_type(&l.ty, &r.ty, ansi) {
+        Some(t) => t,
+        None if types::is_temporal_foundation(&l.ty) || types::is_temporal_foundation(&r.ty) => {
+            if matches!((&l.ty, &r.ty), (T::String, _) | (_, T::String)) {
+                return Err(unsupported("type", "temporal vs string set operation"));
+            }
+            return Err(incompatible_set_col(op, i, &l.ty, &r.ty));
+        }
+        None => return Err(unproved()),
+    };
     if l.ty != r.ty && l.ty != T::Null && r.ty != T::Null {
         match &ty {
             // Only exact decimal widening; never reduce scale at precision 38.
             T::Decimal(..) if types::can_upcast(&l.ty, &ty) && types::can_upcast(&r.ty, &ty) => {}
+            _ if types::is_temporal_foundation(&ty)
+                && types::can_upcast(&l.ty, &ty)
+                && types::can_upcast(&r.ty, &ty) => {}
             _ if types::is_numeric(&ty)
                 && !matches!(l.ty, T::Decimal(..))
                 && !matches!(r.ty, T::Decimal(..)) => {}
@@ -1258,6 +1281,11 @@ impl Binder<'_> {
         self.conf = outer_conf;
         self.rules = outer_rules;
         body_res?;
+        if !self.rules.ctx.time_type_enabled
+            && self.output.iter().any(|a| types::contains_time(&a.ty))
+        {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
         self.finish_node(plan_id, sort, false)
     }
 
@@ -2697,6 +2725,12 @@ impl Binder<'_> {
         }
         let mut attrs = vec![];
         for f in &fields {
+            if !self.rules.ctx.time_type_enabled && types::contains_time(&f.ty) {
+                return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+            }
+            if types::contains_temporal_foundation(&f.ty) {
+                return Err(unsupported("type", "interval/time in LocalRelation"));
+            }
             if !matches!(
                 f.ty,
                 T::Boolean
@@ -2781,8 +2815,11 @@ impl Binder<'_> {
                             | (T::Map(..), T::Map(..))
                             | (T::Struct(_), T::Struct(_))
                     );
+                    let temporal_compat =
+                        types::is_temporal_foundation(&t) && types::can_upcast(&row[i].ty, &t);
                     if !decimal
                         && !complex_compat
+                        && !temporal_compat
                         && !(types::is_integral(&row[i].ty) && matches!(t, T::Long | T::Float | T::Double))
                     {
                         return Err(unsupported("local", "mixed VALUES types"));
@@ -3819,6 +3856,15 @@ impl Binder<'_> {
                 let label = wall.trim_end_matches('0').trim_end_matches('.');
                 Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant.timestamp_micros()))?))
             }
+            E::Literal(L::Time { .. }) if !self.rules.ctx.time_type_enabled => {
+                return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+            }
+            E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
+                return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+            }
+            E::Literal(L::Null(ty)) if types::is_complex(ty) && types::contains_temporal_foundation(ty) => {
+                return Err(unsupported("type", "interval/time inside complex types"));
+            }
             E::Literal(l) => {
                 let name = match l {
                     L::Timestamp(us) => {
@@ -3861,6 +3907,9 @@ impl Binder<'_> {
             }
             E::Interval(_) => Err(unsupported("interval", "standalone interval")),
             E::Cast { expr, to, mode, .. } => {
+                if !self.rules.ctx.time_type_enabled && types::contains_time(to) {
+                    return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+                }
                 let (label, x) = self.scoped_expr(expr, group)?;
                 let ctx = &self.rules.ctx;
                 let mut params = Params::target(to.clone());
@@ -4825,6 +4874,7 @@ fn expand(
             // (e.g. `array(1) IN (array('1'))`), fail closed as `unsupported`, never a fake error.
             let ansi = ctx.mode == Mode::Ansi;
             let any_complex = a.iter().any(|x| types::is_complex(&x.ty));
+            let any_temporal = a.iter().any(|x| types::is_temporal_foundation(&x.ty));
             let ty = a.iter().try_fold(T::Null, |t, x| {
                 let common = if types::is_complex(&t) || types::is_complex(&x.ty) {
                     // Spark `InConversion` uses `findWiderTypeWithoutStringPromotion` (which
@@ -4842,7 +4892,12 @@ fn expand(
                     None if any_complex && types::spark_would_coerce_with_string(&t, &x.ty, ansi) => {
                         Err(unsupported("cast-pair", "IN list complex string coercion"))
                     }
-                    None if any_complex => {
+                    None if any_temporal
+                        && matches!((&t, &x.ty), (T::String, _) | (_, T::String)) =>
+                    {
+                        Err(unsupported("type", "IN list temporal string coercion"))
+                    }
+                    None if any_complex || any_temporal => {
                         let list = a
                             .iter()
                             .map(|e| format!("\"{}\"", types::spark_sql_type(&e.ty)))

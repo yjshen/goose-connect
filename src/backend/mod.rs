@@ -222,8 +222,8 @@ impl RunningRead {
         &self.query.schema
     }
 
-    pub fn logical_schema(&self) -> &SchemaRef {
-        &self.query.logical_schema
+    pub fn output_fields(&self) -> &[ir::Field] {
+        &self.query.output_fields
     }
 
     pub fn conversion_error(&self, status: Status) -> Status {

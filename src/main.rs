@@ -112,6 +112,11 @@ fn default_conf() -> HashMap<String, String> {
         ("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED"),
         ("spark.sql.parquet.int96RebaseModeInRead", "CORRECTED"),
         ("spark.sql.legacy.sizeOfNull", "true"),
+        ("spark.sql.legacy.interval.enabled", "false"),
+        // Spark sets spark.sql.timeType.enabled = Utils.isTesting; default true here
+        // so TIME queries (including Golden time.sql.out) work out of the box, while
+        // explicitly setting it to "false" enforces Spark's UNSUPPORTED_TIME_TYPE gate.
+        ("spark.sql.timeType.enabled", "true"),
         ("spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled", "true"),
         ("spark.sql.legacy.negativeIndexInArrayInsert", "false"),
         ("spark.sql.execution.pandas.structHandlingMode", "legacy"),
@@ -180,16 +185,6 @@ impl Server {
     }
 }
 
-impl Sess {
-    fn time_zone(&self) -> String {
-        self.conf
-            .lock()
-            .ok()
-            .and_then(|c| c.get("spark.sql.session.timeZone").cloned())
-            .unwrap_or_else(|| "UTC".into())
-    }
-}
-
 /// Variant travels over Embedded C Stream and Remote HTTP IPC as lossless binary
 /// (`goose.variant_bin` v1). Decode using the resolved Spark Arrow physical field,
 /// preserving NaN/±Inf, 38-digit Decimals, Date/Timestamp/TimestampNtz, Binary,
@@ -198,15 +193,57 @@ fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> 
     if field.data_type() == &ArrowType::Null && col.null_count() == col.len() {
         return Ok(Arc::new(arrow_array::NullArray::new(col.len())));
     }
-    if matches!(field.data_type(), ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..)) {
-        if matches!(col.data_type(), ArrowType::Binary | ArrowType::LargeBinary) {
-            return variant_arrow::decode_variant_bin_column(col, field);
+    match field.data_type() {
+        ArrowType::Interval(arrow_schema::IntervalUnit::YearMonth) => {
+            if col.data_type() != &ArrowType::Int32 {
+                return Err(Status::internal(format!(
+                    "expected Int32 physical column for YearMonthInterval {}, got {}",
+                    field.name(),
+                    col.data_type()
+                )));
+            }
+            return Ok(Arc::new(
+                col.as_primitive::<arrow_array::types::Int32Type>()
+                    .reinterpret_cast::<arrow_array::types::IntervalYearMonthType>(),
+            ));
         }
-        return Err(Status::internal(format!(
-            "expected goose.variant_bin Binary column for {}, got {}",
-            field.name(),
-            col.data_type()
-        )));
+        ArrowType::Duration(arrow_schema::TimeUnit::Microsecond) => {
+            if col.data_type() != &ArrowType::Int64 {
+                return Err(Status::internal(format!(
+                    "expected Int64 physical column for DayTimeInterval {}, got {}",
+                    field.name(),
+                    col.data_type()
+                )));
+            }
+            return Ok(Arc::new(
+                col.as_primitive::<arrow_array::types::Int64Type>()
+                    .reinterpret_cast::<arrow_array::types::DurationMicrosecondType>(),
+            ));
+        }
+        ArrowType::Time64(arrow_schema::TimeUnit::Nanosecond) => {
+            if col.data_type() != &ArrowType::Int64 {
+                return Err(Status::internal(format!(
+                    "expected Int64 physical column for Time {}, got {}",
+                    field.name(),
+                    col.data_type()
+                )));
+            }
+            return Ok(Arc::new(
+                col.as_primitive::<arrow_array::types::Int64Type>()
+                    .reinterpret_cast::<arrow_array::types::Time64NanosecondType>(),
+            ));
+        }
+        ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..) => {
+            if matches!(col.data_type(), ArrowType::Binary | ArrowType::LargeBinary) {
+                return variant_arrow::decode_variant_bin_column(col, field);
+            }
+            return Err(Status::internal(format!(
+                "expected goose.variant_bin Binary column for {}, got {}",
+                field.name(),
+                col.data_type()
+            )));
+        }
+        _ => {}
     }
     arrow_cast::cast(col, field.data_type()).map_err(err)
 }
@@ -228,6 +265,73 @@ fn ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, Status> {
     }
     w.finish().map_err(err)?;
     w.into_inner().map_err(err)
+}
+
+pub(crate) fn spark_struct_from_ir(fields: &[ir::Field]) -> pb::DataType {
+    let fields = fields
+        .iter()
+        .map(|f| dt::StructField {
+            name: f.name.clone(),
+            data_type: Some(spark_type_from_ir(&f.ty)),
+            nullable: f.nullable,
+            metadata: None,
+        })
+        .collect();
+    pb::DataType {
+        kind: Some(dt::Kind::Struct(dt::Struct { fields, type_variation_reference: 0 })),
+    }
+}
+
+pub(crate) fn spark_type_from_ir(t: &ir::DataType) -> pb::DataType {
+    use dt::Kind as K;
+    use ir::DataType as T;
+    let kind = match t {
+        T::Null => K::Null(Default::default()),
+        T::Boolean => K::Boolean(Default::default()),
+        T::Byte => K::Byte(Default::default()),
+        T::Short => K::Short(Default::default()),
+        T::Int => K::Integer(Default::default()),
+        T::Long => K::Long(Default::default()),
+        T::Float => K::Float(Default::default()),
+        T::Double => K::Double(Default::default()),
+        T::Decimal(p, s) => K::Decimal(dt::Decimal {
+            precision: Some(*p as i32),
+            scale: Some(*s as i32),
+            type_variation_reference: 0,
+        }),
+        T::String => K::String(Default::default()),
+        T::Binary => K::Binary(Default::default()),
+        T::Date => K::Date(Default::default()),
+        T::Timestamp => K::Timestamp(Default::default()),
+        T::TimestampNtz => K::TimestampNtz(Default::default()),
+        T::YearMonthInterval(s, e) => K::YearMonthInterval(dt::YearMonthInterval {
+            start_field: Some(*s as i32),
+            end_field: Some(*e as i32),
+            type_variation_reference: 0,
+        }),
+        T::DayTimeInterval(s, e) => K::DayTimeInterval(dt::DayTimeInterval {
+            start_field: Some(*s as i32),
+            end_field: Some(*e as i32),
+            type_variation_reference: 0,
+        }),
+        T::Time(p) => K::Time(dt::Time {
+            precision: Some(*p as i32),
+            type_variation_reference: 0,
+        }),
+        T::Array(e, contains_null) => K::Array(Box::new(dt::Array {
+            element_type: Some(Box::new(spark_type_from_ir(e))),
+            contains_null: *contains_null,
+            type_variation_reference: 0,
+        })),
+        T::Map(k, v, value_contains_null) => K::Map(Box::new(dt::Map {
+            key_type: Some(Box::new(spark_type_from_ir(k))),
+            value_type: Some(Box::new(spark_type_from_ir(v))),
+            value_contains_null: *value_contains_null,
+            type_variation_reference: 0,
+        })),
+        T::Struct(fields) => return spark_struct_from_ir(fields),
+    };
+    pb::DataType { kind: Some(kind) }
 }
 
 fn spark_struct(fields: &arrow_schema::Fields) -> Result<pb::DataType, Status> {

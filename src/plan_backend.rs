@@ -16,6 +16,8 @@ mod gate_p2_tests;
 #[cfg(test)]
 mod gate_p3_tests;
 #[cfg(test)]
+mod temporal_wave0_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tpch22_tests;

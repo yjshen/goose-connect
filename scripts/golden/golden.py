@@ -14,6 +14,29 @@ CLASSES = ("equal", "equivalent-error", "plan", "D8", "B-verified", "B-unverifia
 REJECTION = re.compile(r"(?:U|D\d+)-[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
 SCALARS = {"void", "boolean", "tinyint", "smallint", "int", "bigint", "float", "double",
            "string", "date", "timestamp", "timestamp_ntz"}
+YM_INTERVAL_TYPES = {
+    "interval year",
+    "interval month",
+    "interval year to month",
+}
+DT_INTERVAL_TYPES = {
+    "interval day",
+    "interval hour",
+    "interval minute",
+    "interval second",
+    "interval day to hour",
+    "interval day to minute",
+    "interval day to second",
+    "interval hour to minute",
+    "interval hour to second",
+    "interval minute to second",
+}
+TIME_TYPE_RE = re.compile(r"time\(([0-9])\)")
+MICROS_PER_SECOND = 1_000_000
+MICROS_PER_MINUTE = 60 * MICROS_PER_SECOND
+MICROS_PER_HOUR = 60 * MICROS_PER_MINUTE
+MICROS_PER_DAY = 24 * MICROS_PER_HOUR
+NANOS_PER_DAY = 86_400_000_000_000
 SEEDED_GOLDENS = {
     "g_random_1": ("rand(0)", "double", False),
     "g_predicate_functions_82": ("between(rand(123), 0.1, 0.2)", "boolean", False),
@@ -34,8 +57,14 @@ def encode(value):
     if isinstance(value, datetime):
         stamp = value.isoformat(" ")
         return stamp.rstrip("0") if value.microsecond else stamp
-    if isinstance(value, (date, time, timedelta)):
+    if isinstance(value, date):
         return str(value)
+    if isinstance(value, time):
+        nanos = ((value.hour * 3600 + value.minute * 60 + value.second) * 1_000_000 + value.microsecond) * 1000
+        return {"time_ns": nanos}
+    if isinstance(value, timedelta):
+        micros = (value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds
+        return {"dt_interval": micros}
     if isinstance(value, (bytes, bytearray)):
         return {"binary": value.hex()}
     return value
@@ -120,7 +149,13 @@ def type_supported(parsed):
     kind = parsed[0]
     if kind == "scalar":
         t = parsed[1]
-        return t in SCALARS or bool(re.fullmatch(r"decimal\(\d+,-?\d+\)", t))
+        return (
+            t in SCALARS
+            or t in YM_INTERVAL_TYPES
+            or t in DT_INTERVAL_TYPES
+            or bool(TIME_TYPE_RE.fullmatch(t))
+            or bool(re.fullmatch(r"decimal\(\d+,-?\d+\)", t))
+        )
     if kind == "array":
         return type_supported(parsed[1])
     if kind == "map":
@@ -152,6 +187,57 @@ def hive_map_key(key_str, k_parsed):
             return key_str.lower()
         return key_str
     return key_str
+
+
+def format_ym_interval(months, typ):
+    """Exact Spark 4.3.0 HiveResult formatting for YearMonthIntervalType (strict alignment)."""
+    if type(months) is not int or not (-(1 << 31) <= months < (1 << 31)):
+        raise ValueError(f"invalid ym_interval months: {months!r}")
+    if typ == "interval year" and months % 12 != 0:
+        raise ValueError(f"unaligned ym_interval {months} for {typ}")
+    sign = "-" if months < 0 else ""
+    abs_m = abs(months)
+    return f"{sign}{abs_m // 12}-{abs_m % 12}"
+
+
+def format_dt_interval(micros, typ):
+    """Exact Spark 4.3.0 HiveResult formatting for DayTimeIntervalType (strict alignment)."""
+    if type(micros) is not int or not (-(1 << 63) <= micros < (1 << 63)):
+        raise ValueError(f"invalid dt_interval micros: {micros!r}")
+    end_field = typ.rsplit(" ", 1)[-1]
+    unit = {
+        "day": MICROS_PER_DAY,
+        "hour": MICROS_PER_HOUR,
+        "minute": MICROS_PER_MINUTE,
+        "second": 1,
+    }[end_field]
+    if unit > 1 and micros % unit != 0:
+        raise ValueError(f"unaligned dt_interval {micros} for {typ}")
+    sign = "-" if micros < 0 else ""
+    rest = abs(micros)
+    seconds_with_frac = rest % MICROS_PER_MINUTE
+    rest //= MICROS_PER_MINUTE
+    minutes = rest % 60
+    rest //= 60
+    hours = rest % 24
+    days = rest // 24
+    seconds = seconds_with_frac // MICROS_PER_SECOND
+    nanos = (seconds_with_frac % MICROS_PER_SECOND) * 1000
+    return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{nanos:09d}"
+
+
+def format_time_ns(nanos):
+    """Exact Spark 4.3.0 HiveResult (FractionTimeFormatter) formatting for TimeType."""
+    if type(nanos) is not int or not (0 <= nanos < NANOS_PER_DAY):
+        raise ValueError(f"invalid time_ns: {nanos!r}")
+    total_secs, frac_ns = divmod(nanos, 1_000_000_000)
+    hours, rem = divmod(total_secs, 3600)
+    minutes, seconds = divmod(rem, 60)
+    base = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    if frac_ns == 0:
+        return base
+    frac = f"{frac_ns:09d}".rstrip("0")
+    return f"{base}.{frac}"
 
 
 def hive(value, typ, nested=False):
@@ -188,6 +274,18 @@ def hive(value, typ, nested=False):
             raise ValueError(f"expected map object, got {type(value).__name__}")
         return "{" + ",".join(entries) + "}"
     scalar = parsed[1]
+    if scalar in YM_INTERVAL_TYPES:
+        if not (isinstance(value, dict) and set(value.keys()) == {"ym_interval"}):
+            raise ValueError(f"expected ym_interval observation, got {value!r}")
+        return format_ym_interval(value["ym_interval"], scalar)
+    if scalar in DT_INTERVAL_TYPES:
+        if not (isinstance(value, dict) and set(value.keys()) == {"dt_interval"}):
+            raise ValueError(f"expected dt_interval observation, got {value!r}")
+        return format_dt_interval(value["dt_interval"], scalar)
+    if TIME_TYPE_RE.fullmatch(scalar):
+        if not (isinstance(value, dict) and set(value.keys()) == {"time_ns"}):
+            raise ValueError(f"expected time_ns observation, got {value!r}")
+        return format_time_ns(value["time_ns"])
     if scalar == "string" and nested:
         return '"' + value + '"'
     if scalar == "boolean":

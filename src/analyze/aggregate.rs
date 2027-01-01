@@ -150,7 +150,16 @@ pub(super) fn contains(e: &E) -> bool {
 pub(super) fn key_type(t: &T) -> bool {
     types::is_integral(t)
         || types::is_fractional(t)
-        || matches!(t, T::Boolean | T::String | T::Date | T::Timestamp)
+        || matches!(
+            t,
+            T::Boolean
+                | T::String
+                | T::Date
+                | T::Timestamp
+                | T::YearMonthInterval(..)
+                | T::DayTimeInterval(..)
+                | T::Time(..)
+        )
         || matches!(t, T::Decimal(p @ 1..=38, s) if *s >= 0 && *s <= *p as i8)
 }
 

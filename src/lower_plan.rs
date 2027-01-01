@@ -82,7 +82,10 @@ pub struct CompiledPlan {
     /// Deduplicated Arrow physical output schema (nested duplicate struct field names suffixed `_0, _1`).
     pub schema: SchemaRef,
     /// Spark Connect logical output schema (preserving original duplicate struct field names).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub logical_schema: SchemaRef,
+    /// Resolved Spark IR output fields (source of truth for Connect protobuf schema).
+    pub output_fields: Vec<crate::ir::Field>,
     pub physical: Vec<Phys>,
     pub guards: Vec<ExecutionGuard>,
     pub remote_scans: Vec<RemoteScanRef>,
@@ -93,19 +96,26 @@ pub struct CompiledPlan {
     pub pending_uploads: Vec<(u32, Import)>,
 }
 
+/// Returns the resolved Spark IR output fields for a [`Read`].
+pub fn output_fields(read: &Read) -> Vec<crate::ir::Field> {
+    read.plan
+        .output
+        .iter()
+        .map(|a| crate::ir::Field {
+            name: a.name.clone(),
+            ty: a.ty.clone(),
+            nullable: a.nullable,
+        })
+        .collect()
+}
+
 /// Derives the Spark Connect logical output schema for a resolved [`Read`].
 pub fn schema(read: &Read) -> Result<SchemaRef, Status> {
     let fields = read
         .plan
         .output
         .iter()
-        .map(|a| {
-            Ok(ArrowField::new(
-                &a.name,
-                crate::types::to_arrow(&a.ty, &read.rules.ctx.tz)?,
-                a.nullable,
-            ))
-        })
+        .map(|a| crate::types::to_arrow_field(&a.name, &a.ty, a.nullable, &read.rules.ctx.tz))
         .collect::<Result<Vec<_>, Status>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -116,13 +126,7 @@ pub fn physical_schema(read: &Read) -> Result<SchemaRef, Status> {
         .plan
         .output
         .iter()
-        .map(|a| {
-            Ok(ArrowField::new(
-                &a.name,
-                crate::types::to_arrow_physical(&a.ty, &read.rules.ctx.tz)?,
-                a.nullable,
-            ))
-        })
+        .map(|a| crate::types::to_arrow_field_physical(&a.name, &a.ty, a.nullable, &read.rules.ctx.tz))
         .collect::<Result<Vec<_>, Status>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -133,8 +137,8 @@ fn phys_type_tag(ty: &T) -> PhysTypeTag {
         T::Boolean => PhysTypeTag::Boolean,
         T::Byte => PhysTypeTag::Int8,
         T::Short => PhysTypeTag::Int16,
-        T::Int => PhysTypeTag::Int32,
-        T::Long => PhysTypeTag::Int64,
+        T::Int | T::YearMonthInterval(..) => PhysTypeTag::Int32,
+        T::Long | T::DayTimeInterval(..) | T::Time(..) => PhysTypeTag::Int64,
         T::Float => PhysTypeTag::Float32,
         T::Double => PhysTypeTag::Float64,
         T::Decimal(p, s) => PhysTypeTag::Decimal(*p, *s),
@@ -149,11 +153,11 @@ fn phys_type_tag(ty: &T) -> PhysTypeTag {
 /// Maps a Spark logical type [`T`] to its GooseDB physical column type [`Phys`].
 pub fn physical(ty: &T) -> Phys {
     match ty {
-        T::Null | T::Int => Phys::Int32,
+        T::Null | T::Int | T::YearMonthInterval(..) => Phys::Int32,
         T::Boolean => Phys::Boolean,
         T::Byte => Phys::Int8,
         T::Short => Phys::Int16,
-        T::Long => Phys::Int64,
+        T::Long | T::DayTimeInterval(..) | T::Time(..) => Phys::Int64,
         T::Float => Phys::Float32,
         T::Double => Phys::Float64,
         T::Decimal(p, s) => Phys::Decimal(*p, *s),
@@ -177,6 +181,7 @@ pub fn compile(
 
     let logical_schema = schema(&read)?;
     let out_schema = physical_schema(&read)?;
+    let out_fields = output_fields(&read);
     let out_physical: Vec<Phys> = read.plan.output.iter().map(|a| physical(&a.ty)).collect();
     let variant_wire_format = out_physical
         .contains(&Phys::Variant)
@@ -231,6 +236,7 @@ pub fn compile(
         transport,
         schema: out_schema,
         logical_schema,
+        output_fields: out_fields,
         physical: out_physical,
         guards: builder.guards,
         remote_scans: builder.remote_scans,
@@ -4114,6 +4120,30 @@ impl PlanBuilder<'_> {
                         });
                     }
                 }
+                // Spark `Cast(Time(p1), Time(p2))`: when `p1 != p2` and `p2 < 9`, truncate
+                // nanoseconds to `p2` fractional digits (`(nanos / factor) * factor`) so raw
+                // sub-precision nanos carried on a proto literal cannot leak past a cast.
+                if let (T::Time(p1), T::Time(p2)) = (&args[0].ty, ret_ty)
+                    && p1 != p2
+                    && *p2 < 9
+                {
+                    let child = self.lower_expr(&args[0], env)?;
+                    let factor = 10_i64.pow(u32::from(9 - *p2));
+                    let f_lit =
+                        self.push_expr(ExprNode::Literal { value: PlanLiteral::Int64(factor) })?;
+                    let q = self.push_expr(ExprNode::Binary {
+                        op: PlanBinaryOp::IntDiv,
+                        left: child,
+                        right: f_lit,
+                    })?;
+                    let f_lit2 =
+                        self.push_expr(ExprNode::Literal { value: PlanLiteral::Int64(factor) })?;
+                    return self.push_expr(ExprNode::Binary {
+                        op: PlanBinaryOp::Mul,
+                        left: q,
+                        right: f_lit2,
+                    });
+                }
                 // Only bypass `lower_tpl` for bare identity `Tpl::Arg(0)` or direct
                 // `Tpl::Cast(Tpl::Arg(0), ..)`. Non-trivial Spark cast templates (e.g.,
                 // Integral->Timestamp, Timestamp->Date/Long, Numeric->Boolean, Legacy/Try
@@ -6781,6 +6811,8 @@ fn lower_type(ty: &T) -> Result<PlanType, Status> {
         T::Binary => PlanType::Binary,
         T::Date => PlanType::Date32,
         T::Timestamp | T::TimestampNtz => PlanType::TimestampMicros,
+        T::YearMonthInterval(..) => PlanType::Int32,
+        T::DayTimeInterval(..) | T::Time(..) => PlanType::Int64,
         T::Array(..) | T::Map(..) | T::Struct(_) => PlanType::Variant,
     })
 }
@@ -6803,6 +6835,9 @@ fn literal_spark_type(lit: &L) -> T {
         L::Date(_) => T::Date,
         L::Timestamp(_) | L::LocalTimestamp(_) => T::Timestamp,
         L::TimestampNtz(_) => T::TimestampNtz,
+        L::YearMonthInterval { start, end, .. } => T::YearMonthInterval(*start, *end),
+        L::DayTimeInterval { start, end, .. } => T::DayTimeInterval(*start, *end),
+        L::Time { precision, .. } => T::Time(*precision),
     }
 }
 
@@ -6834,6 +6869,9 @@ fn lower_literal(lit: &L, expected_ty: &T) -> Result<PlanLiteral, Status> {
         L::Timestamp(ts) | L::LocalTimestamp(ts) | L::TimestampNtz(ts) => {
             PlanLiteral::TimestampMicros(*ts)
         }
+        L::YearMonthInterval { months, .. } => PlanLiteral::Int32(*months),
+        L::DayTimeInterval { micros, .. } => PlanLiteral::Int64(*micros),
+        L::Time { nanos, .. } => PlanLiteral::Int64(*nanos),
     })
 }
 

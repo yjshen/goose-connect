@@ -7,7 +7,8 @@ use tonic::Status;
 
 use crate::from_sql;
 use crate::ir::{
-    DataType, Expr, Field, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, parse_ddl, split_name,
+    DataType, DayTimeField, Expr, Field, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder,
+    YearMonthField, parse_ddl, split_name,
 };
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
 use crate::pb::{self, expression, relation::RelType as R};
@@ -810,8 +811,86 @@ fn literal(l: &expression::Literal) -> Result<Literal, Status> {
         L::Date(v) => Literal::Date(*v),
         L::Timestamp(v) => Literal::Timestamp(*v),
         L::TimestampNtz(v) => Literal::TimestampNtz(*v),
+        L::YearMonthInterval(months) => {
+            let (start, end) = match &l.data_type {
+                Some(dt) => match data_type(dt)? {
+                    DataType::YearMonthInterval(s, e) => (s, e),
+                    _ => {
+                        return Err(Status::invalid_argument(
+                            "year_month_interval literal data_type mismatch",
+                        ));
+                    }
+                },
+                None => (YearMonthField::Year, YearMonthField::Month),
+            };
+            // Normalize by endField using signed remainder (truncating toward zero without
+            // `.abs()`, so i32::MIN never overflows), matching Spark LiteralExpressionProtoConverter.
+            let months = if end == YearMonthField::Year {
+                months - (months % 12)
+            } else {
+                *months
+            };
+            Literal::YearMonthInterval { months, start, end }
+        }
+        L::DayTimeInterval(micros) => {
+            let (start, end) = match &l.data_type {
+                Some(dt) => match data_type(dt)? {
+                    DataType::DayTimeInterval(s, e) => (s, e),
+                    _ => {
+                        return Err(Status::invalid_argument(
+                            "day_time_interval literal data_type mismatch",
+                        ));
+                    }
+                },
+                None => (DayTimeField::Day, DayTimeField::Second),
+            };
+            const US_PER_MINUTE: i64 = 60_000_000;
+            const US_PER_HOUR: i64 = 60 * US_PER_MINUTE;
+            const US_PER_DAY: i64 = 24 * US_PER_HOUR;
+            let unit = match end {
+                DayTimeField::Day => US_PER_DAY,
+                DayTimeField::Hour => US_PER_HOUR,
+                DayTimeField::Minute => US_PER_MINUTE,
+                DayTimeField::Second => 1,
+            };
+            // Normalize by endField using signed remainder (truncating toward zero without
+            // `.abs()`, so i64::MIN never overflows), matching Spark LiteralExpressionProtoConverter.
+            let micros = if unit > 1 { micros - (micros % unit) } else { *micros };
+            Literal::DayTimeInterval { micros, start, end }
+        }
+        L::Time(t) => {
+            const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+            if !(0..NANOS_PER_DAY).contains(&t.nano) {
+                return Err(Status::invalid_argument(format!(
+                    "time literal nano {} out of range [0, {NANOS_PER_DAY})",
+                    t.nano
+                )));
+            }
+            let precision = match &l.data_type {
+                Some(dt) => match data_type(dt)? {
+                    DataType::Time(p) => p,
+                    _ => {
+                        return Err(Status::invalid_argument("time literal data_type mismatch"));
+                    }
+                },
+                None => validate_time_precision(t.precision.unwrap_or(6))?,
+            };
+            // Preserve raw nano without truncation on decode (Spark LiteralExpressionProtoConverter).
+            Literal::Time { nanos: t.nano, precision }
+        }
         other => return Err(unknown_variant("literal", other)),
     })
+}
+
+fn validate_time_precision(p: i32) -> Result<u8, Status> {
+    if !(0..=9).contains(&p) {
+        return Err(crate::errors::frontend(
+            crate::errors::SparkExceptionKind::SparkException,
+            "UNSUPPORTED_TIME_PRECISION",
+            [p.to_string()],
+        ));
+    }
+    Ok(p as u8)
 }
 
 fn decimal_size(precision: i32, scale: i32) -> Result<(u8, i8), Status> {
@@ -875,6 +954,63 @@ pub fn data_type(t: &pb::DataType) -> Result<DataType, Status> {
         K::Date(_) => T::Date,
         K::Timestamp(_) => T::Timestamp,
         K::TimestampNtz(_) => T::TimestampNtz,
+        K::YearMonthInterval(ym) => match (ym.start_field, ym.end_field) {
+            (None, None) => T::YearMonthInterval(YearMonthField::Year, YearMonthField::Month),
+            (Some(s), None) => {
+                let sf = YearMonthField::from_proto(s).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid year_month_interval start_field {s}"))
+                })?;
+                T::YearMonthInterval(sf, sf)
+            }
+            (None, Some(_)) => {
+                return Err(Status::invalid_argument(
+                    "year_month_interval end_field requires start_field",
+                ));
+            }
+            (Some(s), Some(e)) => {
+                let sf = YearMonthField::from_proto(s).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid year_month_interval start_field {s}"))
+                })?;
+                let ef = YearMonthField::from_proto(e).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid year_month_interval end_field {e}"))
+                })?;
+                if sf > ef {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid year_month_interval field range {s}..{e}"
+                    )));
+                }
+                T::YearMonthInterval(sf, ef)
+            }
+        },
+        K::DayTimeInterval(dt) => match (dt.start_field, dt.end_field) {
+            (None, None) => T::DayTimeInterval(DayTimeField::Day, DayTimeField::Second),
+            (Some(s), None) => {
+                let sf = DayTimeField::from_proto(s).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid day_time_interval start_field {s}"))
+                })?;
+                T::DayTimeInterval(sf, sf)
+            }
+            (None, Some(_)) => {
+                return Err(Status::invalid_argument(
+                    "day_time_interval end_field requires start_field",
+                ));
+            }
+            (Some(s), Some(e)) => {
+                let sf = DayTimeField::from_proto(s).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid day_time_interval start_field {s}"))
+                })?;
+                let ef = DayTimeField::from_proto(e).ok_or_else(|| {
+                    Status::invalid_argument(format!("invalid day_time_interval end_field {e}"))
+                })?;
+                if sf > ef {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid day_time_interval field range {s}..{e}"
+                    )));
+                }
+                T::DayTimeInterval(sf, ef)
+            }
+        },
+        K::Time(t) => T::Time(validate_time_precision(t.precision.unwrap_or(6))?),
         K::Array(a) => {
             let element = required(a.element_type.as_deref(), "array element type")?;
             T::Array(Box::new(data_type(element)?), a.contains_null)
@@ -1289,10 +1425,90 @@ mod tests {
         };
         assert_eq!(literal(&null).unwrap(), Literal::Null(expected));
         assert_eq!(data_type(&ty(K::Map(Box::default()))).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(data_type(&ty(K::Time(Default::default()))).unwrap(), T::Time(6));
         assert_eq!(
-            data_type(&ty(K::Time(Default::default()))).unwrap_err().message(),
-            "UNIMPLEMENTED [U-proto-option]: type Time"
+            data_type(&ty(K::Time(dt::Time { precision: Some(0), type_variation_reference: 0 })))
+                .unwrap(),
+            T::Time(0)
         );
+        assert_eq!(
+            data_type(&ty(K::Time(dt::Time { precision: Some(9), type_variation_reference: 0 })))
+                .unwrap(),
+            T::Time(9)
+        );
+        assert!(
+            data_type(&ty(K::Time(dt::Time { precision: Some(10), type_variation_reference: 0 })))
+                .unwrap_err()
+                .message()
+                .contains("UNSUPPORTED_TIME_PRECISION")
+        );
+        assert_eq!(
+            data_type(&ty(K::YearMonthInterval(Default::default()))).unwrap(),
+            T::YearMonthInterval(YearMonthField::Year, YearMonthField::Month)
+        );
+        assert_eq!(
+            data_type(&ty(K::YearMonthInterval(dt::YearMonthInterval {
+                start_field: Some(1),
+                end_field: None,
+                type_variation_reference: 0,
+            })))
+            .unwrap(),
+            T::YearMonthInterval(YearMonthField::Month, YearMonthField::Month)
+        );
+        assert_eq!(
+            data_type(&ty(K::YearMonthInterval(dt::YearMonthInterval {
+                start_field: None,
+                end_field: Some(1),
+                type_variation_reference: 0,
+            })))
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            data_type(&ty(K::DayTimeInterval(dt::DayTimeInterval {
+                start_field: Some(1),
+                end_field: Some(3),
+                type_variation_reference: 0,
+            })))
+            .unwrap(),
+            T::DayTimeInterval(DayTimeField::Hour, DayTimeField::Second)
+        );
+        assert_eq!(
+            data_type(&ty(K::DayTimeInterval(dt::DayTimeInterval {
+                start_field: Some(3),
+                end_field: Some(1),
+                type_variation_reference: 0,
+            })))
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            data_type(&ty(K::CalendarInterval(Default::default()))).unwrap_err().message(),
+            "UNIMPLEMENTED [U-proto-option]: type CalendarInterval"
+        );
+        // Raw nano is preserved without truncation on decode
+        let raw_time = expression::Literal {
+            literal_type: Some(L::Time(expression::literal::Time {
+                nano: 123_456_789,
+                precision: Some(3),
+            })),
+            data_type: None,
+        };
+        assert_eq!(
+            literal(&raw_time).unwrap(),
+            Literal::Time { nanos: 123_456_789, precision: 3 }
+        );
+        // Out-of-range nano rejected
+        let bad_time = expression::Literal {
+            literal_type: Some(L::Time(expression::literal::Time {
+                nano: 86_400_000_000_000,
+                precision: Some(6),
+            })),
+            data_type: None,
+        };
+        assert_eq!(literal(&bad_time).unwrap_err().code(), Code::InvalidArgument);
     }
 
     #[test]
