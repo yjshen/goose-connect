@@ -2803,6 +2803,25 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
     let mut it = sql.chars().peekable();
     let mut pending = None;
     let mut after_interval = false;
+    // A `TIMESTAMP_LTZ` (`true`) or `TIMESTAMPTZ` word written at this offset of `out`, which
+    // makes a typed literal if a string follows, comments and whitespace aside.
+    let mut typed_kw: Option<(usize, bool)> = None;
+    // A typed literal keyword waiting for its string (`Some(false)`), or whose string is the
+    // pending one (`Some(true)`): Spark's typed literal takes a single string, no concatenation.
+    let mut typed_str: Option<bool> = None;
+    // A `TIMESTAMPTZ` literal's string was read: Spark's parser reports a second adjacent
+    // string as `PARSE_SYNTAX_ERROR` before the AST builder rejects the type.
+    let mut unsupported_typed = false;
+    let unsupported_typed_literal = || {
+        frontend(
+            Parse,
+            "UNSUPPORTED_TYPED_LITERAL",
+            [
+                "\"TIMESTAMPTZ\"".into(),
+                "\"DATE\", \"TIMESTAMP_NTZ\", \"TIMESTAMP_LTZ\", \"TIMESTAMP\", \"INTERVAL\", \"X\", \"TIME\"".into(),
+            ],
+        )
+    };
     while let Some(c) = it.next() {
         if c.is_whitespace() {
             if pending.is_none() {
@@ -2845,24 +2864,50 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
         }
         let raw = matches!(c, 'r' | 'R') && matches!(it.peek(), Some('\'' | '"'));
         if raw || matches!(c, '\'' | '"') {
+            // sqlparser has no TIMESTAMP_LTZ literal: spell it TIMESTAMPTZ, which Spark itself
+            // rejects, so typed literals can still report `"TIMESTAMP_LTZ"`.
+            match typed_kw.take() {
+                Some((at, true)) => out.replace_range(at..at + "TIMESTAMP_LTZ".len(), "TIMESTAMPTZ"),
+                Some((_, false)) => unsupported_typed = true,
+                None => {}
+            }
             if after_interval && pending.is_some() {
                 flush(&mut out, &mut pending);
                 out.push(' ');
             }
+            let extra = typed_str == Some(true);
+            typed_str = typed_str.map(|_| true);
             let delim = if raw { it.next().unwrap() } else { c };
+            let mut token = String::from(c);
+            if raw {
+                token.push(delim);
+            }
             let mut value = String::new();
             loop {
                 let Some(ch) = it.next() else { return Err(syntax("unterminated literal")) };
+                token.push(ch);
                 if ch == delim {
+                    if !raw && it.peek() == Some(&delim) {
+                        token.push(delim);
+                    }
                     if raw || it.next_if_eq(&delim).is_none() {
                         break;
                     }
                 } else if !raw && ch == '\\' {
                     value.push(ch);
-                    value.push(it.next().ok_or_else(|| syntax("incomplete escape"))?);
+                    let escaped = it.next().ok_or_else(|| syntax("incomplete escape"))?;
+                    token.push(escaped);
+                    value.push(escaped);
                     continue;
                 }
                 value.push(ch);
+            }
+            if extra {
+                return Err(frontend(
+                    Parse,
+                    "PARSE_SYNTAX_ERROR",
+                    [format!("'{token}'"), format!(": extra input '{token}'")],
+                ));
             }
             let units = pending.get_or_insert_with(Vec::new);
             if raw {
@@ -2872,11 +2917,16 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
             }
             continue;
         }
+        if unsupported_typed {
+            return Err(unsupported_typed_literal());
+        }
         if pending.is_some() {
             flush(&mut out, &mut pending);
             out.push(' ');
         }
         after_interval = false;
+        typed_kw = None;
+        typed_str = None;
         if c == '`' {
             out.push(c);
             loop {
@@ -2899,10 +2949,16 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
             if !word.is_ascii() {
                 return Err(frontend(Parse, "INVALID_IDENTIFIER", [word]));
             }
-            if word.eq_ignore_ascii_case("timestamp_ltz")
-                && matches!(it.clone().find(|c| !c.is_whitespace()), Some('\'' | '"'))
+            if word.eq_ignore_ascii_case("timestamp_ltz") {
+                typed_kw = Some((out.len(), true));
+            } else if word.eq_ignore_ascii_case("timestamptz") {
+                typed_kw = Some((out.len(), false));
+            }
+            if ["date", "timestamp", "timestamp_ntz", "timestamp_ltz", "timestamptz", "time", "x"]
+                .iter()
+                .any(|k| word.eq_ignore_ascii_case(k))
             {
-                word = "TIMESTAMP".to_owned();
+                typed_str = Some(false);
             }
             // Bare CASE END is an identifier and its alias. Leave
             // resolution (including any input columns) to the analyzer.
@@ -2939,6 +2995,9 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
         } else {
             return Err(crate::unsupported("sql-token", format!("unverified SQL token {c:?}")));
         }
+    }
+    if unsupported_typed {
+        return Err(unsupported_typed_literal());
     }
     flush(&mut out, &mut pending);
     Ok((out, lit_prefix))
@@ -3019,8 +3078,6 @@ fn literal(value: &sql::Value) -> Result<Literal, Status> {
 }
 
 fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
-    use arrow_array::{StringArray, cast::AsArray, types};
-    use arrow_schema::{DataType as A, TimeUnit};
     use sql::DataType as T;
 
     let text = match &s.value.value {
@@ -3055,68 +3112,101 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
         }
         _ => {}
     }
-    let ty = match s.data_type {
-        T::Date => A::Date32,
-        T::Timestamp(..) | T::TimestampNtz(_) => A::Timestamp(TimeUnit::Microsecond, None),
+    let invalid = || {
+        frontend(
+            Parse,
+            "INVALID_TYPED_LITERAL",
+            [
+                match s.data_type {
+                    T::Timestamp(_, sql::TimezoneInfo::Tz) => "\"TIMESTAMP_LTZ\"".to_owned(),
+                    ref t => format!("\"{}\"", t.to_string().to_uppercase()),
+                },
+                crate::spark_kernels::spark_sql_string_param(text),
+            ],
+        )
+    };
+    // `convertSpecialDate` / `convertSpecialTimestamp` read a leading `epoch`, `now`, `today`,
+    // `yesterday` or `tomorrow` word, optionally followed by a zone, before the usual parse.
+    if matches!(s.data_type, T::Date | T::Timestamp(..) | T::TimestampNtz(_))
+        && crate::spark_kernels::is_special_datetime_word(text)
+    {
+        return Err(crate::unsupported("literal", "special date or timestamp value in typed literal"));
+    }
+    // `SparkDateTimeUtils.stringToDate`, with extended years and missing fields.
+    if matches!(s.data_type, T::Date) {
+        return crate::spark_kernels::parse_spark_date_str(text).map(Literal::Date).ok_or_else(invalid);
+    }
+    let ntz = match s.data_type {
+        T::Timestamp(..) => false,
+        T::TimestampNtz(_) => true,
         _ => return Err(unsup(&format!("{} literal", s.data_type))),
     };
-    let text = text.trim();
-    let text = if ty == A::Date32 {
-        text.split([' ', 'T']).next().unwrap()
-    } else {
-        if text
-            .split_once('.')
-            .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 6)
-        {
-            return Err(crate::unsupported("timestamp-precision", "timestamp requires nanosecond precision"));
-        }
-        if text.split_whitespace().count() > 2 {
-            return Err(crate::unsupported("literal-zone", "named zone in timestamp literal"));
-        }
-        text
-    };
-    // Spark accepts extended years beyond the Arrow literal parser's grammar.
-    let year = text.strip_prefix(['+', '-']).unwrap_or(text).split('-').next().unwrap();
-    let max_digits = if ty == A::Date32 { 7 } else { 6 };
-    if (5..=max_digits).contains(&year.len()) && year.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(crate::unsupported("literal", "extended-year date or timestamp literal"));
-    }
-    // Spark supplies missing month and day and permits one-digit fields.
-    let normalized;
-    let fields: Vec<_> = text.split('-').collect();
-    let digits = |v: &&str| (1..=2).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit());
-    if fields.len() <= 3
-        && fields[0].len() == 4
-        && fields[0].bytes().all(|b| b.is_ascii_digit())
-        && fields[1..].iter().all(digits)
+    let trimmed = crate::spark_kernels::java_trim(text);
+    if trimmed
+        .split_once('.')
+        .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 6)
     {
-        normalized = format!(
-            "{}-{:0>2}-{:0>2}",
-            fields[0],
-            fields.get(1).unwrap_or(&"1"),
-            fields.get(2).unwrap_or(&"1")
-        );
-    } else {
-        normalized = text.to_owned();
+        return Err(crate::unsupported("timestamp-precision", "timestamp requires nanosecond precision"));
     }
-    let text = normalized.as_str();
-    // Arrow parses timestamps without a session zone as UTC. A failed safe cast
-    // produces a null, which is a syntax error for a typed literal.
-    let a = arrow_cast::cast(&StringArray::from(vec![text]), &ty).map_err(syntax)?;
-    if a.is_null(0) {
-        return Err(frontend(Parse, "INVALID_TYPED_LITERAL", [s.data_type.to_string(), text.to_string()]));
+    if trimmed.split_whitespace().count() > 2 {
+        return Err(crate::unsupported("literal-zone", "named zone in timestamp literal"));
     }
-    if ty == A::Date32 {
-        return Ok(Literal::Date(a.as_primitive::<types::Date32Type>().value(0)));
+    // Spark validates the zone with `ZoneId.of` even where `TIMESTAMP_NTZ` then drops it.
+    if crate::spark_kernels::names_unverified_zone(text) {
+        return Err(crate::unsupported("literal-zone", "timestamp literal zone ID unverified against the JDK"));
     }
-    let us = a.as_primitive::<types::TimestampMicrosecondType>().value(0);
-    Ok(if matches!(s.data_type, T::TimestampNtz(_)) {
-        Literal::TimestampNtz(us)
-    } else if text.ends_with(['Z', 'z']) || text.get(10..).is_some_and(|t| t.contains(['+', '-'])) {
-        Literal::Timestamp(us)
-    } else {
-        Literal::LocalTimestamp(us)
-    })
+    typed_timestamp_literal(text, ntz).and_then(|l| l.ok_or_else(invalid))
+}
+
+/// `stringToTimestamp` (`ntz = false`) or `stringToTimestampWithoutTimeZone` for a typed
+/// literal. `None` is an invalid literal. A literal without a zone stays a wall-clock time for
+/// the analyzer, which knows the session zone.
+fn typed_timestamp_literal(text: &str, ntz: bool) -> Result<Option<Literal>, Status> {
+    use crate::spark_kernels::{SparkZone, ZoneConvError, days_from_civil, days_in_month_civil};
+    const MICROS_PER_DAY: i128 = 86_400_000_000;
+    const MAX_OFFSET_MICROS: i128 = 18 * 3_600_000_000;
+    let Some(p) = crate::spark_kernels::parse_spark_ts_segments(text) else {
+        return Ok(None);
+    };
+    if p.just_time {
+        if ntz {
+            return Ok(None);
+        }
+        return Err(crate::unsupported("literal", "time-only timestamp literal needs the current date"));
+    }
+    if !(1..=12).contains(&p.month)
+        || p.day < 1
+        || p.day > days_in_month_civil(p.year, p.month)
+        || p.hour > 23
+        || p.min > 59
+        || p.sec > 59
+    {
+        return Ok(None);
+    }
+    let wall = i128::from(days_from_civil(p.year, p.month, p.day)) * MICROS_PER_DAY
+        + i128::from(p.hour) * 3_600_000_000
+        + i128::from(p.min) * 60_000_000
+        + i128::from(p.sec) * 1_000_000
+        + i128::from(p.micro);
+    let zone = if ntz { None } else { p.zone };
+    match zone {
+        None => match i64::try_from(wall) {
+            Ok(us) => Ok(Some(if ntz { Literal::TimestampNtz(us) } else { Literal::LocalTimestamp(us) })),
+            Err(_) if ntz => Ok(None),
+            // Beyond the range by more than any offset: no session zone brings it back.
+            Err(_) if wall - MAX_OFFSET_MICROS > i128::from(i64::MAX) || wall + MAX_OFFSET_MICROS < i128::from(i64::MIN) => {
+                Ok(None)
+            }
+            Err(_) => Err(crate::unsupported("literal", "timestamp literal whose local time is outside the microsecond range")),
+        },
+        Some(SparkZone::Iana(_)) => Err(crate::unsupported("literal-zone", "named zone in timestamp literal")),
+        Some(z @ SparkZone::Fixed(_)) => {
+            match z.local_to_utc_micros_checked(p.year, p.month, p.day, p.hour, p.min, p.sec, p.micro) {
+                Ok(us) => Ok(Some(Literal::Timestamp(us))),
+                Err(ZoneConvError::Overflow | ZoneConvError::UnsupportedIanaRange) => Ok(None),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3453,6 +3543,20 @@ mod tests {
             ("DATE '1969-12-31'", L::Date(-1)),
             ("TIMESTAMP '1970-01-01 00:00:01.123456'", L::LocalTimestamp(1_123_456)),
             ("TIMESTAMP_NTZ '1969-12-31 23:59:59.999999'", L::TimestampNtz(-1)),
+            // Spark's extended years and missing fields (`SparkDateTimeUtils.stringToDate`).
+            ("DATE '0015'", L::Date(-714_049)),
+            ("DATE '-0001-1-28'", L::Date(-719_866)),
+            ("DATE '0000-01-01'", L::Date(-719_528)),
+            ("DATE '+10000-01-01'", L::Date(2_932_897)),
+            ("DATE '999999-03-18'", L::Date(364_522_683)),
+            ("DATE '-5877641-06-23'", L::Date(i32::MIN)),
+            ("DATE '+5881580-07-11'", L::Date(i32::MAX)),
+            ("TIMESTAMP '-000001'", L::LocalTimestamp(-62_198_755_200_000_000)),
+            ("TIMESTAMP '1970-01-01T00:00:00+05:30'", L::Timestamp(-19_800_000_000)),
+            ("TIMESTAMP '+99999-03-18T12:03:17Z'", L::Timestamp(3_093_503_054_597_000_000)),
+            ("TIMESTAMP_NTZ '-290308-12-21 19:59:05.224192'", L::TimestampNtz(i64::MIN)),
+            ("TIMESTAMP_NTZ '+294247-01-10 04:00:54.775807'", L::TimestampNtz(i64::MAX)),
+            ("TIMESTAMP_NTZ '2021-01-01 00:00:00+05:30'", L::TimestampNtz(1_609_459_200_000_000)),
             ("X''", L::Binary(vec![])),
             ("X'1'", L::Binary(vec![1])),
             ("X'0A'", L::Binary(vec![10])),

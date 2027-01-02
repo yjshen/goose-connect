@@ -443,12 +443,12 @@ fn datetime_interval_embedded_values_ansi_legacy_try() {
              CAST('2100-07-01 12:00:00' AS TIMESTAMP) + INTERVAL 1 HOUR",
             micros(&[1_719_901_800, 4_120_785_000, 1_719_775_800, 43_200, 4_118_110_200]),
         ),
-        // An instant that is already known needs no zone rules for a sub-day or zero step.
+        // An instant that is already known needs no zone rules for a sub-day or zero step. (In
+        // a projection the literal's column label would need them.)
         (
             LA,
-            "TIMESTAMP '2100-07-01 12:00:00+00:00' + INTERVAL 0 MONTH, \
-             TIMESTAMP '2100-07-01 12:00:00+00:00' + INTERVAL 1 HOUR, \
-             try_add(TIMESTAMP '2100-07-01 12:00:00+00:00', INTERVAL 1 HOUR)",
+            "ts + INTERVAL 0 MONTH, ts + INTERVAL 1 HOUR, try_add(ts, INTERVAL 1 HOUR) \
+             FROM VALUES (TIMESTAMP '2100-07-01 12:00:00+00:00') AS t(ts)",
             micros(&[4_118_126_400, 4_118_130_000, 4_118_130_000]),
         ),
         // NULL operands.
@@ -469,6 +469,13 @@ fn datetime_interval_embedded_values_ansi_legacy_try() {
             let got = eval(&db, exprs, ansi, tz).unwrap_or_else(|e| panic!("[{tz} ansi={ansi}] {exprs}: {e}"));
             assert_eq!(&got, want, "[{tz} ansi={ansi}] {exprs}");
         }
+    }
+
+    // Spark labels a projected TIMESTAMP literal with its session-zone wall clock, unknown past
+    // the IANA horizon.
+    for ansi in [true, false] {
+        let err = eval(&db, "TIMESTAMP '2100-07-01 12:00:00+00:00' + INTERVAL 1 HOUR", ansi, LA).unwrap_err();
+        assert!(err.contains("[U-literal-zone]"), "ansi={ansi}: {err}");
     }
 
     // A long chain binds each operand once: 25 steps stay far inside the expansion budget.

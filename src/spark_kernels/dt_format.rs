@@ -19,7 +19,7 @@ use tonic::Status;
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
 use super::cast::{
-    SparkZone, ZoneConvError, days_in_month_civil, is_leap_civil, resolve_spark_zone,
+    SparkZone, UNVERIFIED_ZONE_IDS, ZoneConvError, days_in_month_civil, is_leap_civil, resolve_spark_zone,
 };
 use super::datetime::{civil_from_days, days_from_civil};
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
@@ -50,7 +50,6 @@ pub enum PatternElem {
 pub struct CompiledPattern {
     pub elems: Vec<PatternElem>,
     pub has_zone: bool,
-    pub has_zone_name: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +266,6 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
     let chars: Vec<char> = pattern.chars().collect();
     let mut pos = 0usize;
     let mut has_zone = false;
-    let mut has_zone_name = false;
 
     #[allow(clippy::too_many_arguments)]
     fn parse_seq(
@@ -279,7 +277,6 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
         is_parsing: bool,
         sdf_ok: bool,
         has_zone: &mut bool,
-        has_zone_name: &mut bool,
     ) -> Result<Vec<PatternElem>, PatternError> {
         let mut out = Vec::new();
         while *pos < chars.len() {
@@ -310,7 +307,6 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
                     is_parsing,
                     sdf_ok,
                     has_zone,
-                    has_zone_name,
                 )?;
                 out.push(PatternElem::Optional(inner));
                 continue;
@@ -404,12 +400,10 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
                     'S' => run <= 9,
                     'z' => {
                         *has_zone = true;
-                        *has_zone_name = true;
                         run <= 4
                     }
                     'v' => {
                         *has_zone = true;
-                        *has_zone_name = true;
                         run == 1 || run == 4
                     }
                     'Z' => {
@@ -463,9 +457,8 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
         is_parsing,
         sdf_ok,
         &mut has_zone,
-        &mut has_zone_name,
     )?;
-    Ok(CompiledPattern { elems, has_zone, has_zone_name })
+    Ok(CompiledPattern { elems, has_zone })
 }
 
 /// Returns true if `compiled` contains valid JDK 17 pattern fields (`'g'` Modified Julian Day or
@@ -480,6 +473,61 @@ pub fn has_unsupported_dt_field(compiled: &CompiledPattern) -> bool {
         })
     }
     walk(&compiled.elems)
+}
+
+fn any_field(elems: &[PatternElem], pred: &dyn Fn(char, usize) -> bool) -> bool {
+    elems.iter().any(|e| match e {
+        PatternElem::Field(ch, len) => pred(*ch, *len),
+        PatternElem::Optional(inner) => any_field(inner, pred),
+        PatternElem::Literal(_) => false,
+    })
+}
+
+/// Java resolves an era with year-of-era semantics (no year 0, no sign, default year 1970
+/// kept as year-of-era even for `BC`), which this parser does not model, so parse patterns
+/// with an era field are refused.
+pub fn has_era_field(compiled: &CompiledPattern) -> bool {
+    pattern_has_era(&compiled.elems)
+}
+
+/// Parsing supports the short zone name `z`..`zzz` only through a verified whitelist (see
+/// `short_zone_name`); the full name `zzzz` is refused.
+pub fn has_unsupported_parse_zone(compiled: &CompiledPattern) -> bool {
+    any_field(&compiled.elems, &|ch, len| ch == 'z' && len == 4)
+}
+
+fn is_zone_letter(ch: char) -> bool {
+    matches!(ch, 'z' | 'v' | 'Z' | 'X' | 'x' | 'O' | 'V')
+}
+
+/// More than one zone or offset field, including inside optional sections. JDK resolves a
+/// region name and an offset in the same input separately, while this engine keeps one zone,
+/// so such patterns are refused.
+pub fn has_multiple_parse_zones(compiled: &CompiledPattern) -> bool {
+    fn count(elems: &[PatternElem]) -> usize {
+        elems
+            .iter()
+            .map(|e| match e {
+                PatternElem::Field(ch, _) => usize::from(is_zone_letter(*ch)),
+                PatternElem::Optional(inner) => count(inner),
+                PatternElem::Literal(_) => 0,
+            })
+            .sum()
+    }
+    count(&compiled.elems) > 1
+}
+
+/// Formatting supports the single-letter RFC 822 offset `Z` (`-0700`) only: every other zone
+/// letter, and `Z` repeated, is refused.
+pub fn has_unsupported_format_zone(compiled: &CompiledPattern) -> bool {
+    any_field(&compiled.elems, &|ch, len| is_zone_letter(ch) && !(ch == 'Z' && len == 1))
+}
+
+/// `date_format` can fail at runtime unless it formats a TIMESTAMP in a fixed-offset session
+/// zone: a DATE or TIMESTAMP_NTZ is first converted to an instant (`long overflow`), and an
+/// IANA zone needs its rules for the local time (the transition horizon).
+pub fn date_format_fallible(date: bool, ntz: bool, zone: SparkZone) -> bool {
+    date || ntz || matches!(zone, SparkZone::Iana(_))
 }
 
 // ---------------------------------------------------------------------------
@@ -503,13 +551,17 @@ struct ParseState {
     is_pm: Option<bool>,
     min: Option<i64>,
     sec: Option<i64>,
-    micro: Option<u32>,
+    /// Fraction of second in nanoseconds; truncated to microseconds once resolved.
+    nano: Option<u32>,
     zone: Option<SparkZone>,
     /// A year Java would read with more than six digits was seen at some point of the
     /// match. Sticky across optional-section backtracking.
     wide_year: bool,
     /// A numeric field matched a number outside its range. See `set_ranged`.
     out_of_range: bool,
+    /// A `z` field met zone text outside the verified whitelist. Sticky across
+    /// optional-section backtracking.
+    zone_text_refused: bool,
     /// How many optional sections enclose the element being matched.
     optional_depth: u32,
 }
@@ -798,7 +850,7 @@ fn parse_zone_token(ch: char, len: usize, bytes: &[u8], pos: &mut usize) -> Opti
                 Some(SparkZone::Fixed(0))
             }
         }
-        'z' | 'V' => {
+        'V' => {
             while *pos < bytes.len()
                 && (bytes[*pos].is_ascii_alphanumeric()
                     || matches!(bytes[*pos], b'+' | b'-' | b':' | b'/' | b'_'))
@@ -809,20 +861,8 @@ fn parse_zone_token(ch: char, len: usize, bytes: &[u8], pos: &mut usize) -> Opti
                 return None;
             }
             let zstr = std::str::from_utf8(&bytes[start..*pos]).ok()?;
-            // 'z' expects a zone name (letters), not a bare numeric offset like +08:00.
-            if ch == 'z' && matches!(zstr.as_bytes()[0], b'+' | b'-') {
-                *pos = start;
-                return None;
-            }
             // 'V' uses strict JDK 17 `ZoneId.of` rules (rejecting `PST`, `UTC+0800`, `+0800`, `+08`, `+8:3`).
-            if ch == 'V' {
-                let Some(z) = parse_strict_zone_id(zstr) else {
-                    *pos = start;
-                    return None;
-                };
-                return Some(z);
-            }
-            let Some(z) = resolve_spark_zone(zstr) else {
+            let Some(z) = parse_strict_zone_id(zstr) else {
                 *pos = start;
                 return None;
             };
@@ -928,6 +968,41 @@ fn note_wide_year(rest: &[PatternElem], bytes: &[u8], after: usize, st: &mut Par
     if match_elems(rest, bytes, &mut pos, &mut probe) || probe.wide_year {
         st.wide_year = true;
     }
+    // Zone text met on the way may be what Java reads there: refuse rather than fail.
+    st.zone_text_refused |= probe.zone_text_refused;
+}
+
+enum ShortZone {
+    Known(usize, SparkZone),
+    /// No zone text here: JDK's parser fails without a match.
+    Absent,
+    Unverified,
+}
+
+/// JDK 17 `ZoneTextPrinterParser(TextStyle.SHORT)` in `Locale.US`, case-insensitive, for the
+/// names verified against Spark 4.3.0 only: `UTC`, `PST` (`America/Los_Angeles`) and `CST`
+/// (`America/Chicago`). JDK also reads offsets, `GMT`/`UT` prefixes, zone IDs and other names,
+/// several of which disagree with `ZoneId.SHORT_IDS` (`EST`), so any other text that could
+/// start a zone is refused rather than guessed.
+fn short_zone_name(rest: &[u8]) -> ShortZone {
+    let Some(&first) = rest.first() else { return ShortZone::Absent };
+    // Digits, spaces and punctuation start no zone name; `+`/`-` start an offset.
+    if first.is_ascii() && !first.is_ascii_alphabetic() && !matches!(first, b'+' | b'-') {
+        return ShortZone::Absent;
+    }
+    for (name, zone) in [
+        ("UTC", SparkZone::Fixed(0)),
+        ("PST", SparkZone::Iana(chrono_tz::America::Los_Angeles)),
+        ("CST", SparkZone::Iana(chrono_tz::America::Chicago)),
+    ] {
+        // A longer zone ID or name (`PST8PDT`, `CST6CDT`, `UTC+01:00`) may match instead.
+        if starts_with_ascii_ci(rest, name.as_bytes())
+            && rest.get(3).is_none_or(|b| !(b.is_ascii_alphanumeric() || b"+-:/_".contains(b) || !b.is_ascii()))
+        {
+            return ShortZone::Known(3, zone);
+        }
+    }
+    ShortZone::Unverified
 }
 
 fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut ParseState) -> bool {
@@ -967,10 +1042,13 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                 if match_elems(inner, bytes, pos, st) {
                     st.optional_depth -= 1;
                 } else {
-                    let wide_year = st.wide_year;
+                    // Both flags are sticky: rolling back an optional section must not hide
+                    // text that Spark may have parsed differently.
+                    let (wide_year, zone_text_refused) = (st.wide_year, st.zone_text_refused);
                     *pos = saved_pos;
                     *st = saved_st;
                     st.wide_year = wide_year;
+                    st.zone_text_refused = zone_text_refused;
                 }
             }
             PatternElem::Field(ch, len) => match ch {
@@ -1130,14 +1208,13 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                 }
                 'S' => {
                     // Spark Iso8601TimestampFormatter enables variable-length fractional seconds
-                    // 1..=len (greedy, left-aligned to microseconds).
+                    // 1..=len (greedy, left-aligned). JDK parses them as NANO_OF_SECOND, so
+                    // duplicate fields are compared at nanosecond precision.
                     let start = *pos;
                     let mut count = 0usize;
-                    let mut micros = 0u32;
+                    let mut nanos = 0u32;
                     while *pos < bytes.len() && count < *len && bytes[*pos].is_ascii_digit() {
-                        if count < 6 {
-                            micros = micros * 10 + u32::from(bytes[*pos] - b'0');
-                        }
+                        nanos = nanos * 10 + u32::from(bytes[*pos] - b'0');
                         *pos += 1;
                         count += 1;
                     }
@@ -1145,16 +1222,33 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                         *pos = start;
                         return false;
                     }
-                    let mut pad = count.min(6);
-                    while pad < 6 {
-                        micros *= 10;
-                        pad += 1;
-                    }
-                    if !set_field(&mut st.micro, micros) {
+                    // `len <= 9`, so `count <= 9`.
+                    nanos *= 10u32.pow(9 - count as u32);
+                    // A second, different fraction fails where it starts.
+                    if !set_field(&mut st.nano, nanos) {
+                        *pos = start;
                         return false;
                     }
                 }
-                'z' | 'Z' | 'X' | 'x' | 'O' | 'V' => {
+                'z' => match short_zone_name(&bytes[*pos..]) {
+                    ShortZone::Known(len, z) => {
+                        if !set_field(&mut st.zone, z) {
+                            return false;
+                        }
+                        *pos += len;
+                    }
+                    ShortZone::Absent => return false,
+                    ShortZone::Unverified => {
+                        st.zone_text_refused = true;
+                        return false;
+                    }
+                },
+                // JDK's case-insensitive zone ID tree may read one of these IDs here.
+                'V' if UNVERIFIED_ZONE_IDS.iter().any(|id| starts_with_ascii_ci(&bytes[*pos..], id.as_bytes())) => {
+                    st.zone_text_refused = true;
+                    return false;
+                }
+                'Z' | 'X' | 'x' | 'O' | 'V' => {
                     let Some(z) = parse_zone_token(*ch, *len, bytes, pos) else {
                         return false;
                     };
@@ -1175,51 +1269,76 @@ pub(super) enum ParseDtErr {
     ArithmeticOverflow,
     /// Only produced when the caller asks for the time zone horizon check.
     ZoneHorizon,
-    /// Only produced when the caller asks for the wide year check: Java reads a year of
-    /// more than six digits here, which this engine cannot represent.
+    /// Java reads a year of more than six digits here, which this engine cannot represent.
     YearTooWide,
+    /// A `z` field met zone text outside the verified whitelist.
+    ZoneText,
 }
 
-pub(super) fn parse_with_compiled(
-    input: &str,
-    compiled: &CompiledPattern,
-    session_zone: SparkZone,
-) -> Result<(i64, i32), ParseDtErr> {
-    let (year, month, day, hour, min, sec, micro, parsed_zone) =
-        parse_local_fields(input, compiled, false)?;
-    let utc_micros = parsed_zone
-        .unwrap_or(session_zone)
-        .local_to_utc_micros(year, month, day, hour, min, sec, micro)
-        .ok_or(ParseDtErr::ArithmeticOverflow)?;
-    let epoch_days = i32::try_from(days_from_civil(year, month, day))
-        .map_err(|_| ParseDtErr::ArithmeticOverflow)?;
-    Ok((utc_micros, epoch_days))
+/// `TimestampFormatter.extractMicros` computes `multiplyExact(epochSeconds, 1_000_000) +
+/// microsOfSecond`, so the seconds product overflows below `-9_223_372_036_854_000_000`
+/// even where the sum would still fit.
+fn formatter_micros(utc_micros: i64) -> Option<i64> {
+    (utc_micros >= i64::MIN / 1_000_000 * 1_000_000).then_some(utc_micros)
 }
 
-/// Like [`parse_with_compiled`], additionally reporting whether the input carried a zone and
-/// refusing a year wider than six digits with `ParseDtErr::YearTooWide`. With `check_horizon`, a local time for which the effective zone has no transition rules
-/// is `ParseDtErr::ZoneHorizon` instead of a guessed offset.
+/// A local time past the IANA horizon whose offset the zone's yearly rules leave open.
+#[allow(clippy::too_many_arguments)]
+fn past_horizon(zone: SparkZone, year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32, micro: u32) -> bool {
+    zone.local_to_utc_micros_checked(year, month, day, hour, min, sec, micro) == Err(ZoneConvError::UnsupportedIanaRange)
+        && !zone.past_horizon_offset_settled(year, month, day, hour, min, sec, micro)
+}
+
+/// Parses `input` to UTC microseconds and local epoch days, reporting whether the input
+/// carried a zone and refusing a year wider than six digits with `ParseDtErr::YearTooWide`.
+///
+/// With `ltz` the result is an instant: a local time for which the effective zone has no
+/// transition rules is `ParseDtErr::ZoneHorizon` instead of a guessed offset, and the seconds
+/// product must fit as in [`formatter_micros`]. Without it (`TIMESTAMP_NTZ`), Spark's
+/// `instantToMicros` accepts every microsecond value down to `i64::MIN`.
 pub(super) fn parse_with_compiled_zoned(
     input: &str,
     compiled: &CompiledPattern,
     session_zone: SparkZone,
-    check_horizon: bool,
+    ltz: bool,
 ) -> Result<(i64, i32, bool), ParseDtErr> {
     let (year, month, day, hour, min, sec, micro, parsed_zone) =
-        parse_local_fields(input, compiled, true)?;
+        parse_local_fields(input, compiled)?;
     let zone = parsed_zone.unwrap_or(session_zone);
-    if check_horizon
-        && zone.local_to_utc_micros_checked(year, month, day, hour, min, sec, micro)
-            == Err(ZoneConvError::UnsupportedIanaRange)
-    {
+    if ltz && past_horizon(zone, year, month, day, hour, min, sec, micro) {
         return Err(ParseDtErr::ZoneHorizon);
     }
     let utc_micros = zone
         .local_to_utc_micros(year, month, day, hour, min, sec, micro)
+        .and_then(|us| if ltz { formatter_micros(us) } else { Some(us) })
         .ok_or(ParseDtErr::ArithmeticOverflow)?;
     let epoch_days = i32::try_from(days_from_civil(year, month, day))
         .map_err(|_| ParseDtErr::ArithmeticOverflow)?;
     Ok((utc_micros, epoch_days, parsed_zone.is_some()))
+}
+
+/// `ParseToDate`: `Cast(GetTimestamp(..), DateType)`, the parsed instant's local date in
+/// `zone` as epoch days. Only a gap moves it (`Pacific/Apia` skipped 2011-12-30), so past the
+/// IANA horizon the parsed date stands where the zone's yearly rules have no gap there.
+pub(super) fn parse_to_date_with_compiled(
+    input: &str,
+    compiled: &CompiledPattern,
+    zone: SparkZone,
+) -> Result<i32, ParseDtErr> {
+    let (year, month, day, hour, min, sec, micro, _) = parse_local_fields(input, compiled)?;
+    let utc_micros = match zone.local_to_utc_micros_checked(year, month, day, hour, min, sec, micro) {
+        Ok(us) => Some(us),
+        Err(ZoneConvError::Overflow) => None,
+        Err(ZoneConvError::UnsupportedIanaRange) => {
+            if !zone.past_horizon_gap_free(year, month, day, hour, min, sec, micro) {
+                return Err(ParseDtErr::ZoneHorizon);
+            }
+            // One offset past the horizon: the round trip below keeps the parsed date.
+            zone.local_to_utc_micros(year, month, day, hour, min, sec, micro)
+        }
+    };
+    let utc_micros = utc_micros.and_then(formatter_micros).ok_or(ParseDtErr::ArithmeticOverflow)?;
+    Ok(zone.utc_micros_to_days(utc_micros))
 }
 
 /// `DateFormatter.parse`: the local date alone, as epoch days. No instant is computed, so a
@@ -1228,25 +1347,29 @@ pub(super) fn parse_date_with_compiled(
     input: &str,
     compiled: &CompiledPattern,
 ) -> Result<i32, ParseDtErr> {
-    let (year, month, day, ..) = parse_local_fields(input, compiled, true)?;
+    let (year, month, day, ..) = parse_local_fields(input, compiled)?;
     i32::try_from(days_from_civil(year, month, day)).map_err(|_| ParseDtErr::ArithmeticOverflow)
 }
 
 type LocalFields = (i64, u32, u32, u32, u32, u32, u32, Option<SparkZone>);
 
-fn parse_local_fields(
-    input: &str,
-    compiled: &CompiledPattern,
-    check_wide_year: bool,
-) -> Result<LocalFields, ParseDtErr> {
+fn parse_local_fields(input: &str, compiled: &CompiledPattern) -> Result<LocalFields, ParseDtErr> {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let mut st = ParseState::default();
     let matched = match_elems(&compiled.elems, bytes, &mut pos, &mut st);
-    if check_wide_year && st.wide_year {
+    if st.wide_year {
         return Err(ParseDtErr::YearTooWide);
     }
-    if !matched || pos != bytes.len() || st.out_of_range {
+    if st.zone_text_refused {
+        return Err(ParseDtErr::ZoneText);
+    }
+    if matched && pos != bytes.len() {
+        return Err(ParseDtErr::CannotParse(format!(
+            "Text '{input}' could not be parsed, unparsed text found at index {pos}"
+        )));
+    }
+    if !matched || st.out_of_range {
         return Err(ParseDtErr::CannotParse(format!(
             "Text '{input}' could not be parsed at index {pos}"
         )));
@@ -1328,7 +1451,7 @@ fn parse_local_fields(
     };
     let min = in_min.unwrap_or(0);
     let sec = in_sec.unwrap_or(0);
-    let micro = st.micro.unwrap_or(0);
+    let micro = st.nano.unwrap_or(0) / 1_000;
     Ok((year, month, day, hour, min, sec, micro, st.zone))
 }
 
@@ -1342,22 +1465,6 @@ pub(super) fn pattern_has_era(elems: &[PatternElem]) -> bool {
         PatternElem::Optional(inner) => pattern_has_era(inner),
         _ => false,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn format_elems(
-    elems: &[PatternElem],
-    has_era: bool,
-    y: i64,
-    m: u32,
-    d: u32,
-    h: u32,
-    min: u32,
-    s: u32,
-    micro: u32,
-    out: &mut String,
-) {
-    format_elems_with_zone(elems, has_era, y, m, d, h, min, s, micro, None, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1577,6 +1684,9 @@ pub(super) fn format_elems_with_zone(
                         let os = abs % 60;
                         match *len {
                             1..=3 => {
+                                // JDK `+HHMM` prints `+0000` when the printed hours and minutes
+                                // are zero, so an offset in (-60 s, 0) is not `-0000`.
+                                let sign = if oh == 0 && om == 0 { '+' } else { sign };
                                 let _ = write!(out, "{sign}{oh:02}{om:02}");
                             }
                             4 => {
@@ -1695,7 +1805,13 @@ impl ScalarUdf for SparkParseDtPatternUdf {
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
         let compiled = compile_dt_pattern(&cfg.pattern, true)
             .map_err(|_| UdfError::Fatal(UdfFatalError::InvalidPayload("invalid pattern".into())))?;
-        if has_unsupported_dt_field(&compiled) {
+        if has_unsupported_dt_field(&compiled)
+            || has_era_field(&compiled)
+            || has_unsupported_parse_zone(&compiled)
+            || has_multiple_parse_zones(&compiled)
+            // The DATE kind converts back to a date in the session zone only.
+            || (cfg.return_kind == ParseDtReturnKind::Date && compiled.has_zone)
+        {
             return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
                 "unsupported datetime pattern field".into(),
             )));
@@ -1719,7 +1835,6 @@ impl ScalarUdf for SparkParseDtPatternUdf {
             Arc::new(SparkParseDtPatternBound {
                 compiled,
                 ansi: cfg.ansi,
-                is_try: cfg.is_try,
                 zone,
                 return_kind: cfg.return_kind,
                 suggestion_func: cfg.suggestion_func,
@@ -1731,7 +1846,6 @@ impl ScalarUdf for SparkParseDtPatternUdf {
 struct SparkParseDtPatternBound {
     compiled: CompiledPattern,
     ansi: bool,
-    is_try: bool,
     zone: SparkZone,
     return_kind: ParseDtReturnKind,
     suggestion_func: String,
@@ -1741,7 +1855,6 @@ impl BoundUdf for SparkParseDtPatternBound {
         Ok(Box::new(SparkParseDtPatternState {
             compiled: self.compiled.clone(),
             ansi: self.ansi,
-            is_try: self.is_try,
             zone: self.zone,
             return_kind: self.return_kind,
             suggestion_func: self.suggestion_func.clone(),
@@ -1751,10 +1864,22 @@ impl BoundUdf for SparkParseDtPatternBound {
 struct SparkParseDtPatternState {
     compiled: CompiledPattern,
     ansi: bool,
-    is_try: bool,
     zone: SparkZone,
     return_kind: ParseDtReturnKind,
     suggestion_func: String,
+}
+
+fn zone_refusal(msg: &str) -> UdfValueError {
+    UdfValueError::Structured {
+        code: ErrorCode::UserError,
+        message: format!("UNIMPLEMENTED [U-literal-zone]: {msg}"),
+        detail: UserErrorDetail {
+            error_class: "U-literal-zone".into(),
+            sqlstate: None,
+            exception_kind: None,
+            parameters: Vec::new(),
+        },
+    }
 }
 
 fn cannot_parse_ts_error(msg: String, func: &str) -> UdfValueError {
@@ -1789,6 +1914,47 @@ pub(super) fn plain_arith_overflow_error() -> UdfValueError {
     }
 }
 
+impl SparkParseDtPatternState {
+    /// One value: UTC microseconds, whole seconds or epoch days by `return_kind`, or `None`
+    /// for a parse failure that is NULL in this mode.
+    fn parse_one(&self, s: &str) -> Result<Option<i64>, UdfError> {
+        // Region zones, named in the input or the session zone, have rules only up to the
+        // transition horizon.
+        let parsed = match self.return_kind {
+            ParseDtReturnKind::Date => parse_to_date_with_compiled(s, &self.compiled, self.zone).map(i64::from),
+            // Spark DateTimeUtils.microsToSeconds truncates toward zero (Java `/`).
+            ParseDtReturnKind::UnixSeconds => {
+                parse_with_compiled_zoned(s, &self.compiled, self.zone, true).map(|(us, ..)| us / 1_000_000)
+            }
+            ParseDtReturnKind::Timestamp => parse_with_compiled_zoned(s, &self.compiled, self.zone, true).map(|(us, ..)| us),
+        };
+        match parsed {
+            Ok(v) => Ok(Some(v)),
+            Err(ParseDtErr::ZoneText) => Err(zone_refusal("unverified zone name in datetime input").into()),
+            Err(ParseDtErr::ZoneHorizon) => {
+                Err(zone_refusal("IANA timezone date outside supported transition horizon").into())
+            }
+            Err(ParseDtErr::YearTooWide) => Err(UdfValueError::Structured {
+                code: ErrorCode::UserError,
+                message: "UNIMPLEMENTED [U-datetime-pattern]: year with more than six digits under a datetime pattern".into(),
+                detail: UserErrorDetail {
+                    error_class: "U-datetime-pattern".into(),
+                    sqlstate: None,
+                    exception_kind: None,
+                    parameters: Vec::new(),
+                },
+            }
+            .into()),
+            // `long overflow` is not a parse error: TRY and legacy mode raise it too.
+            Err(ParseDtErr::ArithmeticOverflow) => Err(plain_arith_overflow_error().into()),
+            Err(ParseDtErr::CannotParse(msg)) if self.ansi => {
+                Err(cannot_parse_ts_error(msg, &self.suggestion_func).into())
+            }
+            Err(ParseDtErr::CannotParse(_)) => Ok(None),
+        }
+    }
+}
+
 impl UdfState for SparkParseDtPatternState {
     fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
         let n = batch.len();
@@ -1797,79 +1963,31 @@ impl UdfState for SparkParseDtPatternState {
             return Err(UdfFatalError::ContractViolation("parse_dt_pattern expected Utf8".into()).into());
         };
         let mut nulls: Option<MutableBitmap> = None;
-        match self.return_kind {
-            ParseDtReturnKind::Date => {
-                let mut out = MutableBuffer::<i32>::with_capacity(n);
-                for i in 0..n {
-                    if in_nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
-                        out.push(0);
-                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
-                        continue;
-                    }
-                    let s = views[i].as_str(buffers);
-                    match parse_with_compiled(s, &self.compiled, self.zone) {
-                        Ok((_, days)) => out.push(days),
-                        Err(ParseDtErr::ArithmeticOverflow) if !self.is_try => {
-                            return Err(plain_arith_overflow_error().into());
-                        }
-                        Err(ParseDtErr::CannotParse(msg)) if self.ansi => {
-                            return Err(cannot_parse_ts_error(msg, &self.suggestion_func).into());
-                        }
-                        Err(_) => {
-                            out.push(0);
-                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
-                        }
-                    }
-                }
-                Ok(Vector::Flat(FlatVector::Date32 {
-                    values: out.freeze(),
-                    nulls: nulls.map(MutableBitmap::freeze),
-                }))
-            }
-            ParseDtReturnKind::Timestamp | ParseDtReturnKind::UnixSeconds => {
-                let mut out = MutableBuffer::<i64>::with_capacity(n);
-                for i in 0..n {
-                    if in_nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
-                        out.push(0);
-                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
-                        continue;
-                    }
-                    let s = views[i].as_str(buffers);
-                    match parse_with_compiled(s, &self.compiled, self.zone) {
-                        Ok((us, _)) => {
-                            let v = if self.return_kind == ParseDtReturnKind::UnixSeconds {
-                                // Spark DateTimeUtils.microsToSeconds truncates toward zero (Java `/`).
-                                us / 1_000_000
-                            } else {
-                                us
-                            };
-                            out.push(v);
-                        }
-                        Err(ParseDtErr::ArithmeticOverflow) if !self.is_try => {
-                            return Err(plain_arith_overflow_error().into());
-                        }
-                        Err(ParseDtErr::CannotParse(msg)) if self.ansi => {
-                            return Err(cannot_parse_ts_error(msg, &self.suggestion_func).into());
-                        }
-                        Err(_) => {
-                            out.push(0);
-                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
-                        }
-                    }
-                }
-                if self.return_kind == ParseDtReturnKind::UnixSeconds {
-                    Ok(Vector::Flat(FlatVector::Int64 {
-                        values: out.freeze(),
-                        nulls: nulls.map(MutableBitmap::freeze),
-                    }))
-                } else {
-                    Ok(Vector::Flat(FlatVector::TimestampMicros {
-                        values: out.freeze(),
-                        nulls: nulls.map(MutableBitmap::freeze),
-                    }))
-                }
+        let mut out = MutableBuffer::<i64>::with_capacity(n);
+        for i in 0..n {
+            let v = if in_nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                None
+            } else {
+                self.parse_one(views[i].as_str(buffers))?
+            };
+            out.push(v.unwrap_or(0));
+            if v.is_none() {
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
             }
         }
+        let nulls = nulls.map(MutableBitmap::freeze);
+        Ok(Vector::Flat(match self.return_kind {
+            ParseDtReturnKind::UnixSeconds => FlatVector::Int64 { values: out.freeze(), nulls },
+            ParseDtReturnKind::Timestamp => FlatVector::TimestampMicros { values: out.freeze(), nulls },
+            ParseDtReturnKind::Date => {
+                // Epoch days of an `i64` microsecond instant always fit in `i32`.
+                let mut days = MutableBuffer::<i32>::with_capacity(n);
+                for v in out.iter() {
+                    days.push(*v as i32);
+                }
+                FlatVector::Date32 { values: days.freeze(), nulls }
+            }
+        }))
     }
 }
 
@@ -1936,7 +2054,7 @@ impl ScalarUdf for SparkDateFormatUdf {
             Err(err)
         } else {
             let c = compile_dt_pattern(&cfg.pattern, false);
-            if c.as_ref().is_ok_and(|pat| pat.has_zone || has_unsupported_dt_field(pat)) {
+            if c.as_ref().is_ok_and(|pat| has_unsupported_format_zone(pat) || has_unsupported_dt_field(pat)) {
                 return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
                     "date_format does not support timezone or unsupported pattern specifiers".into(),
                 )));
@@ -1946,11 +2064,12 @@ impl ScalarUdf for SparkDateFormatUdf {
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
             UdfError::Fatal(UdfFatalError::InvalidPayload(format!("unknown zone {}", cfg.tz)))
         })?;
+        let fallible = compiled.is_err() || date_format_fallible(*arg == DataType::Date32, cfg.ntz, zone);
         Ok((
             UdfFacts {
                 return_type: DataType::Utf8,
                 volatility: Volatility::Immutable,
-                fallibility: if compiled.is_ok() { Fallibility::Infallible } else { Fallibility::Fallible },
+                fallibility: if fallible { Fallibility::Fallible } else { Fallibility::Infallible },
                 nullable: false,
                 null_handling: NullHandling::Strict,
             },
@@ -2041,6 +2160,32 @@ struct SparkDateFormatState {
     zone: SparkZone,
     ntz: bool,
 }
+
+fn zone_conv_udf_error(e: ZoneConvError) -> UdfValueError {
+    match e {
+        ZoneConvError::Overflow => plain_arith_overflow_error(),
+        ZoneConvError::UnsupportedIanaRange => {
+            zone_refusal("IANA timezone date outside supported transition horizon")
+        }
+    }
+}
+
+impl SparkDateFormatState {
+    /// Formats the instant `utc_us` in the session zone. The zone rules are checked (the IANA
+    /// transition horizon) and the offset in force there feeds `Z`.
+    fn format_with_offset(
+        &self,
+        compiled: &CompiledPattern,
+        has_era: bool,
+        utc_us: i64,
+        buf: &mut String,
+    ) -> Result<(), ZoneConvError> {
+        let (y, m, d, h, min, s, micro) = self.zone.utc_micros_to_local_checked(utc_us)?;
+        let offset = self.zone.utc_micros_offset_secs(utc_us);
+        format_elems_with_zone(&compiled.elems, has_era, y, m, d, h, min, s, micro, Some(offset), buf);
+        Ok(())
+    }
+}
 impl UdfState for SparkDateFormatState {
     fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
         let compiled = match &self.compiled {
@@ -2061,13 +2206,12 @@ impl UdfState for SparkDateFormatState {
                     // Spark DateFormatClass casts TIMESTAMP_NTZ to TIMESTAMP in session zone first,
                     // which shifts DST-gap local times forward before formatting.
                     let utc_us = if self.ntz {
-                        self.zone.convert_ntz_ltz(values[i], false).ok_or_else(plain_arith_overflow_error)?
+                        self.zone.convert_ntz_ltz_checked(values[i], false).map_err(zone_conv_udf_error)?
                     } else {
                         values[i]
                     };
-                    let (y, m, d, h, min, s, micro) = self.zone.utc_micros_to_local(utc_us);
                     buf.clear();
-                    format_elems(&compiled.elems, has_era, y, m, d, h, min, s, micro, &mut buf);
+                    self.format_with_offset(compiled, has_era, utc_us, &mut buf).map_err(zone_conv_udf_error)?;
                     out.try_append_str(&buf)
                         .map_err(|e| UdfFatalError::ContractViolation(format!("{e:?}")))?;
                 }
@@ -2078,9 +2222,11 @@ impl UdfState for SparkDateFormatState {
                         out.append_null();
                         continue;
                     }
-                    let (y, m, d) = civil_from_days(i64::from(values[i]));
                     buf.clear();
-                    format_elems(&compiled.elems, has_era, y, m, d, 0, 0, 0, 0, &mut buf);
+                    // `DateFormatClass` casts the DATE to TIMESTAMP (`atStartOfDay`) first, which
+                    // raises `long overflow` when the midnight does not fit in microseconds.
+                    let utc_us = self.zone.start_of_day_micros_checked(values[i]).map_err(zone_conv_udf_error)?;
+                    self.format_with_offset(compiled, has_era, utc_us, &mut buf).map_err(zone_conv_udf_error)?;
                     out.try_append_str(&buf)
                         .map_err(|e| UdfFatalError::ContractViolation(format!("{e:?}")))?;
                 }

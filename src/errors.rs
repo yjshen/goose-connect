@@ -609,6 +609,7 @@ impl SparkError {
                 "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
                 "signed-zero" => crate::reject::unsupported("signed-zero", "runtime rejection"),
                 "overflow" => crate::reject::unsupported("overflow", "runtime rejection"),
+                "literal" => crate::reject::unsupported("literal", "runtime rejection"),
                 "literal-zone" => crate::reject::unsupported("literal-zone", "runtime rejection"),
                 "datetime-pattern" => {
                     crate::reject::unsupported("datetime-pattern", "runtime rejection")
@@ -706,6 +707,11 @@ pub(crate) fn decode_error_class_and_state(s: Status) -> (String, String) {
         info.metadata.get("errorClass").cloned().unwrap_or_default(),
         info.metadata.get("sqlState").cloned().unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn decode_error_metadata(s: Status) -> HashMap<String, String> {
+    tests::decode(s).metadata
 }
 
 #[cfg(test)]

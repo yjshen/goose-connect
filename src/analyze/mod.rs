@@ -60,6 +60,11 @@ impl Rules {
                 _ => return Err(unsupported("configuration", k)),
             }
         }
+        let tz = get("spark.sql.session.timeZone").unwrap_or("UTC");
+        // JDK 17.0.12 rejects `America/Coyhaique` and resolves `SystemV/*`, which chrono-tz lacks.
+        if crate::spark_kernels::is_unverified_zone_id(crate::spark_kernels::java_trim(tz)) {
+            return Err(unsupported("literal-zone", "session time zone ID unverified against the JDK"));
+        }
         let mode = if flag("spark.sql.ansi.enabled", true)? { Mode::Ansi } else { Mode::Legacy };
         let map_key_dedup_last_win = match get("spark.sql.mapKeyDedupPolicy") {
             None => false,
@@ -70,7 +75,7 @@ impl Rules {
         Ok(Self {
             ctx: Ctx {
                 mode,
-                tz: Arc::from(get("spark.sql.session.timeZone").unwrap_or("UTC")),
+                tz: Arc::from(tz),
                 now,
                 legacy_size_of_null: flag("spark.sql.legacy.sizeOfNull", true)? && mode != Mode::Ansi,
                 map_key_dedup_last_win,
@@ -2830,6 +2835,11 @@ impl Binder<'_> {
             .map(|r| {
                 r.iter()
                     .map(|e| {
+                        // A cell's label is never a column name, so a TIMESTAMP literal needs
+                        // no session-zone wall clock (which the IANA horizon bounds).
+                        if let E::Literal(l @ L::Timestamp(_)) = e {
+                            return Expr::lit(l.clone());
+                        }
                         let (label, x) = self.expr(e)?;
                         // Spark evaluates literal DIV in inline tables before pruning.
                         if self.rules.ctx.mode == Mode::Ansi
@@ -4260,9 +4270,6 @@ impl Binder<'_> {
                 let zone = resolve_spark_zone(&self.rules.ctx.tz).ok_or_else(|| {
                     unsupported("literal-zone", "unknown session zone for timestamp literal")
                 })?;
-                let local = chrono::DateTime::from_timestamp_micros(*us)
-                    .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?
-                    .naive_utc();
                 // A local time needs the zone rules: refuse what they cannot prove (an IANA
                 // zone past its transition horizon) rather than guess an offset.
                 let (y, m, d, h, min, sec, micro) = SparkZone::Fixed(0).utc_micros_to_local(*us);
@@ -4278,7 +4285,7 @@ impl Binder<'_> {
                 if zone.utc_micros_to_local_checked(instant).ok() != Some((y, m, d, h, min, sec, micro)) {
                     return Err(unsupported("literal-zone", "timestamp in a daylight saving gap"));
                 }
-                let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
+                let wall = types::civil_ts(*us);
                 let label = wall.trim_end_matches('0').trim_end_matches('.');
                 Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant))?))
             }
@@ -4291,12 +4298,11 @@ impl Binder<'_> {
                         // Only the column label depends on the zone here; the instant is exact.
                         let zone = crate::spark_kernels::resolve_spark_zone(&self.rules.ctx.tz)
                             .ok_or_else(|| unsupported("literal-zone", "unknown timestamp zone"))?;
-                        let (y, m, d, h, min, sec, micro) = zone.utc_micros_to_local(*us);
-                        let local = crate::spark_kernels::SparkZone::Fixed(0)
-                            .local_to_utc_micros(y, m, d, h, min, sec, micro)
-                            .and_then(chrono::DateTime::from_timestamp_micros)
-                            .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?;
-                        let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
+                        let (y, m, d, h, min, sec, micro) = zone.utc_micros_to_local_checked(*us).map_err(|_| {
+                            unsupported("literal-zone", "timestamp label outside the zone transition horizon")
+                        })?;
+                        let days = crate::spark_kernels::days_from_civil(y, m, d);
+                        let wall = format!("{} {h:02}:{min:02}:{sec:02}.{micro:06}", types::civil_date(days));
                         format!("TIMESTAMP '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
                     }
                     L::TimestampNtz(us) => {
@@ -4737,6 +4743,10 @@ impl Binder<'_> {
                         format!("make_dt_interval({})", parts.join(", "))
                     }
                     ("[]", [base, key]) => format!("{base}[{key}]"),
+                    // `TryMakeTimestamp.parameters` omits the zone of the 7-argument form.
+                    ("try_make_timestamp", _) if names.len() == 7 => {
+                        format!("try_make_timestamp({})", names[..6].join(", "))
+                    }
                     _ => format!("{name}({})", names.join(", ")),
                 };
                 let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);

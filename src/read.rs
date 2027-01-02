@@ -1687,8 +1687,7 @@ pub(crate) mod tests {
             assert_eq!(run(q, &[]).unwrap()[0].num_rows(), 1);
         }
         for (sql, reason) in [
-            ("SELECT DATE '+999999-03-18'", "literal"),
-            ("SELECT TIMESTAMP '-000001'", "literal"),
+            ("SELECT TIMESTAMP '+294247-01-10 04:00:54.775808'", "literal"),
             ("SELECT col.a FROM (SELECT NULL AS col) t", "field-extract"),
             ("SELECT explode(arr) AS col, explode(array(array(0))) AS arr", "generator"),
             ("SELECT col + 1 AS col2, explode(array(1,2,3)) AS col", "generator"),

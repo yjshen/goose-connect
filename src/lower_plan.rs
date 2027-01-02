@@ -4212,6 +4212,18 @@ impl PlanBuilder<'_> {
                                 tz: bound.ctx.tz.to_string(),
                                 to_ntz: *ret_ty == T::TimestampNtz,
                                 try_mode: mode == Mode::Try && !is_utc,
+                                wall_clock: false,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_ts_tz_convert", p)
+                        }
+                        "spark_ts_local_wall" => {
+                            let p = CastTsTzPayload {
+                                tz: bound.ctx.tz.to_string(),
+                                to_ntz: true,
+                                try_mode: false,
+                                wall_clock: true,
                             }
                             .encode()
                             .map_err(Status::internal)?;
@@ -4595,7 +4607,7 @@ impl PlanBuilder<'_> {
         let mut lowered = (0..args.len())
             .map(|i| self.lower_call_arg(bound, args, i, env))
             .collect::<Result<Vec<_>, _>>()?;
-        if args.len() == 1 || args.len() == 2 {
+        if args.len() <= 3 {
             if args.len() == 1 {
                 let midnight =
                     self.push_expr(ExprNode::Literal { value: PlanLiteral::Int64(0) })?;

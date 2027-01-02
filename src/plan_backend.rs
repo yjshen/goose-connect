@@ -34,6 +34,8 @@ mod time_e1_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod timestamp_make_tests;
+#[cfg(test)]
 mod tpch22_tests;
 #[cfg(test)]
 mod wave1_tests;

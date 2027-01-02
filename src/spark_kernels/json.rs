@@ -34,9 +34,9 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
 use super::cast::{
-    SparkZone, parse_spark_date_str, parse_spark_decimal_str,
+    SparkZone, is_unverified_zone_id, names_unverified_zone, parse_spark_date_str, parse_spark_decimal_str,
     parse_spark_timestamp_ntz_str_without_zone, parse_spark_timestamp_str_checked,
-    resolve_spark_zone,
+    resolve_spark_zone_exact,
 };
 use super::complex::{float_name, float32_name, refusal_error};
 use super::datetime::civil_from_days;
@@ -1508,6 +1508,7 @@ fn catalyst_key_to_string(
 /// non-NULL input row rather than during analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeferredJsonError {
+    UnverifiedZone,
     InvalidTimezone(String),
     ParseModeUnsupported(String),
     InvalidCorruptRecordType { column: String, actual: String },
@@ -1516,6 +1517,9 @@ enum DeferredJsonError {
 impl DeferredJsonError {
     fn to_udf(&self) -> UdfError {
         match self {
+            Self::UnverifiedZone => {
+                refusal_error("U-literal-zone", "JSON timeZone option unverified against the JDK").into()
+            }
             Self::InvalidTimezone(tz) => {
                 spark_udf_error("INVALID_TIMEZONE", SparkExceptionKind::DateTime, vec![tz.clone()])
             }
@@ -1553,12 +1557,14 @@ fn spark_udf_error(
 }
 
 /// `DateTimeUtils.getZoneId` on the `timeZone` option: unlike a session zone, the text is
-/// not trimmed.
-fn resolve_json_zone(name: &str) -> Option<SparkZone> {
-    if name.trim() != name {
-        return None;
+/// not trimmed. A zone ID whose validity depends on the JDK (`SystemV/*`, `America/Coyhaique`)
+/// is refused like any other explicit zone argument; an ID JDK 17 rejects is `INVALID_TIMEZONE`.
+/// Both surface where Spark builds its `JSONOptions`, on the first non-NULL row.
+fn resolve_json_zone(name: &str) -> Result<SparkZone, DeferredJsonError> {
+    if is_unverified_zone_id(name) {
+        return Err(DeferredJsonError::UnverifiedZone);
     }
-    resolve_spark_zone(name)
+    resolve_spark_zone_exact(name).ok_or_else(|| DeferredJsonError::InvalidTimezone(name.into()))
 }
 
 fn json_value_refusal(msg: &str) -> UdfError {
@@ -1773,9 +1779,7 @@ impl SparkToJsonState {
     /// time formatters, in Spark's construction order.
     fn build_formatters(&self) -> Result<ToJsonFormatters, UdfError> {
         let cfg = &self.cfg;
-        let zone = resolve_json_zone(&cfg.tz).ok_or_else(|| {
-            spark_udf_error("INVALID_TIMEZONE", SparkExceptionKind::DateTime, vec![cfg.tz.clone()])
-        })?;
+        let zone = resolve_json_zone(&cfg.tz).map_err(|e| e.to_udf())?;
         let ts = compile_to_json_formatter(
             cfg.timestamp_format.as_deref().unwrap_or(DEFAULT_TIMESTAMP_FORMAT),
             JsonFormatterKind::Timestamp,
@@ -2461,8 +2465,8 @@ impl ScalarUdf for SparkFromJsonUdf {
         }
         // Order of `JsonToStructsEvaluator.parser`: JSONOptions (time zone), mode, corrupt column.
         let zone = resolve_json_zone(&cfg.tz);
-        let deferred = if zone.is_none() {
-            Some(DeferredJsonError::InvalidTimezone(cfg.tz.clone()))
+        let deferred = if let Err(e) = &zone {
+            Some(e.clone())
         } else if let Some(mode) = &cfg.unsupported_mode {
             Some(DeferredJsonError::ParseModeUnsupported(mode.clone()))
         } else {
@@ -3022,9 +3026,18 @@ impl SparkFromJsonState {
         ))
     }
 
+    /// Zone text whose reading depends on the JDK's zone IDs: `SystemV/*`, `America/Coyhaique`,
+    /// or a `z` short name outside the verified ones.
+    fn zone_text_refusal() -> FieldParseErr {
+        FieldParseErr::Fatal(refusal_error("U-literal-zone", "JSON timestamp zone text unverified against the JDK").into())
+    }
+
     fn parse_default_timestamp(&self, s: &str) -> Result<i64, FieldParseErr> {
         let parse = |s: &str| {
-            parse_spark_timestamp_str_checked(s, self.zone, self.now_micros)
+            if names_unverified_zone(s) {
+                return Err(Self::zone_text_refusal());
+            }
+            parse_spark_timestamp_str_checked(s, self.zone, Ok(self.now_micros))
                 .map_err(|_| Self::zone_horizon_refusal())
         };
         if let Some(us) = parse(s)? {
@@ -3265,6 +3278,7 @@ impl SparkFromJsonState {
                             Err(ParseDtErr::YearTooWide) => {
                                 return Err(Self::wide_year_refusal());
                             }
+                            Err(ParseDtErr::ZoneText) => return Err(Self::zone_text_refusal()),
                             Err(_) => return Err(FAIL),
                         }
                     }
@@ -3289,6 +3303,7 @@ impl SparkFromJsonState {
                                 Err(ParseDtErr::YearTooWide) => {
                                     return Err(Self::wide_year_refusal());
                                 }
+                                Err(ParseDtErr::ZoneText) => return Err(Self::zone_text_refusal()),
                                 Err(_) => return Err(FAIL),
                             }
                         }

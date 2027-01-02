@@ -38,7 +38,11 @@ pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
     SparkZone, ZoneConvError, is_safe_date_to_ts_day, parse_spark_date_str,
     parse_spark_decimal_str, parse_spark_int_str, parse_spark_timestamp_ntz_str,
-    parse_spark_timestamp_str, parse_spark_timestamp_str_checked, resolve_spark_zone, safe_date_literal_to_fixed_ts_micros,
+    parse_spark_timestamp_str, parse_spark_timestamp_str_checked, resolve_spark_zone,
+    resolve_spark_zone_exact, safe_date_literal_to_fixed_ts_micros,
+};
+pub use cast::{
+    ParsedTs, days_in_month_civil, is_special_datetime_word, is_unverified_zone_id, java_trim, names_unverified_zone, parse_spark_ts_segments,
 };
 pub use complex::{
     ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload, ArrayStructExtractPayload,
@@ -60,7 +64,8 @@ pub use decimal::{
 };
 pub use dt_format::{
     DateFormatPayload, ParseDtPatternPayload, ParseDtReturnKind, PatternError, compile_dt_pattern,
-    has_unsupported_dt_field,
+    date_format_fallible, has_era_field, has_multiple_parse_zones, has_unsupported_dt_field,
+    has_unsupported_format_zone, has_unsupported_parse_zone,
 };
 pub use interval::{
     CalendarInterval, CastIntervalToNumPayload, CastNumToIntervalPayload, CastStrIntervalPayload,

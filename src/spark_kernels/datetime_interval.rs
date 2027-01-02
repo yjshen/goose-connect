@@ -143,6 +143,18 @@ pub fn timestamp_add_months(micros: i64, months: i32, zone: SparkZone) -> Result
     to_instant((ny, nm, nd, h, min, s, us), zone, Some(offset))
 }
 
+/// Java `atZone(zone).plusDays(days)`: the local date moves and an overlap keeps the
+/// original offset. `days` is at most an `Int`, so the civil arithmetic cannot overflow.
+pub fn timestamp_add_days(micros: i64, days: i64, zone: SparkZone) -> Result<i64, ZoneConvError> {
+    // `plusDays(0)` is the identity: no zone table involved.
+    if days == 0 {
+        return Ok(micros);
+    }
+    let ((y, m, d, h, min, s, us), offset) = to_local(micros, zone)?;
+    let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + days);
+    to_instant((ny, nm, nd, h, min, s, us), zone, Some(offset))
+}
+
 /// Spark `DateTimeUtils.timestampAddDayTime`: `atZone(zone).plusDays(days).plus(rem, MICROS)`
 /// with `days = dayTime / MICROS_PER_DAY` truncated toward zero.
 pub fn timestamp_add_day_time(micros: i64, day_time: i64, zone: SparkZone) -> Result<i64, ZoneConvError> {
@@ -153,9 +165,7 @@ pub fn timestamp_add_day_time(micros: i64, day_time: i64, zone: SparkZone) -> Re
     let base = if days == 0 || matches!(zone, SparkZone::Fixed(_)) {
         micros.checked_add(days * MICROS_PER_DAY)
     } else {
-        let ((y, m, d, h, min, s, us), offset) = to_local(micros, zone)?;
-        let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + days);
-        Some(to_instant((ny, nm, nd, h, min, s, us), zone, Some(offset))?)
+        Some(timestamp_add_days(micros, days, zone)?)
     };
     base.and_then(|b| b.checked_add(rem)).ok_or(ZoneConvError::Overflow)
 }

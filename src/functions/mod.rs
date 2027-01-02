@@ -1121,9 +1121,19 @@ const TABLE: &[FuncDef] = {
             &[
                 ("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime),
                 ("INVALID_FRACTION_OF_SECOND", Ex::DateTime),
+                ("INVALID_TIMEZONE", Ex::DateTime),
             ],
         ),
-        scalar(bind_make_timestamp, F::TryMakeTimestamp, "try_make_timestamp", 1, true, StrictRight, Bound, &[]),
+        scalar(
+            bind_make_timestamp,
+            F::TryMakeTimestamp,
+            "try_make_timestamp",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_TIMEZONE", Ex::DateTime)],
+        ),
         scalar(
             bind_make_ym_interval,
             F::MakeYmInterval,
@@ -1165,7 +1175,7 @@ const TABLE: &[FuncDef] = {
             Bound,
             &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)],
         ),
-        scalar(bind_to_timestamp, F::TryToTimestamp, "try_to_timestamp", 1, true, Always, Never, &[]),
+        scalar(bind_to_timestamp, F::TryToTimestamp, "try_to_timestamp", 1, true, Always, Bound, &[]),
         scalar(
             bind_unix_timestamp,
             F::UnixTimestamp,
@@ -1678,6 +1688,7 @@ impl Tpl {
 
 impl Bound {
     pub fn rebind(&self, args: Vec<Expr>) -> Result<Expr> {
+        let _rebinding = Rebinding::enter();
         let mut x = self.def.bind_with(args, self.params.clone(), &self.ctx)?;
         if let Kind::Call(b, _) = &mut x.kind {
             Arc::make_mut(b).occurrence_id = self.occurrence_id;
@@ -1689,6 +1700,7 @@ impl Bound {
     }
 
     pub fn verify(&self, args: &[Expr], ret: &T, nullable: bool) -> Result<()> {
+        let _rebinding = Rebinding::enter();
         let registered = self.def.id.definition();
         if self.def != registered || self.def.kind != FuncKind::Scalar || self.ctx.mode == Mode::Try {
             return Err(Status::internal("unregistered evaluation contract"));
@@ -2163,7 +2175,75 @@ fn parse_number(t: &T, legacy: bool) -> Tpl {
     hex.branch(rejection("U-hex-float").cast(&T::String), valid)
 }
 
+thread_local! {
+    // Set while an optimizer or placement pass re-binds or verifies an analyzed call.
+    static REBINDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Restores the previous `REBINDING` value on drop, so a panic cannot leave it set.
+struct Rebinding(bool);
+
+impl Rebinding {
+    fn enter() -> Self {
+        Self(REBINDING.replace(true))
+    }
+}
+
+impl Drop for Rebinding {
+    fn drop(&mut self) {
+        REBINDING.set(self.0);
+    }
+}
+
+// Whether Spark's analyzer may see `e` as foldable. Fails closed: only reading a non-VOID
+// column, an outer reference or a subquery, or drawing a random value (`Nondeterministic`,
+// whose `foldable` is final `false`) proves it is not; any other expression counts, so a
+// function with an unknown `foldable` (e.g. `unix_timestamp('...')`) can never slip through.
+// Any VOID subexpression counts as foldable whatever it reads (`raise_error(c)`,
+// `IF(c > 0, NULL, NULL)`, a `VALUES (NULL)` column): Spark's `ImplicitTypeCoercion`
+// (TypeCoercionHelper.scala:652-663) replaces it with a typed NULL literal under an
+// `ExpectsInputTypes` parent such as AND (`NULL AND raise_error(c)` folds), so only a
+// top-level `raise_error` is exempt, in `bind_cast_as_written`.
+fn column_free(e: &Expr, with_ids: &mut Vec<Id>) -> bool {
+    if e.ty == T::Null {
+        return true;
+    }
+    match &e.kind {
+        Kind::Lit(_) => true,
+        Kind::Ref(id) => with_ids.contains(id),
+        Kind::Call(b, args) => {
+            b.def.stability != Stability::Volatile && args.iter().all(|a| column_free(a, with_ids))
+        }
+        Kind::With(id, value, body) => {
+            with_ids.push(*id);
+            let result = column_free(value, with_ids) && column_free(body, with_ids);
+            with_ids.pop();
+            result
+        }
+        Kind::OuterRef { .. }
+        | Kind::Guard(..)
+        | Kind::ScalarSubquery { .. }
+        | Kind::Exists { .. }
+        | Kind::InSubquery { .. } => false,
+    }
+}
+
+fn raise_error_under_casts(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Call(b, args) if b.def.id == Func::Cast => raise_error_under_casts(&args[0]),
+        Kind::Call(b, _) => b.def.id == Func::RaiseError,
+        _ => false,
+    }
+}
+
 fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let forced = force_nullable_marked(&params);
+    let mut out = bind_cast_as_written(x, t, params, ctx)?;
+    out.nullable |= forced;
+    Ok(out)
+}
+
+fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
     // A complex cast that touches TIME or an ANSI interval is proven only as an identity, a
     // typed NULL, or the recursive widening whose leaves truncate like Spark's own cast.
     if (types::is_complex(&x.ty) || types::is_complex(t))
@@ -2175,6 +2255,16 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         return Err(unsupported("type", "interval/time inside complex types"));
     }
     let mode = params.mode(ctx);
+    if wall_clock_marked(&params.options[usize::from(force_nullable_marked(&params))..])? {
+        // Cast.scala:773-782: TIMESTAMP -> DATE is no upcast, so its TRY form is nullable.
+        let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&T::Timestamp, t));
+        let (body, fallible) = match (&x.ty, t) {
+            (T::Timestamp, T::TimestampNtz) => (Fn("spark_ts_local_wall", vec![Arg(0)]), true),
+            (T::TimestampNtz, T::Date) => (Arg(0).cast(&T::Date), false),
+            _ => return Err(Status::internal("invalid wall clock cast")),
+        };
+        return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, fallible);
+    }
     if matches!(t, T::Array(..) | T::Struct(_) | T::Map(..)) {
         if x.ty == *t {
             let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
@@ -2414,15 +2504,28 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             _ => return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty))),
         }
     }
+    // Spark's `SpecialDatetimeValues` (finishAnalysis.scala:247-259) folds a cast of any
+    // foldable string to a special value in every mode. A string literal is refused when it is
+    // one; any other string expression Spark's analyzer may fold is refused, since its value is
+    // not known here. The rule runs once, before the optimizer, so a rebind (whose argument an
+    // optimizer pass may have made constant) is exempt.
+    if matches!(t, T::Date | T::Timestamp | T::TimestampNtz) && x.ty == T::String && !REBINDING.get() {
+        match &x.kind {
+            Kind::Lit(Literal::String(s)) if crate::spark_kernels::is_special_datetime_word(s) => {
+                return Err(unsupported("literal", "special date or timestamp value in a string cast"));
+            }
+            Kind::Lit(_) => {}
+            // `RaiseError.foldable = false` (misc.scala:85) and nothing above it can drop it.
+            _ if raise_error_under_casts(&x) => {}
+            _ if column_free(&x, &mut Vec::new()) => {
+                return Err(unsupported("literal", "foldable string expression cast to a date or timestamp"));
+            }
+            _ => {}
+        }
+    }
     // A canonical ISO date literal has no time zone or parsing ambiguity.
     // Spark's string-to-date cast remains nullable even on a valid literal.
     if let (Kind::Lit(Literal::String(s)), T::Date) = (&x.kind, t) {
-        let year = s.strip_prefix(['-', '+']).unwrap_or(s).split('-').next().unwrap();
-        if year.bytes().all(|c| c.is_ascii_digit())
-            && (s.starts_with('-') || year.len() > 4 || year == "0000")
-        {
-            return Err(unsupported("literal", "extended-year date literal"));
-        }
         if s.len() == 10
             && let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
             && (1..=9999).contains(&chrono::Datelike::year(&date))
@@ -2431,6 +2534,11 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             let days = date.signed_duration_since(chrono::NaiveDate::default()).num_days();
             return Ok(Expr { kind: Kind::Lit(Literal::Date(days as i32)), ty: T::Date, nullable: true });
         }
+    }
+    if (&x.ty, t) == (&T::Timestamp, &T::Date) && !matches!(ctx.tz.as_ref(), "UTC" | "Z") {
+        let mut params = params;
+        mark_wall_clock(&mut params);
+        return bind_cast(local_wall_clock(x, ctx)?, t, params, ctx);
     }
     let ansi = mode == Mode::Ansi;
     let mut fallible = false;
@@ -2451,10 +2559,8 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             arg = arg.post("IS NULL").branch(Lit(Literal::Null(T::Long)), clamp.cast(&T::Long));
             false
         }
-        (T::Timestamp, T::Date) => {
-            arg = local_timestamp(ctx);
-            false
-        }
+        // UTC here: other zones take the wall clock above.
+        (T::Timestamp, T::Date) => false,
         (T::TimestampNtz, T::Date) => {
             // Spark Cast.scala:560-563: TimestampNTZType falls through to `case (_, DateType) => true`.
             nullable = true;
@@ -2638,8 +2744,9 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 true,
                 ctx,
                 Fn("spark_cast_str_to_timestamp", vec![Arg(0)]),
-                // A zoned string can name an IANA region past the transition horizon.
-                ansi || *t == T::Timestamp,
+                // A zoned string can name an IANA region past the transition horizon, or a
+                // zone ID unverified against the JDK (also for TIMESTAMP_NTZ), in any mode.
+                true,
             );
         }
         (T::String, T::Decimal(..)) => {
@@ -3000,6 +3107,8 @@ impl FuncDef {
                         | Func::ToJson
                         | Func::FromJson
                         | Func::SchemaOfJson
+                        | Func::Cast
+                        | Func::Hour
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -4426,28 +4535,57 @@ fn bind_concat_ws(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
     d.finish(a, params, T::String, nullable, ctx, body, false)
 }
 
-// GooseDB TimestampMicros stores the instant in UTC. Apply the session
-// zone before extracting any local calendar component.
-fn local_timestamp(ctx: &Ctx) -> Tpl {
-    match ctx.tz.as_ref() {
-        "UTC" | "Z" => Arg(0),
-        zone => Fn("convert_timezone", vec![text(zone), Arg(0)]),
+// GooseDB TimestampMicros stores the instant in UTC. Apply the session zone before extracting
+// any local calendar component, with the checked zone rules: an IANA zone past its transition
+// horizon, or a wall clock outside the `i64` range, is refused.
+fn local_wall_clock(x: Expr, ctx: &Ctx) -> Result<Expr> {
+    let mut params = Params::target(T::TimestampNtz);
+    mark_wall_clock(&mut params);
+    Func::Cast.definition().bind_with(vec![x], params, ctx)
+}
+
+/// Marks the `Cast` that [`local_wall_clock`] binds, and a call whose argument is such a wall
+/// clock (`hour`, TIMESTAMP -> DATE), which rebinding may see only as a TIMESTAMP_NTZ column.
+const WALL_CLOCK: &str = "wall_clock";
+
+fn wall_clock_marked(options: &[(String, String)]) -> Result<bool> {
+    match options {
+        [] => Ok(false),
+        [(k, _)] if k == WALL_CLOCK => Ok(true),
+        _ => Err(Status::internal("invalid wall clock options")),
     }
 }
 
-fn bind_hour(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+fn mark_wall_clock(params: &mut Params) {
+    params.options.push((WALL_CLOCK.into(), "1".into()));
+}
+
+/// Leads the options of a `Cast` that is nullable whatever its input (`to_date(DATE, fmt)`
+/// outside ANSI mode), so a rebind keeps Spark's nullability and the `IS NULL` folding it
+/// allows.
+const FORCE_NULLABLE: &str = "nullable";
+
+fn force_nullable_marked(params: &Params) -> bool {
+    params.options.first().is_some_and(|(k, _)| k == FORCE_NULLABLE)
+}
+
+fn bind_hour(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
     if matches!(a[0].ty, T::Time(..)) {
         if !ctx.time_type_enabled {
             return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
         }
         return d.finish(a, params, T::Int, true, ctx, Fn("spark_time_part", vec![Arg(0)]), false);
     }
-    // Only bind instant inputs. Other temporal coercions need their own rules.
-    if a[0].ty != T::Timestamp {
+    // Only bind instant inputs (or, when rebinding, their session-zone wall clock). Other
+    // temporal coercions need their own rules.
+    if a[0].ty == T::Timestamp && !matches!(ctx.tz.as_ref(), "UTC" | "Z") {
+        a[0] = local_wall_clock(take(&mut a[0]), ctx)?;
+        mark_wall_clock(&mut params);
+    } else if a[0].ty != T::Timestamp && !(a[0].ty == T::TimestampNtz && wall_clock_marked(&params.options)?) {
         return Err(unsupported("cast-pair", "hour requires a timestamp"));
     }
     let nullable = a[0].nullable;
-    let body = Fn("date_part", vec![text("hour"), local_timestamp(ctx)]).cast(&T::Int);
+    let body = Fn("date_part", vec![text("hour"), Arg(0)]).cast(&T::Int);
     d.finish(a, params, T::Int, nullable, ctx, body, false)
 }
 
@@ -4760,10 +4898,7 @@ fn bind_time_cast(x: Expr, t: &T, params: Params, mode: Mode, ctx: &Ctx) -> Resu
                     "TIME '{}'",
                     crate::spark_kernels::format_time_sql_literal(*nanos, *precision)
                 ),
-                Kind::Lit(Literal::Date(days)) => {
-                    let (y, m, d) = crate::spark_kernels::civil_from_days(i64::from(*days));
-                    format!("DATE '{y:04}-{m:02}-{d:02}'")
-                }
+                Kind::Lit(Literal::Date(days)) => format!("DATE '{}'", types::civil_date(i64::from(*days))),
                 Kind::Lit(Literal::Boolean(v)) => v.to_string(),
                 Kind::Lit(Literal::Byte(v)) => v.to_string(),
                 Kind::Lit(Literal::Short(v)) => v.to_string(),
@@ -5069,8 +5204,20 @@ fn check_parse_dt_payload_size(
 }
 
 fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    // ParseToDate: Cast(GetTimestamp(s, fmt), DateType). The local date of a
-    // parsed instant is its parsed wall date, so the session zone cancels.
+    // ParseToDate: Cast(GetTimestamp(s, fmt), DateType). The kernel takes the parsed
+    // instant back to its local date in the session zone (a gap can move it).
+    if a[0].ty == T::Date && !params.literals.is_empty() {
+        // `GetTimestamp` ignores the pattern, even NULL, for a DATE and applies `daysToMicros`:
+        // the date's first instant, whose `long overflow` and gap shift (`Pacific/Apia`
+        // 2011-12-30 is 2011-12-31) the DATE -> TIMESTAMP -> DATE casts reproduce.
+        let ts = cast(a.remove(0), &T::Timestamp, ctx)?;
+        // `ToTimestamp.nullable`: `if (failOnError) children.exists(_.nullable) else true`.
+        let mut cast_params = Params::target(T::Date);
+        if ctx.mode != Mode::Ansi || matches!(constant(&params)?, Some(Literal::Null(_))) {
+            cast_params.options.push((FORCE_NULLABLE.into(), "1".into()));
+        }
+        return Func::Cast.definition().bind_with(vec![ts], cast_params, ctx);
+    }
     let fmt = match constant(&params)? {
         None => return cast(a.remove(0), &T::Date, ctx),
         Some(Literal::String(f)) => f.clone(),
@@ -5080,12 +5227,14 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     match a[0].ty {
         T::String => {}
         T::Null => return cast(a.remove(0), &T::Date, ctx),
-        T::Date => return Ok(a.remove(0)),
         _ => return Err(unsupported("to-date-input", "to_date input type")),
     }
     // Validate Spark DateTimeFormatter pattern rules first (including SparkUpgradeException).
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
-    if compiled.has_zone || crate::spark_kernels::has_unsupported_dt_field(&compiled) {
+    if compiled.has_zone
+        || crate::spark_kernels::has_unsupported_dt_field(&compiled)
+        || crate::spark_kernels::has_era_field(&compiled)
+    {
         return Err(unsupported("datetime-pattern", "unsupported to_date pattern field"));
     }
     let ansi = ctx.mode == Mode::Ansi;
@@ -5098,7 +5247,8 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
         "`try_to_date`",
     )?;
     let nullable = !ansi || a[0].nullable;
-    d.finish(a, params, T::Date, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+    // `long overflow` and the zone and pattern refusals are raised in every mode.
+    d.finish(a, params, T::Date, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), true)
 }
 
 fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -5132,7 +5282,7 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
     };
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
-    if crate::spark_kernels::has_unsupported_dt_field(&compiled) {
+    if crate::spark_kernels::has_unsupported_dt_field(&compiled) || crate::spark_kernels::has_era_field(&compiled) {
         return Err(unsupported("datetime-pattern", "unsupported to_timestamp pattern field"));
     }
     if a[0].ty == T::Null {
@@ -5144,8 +5294,11 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
     if a[0].ty != T::String {
         return Err(mismatch(d.name, &a[0], 0, "STRING"));
     }
-    if compiled.has_zone_name {
-        return Err(unsupported("literal-zone", "to_timestamp with named timezone pattern 'z'"));
+    if crate::spark_kernels::has_multiple_parse_zones(&compiled) {
+        return Err(unsupported("datetime-pattern", "to_timestamp pattern with more than one zone field"));
+    }
+    if crate::spark_kernels::has_unsupported_parse_zone(&compiled) {
+        return Err(unsupported("literal-zone", "to_timestamp with full timezone name pattern 'zzzz'"));
     }
     let ansi = ctx.mode == Mode::Ansi && !is_try;
     check_parse_dt_payload_size(
@@ -5157,7 +5310,8 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         "`try_to_timestamp`",
     )?;
     let nullable = !ansi || a[0].nullable;
-    d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+    // `long overflow` and the zone refusals are raised in every mode, TRY included.
+    d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), true)
 }
 
 fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -5206,6 +5360,10 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
     if a[0].ty != T::String {
         return Err(mismatch(d.name, &a[0], 0, "STRING"));
     }
+    // An era refusal takes precedence over the zone one, as in `to_timestamp` and `to_date`.
+    if crate::spark_kernels::has_era_field(&compiled) {
+        return Err(unsupported("datetime-pattern", "unsupported unix_timestamp pattern field"));
+    }
     if compiled.has_zone {
         return Err(unsupported("literal-zone", "unix_timestamp with timezone specifier"));
     }
@@ -5222,7 +5380,8 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
         "`try_to_timestamp`",
     )?;
     let nullable = !ansi || a[0].nullable;
-    d.finish(a, params, T::Long, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), ansi)
+    // `long overflow` and the zone and pattern refusals are raised in every mode.
+    d.finish(a, params, T::Long, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), true)
 }
 
 fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -5267,7 +5426,7 @@ fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> 
         let fallible = compiled.is_err();
         return d.finish(a, params, T::String, nullable, ctx, Fn("spark_time_format", vec![Arg(0)]), fallible);
     }
-    if compiled.as_ref().is_ok_and(|c| c.has_zone) {
+    if compiled.as_ref().is_ok_and(crate::spark_kernels::has_unsupported_format_zone) {
         return Err(unsupported("literal-zone", "date_format with timezone specifier"));
     }
     if compiled.as_ref().is_ok_and(crate::spark_kernels::has_unsupported_dt_field) {
@@ -5296,7 +5455,10 @@ fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> 
         }
     }
     let nullable = a[0].nullable;
-    let fallible = compiled.is_err();
+    let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz)
+        .ok_or_else(|| unsupported("literal-zone", "unknown session zone for date_format"))?;
+    let fallible = compiled.is_err()
+        || crate::spark_kernels::date_format_fallible(a[0].ty == T::Date, a[0].ty == T::TimestampNtz, zone);
     d.finish(a, params, T::String, nullable, ctx, Fn("spark_date_format", vec![Arg(0)]), fallible)
 }
 
@@ -6368,18 +6530,6 @@ fn bind_make_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
         } else {
             return Err(mismatch("make_date", x, 0, "INT"));
         }
-    }
-    // PySpark's Connect `collect()` decodes Arrow Date32 via Python `datetime.date`
-    // (years 1..=9999 only), raising client-side `OverflowError` on extended-year
-    // dates (see `g_datetime_special_2`). Guard valid extended-year literal dates
-    // consistently with `from_sql.rs` and `bind_cast` (`U-literal`), while letting
-    // out-of-range years (`|y| > 5_881_580`) and column inputs run the full
-    // proleptic Gregorian kernel (`±999_999_999`).
-    if let Kind::Lit(Literal::Int(y)) = a[0].kind
-        && !(1..=9999).contains(&y)
-        && (-5_877_641..=5_881_580).contains(&y)
-    {
-        return Err(unsupported("literal", "extended-year date"));
     }
     let ansi = ctx.mode == Mode::Ansi;
     let nullable = !ansi || a.iter().any(|x| x.nullable);
@@ -8464,19 +8614,17 @@ fn bind_now(d: FuncDef, _: Vec<Expr>, _: Params, ctx: &Ctx) -> Result<Expr> {
     if d.id == Func::CurrentTimestamp {
         return Expr::lit(Literal::Timestamp(ctx.now));
     }
+    let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz)
+        .ok_or_else(|| unsupported("literal-zone", "unknown session zone"))?;
+    // A session zone whose rules for the current year differ from JDK 17 (America/Asuncion
+    // from 2025) has no proven wall clock.
+    let unproven = |_| unsupported("literal-zone", format!("current time in {} is not verified against JDK 17", ctx.tz));
     if d.id == Func::LocalTimestamp {
-        let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz)
-            .ok_or_else(|| unsupported("literal-zone", "unknown session zone"))?;
-        let local_us = zone
-            .convert_ntz_ltz(ctx.now, true)
-            .ok_or_else(|| Status::internal("query localtimestamp"))?;
+        let local_us = zone.convert_ntz_ltz_checked(ctx.now, true).map_err(unproven)?;
         return Expr::lit(Literal::TimestampNtz(local_us));
     }
-    use chrono::TimeZone;
-    let tz =
-        ctx.tz.parse::<chrono_tz::Tz>().map_err(|_| unsupported("literal-zone", "unknown session zone"))?;
-    let instant = tz.timestamp_micros(ctx.now).single().ok_or_else(|| Status::internal("query instant"))?;
-    let days = instant.date_naive().signed_duration_since(chrono::NaiveDate::default()).num_days();
+    let (y, m, day, ..) = zone.utc_micros_to_local_checked(ctx.now).map_err(unproven)?;
+    let days = crate::spark_kernels::days_from_civil(y, m, day);
     Expr::lit(Literal::Date(i32::try_from(days).map_err(|_| Status::internal("query date"))?))
 }
 
@@ -8561,55 +8709,54 @@ fn bind_make_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
             if a.iter().any(|x| x.ty == T::Null) {
                 return Ok(Expr::null(T::Timestamp));
             }
-            if a.len() == 3 {
-                return Err(unsupported("literal-zone", "make_timestamp explicit timezone"));
-            }
-            // Both `make_timestamp(date, time)` and `try_make_timestamp(date, time)` delegate to
-            // `MakeTimestampFromDateTime` in Spark 4.3.0, throwing `long overflow` on out-of-range
-            // dates and never producing NULL from non-null inputs.
+            // Both `make_timestamp(date, time[, zone])` and `try_make_timestamp(date, time[, zone])`
+            // delegate to `MakeTimestampFromDateTime` in Spark 4.3.0, throwing `INVALID_TIMEZONE`
+            // and `long overflow` and never producing NULL from non-null inputs.
             let nullable = a.iter().any(|x| x.nullable);
-            d.finish(
-                a,
-                params,
-                T::Timestamp,
-                nullable,
-                ctx,
-                Fn("spark_make_timestamp_date_time", vec![Arg(0), Arg(1)]),
-                true,
-            )
+            let body = Fn("spark_make_timestamp_date_time", (0..a.len()).map(Arg).collect());
+            d.finish(a, params, T::Timestamp, nullable, ctx, body, true)
         }
         6 | 7 => {
-            if a.iter().any(|x| x.ty == T::Null) {
+            // `MakeTimestamp` is `ImplicitCastInputTypes`: numeric and STRING arguments are cast
+            // to INT / DECIMAL(16, 6), and any atomic zone to STRING, keeping each argument's
+            // evaluation (a `raise_error` still raises).
+            for i in 0..a.len() {
+                let (target, name) = match i {
+                    0..=4 => (T::Int, "INT"),
+                    5 => (T::Decimal(16, 6), "DECIMAL(16,6)"),
+                    _ => (T::String, "STRING"),
+                };
+                let castable =
+                    if i == 6 { can_implicit_cast_to_string(&a[i].ty) } else { can_implicit_cast_to_int(&a[i].ty) };
+                if !castable {
+                    return Err(mismatch(d.name, &a[i], i, name));
+                }
+                if a[i].ty != target {
+                    a[i] = cast(take(&mut a[i]), &target, ctx)?;
+                }
+            }
+            // `NullPropagation` folds the null-intolerant call once a NULL literal is an argument,
+            // dropping the other arguments.
+            if a.iter().any(is_null_lit) {
                 return Ok(Expr::null(T::Timestamp));
             }
-            for i in 0..5 {
-                if !is_integral(&a[i].ty) {
-                    return Err(mismatch(d.name, &a[i], i, "INT"));
-                }
-                a[i] = cast(take(&mut a[i]), &T::Int, ctx)?;
-            }
-            if !(is_integral(&a[5].ty) || matches!(a[5].ty, T::Decimal(..))) {
-                return Err(mismatch(d.name, &a[5], 5, "DECIMAL(16,6)"));
-            }
-            a[5] = cast(take(&mut a[5]), &T::Decimal(16, 6), ctx)?;
-            if a.len() == 7 {
-                if a[6].ty != T::String {
-                    return Err(mismatch(d.name, &a[6], 6, "STRING"));
-                }
-                if !matches!(&a[6].kind, Kind::Lit(Literal::String(z)) if z.eq_ignore_ascii_case(&ctx.tz)) {
-                    return Err(unsupported("literal-zone", "make_timestamp explicit timezone"));
-                }
-            }
-            if let Kind::Lit(Literal::Int(y)) = a[0].kind
-                && !(1..=9999).contains(&y)
-                && (-290_307..=294_246).contains(&y)
-            {
-                return Err(unsupported("literal", "extended-year timestamp"));
-            }
             let ansi = ctx.mode == Mode::Ansi && !is_try;
+            if a.len() == 7 {
+                // Outside ANSI mode Spark's interpreted path raises `INVALID_TIMEZONE` while its
+                // generated code returns NULL, and constant folding is skipped in conditional
+                // branches: which one applies is not provable here. The kernel refuses the same
+                // way for a zone column.
+                if !ansi
+                    && let Kind::Lit(Literal::String(z)) = &a[6].kind
+                    && crate::spark_kernels::resolve_spark_zone_exact(z).is_none()
+                {
+                    return Err(unsupported("literal-zone", "invalid make_timestamp timezone outside ANSI mode"));
+                }
+            }
             let nullable = !ansi || a.iter().any(|x| x.nullable);
             let tpl_args = (0..a.len()).map(Arg).collect();
-            d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_make_timestamp", tpl_args), ansi)
+            // `long overflow`, the zone horizon and an invalid zone fail in every mode.
+            d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_make_timestamp", tpl_args), true)
         }
         _ => Err(plain_analysis(
             "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -8801,7 +8948,7 @@ mod tests {
         }
     }
     #[test]
-    fn canonical_date_cast_rejects_extended_years() {
+    fn canonical_date_cast_leaves_extended_years_to_the_kernel() {
         let date = |s: &str| cast(Expr::lit(Literal::String(s.into())).unwrap(), &T::Date, &ctx());
         let x = date("2011-11-11").unwrap();
         assert!(matches!(x.kind, Kind::Lit(Literal::Date(15289))) && x.nullable);
@@ -8809,7 +8956,7 @@ mod tests {
             assert!(matches!(date(s).unwrap().kind, Kind::Lit(Literal::Date(_))));
         }
         for s in ["0000-01-01", "-0001-01-01", "10000-01-01", "+10000-01-01"] {
-            assert!(date(s).unwrap_err().message().contains("[U-literal]"), "{s}");
+            assert!(matches!(date(s).unwrap().kind, Kind::Call(..)), "{s}");
         }
     }
     #[test]

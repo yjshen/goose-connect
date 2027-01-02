@@ -25,8 +25,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
-use super::cast::{SparkZone, days_in_month_civil, resolve_spark_zone};
+use super::cast::{
+    SparkZone, ZoneConvError, is_unverified_zone_id, resolve_spark_zone, resolve_spark_zone_exact,
+};
+use super::complex::refusal_error;
 use super::datetime::{civil_from_days, days_from_civil};
+use super::datetime_interval::{timestamp_add_days, timestamp_add_months};
 use super::vec_util::{read_decimal_at, read_i64_at};
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
@@ -118,6 +122,26 @@ fn datetime_out_of_bounds_error(range_msg: String) -> UdfValueError {
         detail: UserErrorDetail {
             error_class: "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION".into(),
             sqlstate: Some("22023".into()),
+            exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
+            parameters: spark
+                .params
+                .into_iter()
+                .map(|(k, v)| (k.into_owned(), v))
+                .collect(),
+        },
+    }
+}
+
+/// `ExecutionErrors.zoneOffsetError`: `getZoneId` rejected the raw zone string.
+pub(super) fn invalid_timezone_error(tz: &str) -> UdfValueError {
+    let spark =
+        SparkErrorSite::new("INVALID_TIMEZONE", SparkExceptionKind::DateTime).error(vec![tz.to_owned()]);
+    UdfValueError::Structured {
+        code: ErrorCode::UserError,
+        message: spark.to_string(),
+        detail: UserErrorDetail {
+            error_class: "INVALID_TIMEZONE".into(),
+            sqlstate: Some("22009".into()),
             exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
             parameters: spark
                 .params
@@ -687,6 +711,7 @@ impl UdfState for SparkUnixEpochState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MakeTimestampPayload {
     pub ansi: bool,
     pub tz: String,
@@ -701,6 +726,15 @@ impl MakeTimestampPayload {
     }
 }
 
+const MAKE_TIMESTAMP_ARGS: [DataType; 6] = [
+    DataType::Int32,
+    DataType::Int32,
+    DataType::Int32,
+    DataType::Int32,
+    DataType::Int32,
+    DataType::Decimal(16, 6),
+];
+
 struct SparkMakeTimestampUdf;
 
 impl ScalarUdf for SparkMakeTimestampUdf {
@@ -711,14 +745,7 @@ impl ScalarUdf for SparkMakeTimestampUdf {
         if !(6..=7).contains(&req.argument_types.len()) {
             return Err(UdfValueError::InvalidArgument("make_timestamp expects 6 or 7 args".into()).into());
         }
-        let mut sig = vec![
-            DataType::Int32,
-            DataType::Int32,
-            DataType::Int32,
-            DataType::Int32,
-            DataType::Int32,
-            DataType::Decimal(16, 6),
-        ];
+        let mut sig = MAKE_TIMESTAMP_ARGS.to_vec();
         if req.argument_types.len() == 7 {
             sig.push(DataType::Utf8);
         }
@@ -732,6 +759,16 @@ impl ScalarUdf for SparkMakeTimestampUdf {
         arg_types: &[DataType],
         payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let has_tz_arg = match arg_types {
+            [head @ .., DataType::Utf8] if head == MAKE_TIMESTAMP_ARGS => true,
+            _ if arg_types == MAKE_TIMESTAMP_ARGS => false,
+            _ => {
+                return Err(UdfFatalError::InvalidPayload(format!(
+                    "make_timestamp expects (Int32 x5, Decimal(16, 6)[, Utf8]), got {arg_types:?}"
+                ))
+                .into());
+            }
+        };
         let cfg = MakeTimestampPayload::decode(payload)
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
@@ -741,15 +778,13 @@ impl ScalarUdf for SparkMakeTimestampUdf {
             UdfFacts {
                 return_type: DataType::TimestampMicros,
                 volatility: Volatility::Immutable,
-                fallibility: if cfg.ansi { Fallibility::Fallible } else { Fallibility::Infallible },
+                // `long overflow`, the zone horizon and (with a zone argument) an invalid zone
+                // fail in every mode.
+                fallibility: Fallibility::Fallible,
                 nullable: !cfg.ansi,
                 null_handling: NullHandling::Strict,
             },
-            Arc::new(SparkMakeTimestampBound {
-                ansi: cfg.ansi,
-                zone,
-                has_tz_arg: arg_types.len() == 7,
-            }),
+            Arc::new(SparkMakeTimestampBound { ansi: cfg.ansi, zone, has_tz_arg }),
         ))
     }
 }
@@ -774,7 +809,22 @@ struct SparkMakeTimestampState {
     has_tz_arg: bool,
 }
 
-fn eval_make_timestamp_row(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MakeTsErr {
+    /// A `java.time.DateTimeException` from `LocalDateTime.of` or `plusMinutes`.
+    OutOfBounds(String),
+    /// `INVALID_FRACTION_OF_SECOND` for 60 seconds with a fraction.
+    InvalidFraction(String),
+    /// `java.lang.ArithmeticException: long overflow` from `instantToMicros`.
+    Overflow,
+    /// Fail closed with a refusal ID: the value depends on behavior this engine has not proven.
+    Refused(&'static str, &'static str),
+}
+
+const JAVA_MAX_YEAR: i64 = 999_999_999;
+
+/// `DateTimeExpressionUtils.makeTimestampMicros` for a TIMESTAMP (LTZ) result.
+pub(super) fn eval_make_timestamp_row(
     y: i32,
     m: i32,
     d: i32,
@@ -783,17 +833,20 @@ fn eval_make_timestamp_row(
     sec_unscaled: i128,
     zone: SparkZone,
 ) -> Result<i64, MakeTsErr> {
-    if !(1..=12).contains(&m) {
-        return Err(MakeTsErr::OutOfBounds(format!(
-            "Invalid value for MonthOfYear (valid values 1 - 12): {m}"
-        )));
+    // Spark narrows the unscaled seconds with `(int)`, wrapping values past `INT`. Goose
+    // refuses instead of reproducing the wrap; only DECIMAL(16, 6) seconds >= 2147.483648 or
+    // <= -2147.483649 reach this.
+    let Ok(total_micros) = i32::try_from(sec_unscaled) else {
+        return Err(MakeTsErr::Refused("U-literal", "make_timestamp seconds outside the INT range of microseconds"));
+    };
+    let seconds = total_micros.div_euclid(1_000_000);
+    let micro = total_micros.rem_euclid(1_000_000) as u32;
+    if seconds == 60 && micro != 0 {
+        // `secAndMicros.toDouble`: the seconds are below 61, so Java prints them plainly.
+        return Err(MakeTsErr::InvalidFraction(format!("{}", f64::from(total_micros) / 1e6)));
     }
-    let max_d = days_in_month_civil(i64::from(y), m as u32) as i32;
-    if d < 1 || d > max_d {
-        return Err(MakeTsErr::OutOfBounds(format!(
-            "Invalid value for DayOfMonth (valid values 1 - 28/31): {d}"
-        )));
-    }
+    // `LocalDateTime.of` checks the date first, then each time field.
+    let days = super::datetime::validate_make_date(y, m, d).map_err(MakeTsErr::OutOfBounds)?;
     if !(0..=23).contains(&h) {
         return Err(MakeTsErr::OutOfBounds(format!(
             "Invalid value for HourOfDay (valid values 0 - 23): {h}"
@@ -804,41 +857,32 @@ fn eval_make_timestamp_row(
             "Invalid value for MinuteOfHour (valid values 0 - 59): {min}"
         )));
     }
-    let full_sec = sec_unscaled.div_euclid(1_000_000);
-    let micro = sec_unscaled.rem_euclid(1_000_000) as u32;
-    if full_sec == 60 {
-        if micro == 0 {
-            let base = zone
-                .local_to_utc_micros(i64::from(y), m as u32, d as u32, h as u32, min as u32, 0, 0)
-                .ok_or_else(|| MakeTsErr::OutOfBounds("timestamp overflow".into()))?;
-            return base
-                .checked_add(MICROS_PER_MIN)
-                .ok_or_else(|| MakeTsErr::OutOfBounds("timestamp overflow".into()));
-        } else {
-            let sec_f = (sec_unscaled as f64) / 1_000_000.0;
-            return Err(MakeTsErr::InvalidFraction(format!("{sec_f}")));
-        }
-    }
-    if !(0..=59).contains(&full_sec) {
+    let minute_of_day = i64::from(h) * 60 + i64::from(min);
+    let (minute_of_day, s) = if seconds == 60 {
+        // PostgreSQL compatibility: `LocalDateTime.of(.., min, 0, 0).plusMinutes(1)`, a carry
+        // in local time that happens before the zone is applied.
+        (minute_of_day + 1, 0)
+    } else if (0..=59).contains(&seconds) {
+        (minute_of_day, seconds as u32)
+    } else {
         return Err(MakeTsErr::OutOfBounds(format!(
-            "Invalid value for SecondOfMinute (valid values 0 - 59): {full_sec}"
+            "Invalid value for SecondOfMinute (valid values 0 - 59): {seconds}"
+        )));
+    };
+    let (y, m, d) = civil_from_days(days + minute_of_day / 1440);
+    if y > JAVA_MAX_YEAR {
+        return Err(MakeTsErr::OutOfBounds(format!(
+            "Invalid value for Year (valid values -999999999 - 999999999): {y}"
         )));
     }
-    zone.local_to_utc_micros(
-        i64::from(y),
-        m as u32,
-        d as u32,
-        h as u32,
-        min as u32,
-        full_sec as u32,
-        micro,
-    )
-    .ok_or_else(|| MakeTsErr::OutOfBounds("timestamp overflow".into()))
-}
-
-enum MakeTsErr {
-    OutOfBounds(String),
-    InvalidFraction(String),
+    let (h, min) = ((minute_of_day % 1440 / 60) as u32, (minute_of_day % 60) as u32);
+    match zone.local_to_utc_micros_checked(y, m, d, h, min, s, micro) {
+        Ok(us) => Ok(us),
+        Err(ZoneConvError::Overflow) => Err(MakeTsErr::Overflow),
+        Err(ZoneConvError::UnsupportedIanaRange) => {
+            Err(MakeTsErr::Refused("U-literal-zone", "IANA timezone date outside supported transition horizon"))
+        }
+    }
 }
 
 impl UdfState for SparkMakeTimestampState {
@@ -890,18 +934,21 @@ impl UdfState for SparkMakeTimestampState {
                     continue;
                 }
                 let tz_s = views[i].as_str(buffers);
-                match resolve_spark_zone(tz_s) {
+                if is_unverified_zone_id(tz_s) {
+                    return Err(refusal_error("U-literal-zone", "zone ID unverified against the JDK").into());
+                }
+                match resolve_spark_zone_exact(tz_s) {
                     Some(z) => z,
-                    None if self.ansi => {
-                        return Err(datetime_out_of_bounds_error(format!(
-                            "Unknown time-zone ID: {tz_s}"
-                        ))
-                        .into());
-                    }
+                    // `getZoneId` runs before the fields are checked.
+                    None if self.ansi => return Err(invalid_timezone_error(tz_s).into()),
+                    // Interpreted Spark raises `INVALID_TIMEZONE`, while generated code catches
+                    // it as a `DateTimeException` and returns NULL.
                     None => {
-                        out.push(0);
-                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
-                        continue;
+                        return Err(refusal_error(
+                            "U-literal-zone",
+                            "invalid make_timestamp timezone outside ANSI mode",
+                        )
+                        .into());
                     }
                 }
             } else {
@@ -909,13 +956,15 @@ impl UdfState for SparkMakeTimestampState {
             };
             match eval_make_timestamp_row(ys[i], ms[i], ds[i], hs[i], mins[i], sec_unscaled, zone) {
                 Ok(us) => out.push(us),
+                Err(MakeTsErr::Overflow) => return Err(plain_arithmetic_error("long overflow").into()),
+                Err(MakeTsErr::Refused(id, msg)) => return Err(refusal_error(id, msg).into()),
                 Err(MakeTsErr::InvalidFraction(s)) if self.ansi => {
                     return Err(invalid_fraction_of_second_error(s).into());
                 }
                 Err(MakeTsErr::OutOfBounds(msg)) if self.ansi => {
                     return Err(datetime_out_of_bounds_error(msg).into());
                 }
-                Err(_) => {
+                Err(MakeTsErr::InvalidFraction(_) | MakeTsErr::OutOfBounds(_)) => {
                     out.push(0);
                     nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 }
@@ -948,44 +997,48 @@ impl TimestampUnitPayload {
     }
 }
 
-fn timestamp_add_value(unit: &str, quantity: i64, micros: i64, zone: SparkZone) -> Option<i64> {
-    match unit {
+/// Local-time steps check the IANA transition horizon; `ZoneConvError::Overflow` covers every
+/// other out-of-range result.
+fn timestamp_add_value(unit: &str, quantity: i64, micros: i64, zone: SparkZone) -> Result<i64, ZoneConvError> {
+    timestamp_add_local(unit, quantity, micros, zone)?.ok_or(ZoneConvError::Overflow)
+}
+
+fn timestamp_add_local(
+    unit: &str,
+    quantity: i64,
+    micros: i64,
+    zone: SparkZone,
+) -> Result<Option<i64>, ZoneConvError> {
+    Ok(match unit {
         "MICROSECOND" => micros.checked_add(quantity),
-        "MILLISECOND" => micros.checked_add(quantity.checked_mul(MICROS_PER_MILLIS)?),
-        "SECOND" => micros.checked_add(quantity.checked_mul(MICROS_PER_SEC)?),
-        "MINUTE" => micros.checked_add(quantity.checked_mul(MICROS_PER_MIN)?),
-        "HOUR" => micros.checked_add(quantity.checked_mul(MICROS_PER_HOUR)?),
+        "MILLISECOND" => quantity.checked_mul(MICROS_PER_MILLIS).and_then(|q| micros.checked_add(q)),
+        "SECOND" => quantity.checked_mul(MICROS_PER_SEC).and_then(|q| micros.checked_add(q)),
+        "MINUTE" => quantity.checked_mul(MICROS_PER_MIN).and_then(|q| micros.checked_add(q)),
+        "HOUR" => quantity.checked_mul(MICROS_PER_HOUR).and_then(|q| micros.checked_add(q)),
+        // Spark `timestampAdd` narrows calendar amounts with `Math.toIntExact` and
+        // `Math.multiplyExact` on `Int`, raising `DATETIME_OVERFLOW` past the `Int` range.
         "DAY" | "DAYOFYEAR" | "WEEK" => {
-            let days_delta = if unit == "WEEK" {
-                quantity.checked_mul(7)?
-            } else {
-                quantity
-            };
-            let (y, m, d, h, min, s, us) = zone.utc_micros_to_local(micros);
-            let new_days = days_from_civil(y, m, d).checked_add(days_delta)?;
-            let (ny, nm, nd) = civil_from_days(new_days);
-            zone.local_to_utc_micros(ny, nm, nd, h, min, s, us)
+            let days = int_amount(quantity, if unit == "WEEK" { 7 } else { 1 })?;
+            Some(timestamp_add_days(micros, i64::from(days), zone)?)
         }
         "MONTH" | "QUARTER" | "YEAR" => {
-            let mult: i64 = match unit {
+            let mult = match unit {
                 "MONTH" => 1,
                 "QUARTER" => 3,
-                "YEAR" => 12,
-                _ => unreachable!(),
+                _ => 12,
             };
-            let months_delta = quantity.checked_mul(mult)?;
-            let (y, m, d, h, min, s, us) = zone.utc_micros_to_local(micros);
-            let total_months = y
-                .checked_mul(12)?
-                .checked_add(i64::from(m - 1))?
-                .checked_add(months_delta)?;
-            let ny = total_months.div_euclid(12);
-            let nm = (total_months.rem_euclid(12) + 1) as u32;
-            let nd = d.min(days_in_month_civil(ny, nm));
-            zone.local_to_utc_micros(ny, nm, nd, h, min, s, us)
+            Some(timestamp_add_months(micros, int_amount(quantity, mult)?, zone)?)
         }
         _ => None,
-    }
+    })
+}
+
+fn int_amount(quantity: i64, mult: i32) -> Result<i32, ZoneConvError> {
+    i32::try_from(quantity).ok().and_then(|q| q.checked_mul(mult)).ok_or(ZoneConvError::Overflow)
+}
+
+fn zone_horizon_refusal() -> UdfValueError {
+    refusal_error("U-literal-zone", "IANA timezone date outside supported transition horizon")
 }
 
 fn valid_timestamp_unit(unit: &str, allow_doy: bool) -> bool {
@@ -1018,8 +1071,15 @@ fn plain_long_overflow_error() -> UdfValueError {
 }
 
 fn timestamp_diff_value(unit: &str, start_us: i64, end_us: i64, zone: SparkZone) -> Result<i64, UdfValueError> {
-    let (y1, m1, d1, h1, min1, s1, u1) = zone.utc_micros_to_local(start_us);
-    let (y2, m2, d2, h2, min2, s2, u2) = zone.utc_micros_to_local(end_us);
+    // Spark measures the difference between local date-times, so the zone rules must be known.
+    let local = |us| {
+        zone.utc_micros_to_local_checked(us).map_err(|e| match e {
+            ZoneConvError::UnsupportedIanaRange => zone_horizon_refusal(),
+            ZoneConvError::Overflow => plain_long_overflow_error(),
+        })
+    };
+    let (y1, m1, d1, h1, min1, s1, u1) = local(start_us)?;
+    let (y2, m2, d2, h2, min2, s2, u2) = local(end_us)?;
     let t1 = i128::from(h1) * i128::from(MICROS_PER_HOUR)
         + i128::from(min1) * i128::from(MICROS_PER_MIN)
         + i128::from(s1) * i128::from(MICROS_PER_SEC)
@@ -1166,9 +1226,16 @@ impl UdfState for SparkTimestampAddState {
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
             }
-            let res = timestamp_add_value(&self.unit, qs[i], ts[i], self.zone).ok_or_else(|| {
-                datetime_overflow_error(format!("add {} {} to timestamp", qs[i], self.unit))
-            })?;
+            let res = match timestamp_add_value(&self.unit, qs[i], ts[i], self.zone) {
+                Ok(v) => v,
+                Err(ZoneConvError::UnsupportedIanaRange) => return Err(zone_horizon_refusal().into()),
+                Err(ZoneConvError::Overflow) => {
+                    // Class and SQLSTATE match Spark; its `operation` text (`add 5L DAY to
+                    // TIMESTAMP '...'`) renders the input in the session zone, which an
+                    // overflowing value can leave past the zone horizon, so it is not reproduced.
+                    return Err(datetime_overflow_error(format!("add {} {} to timestamp", qs[i], self.unit)).into());
+                }
+            };
             out.push(res);
         }
         Ok(Vector::Flat(FlatVector::TimestampMicros {

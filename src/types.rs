@@ -1183,18 +1183,12 @@ pub(crate) fn decimal_str(v: i128, scale: i8) -> String {
     format!("{}{i}.{f}", if neg { "-" } else { "" })
 }
 
-/// Days since 1970-01-01 -> YYYY-MM-DD (Howard Hinnant's civil_from_days).
+/// Days since 1970-01-01 -> Spark's ISO date text: a four-digit year, `-` before a negative
+/// year (`-0001`) and `+` before one above 9999 (`+999999`).
 pub(crate) fn civil_date(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}")
+    let (y, m, d) = crate::spark_kernels::civil_from_days(days);
+    let sign = if y < 0 { "-" } else if y > 9999 { "+" } else { "" };
+    format!("{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
 }
 
 /// Microseconds since the epoch -> `YYYY-MM-DD hh:mm:ss.ffffff`.

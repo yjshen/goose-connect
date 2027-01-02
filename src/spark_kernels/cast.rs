@@ -162,8 +162,23 @@ fn parse_zone_offset_secs(s: &str) -> Option<i32> {
     Some(sign * total)
 }
 
+/// Java `String.trim()`: strips the code points `<= U+0020` only (not `U+00A0` or other
+/// Unicode spaces).
+pub fn java_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c <= ' ')
+}
+
+/// Whether `convertSpecialDate` / `convertSpecialTimestamp` may read `s` as a special value: a
+/// leading `epoch`, `now`, `today`, `yesterday` or `tomorrow` word after Java trimming. What
+/// follows the word (a zone, or garbage Spark would reject) is not checked.
+pub fn is_special_datetime_word(s: &str) -> bool {
+    let word = java_trim(s);
+    let word = &word[..word.bytes().take_while(u8::is_ascii_alphabetic).count()];
+    ["epoch", "now", "today", "yesterday", "tomorrow"].iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
 pub fn resolve_spark_zone(name: &str) -> Option<SparkZone> {
-    let trimmed = name.trim();
+    let trimmed = java_trim(name);
     if trimmed.is_empty() {
         return None;
     }
@@ -171,13 +186,126 @@ pub fn resolve_spark_zone(name: &str) -> Option<SparkZone> {
     if let Some(secs) = parse_zone_offset_secs(mapped) {
         return Some(SparkZone::Fixed(secs));
     }
+    // `ROC` is a `chrono-tz` ID that `ZoneId.of` never accepts.
+    if mapped == "ROC" {
+        return None;
+    }
     Tz::from_str(mapped).ok().map(SparkZone::Iana)
+}
+
+/// Zone IDs whose validity `chrono-tz` cannot decide for Spark: the JDK 17 `SystemV/*` IDs,
+/// which `chrono-tz` lacks, and `America/Coyhaique`, which JDK 17 only knows from tzdb 2025b
+/// (17.0.16) on. An explicit zone argument naming one is refused rather than resolved or
+/// reported as invalid.
+pub fn is_unverified_zone_id(name: &str) -> bool {
+    UNVERIFIED_ZONE_IDS.contains(&name)
+}
+
+pub(super) const UNVERIFIED_ZONE_IDS: [&str; 14] = [
+    "America/Coyhaique",
+    "SystemV/AST4",
+    "SystemV/AST4ADT",
+    "SystemV/CST6",
+    "SystemV/CST6CDT",
+    "SystemV/EST5",
+    "SystemV/EST5EDT",
+    "SystemV/HST10",
+    "SystemV/MST7",
+    "SystemV/MST7MDT",
+    "SystemV/PST8",
+    "SystemV/PST8PDT",
+    "SystemV/YST9",
+    "SystemV/YST9YDT",
+];
+
+/// Whether a `stringToTimestamp` input names a zone in [`is_unverified_zone_id`].
+pub fn names_unverified_zone(s: &str) -> bool {
+    // Every such ID has a `/`: skip the second parse for the common input.
+    s.contains('/')
+        && parse_spark_ts_unresolved(s).and_then(|(_, z)| z).is_some_and(|z| is_unverified_zone_id(java_trim(z)))
+}
+
+/// `SparkDateTimeUtils.getZoneId` on a zone argument: unlike the session zone, the string is
+/// not trimmed, so `' UTC'` is invalid.
+pub fn resolve_spark_zone_exact(name: &str) -> Option<SparkZone> {
+    if java_trim(name) != name {
+        return None;
+    }
+    resolve_spark_zone(name)
 }
 
 /// Earliest year at which `chrono-tz 0.10.4` stops generating recurring DST transitions
 /// (America/Santiago ends in Sep 2099; US/Europe zones end in Nov 2099). Every year `< 2099`
-/// has complete tzdb transitions; years `>= 2099` fail closed with `U-literal-zone`.
+/// has complete tzdb transitions; years `>= 2099` fail closed with `U-literal-zone`, except
+/// the `America/Los_Angeles` pattern-parse times that `SparkZone::past_horizon_rules_all`
+/// proves.
 const IANA_TRANSITION_HORIZON_YEAR: i64 = 2099;
+
+/// Inclusive year ranges in which offsets in `tz` differ between JDK 17.0.12 (tzdb 2024a) and
+/// `chrono-tz 0.10.4` (tzdb 2025b), widened by three days on each side so that a local year and
+/// the UTC year of the same instant are both covered. Derived by comparing the total offset of
+/// every zone known to both at every transition instant of either side from before year 1 to
+/// 2100 (`i64::MIN` marks an initial offset that differs). 42 of the 590 shared zones differ:
+/// tzdb 2024b made `CET`, `EET`, `MET`, `WET` and the `*ST*DT` rule zones links and rewrote
+/// early Mexico, Portugal and Mongolia data; 2025a rewrote early Philippines data and dropped
+/// DST in Paraguay from 2025; 2025b moved the 1978 Iran change.
+fn iana_divergent_years(tz: Tz) -> &'static [(i64, i64)] {
+    match tz {
+        Tz::MST7MDT => &[(i64::MIN, 1883), (1920, 1921), (1965, 1966)],
+        Tz::CST6CDT | Tz::EST5EDT => &[(i64::MIN, 1883), (1920, 1941), (1946, 1966)],
+        Tz::PST8PDT => &[(i64::MIN, 1883), (1948, 1966)],
+        Tz::Asia__Manila => {
+            &[(i64::MIN, 1899), (1937, 1937), (1941, 1942), (1944, 1945), (1954, 1954), (1977, 1978), (1990, 1990)]
+        }
+        Tz::Asia__Choibalsan => &[(i64::MIN, 1905), (1983, 2008)],
+        Tz::Africa__Blantyre
+        | Tz::Africa__Bujumbura
+        | Tz::Africa__Gaborone
+        | Tz::Africa__Harare
+        | Tz::Africa__Kigali
+        | Tz::Africa__Lubumbashi
+        | Tz::Africa__Lusaka
+        | Tz::Africa__Maputo => &[(i64::MIN, 1909)],
+        Tz::WET => &[
+            (i64::MIN, 1912),
+            (1916, 1921),
+            (1924, 1924),
+            (1926, 1929),
+            (1931, 1932),
+            (1934, 1977),
+            (1981, 1985),
+            (1992, 1996),
+        ],
+        Tz::CET | Tz::MET => &[(i64::MIN, 1914), (1916, 1916), (1918, 1940), (1944, 1944), (1946, 1946)],
+        Tz::EET => &[(i64::MIN, 1916), (1932, 1932), (1941, 1944), (1952, 1952), (1975, 1980)],
+        Tz::Asia__Dili => &[(1911, 1912)],
+        Tz::Atlantic__Madeira => &[(1917, 1921), (1924, 1924), (1940, 1940), (1977, 1986)],
+        Tz::Atlantic__Azores => &[(1917, 1921), (1924, 1924), (1940, 1940), (1977, 1993)],
+        Tz::Europe__Lisbon | Tz::Portugal => &[(1917, 1921), (1924, 1924), (1940, 1940), (1978, 1985)],
+        Tz::America__Monterrey => &[(1921, 1927), (1930, 1932)],
+        Tz::America__Bahia_Banderas | Tz::America__Hermosillo | Tz::America__Mazatlan | Tz::Mexico__BajaSur => {
+            &[(1927, 1927), (1931, 1931), (1949, 1970)]
+        }
+        Tz::America__Chihuahua
+        | Tz::America__Ciudad_Juarez
+        | Tz::America__Mexico_City
+        | Tz::America__Ojinaga
+        | Tz::Mexico__General => &[(1927, 1927), (1931, 1931)],
+        Tz::America__Ensenada | Tz::America__Santa_Isabel | Tz::America__Tijuana | Tz::Mexico__BajaNorte => {
+            &[(1927, 1927), (1945, 1945), (1950, 1952)]
+        }
+        Tz::Asia__Tehran | Tz::Iran => &[(1978, 1979)],
+        Tz::America__Cancun => &[(1981, 1981), (1983, 1997)],
+        Tz::America__Merida => &[(1981, 1982)],
+        Tz::America__Asuncion => &[(2025, i64::MAX)],
+        _ => &[],
+    }
+}
+
+/// Whether conversions in `tz` within `year` (local or UTC) match JDK 17.0.12.
+fn iana_year_aligned(tz: Tz, year: i64) -> bool {
+    year < IANA_TRANSITION_HORIZON_YEAR && !iana_divergent_years(tz).iter().any(|&(lo, hi)| (lo..=hi).contains(&year))
+}
 
 /// Earliest year at which any IANA timezone has a transition is 1844-12-31. All years `< 1800`
 /// (including `chrono::NaiveDate::MIN` = -262143) use the exact initial LMT offset (`timespans().first`)
@@ -224,7 +352,8 @@ impl SparkZone {
     pub fn start_of_day_micros_checked(self, days: i32) -> Result<i64, ZoneConvError> {
         let (y, m, d) = civil_from_days(i64::from(days));
         if let SparkZone::Iana(tz) = self
-            && (IANA_PRE_TRANSITION_YEAR..IANA_TRANSITION_HORIZON_YEAR).contains(&y)
+            && y >= IANA_PRE_TRANSITION_YEAR
+            && iana_year_aligned(tz, y)
             && let Some(ndt) = NaiveDate::from_ymd_opt(y as i32, m, d).and_then(|nd| nd.and_hms_opt(0, 0, 0))
             && matches!(tz.from_local_datetime(&ndt), chrono::offset::LocalResult::None)
         {
@@ -308,12 +437,13 @@ impl SparkZone {
                 i64::try_from(total_us).map_err(|_| ZoneConvError::Overflow)
             }
             SparkZone::Iana(tz) => {
-                if year >= IANA_TRANSITION_HORIZON_YEAR {
-                    // The offset past the horizon is unknown, but none (at most 18h) brings a
-                    // local time this far beyond the `i64` micros range back into it: the
-                    // overflow is certain whatever the future rules are.
+                if !iana_year_aligned(tz, year) {
+                    // The JDK offset is unknown here, but none (at most 18h) brings a local
+                    // time this far beyond the `i64` micros range back into it: the overflow
+                    // is certain whatever the JDK rules are.
                     let wall = i128::from(days_from_civil(year, month, day)) * i128::from(MICROS_PER_DAY) + time_us;
-                    let certain = wall - 18 * 3600 * i128::from(MICROS_PER_SEC) > i128::from(i64::MAX);
+                    let slack = 18 * 3600 * i128::from(MICROS_PER_SEC);
+                    let certain = wall - slack > i128::from(i64::MAX) || wall + slack < i128::from(i64::MIN);
                     return Err(if certain { ZoneConvError::Overflow } else { ZoneConvError::UnsupportedIanaRange });
                 }
                 if year < IANA_PRE_TRANSITION_YEAR {
@@ -366,6 +496,95 @@ impl SparkZone {
                 }
             }
         }
+    }
+
+    /// Whether [`Self::local_to_utc_micros`] is exact for a local time past the IANA horizon:
+    /// the wall-clock time has the zone's final offset, and no gap or overlap, under its
+    /// yearly rules (see [`Self::past_horizon_rules_all`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn past_horizon_offset_settled(
+        self,
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+        micro: u32,
+    ) -> bool {
+        if let SparkZone::Fixed(_) = self {
+            return true;
+        }
+        let Some(utc) = self.local_to_utc_micros(year, month, day, hour, min, sec, micro) else {
+            return false;
+        };
+        let wall = i128::from(days_from_civil(year, month, day)) * i128::from(MICROS_PER_DAY)
+            + i128::from(hour) * 3_600_000_000
+            + i128::from(min) * 60_000_000
+            + i128::from(sec) * 1_000_000
+            + i128::from(micro);
+        let offset = wall - i128::from(utc);
+        self.past_horizon_rules_all(year, month, day, hour, min, sec, micro, |r| match r {
+            chrono::offset::LocalResult::Single(dt) => {
+                i128::from(dt.offset().fix().local_minus_utc()) * i128::from(MICROS_PER_SEC) == offset
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether a local time past the IANA horizon is in no gap under the zone's yearly rules
+    /// (see [`Self::past_horizon_rules_all`]), so that a round trip through an instant keeps it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn past_horizon_gap_free(
+        self,
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+        micro: u32,
+    ) -> bool {
+        self.past_horizon_rules_all(year, month, day, hour, min, sec, micro, |r| {
+            !matches!(r, chrono::offset::LocalResult::None)
+        })
+    }
+
+    /// `chrono-tz` keeps the zone's final offset past the horizon, while Java repeats the
+    /// zone's yearly rules, which depend only on the calendar: every Gregorian year matches
+    /// one of the 28 years 2071..=2098 in leap status and weekdays. What `ok` accepts for the
+    /// wall-clock time in each of those years holds in Java for `year` too.
+    ///
+    /// This needs the JDK's tzdb and chrono-tz's tzdb to share the zone's yearly rules. That
+    /// was checked for `America/Los_Angeles` only (JDK 17 tzdb 2024a against chrono-tz tzdb
+    /// 2025b); other zones can differ (`America/Asuncion` dropped DST in 2025a), so every other
+    /// IANA zone, and any year outside chrono's range, fails.
+    #[allow(clippy::too_many_arguments)]
+    fn past_horizon_rules_all(
+        self,
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+        micro: u32,
+        ok: impl Fn(chrono::offset::LocalResult<chrono::DateTime<Tz>>) -> bool,
+    ) -> bool {
+        let SparkZone::Iana(tz) = self else { return false };
+        // The conversion to UTC can cross chrono's last year (+262142), so that year fails too.
+        if tz != Tz::America__Los_Angeles
+            || year < IANA_TRANSITION_HORIZON_YEAR
+            || year >= i64::from(chrono::Datelike::year(&NaiveDate::MAX))
+            || i32::try_from(year).ok().and_then(|y| NaiveDate::from_ymd_opt(y, month, day)).is_none()
+        {
+            return false;
+        }
+        (2071..=2098).filter(|y: &i32| day <= days_in_month_civil(i64::from(*y), month)).all(|y| {
+            NaiveDate::from_ymd_opt(y, month, day)
+                .and_then(|d| d.and_hms_micro_opt(hour, min, sec, micro))
+                .is_some_and(|ndt| ok(tz.from_local_datetime(&ndt)))
+        })
     }
 
     /// Converts a proleptic Gregorian local date-time in `self` to UTC epoch microseconds.
@@ -504,12 +723,15 @@ impl SparkZone {
                     let days = lsecs.div_euclid(86_400) as i64;
                     let sod = lsecs.rem_euclid(86_400) as u32;
                     let (y, m, d) = civil_from_days(days);
+                    if !iana_year_aligned(tz, y) {
+                        return Err(ZoneConvError::UnsupportedIanaRange);
+                    }
                     return Ok((y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, lmicro));
                 }
                 if let Some(utc) = chrono::DateTime::from_timestamp(secs, micro * 1000) {
                     let local = utc.with_timezone(&tz);
                     let ly = i64::from(local.year());
-                    if ly >= IANA_TRANSITION_HORIZON_YEAR {
+                    if !iana_year_aligned(tz, ly) {
                         return Err(ZoneConvError::UnsupportedIanaRange);
                     }
                     Ok((
@@ -631,30 +853,6 @@ impl SparkZone {
         }
     }
 
-    /// Converts TIMESTAMP_NTZ wall-clock micros <-> TIMESTAMP_LTZ UTC micros.
-    pub fn convert_ntz_ltz(self, micros: i64, to_ntz: bool) -> Option<i64> {
-        match self {
-            SparkZone::Fixed(0) => Some(micros),
-            SparkZone::Fixed(off) => {
-                let delta = i64::from(off) * MICROS_PER_SEC;
-                if to_ntz {
-                    micros.checked_add(delta)
-                } else {
-                    micros.checked_sub(delta)
-                }
-            }
-            SparkZone::Iana(_) => {
-                if to_ntz {
-                    let (y, m, d, h, min, s, us) = self.utc_micros_to_local(micros);
-                    SparkZone::Fixed(0).local_to_utc_micros(y, m, d, h, min, s, us)
-                } else {
-                    let (y, m, d, h, min, s, us) = SparkZone::Fixed(0).utc_micros_to_local(micros);
-                    self.local_to_utc_micros(y, m, d, h, min, s, us)
-                }
-            }
-        }
-    }
-
     /// Returns UTC epoch micros for a `NaiveDateTime` interpreted in `self`.
     #[allow(dead_code)]
     pub fn naive_to_utc_micros(self, ndt: NaiveDateTime) -> Option<i64> {
@@ -676,7 +874,7 @@ pub(crate) fn is_leap_civil(y: i64) -> bool {
 }
 
 #[inline]
-pub(crate) fn days_in_month_civil(y: i64, m: u32) -> u32 {
+pub fn days_in_month_civil(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -822,19 +1020,29 @@ pub fn parse_spark_date_str(s: &str) -> Option<i32> {
 // SparkDateTimeUtils.parseTimestampString / stringToTimestamp / stringToTimestampWithoutTimeZone
 // ---------------------------------------------------------------------------
 
-struct ParsedTs {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
-    sec: u32,
-    micro: u32,
-    zone: Option<SparkZone>,
-    just_time: bool,
+pub struct ParsedTs {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub min: u32,
+    pub sec: u32,
+    pub micro: u32,
+    pub zone: Option<SparkZone>,
+    pub just_time: bool,
 }
 
-fn parse_spark_ts_segments(s: &str) -> Option<ParsedTs> {
+/// `SparkDateTimeUtils.parseTimestampString`: the fields, zone and time-only flag, or `None`.
+pub fn parse_spark_ts_segments(s: &str) -> Option<ParsedTs> {
+    let (mut parsed, tz) = parse_spark_ts_unresolved(s)?;
+    if let Some(z) = tz {
+        parsed.zone = Some(resolve_spark_zone(java_trim(z))?);
+    }
+    Some(parsed)
+}
+
+/// Like [`parse_spark_ts_segments`], with the zone left as its untrimmed text.
+pub fn parse_spark_ts_unresolved(s: &str) -> Option<(ParsedTs, Option<&str>)> {
     let is_valid_digits = |segment: usize, digits: usize| -> bool {
         segment == 6
             || (segment == 0 && (4..=6).contains(&digits))
@@ -976,12 +1184,8 @@ fn parse_spark_ts_segments(s: &str) -> Option<ParsedTs> {
         segments[6] *= 10;
         digits_milli += 1;
     }
-    let zone = match tz_str {
-        Some(z) => Some(resolve_spark_zone(z.trim())?),
-        None => None,
-    };
     let year = segments[0] * year_sign.unwrap_or(1);
-    Some(ParsedTs {
+    let parsed = ParsedTs {
         year,
         month: u32::try_from(segments[1]).ok()?,
         day: u32::try_from(segments[2]).ok()?,
@@ -989,9 +1193,10 @@ fn parse_spark_ts_segments(s: &str) -> Option<ParsedTs> {
         min: u32::try_from(segments[4]).ok()?,
         sec: u32::try_from(segments[5]).ok()?,
         micro: u32::try_from(segments[6]).ok()?,
-        zone,
+        zone: None,
         just_time,
-    })
+    };
+    Some((parsed, tz_str))
 }
 
 pub fn parse_spark_timestamp_str_with_now(
@@ -1021,17 +1226,18 @@ pub fn parse_spark_timestamp_str_with_now(
 
 /// `parse_spark_timestamp_str_with_now` that refuses a local time whose IANA offset is not
 /// proven (`Err`) instead of guessing it. `Ok(None)` is an unparsable or out-of-range string.
+/// An `Err` current instant is returned only for a time-only string, the one that needs it.
 pub fn parse_spark_timestamp_str_checked(
     s: &str,
     session_zone: SparkZone,
-    now_micros: i64,
+    now_micros: Result<i64, ZoneConvError>,
 ) -> Result<Option<i64>, ZoneConvError> {
     let Some(p) = parse_spark_ts_segments(s) else {
         return Ok(None);
     };
     let zone = p.zone.unwrap_or(session_zone);
     let (year, month, day) = if p.just_time {
-        let (y, m, d, _, _, _, _) = zone.utc_micros_to_local_checked(now_micros)?;
+        let (y, m, d, _, _, _, _) = zone.utc_micros_to_local_checked(now_micros?)?;
         (y, m, d)
     } else {
         (p.year, p.month, p.day)
@@ -1522,17 +1728,26 @@ impl ScalarUdf for SparkCastStrToTimestampUdf {
         let facts = UdfFacts {
             return_type: DataType::TimestampMicros,
             volatility: Volatility::Immutable,
-            // A zoned string can name an IANA region past the transition horizon in any mode.
-            fallibility: if cfg.ansi || !cfg.ntz { Fallibility::Fallible } else { Fallibility::Infallible },
+            // A zoned string can name an IANA region past the transition horizon, or a zone ID
+            // unverified against the JDK (also for TIMESTAMP_NTZ), in any mode.
+            fallibility: Fallibility::Fallible,
             nullable: true,
             null_handling: NullHandling::Strict,
         };
-        let now_micros = cfg.now_micros.unwrap_or_else(|| {
-            let (y, m, d, _, _, _, _) =
-                SparkZone::Fixed(0).utc_micros_to_local(i64::from(cfg.now_days) * MICROS_PER_DAY);
-            zone.local_to_utc_micros(y, m, d, 0, 0, 0, 0)
-                .unwrap_or_else(|| i64::from(cfg.now_days) * MICROS_PER_DAY)
-        });
+        // A payload without `now_micros` takes the session-local midnight of `now_days`, with
+        // the checked zone rules: a midnight whose IANA offset is unproven fails the first
+        // time-only string instead of shifting its date.
+        let now_micros = match cfg.now_micros {
+            Some(us) => Ok(us),
+            None => {
+                let (y, m, d, _, _, _, _) =
+                    SparkZone::Fixed(0).utc_micros_to_local(i64::from(cfg.now_days) * MICROS_PER_DAY);
+                match zone.local_to_utc_micros_checked(y, m, d, 0, 0, 0, 0) {
+                    Err(ZoneConvError::Overflow) => Ok(i64::from(cfg.now_days) * MICROS_PER_DAY),
+                    r => r,
+                }
+            }
+        };
         Ok((
             facts,
             Arc::new(SparkCastStrToTimestampBound {
@@ -1549,7 +1764,7 @@ struct SparkCastStrToTimestampBound {
     ansi: bool,
     zone: SparkZone,
     ntz: bool,
-    now_micros: i64,
+    now_micros: Result<i64, ZoneConvError>,
 }
 
 impl BoundUdf for SparkCastStrToTimestampBound {
@@ -1567,7 +1782,7 @@ struct SparkCastStrToTimestampState {
     ansi: bool,
     zone: SparkZone,
     ntz: bool,
-    now_micros: i64,
+    now_micros: Result<i64, ZoneConvError>,
 }
 
 impl UdfState for SparkCastStrToTimestampState {
@@ -1590,6 +1805,14 @@ impl UdfState for SparkCastStrToTimestampState {
                 continue;
             }
             let s = views[i].as_str(buffers);
+            // Spark resolves the zone with `ZoneId.of` for `TIMESTAMP_NTZ` too.
+            if names_unverified_zone(s) {
+                return Err(super::complex::refusal_error(
+                    "U-literal-zone",
+                    "timestamp string zone ID unverified against the JDK",
+                )
+                .into());
+            }
             let parsed = if self.ntz {
                 parse_spark_timestamp_ntz_str(s)
             } else {
@@ -2251,6 +2474,10 @@ pub struct CastTsTzPayload {
     pub to_ntz: bool,
     #[serde(default)]
     pub try_mode: bool,
+    /// Only the session-zone wall clock is wanted (`hour`, TIMESTAMP -> DATE), for which Spark
+    /// never overflows: a wall clock outside the `i64` range is refused, not `long overflow`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wall_clock: bool,
 }
 
 impl CastTsTzPayload {
@@ -2282,11 +2509,23 @@ impl ScalarUdf for SparkCastTsTzConvertUdf {
 
     fn restore(
         &self,
-        _arg_types: &[DataType],
+        arg_types: &[DataType],
         payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        // TIMESTAMP and TIMESTAMP_NTZ share the physical type, in both directions.
+        if arg_types != [DataType::TimestampMicros] {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "cast_ts_tz_convert expects 1 TimestampMicros arg".into(),
+            )));
+        }
         let cfg = CastTsTzPayload::decode(payload)
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
+        // Lowering emits the wall clock only as a plain TIMESTAMP -> TIMESTAMP_NTZ conversion.
+        if cfg.wall_clock && (!cfg.to_ntz || cfg.try_mode) {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "cast_ts_tz_convert wall_clock requires to_ntz without try_mode".into(),
+            )));
+        }
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
             UdfError::Fatal(UdfFatalError::InvalidPayload(format!("unknown zone {}", cfg.tz)))
         })?;
@@ -2308,6 +2547,7 @@ impl ScalarUdf for SparkCastTsTzConvertUdf {
                 zone,
                 to_ntz: cfg.to_ntz,
                 try_mode: cfg.try_mode && !is_utc,
+                wall_clock: cfg.wall_clock,
             }),
         ))
     }
@@ -2317,6 +2557,7 @@ struct SparkCastTsTzConvertBound {
     zone: SparkZone,
     to_ntz: bool,
     try_mode: bool,
+    wall_clock: bool,
 }
 
 impl BoundUdf for SparkCastTsTzConvertBound {
@@ -2325,6 +2566,7 @@ impl BoundUdf for SparkCastTsTzConvertBound {
             zone: self.zone,
             to_ntz: self.to_ntz,
             try_mode: self.try_mode,
+            wall_clock: self.wall_clock,
         }))
     }
 }
@@ -2333,6 +2575,7 @@ struct SparkCastTsTzConvertState {
     zone: SparkZone,
     to_ntz: bool,
     try_mode: bool,
+    wall_clock: bool,
 }
 
 impl UdfState for SparkCastTsTzConvertState {
@@ -2356,6 +2599,13 @@ impl UdfState for SparkCastTsTzConvertState {
             match self.zone.convert_ntz_ltz_checked(values[i], self.to_ntz) {
                 Ok(us) => out.push(us),
                 Err(ZoneConvError::UnsupportedIanaRange) => return Err(iana_horizon_udf_error()),
+                Err(ZoneConvError::Overflow) if self.wall_clock => {
+                    return Err(super::complex::refusal_error(
+                        "U-literal-zone",
+                        "session-zone wall clock outside the microsecond range",
+                    )
+                    .into());
+                }
                 Err(ZoneConvError::Overflow) if self.try_mode => {
                     out.push(0);
                     nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);

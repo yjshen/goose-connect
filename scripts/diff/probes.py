@@ -83,7 +83,7 @@ REJECTIONS = {
     "U-json-schema": "SELECT from_json('{\"a\":1}', '{\"type\":\"struct\",\"fields\":[]}')",
     "U-json-value": "SELECT from_json('{\"a\":[1]}', 'a VOID')",
     "U-legacy-narrowing": legacy_narrowing,
-    "U-literal": "SELECT DATE '999999-03-18'",
+    "U-literal": "SELECT TIMESTAMP '+294247-01-10 04:00:54.775808'",
     "U-named-arg": proto_named_arg,
     "U-overflow": "SELECT width_bucket(INTERVAL '0' SECOND, make_dt_interval(0, 0, 0, -9007199254.740992), "
                   "INTERVAL '0.000001' SECOND, 9223372036854775806)",

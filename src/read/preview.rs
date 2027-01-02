@@ -94,15 +94,24 @@ fn width(s: &str) -> usize {
 fn timestamp(zone: &str, us: i64) -> Result<String, Status> {
     let range = || unsupported("show", "timestamp outside display range");
     let instant = chrono::DateTime::from_timestamp_micros(us).ok_or_else(range)?;
-    let offset = match zone {
-        "UTC" | "Z" => FixedOffset::east_opt(0).unwrap(),
-        _ if zone.starts_with(['+', '-']) => {
-            zone.parse::<FixedOffset>().map_err(|_| unsupported("show", "invalid time zone offset"))?
+    use crate::spark_kernels::{SparkZone, ZoneConvError};
+    // Spark's zone resolution, so short IDs such as HST are the JDK's fixed offsets.
+    let offset = match crate::spark_kernels::resolve_spark_zone(zone) {
+        Some(SparkZone::Fixed(secs)) => {
+            FixedOffset::east_opt(secs).ok_or_else(|| unsupported("show", "invalid time zone offset"))?
         }
-        _ => {
-            let tz = zone.parse::<chrono_tz::Tz>().map_err(|_| unsupported("show", "unknown time zone"))?;
+        Some(SparkZone::Iana(tz)) => {
+            // The checked zone rules: a local year whose offset JDK 17 and chrono-tz disagree on,
+            // or one past the transition horizon, is refused instead of shown at a wrong time.
+            SparkZone::Iana(tz).utc_micros_to_local_checked(us).map_err(|e| match e {
+                ZoneConvError::Overflow => range(),
+                ZoneConvError::UnsupportedIanaRange => {
+                    unsupported("literal-zone", "timestamp preview outside the JDK-verified zone rules")
+                }
+            })?;
             instant.with_timezone(&tz).offset().fix()
         }
+        None => return Err(unsupported("show", "unknown time zone")),
     };
     let local = instant.naive_utc().checked_add_offset(offset).ok_or_else(range)?;
     let text = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
@@ -369,6 +378,20 @@ mod tests {
         }
         rejected(timestamp("no/such/zone", 0).unwrap_err());
         rejected(timestamp("UTC", i64::MAX).unwrap_err());
+        // Spark shows 2025-06-30 20:00:00 (JDK 17: -04:00) and 2007-07-01 09:00:00; chrono-tz
+        // would show 21:00 and 08:00, so those years, and IANA years >= 2099, are refused.
+        let zone_refused = |err: Status| assert!(err.message().contains("[U-literal-zone]"), "{err}");
+        let asuncion = arrow_array::TimestampMicrosecondArray::from(vec![1_751_328_000_000_000])
+            .with_timezone("America/Asuncion");
+        zone_refused(show(Arc::new(asuncion), 1, 0, false).unwrap_err());
+        zone_refused(timestamp("Asia/Choibalsan", 1_183_248_000_000_000).unwrap_err());
+        zone_refused(timestamp("America/Los_Angeles", 4_102_444_800_000_000).unwrap_err());
+        assert_eq!(timestamp("America/Asuncion", 1_704_067_200_000_000).unwrap(), "2023-12-31 21:00:00");
+        // JDK SHORT_IDS: HST is a fixed -10:00 (chrono-tz Honolulu: 13:30 in 1900, and no horizon).
+        assert_eq!(timestamp("HST", -2_208_988_800_000_000).unwrap(), "1899-12-31 14:00:00");
+        assert_eq!(timestamp("HST", 4_102_444_800_000_000).unwrap(), "2099-12-31 14:00:00");
+        assert_eq!(timestamp("EST", 0).unwrap(), "1969-12-31 19:00:00");
+        assert_eq!(timestamp("MST", 0).unwrap(), "1969-12-31 17:00:00");
         assert_eq!(cell(escape("a\nbcde"), 6, 100).unwrap(), "a\\n...");
         assert_eq!(cell(escape("\u{1f600}ab"), 3, 100).unwrap(), "\u{1f600}a");
         assert_eq!(cell(hex(&[0, 0xff, 0x2a]), 0, 100).unwrap(), "[00 FF 2A]");

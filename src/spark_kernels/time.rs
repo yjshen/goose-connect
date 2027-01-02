@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
 use super::cast::{
-    DecimalParseError, SparkZone, ZoneConvError, parse_spark_decimal_str, resolve_spark_zone,
+    DecimalParseError, SparkZone, ZoneConvError, is_unverified_zone_id, parse_spark_decimal_str,
+    resolve_spark_zone, resolve_spark_zone_exact,
 };
 use super::datetime::civil_from_days;
 use super::decimal::decimal_cast;
@@ -44,6 +45,7 @@ use super::dt_format::{
     next_utf8_char, plain_arith_overflow_error,
 };
 use super::string::spark_sql_string_param;
+use super::timestamp::invalid_timezone_error;
 use super::vec_util::{read_decimal_at, read_f64_at, read_i64_at};
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
@@ -3045,6 +3047,7 @@ impl UdfState for SparkSubtractTimesState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MakeTimestampDateTimePayload {
     pub tz: String,
 }
@@ -3065,15 +3068,18 @@ impl ScalarUdf for SparkMakeTimestampDateTimeUdf {
         FunctionId::new(SPARK_NAMESPACE, "make_timestamp_date_time", KERNEL_VERSION)
     }
     fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
-        if req.argument_types.len() != 2 {
-            return Err(UdfValueError::InvalidArgument(
-                "make_timestamp_date_time expects 2 args".into(),
-            )
-            .into());
+        let mut argument_types = vec![DataType::Date32, DataType::Int64];
+        match req.argument_types.len() {
+            2 => {}
+            3 => argument_types.push(DataType::Utf8),
+            _ => {
+                return Err(UdfValueError::InvalidArgument(
+                    "make_timestamp_date_time expects 2 or 3 args".into(),
+                )
+                .into());
+            }
         }
-        Ok(ResolvedSignature {
-            argument_types: vec![DataType::Date32, DataType::Int64],
-        })
+        Ok(ResolvedSignature { argument_types })
     }
     fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
         Err(UdfFatalError::ContractViolation(
@@ -3086,7 +3092,7 @@ impl ScalarUdf for SparkMakeTimestampDateTimeUdf {
         arg_types: &[DataType],
         payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
-        if arg_types != [DataType::Date32, DataType::Int64] {
+        if !matches!(arg_types, [DataType::Date32, DataType::Int64] | [DataType::Date32, DataType::Int64, DataType::Utf8]) {
             return Err(UdfFatalError::ContractViolation(format!(
                 "make_timestamp_date_time unexpected arg_types {arg_types:?}"
             ))
@@ -3098,9 +3104,10 @@ impl ScalarUdf for SparkMakeTimestampDateTimeUdf {
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
             UdfFatalError::ContractViolation(format!("invalid session tz {}", cfg.tz))
         })?;
-        // Both `make_timestamp(date, time)` and `try_make_timestamp(date, time)` delegate to
-        // `MakeTimestampFromDateTime` in Spark 4.3.0 (datetimeExpressions.scala:4184-4205), which
-        // throws `ArithmeticException: long overflow` on out-of-range dates and never produces NULL
+        // Both `make_timestamp(date, time[, zone])` and `try_make_timestamp(date, time[, zone])`
+        // delegate to `MakeTimestampFromDateTime` in Spark 4.3.0 (datetimeExpressions.scala:4360,
+        // `DateTimeUtils.makeTimestamp` at DateTimeUtils.scala:1198-1215), which throws
+        // `INVALID_TIMEZONE` and `ArithmeticException: long overflow` and never produces NULL
         // from non-null inputs.
         Ok((
             UdfFacts {
@@ -3110,23 +3117,26 @@ impl ScalarUdf for SparkMakeTimestampDateTimeUdf {
                 nullable: false,
                 null_handling: NullHandling::Strict,
             },
-            Arc::new(SparkMakeTimestampDateTimeBound { zone }),
+            Arc::new(SparkMakeTimestampDateTimeBound { zone, has_tz_arg: arg_types.len() == 3 }),
         ))
     }
 }
 
 struct SparkMakeTimestampDateTimeBound {
     zone: SparkZone,
+    has_tz_arg: bool,
 }
 impl BoundUdf for SparkMakeTimestampDateTimeBound {
     fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
         Ok(Box::new(SparkMakeTimestampDateTimeState {
             zone: self.zone,
+            has_tz_arg: self.has_tz_arg,
         }))
     }
 }
 struct SparkMakeTimestampDateTimeState {
     zone: SparkZone,
+    has_tz_arg: bool,
 }
 impl UdfState for SparkMakeTimestampDateTimeState {
     fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
@@ -3142,10 +3152,24 @@ impl UdfState for SparkMakeTimestampDateTimeState {
             .into());
         };
         let time_vec = &batch.args()[1];
+        let tz_vec = match batch.args().get(2) {
+            Some(Vector::Flat(FlatVector::Utf8 { views, buffers, nulls, .. })) if self.has_tz_arg => {
+                Some((views, buffers, nulls))
+            }
+            None if !self.has_tz_arg => None,
+            _ => {
+                return Err(UdfFatalError::ContractViolation(
+                    "make_timestamp_date_time expected Utf8 zone".into(),
+                )
+                .into());
+            }
+        };
         let mut out = MutableBuffer::<i64>::with_capacity(n);
         let mut nulls: Option<MutableBitmap> = None;
         for i in 0..n {
-            if date_nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+            if date_nulls.as_ref().is_some_and(|bm| !bm.is_set(i))
+                || tz_vec.is_some_and(|(_, _, tn)| tn.as_ref().is_some_and(|bm| !bm.is_set(i)))
+            {
                 out.push(0);
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
@@ -3155,6 +3179,17 @@ impl UdfState for SparkMakeTimestampDateTimeState {
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
             };
+            // `DateTimeUtils.makeTimestamp(days, nanos, UTF8String)` resolves the zone first.
+            let zone = match tz_vec {
+                Some((views, buffers, _)) => {
+                    let tz = views[i].as_str(buffers);
+                    if is_unverified_zone_id(tz) {
+                        return Err(refusal_error("U-literal-zone", "zone ID unverified against the JDK").into());
+                    }
+                    resolve_spark_zone_exact(tz).ok_or_else(|| invalid_timezone_error(tz))?
+                }
+                None => self.zone,
+            };
             let (y, mo, d) = civil_from_days(i64::from(dates[i]));
             let micros_of_day = nanos.div_euclid(NANOS_PER_MICROS);
             let h = (micros_of_day / 3_600_000_000) as u32;
@@ -3163,7 +3198,7 @@ impl UdfState for SparkMakeTimestampDateTimeState {
             let rem = rem % 60_000_000;
             let s = (rem / MICROS_PER_SECOND) as u32;
             let us = (rem % MICROS_PER_SECOND) as u32;
-            match self.zone.local_to_utc_micros_checked(y, mo, d, h, min, s, us) {
+            match zone.local_to_utc_micros_checked(y, mo, d, h, min, s, us) {
                 Ok(ts) => out.push(ts),
                 Err(ZoneConvError::Overflow) => return Err(plain_arith_overflow_error().into()),
                 Err(ZoneConvError::UnsupportedIanaRange) => {

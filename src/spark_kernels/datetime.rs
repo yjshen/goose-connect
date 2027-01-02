@@ -160,7 +160,7 @@ fn month_upper_name(month: i32) -> &'static str {
 
 /// Validates `(year, month, day)` matching Java `LocalDate.of(year, month, day)` field checks
 /// and error messages verbatim.
-fn validate_make_date(year: i32, month: i32, day: i32) -> Result<i64, String> {
+pub(super) fn validate_make_date(year: i32, month: i32, day: i32) -> Result<i64, String> {
     if !(MIN_JAVA_YEAR..=MAX_JAVA_YEAR).contains(&year) {
         return Err(format!(
             "Invalid value for Year (valid values -999999999 - 999999999): {year}"
