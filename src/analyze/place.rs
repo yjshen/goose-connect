@@ -409,6 +409,14 @@ fn place_join_filter(
         return Err(unsupported("join", "fallible or volatile join condition"));
     }
     check_join_filter_values(&expr, &mut child_cols, 1)?;
+    // `PushPredicateThroughJoin` moves a single-side ON predicate into that child, where the
+    // child's producer projection collapses into any `TryEval` in it.
+    let mut risky: HashSet<Id> = [l, r]
+        .into_iter()
+        .flat_map(|side| side.columns.iter().zip(&side.col_risky).filter(|(_, r)| **r).map(|((a, _), _)| a.id))
+        .collect();
+    // Before `simplify` folds a NULL-scale call away, as in any operator.
+    check_null_scale(&expr, &mut risky, &mut HashSet::new(), None)?;
     let expr = simplify(expr, true, &HashMap::new(), &mut child_cols, budget)?;
     check_expr_depth(&expr, 1)?;
     if forbidden(&expr) {
@@ -421,12 +429,6 @@ fn place_join_filter(
         return Err(unsupported("join", "fallible or volatile join condition"));
     }
     check_join_filter_values(&expr, &mut child_cols, 1)?;
-    // `PushPredicateThroughJoin` moves a single-side ON predicate into that child, where the
-    // child's producer projection collapses into any `TryEval` in it.
-    let risky: HashSet<Id> = [l, r]
-        .into_iter()
-        .flat_map(|side| side.columns.iter().zip(&side.col_risky).filter(|(_, r)| **r).map(|((a, _), _)| a.id))
-        .collect();
     check_try_eval_expr(&expr, &|id| risky.contains(&id))?;
     let mut effects = SubqueryEffects::default();
     place_subqueries_in_expr(&mut expr, budget, ctx, ctes, &mut effects)?;
@@ -3640,6 +3642,10 @@ fn normalize_with(
     }
     let aggregating = !plan.aggregates.is_empty()
         || plan.ops.iter().any(|op| matches!(op, Op::Window { .. }));
+    // COUNT calls that must not fold to `0L` in a later pass, once their argument is NULL.
+    let mut kept = HashSet::new();
+    // Slots a NULL-scale `round` / `bround` defines, directly or through other slots.
+    let mut null_scale = HashSet::new();
     loop {
         // Only Empty can be pruned or introduced here. Never clone a subtree.
         let empty_columns = |source: &Input| match source {
@@ -3662,6 +3668,16 @@ fn normalize_with(
         let mut random_rows = false;
         let mut skipped_groups = 0;
         let mut empty_tuple = false;
+        // Columns Spark may still compute below a NULL-scale `round` (`check_null_scale`): a
+        // child stage's or CTE's outputs, aggregate and window results, fallible projections,
+        // and anything that reads one.
+        let mut risky: HashSet<Id> = match &*source {
+            Input::Leaf(Leaf::CteRef { columns, .. })
+            | Input::Set { columns, .. }
+            | Input::Join { columns, .. }
+            | Input::WithCtes { columns, .. } => columns.iter().map(|a| a.id).collect(),
+            Input::Leaf(_) => HashSet::new(),
+        };
         for (index, mut op) in iter.enumerate() {
             if rows.static_max_rows == 0 && !empty_tuple {
                 // Nothing in a zero-row domain can be demanded until the
@@ -3706,8 +3722,23 @@ fn normalize_with(
                 empty_tuple = false;
             }
             match op {
-                Op::Aggregate { keys, mut calls } => {
-                    for (_, call) in &mut calls {
+                Op::Aggregate { mut keys, mut calls } => {
+                    // A key keeps no `null_call` body for `Bound::verify`.
+                    for (id, x) in &mut keys {
+                        check_null_scale(x, &mut risky, &mut null_scale, Some(*id))?;
+                        let key = std::mem::replace(x, Expr::null(T::Null));
+                        *x = simplify_value(key, &aliases, &mut cols, budget, true)?;
+                    }
+                    for (id, call) in &mut calls {
+                        for x in call.filter.iter().chain(&call.arg) {
+                            check_null_scale(x, &mut risky, &mut null_scale, None)?;
+                        }
+                        // A NULL-scale `round` / `bround` stays a call in Spark (`RoundBase.foldable`
+                        // is its child's), so a COUNT of it, directly or through a slot, still
+                        // evaluates its FILTER, which can fail through a column it reads.
+                        if call.filter.is_some() && call.arg.as_ref().is_some_and(|x| reads_null_scale(x, &null_scale)) {
+                            kept.insert(*id);
+                        }
                         if let Some(pred) = call.filter.take() {
                             call.filter = Some(simplify(pred, true, &aliases, &mut cols, budget)?);
                         }
@@ -3721,6 +3752,7 @@ fn normalize_with(
                     let mut const_zeros = Vec::new();
                     calls.retain(|(id, call)| {
                         if call.func == AggFunc::Count
+                            && !kept.contains(id)
                             && call
                                 .arg
                                 .as_ref()
@@ -3732,6 +3764,7 @@ fn normalize_with(
                             true
                         }
                     });
+                    risky.extend(calls.iter().map(|(id, _)| *id));
                     rows = facts::aggregate(&keys, &calls, rows, &mut cols, &mut random_rows).rows;
                     previous_sort = None;
                     aliases.clear();
@@ -3744,6 +3777,10 @@ fn normalize_with(
                     }
                 }
                 Op::Window { mut partition, mut order, mut calls } => {
+                    let inputs = partition.iter().chain(order.iter().map(|o| &o.expr));
+                    for x in inputs.chain(calls.iter().flat_map(|(_, c)| c.filter.iter().chain(&c.args))) {
+                        check_null_scale(x, &mut risky, &mut null_scale, None)?;
+                    }
                     for p in &mut partition {
                         *p = simplify_value(
                             std::mem::replace(p, Expr::null(T::Null)),
@@ -3776,12 +3813,14 @@ fn normalize_with(
                             )?;
                         }
                         cols.insert(*id, facts::window_column(call.nullable));
+                        risky.insert(*id);
                     }
                     previous_sort = None;
                     ops.push(Op::Window { partition, order, calls });
                 }
                 Op::Let(Binding::Project(mut items)) => {
                     for (id, x) in &mut items {
+                        check_null_scale(x, &mut risky, &mut null_scale, Some(*id))?;
                         *x = simplify_value(
                             std::mem::replace(x, Expr::null(T::Null)),
                             &aliases,
@@ -3797,11 +3836,13 @@ fn normalize_with(
                     ops.push(Op::Let(Binding::Project(items)));
                 }
                 Op::Let(Binding::Slot { id, expr: x, materialize: false }) => {
+                    check_null_scale(&x, &mut risky, &mut null_scale, Some(id))?;
                     let x = simplify_value(x, &aliases, &mut cols, budget, aggregating)?;
                     record(id, &x, &mut cols, &mut aliases);
                     ops.push(Op::slot(id, x));
                 }
                 Op::Filter(x) => {
+                    check_null_scale(&x, &mut risky, &mut null_scale, None)?;
                     let x = simplify(x, true, &aliases, &mut cols, budget)?;
                     if let Some(pass) = boolean(&x) {
                         if !pass {
@@ -3829,23 +3870,23 @@ fn normalize_with(
                     ops.push(Op::Filter(x));
                 }
                 Op::Sort(keys) => {
-                    let mut kept = vec![];
+                    let mut sort_keys = vec![];
                     let mut unique = false;
                     for k in keys {
                         let f = cols.get(&k.id).ok_or_else(|| Status::internal("unknown sort key"))?;
                         if !unique && !f.constant {
-                            kept.push(k);
+                            sort_keys.push(k);
                             unique = f.unique;
                         }
                     }
-                    if rows.static_max_rows <= 1 || kept.is_empty() {
+                    if rows.static_max_rows <= 1 || sort_keys.is_empty() {
                         continue;
                     }
                     if let Some(i) = previous_sort {
                         ops.remove(i);
                     }
                     previous_sort = Some(ops.len());
-                    ops.push(Op::Sort(kept));
+                    ops.push(Op::Sort(sort_keys));
                 }
                 Op::Limit { mut count, mut offset, .. } => {
                     if rows.static_max_rows != u64::MAX
@@ -3894,6 +3935,120 @@ fn normalize_with(
         if before_input == empty_columns(source) && before == plan.ops {
             return Ok(());
         }
+    }
+}
+
+fn is_null_scale(b: &crate::scalar::Bound) -> bool {
+    crate::scalar::is_null_body(b) && matches!(b.def.id, F::Round | F::BRound)
+}
+
+/// Whether `x` holds a NULL-scale `round` / `bround` or reads a slot one defines.
+fn reads_null_scale(x: &Expr, null_scale: &HashSet<Id>) -> bool {
+    let mut ids = HashSet::new();
+    x.refs(&mut ids);
+    x.any(is_null_scale) || ids.iter().any(|i| null_scale.contains(i))
+}
+
+/// Whether `x`, outside the arguments of its NULL-scale calls, can fail or reads a value
+/// Spark still computes: a risky column (other than one a NULL-scale call defines, whose
+/// own definition passed this check) or a subquery.
+fn evaluates_risk(x: &Expr, risky: &HashSet<Id>, null_scale: &HashSet<Id>) -> bool {
+    let reads = |id: &Id| risky.contains(id) && !null_scale.contains(id);
+    match &x.kind {
+        Kind::Call(b, _) if is_null_scale(b) => false,
+        Kind::Call(b, a) => b.fallible || a.iter().any(|y| evaluates_risk(y, risky, null_scale)),
+        Kind::Ref(id) => reads(id),
+        Kind::With(_, value, body) => {
+            evaluates_risk(value, risky, null_scale) || evaluates_risk(body, risky, null_scale)
+        }
+        Kind::Guard(id, _, y) => reads(id) || evaluates_risk(y, risky, null_scale),
+        Kind::OuterRef { .. } | Kind::Lit(_) => false,
+        Kind::ScalarSubquery { .. } | Kind::Exists { .. } | Kind::InSubquery { .. } => true,
+    }
+}
+
+/// A NULL-scale `round` / `bround` never evaluates its argument, but Spark still computes a
+/// column the argument reads when it comes from a child stage, a CTE, an aggregate, a window
+/// or a fallible projection (`CollapseProject` keeps a multi-use or non-adjacent one), and it
+/// runs every subquery in the plan. Folding the call to NULL would drop a computation that can
+/// fail, so it fails closed. `id` (the expression's own binding) joins `risky` when `x` can
+/// fail or reads a risky column, and `null_scale` when `x` reads a NULL-scale call.
+///
+/// Spark also keeps the call itself (`RoundBase` is neither null-intolerant nor foldable over a
+/// column), so no parent sees a NULL literal: `(1 DIV id) + round(id, NULL)` still evaluates
+/// `1 DIV id`. `simplify` folds the call to NULL, and any wrapper (`+`, `coalesce`, `IF`, `CASE`)
+/// may then fold over it and drop the rest of the expression. So an expression that reads a
+/// NULL-scale call and evaluates anything else that can fail, or reads a risky column, fails
+/// closed as a whole, whatever sits between the two.
+fn check_null_scale(
+    x: &Expr,
+    risky: &mut HashSet<Id>,
+    null_scale: &mut HashSet<Id>,
+    id: Option<Id>,
+) -> Result<()> {
+    if reads_null_scale(x, null_scale) && evaluates_risk(x, risky, null_scale) {
+        return Err(unsupported("round-scale", "NULL scale beside a value that can fail"));
+    }
+    let mut ids = HashSet::new();
+    x.refs(&mut ids);
+    if x.fallible() || ids.iter().any(|i| risky.contains(i)) {
+        risky.extend(id);
+    }
+    if reads_null_scale(x, null_scale) {
+        null_scale.extend(id);
+    }
+    // Expression-local `With` bindings that are risky.
+    let mut local = HashSet::new();
+    let mut stack = vec![x];
+    while let Some(e) = stack.pop() {
+        match &e.kind {
+            Kind::Call(b, a) => {
+                if is_null_scale(b) {
+                    let mut ids = HashSet::new();
+                    a.iter().for_each(|x| x.refs(&mut ids));
+                    if ids.iter().any(|i| risky.contains(i) || local.contains(i)) || a.iter().any(has_subquery) {
+                        return Err(unsupported("round-scale", "NULL scale over a value Spark still computes"));
+                    }
+                    // ConstantFolding evaluates the constant parts of a call it cannot fold whole
+                    // (`round(id + (1 DIV 0), NULL)` fails); `RoundBase.eval` skips them otherwise.
+                    if !super::simplify::folds_whole(e) {
+                        let mut parts = Vec::new();
+                        a.iter().for_each(|x| super::simplify::constant_parts(x, &mut parts));
+                        for p in parts.into_iter().filter(|p| p.fallible()) {
+                            // What `simplify` proves cannot fail folds (`1 + 1`, `(1 DIV 0) + NULL`).
+                            let folded =
+                                simplify(p.clone(), false, &HashMap::new(), &mut Columns::new(), &mut Budget::default())?;
+                            if folded.fallible() {
+                                return Err(unsupported("round-scale", "NULL scale over a constant part that can fail"));
+                            }
+                        }
+                    }
+                }
+                stack.extend(a);
+            }
+            Kind::With(w, value, body) => {
+                let mut ids = HashSet::new();
+                value.refs(&mut ids);
+                if value.fallible() || ids.iter().any(|i| risky.contains(i) || local.contains(i)) {
+                    local.insert(*w);
+                }
+                stack.extend([&**value, &**body]);
+            }
+            Kind::Guard(_, _, x) => stack.push(x),
+            Kind::InSubquery { expr, .. } => stack.push(expr),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn has_subquery(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Call(_, a) => a.iter().any(has_subquery),
+        Kind::With(_, value, body) => has_subquery(value) || has_subquery(body),
+        Kind::Guard(_, _, x) => has_subquery(x),
+        Kind::InSubquery { .. } | Kind::ScalarSubquery { .. } | Kind::Exists { .. } => true,
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => false,
     }
 }
 
@@ -4553,10 +4708,18 @@ fn schedule_with(
     let mut random_order = false;
     let mut agg_fallible_ids = HashSet::new();
     let mut stages = plan.aggregates.iter();
+    // See `after_global_aggregate`: one row needs no ordinal and cannot grow unbounded.
+    let mut one_row = false;
     while let Some(op) = ops.next() {
-        if ordinal.is_none() && op.exprs().iter().any(|x| seeded(x)) {
+        if ordinal.is_none() && !one_row && op.exprs().iter().any(|x| seeded(x)) {
             return Err(unsupported("seed-source", "source has no row ordinal"));
         }
+        let lone = one_row;
+        one_row = match &op {
+            Op::Aggregate { keys, .. } => keys.is_empty(),
+            Op::Let(_) | Op::Filter(_) => one_row,
+            _ => false,
+        };
         match op {
             Op::Aggregate { mut keys, mut calls } => {
                 let stage = stages.next().ok_or_else(|| Status::internal("missing aggregate stage"))?;
@@ -4645,7 +4808,7 @@ fn schedule_with(
                 p.ops.push(Op::Window { partition, order: win_order, calls });
             }
             Op::Let(Binding::Project(items)) => {
-                if ordinal.is_none() && items.iter().any(|(_, x)| x.produces_draw()) {
+                if ordinal.is_none() && !lone && items.iter().any(|(_, x)| x.produces_draw()) {
                     return Err(unsupported("draw-scan", "volatile projection on a file scan"));
                 }
                 let mut pinned = false;
@@ -4850,7 +5013,15 @@ fn covers_group(order: &[SortKey], keys: &HashSet<Id>, cols: &Columns) -> bool {
 }
 
 pub(super) fn seeded(x: &Expr) -> bool {
-    x.any(|b| b.params.seed.is_some() || b.body.any(|t| matches!(t, Tpl::Seeded(_))))
+    x.any(|b| b.params.seed.is_some())
+}
+
+/// The rows reaching `ops.len()` are the single row of a global aggregate, which Spark
+/// evaluates in partition 0: no later operator but projections and filters.
+pub(crate) fn after_global_aggregate(ops: &[Op]) -> bool {
+    ops.iter()
+        .rposition(|op| !matches!(op, Op::Let(_) | Op::Filter(_)))
+        .is_some_and(|k| matches!(&ops[k], Op::Aggregate { keys, .. } if keys.is_empty()))
 }
 
 // Owned, positional exports. Private slots, guards and ordinals never cross
@@ -5444,7 +5615,7 @@ fn verify_pipeline(
             mark_unconditional_demand(work, &definitions, &guards.required, &mut agg_demanded);
         }
         for (x, predicate) in inputs {
-            if !has_ordinal && seeded(x) {
+            if !has_ordinal && !after_global_aggregate(&plan.ops[..i]) && seeded(x) {
                 return Err(Status::internal("seeded expression without source ordinal"));
             }
             let mut path = Vec::new();
@@ -5603,7 +5774,7 @@ fn verify_pipeline(
                 unique = false;
             }
             Op::Let(Binding::Slot { id, expr, materialize })
-                if (!materialize || has_ordinal)
+                if (!materialize || has_ordinal || after_global_aggregate(&plan.ops[..i]))
                     && seen.insert(*id, &expr.ty).is_none()
                     && ids.insert(*id) =>
             {

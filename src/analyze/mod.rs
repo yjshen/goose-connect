@@ -3,6 +3,7 @@ mod aggregate;
 mod facts;
 mod higher_order;
 pub mod place;
+mod random;
 mod simplify;
 mod window;
 use crate::errors::{analysis, plain_analysis};
@@ -291,6 +292,7 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         lambda_frames: vec![],
         hof_pending: false,
         hof: Default::default(),
+        random_errors: None,
     };
     b.hof.register(&p);
     let staged = b.analyze_stage(p, 1);
@@ -392,6 +394,9 @@ struct Binder<'a> {
     hof_pending: bool,
     // The checks higher-order calls failed, and where; see `higher_order`.
     hof: higher_order::Checks,
+    /// While a SELECT list or an aggregate binds: the first deferred `rand` / `randn` seed
+    /// error (see `Binder::deferring`).
+    random_errors: Option<Option<Status>>,
 }
 
 struct Analyzed {
@@ -3211,9 +3216,10 @@ impl Binder<'_> {
         match op {
             Unary::Project(exprs) => {
                 if exprs.iter().any(aggregate::contains) {
-                    self.aggregate(vec![], exprs, false, None, false, sort.take(), id)?;
+                    let order = sort.take();
+                    self.deferring(|this| this.aggregate(vec![], exprs, false, None, false, order, id))?;
                 } else {
-                    self.project(exprs, false)?;
+                    self.deferring(|this| this.project(exprs, false))?;
                 }
             }
             Unary::WithColumns(exprs) => {
@@ -3367,7 +3373,8 @@ impl Binder<'_> {
                 // The deferred sort keys also resolve below the SQL SELECT list.
                 let select = (post_sort.is_some() && !keep_group)
                     .then(|| (self.output.clone(), group.clone(), aggs.clone()));
-                self.aggregate(group, aggs, keep_group, having, group_by_all, sort.take(), id)?;
+                let order = sort.take();
+                self.deferring(|this| this.aggregate(group, aggs, keep_group, having, group_by_all, order, id))?;
                 if let Some((order, sql_ordinals)) = post_sort {
                     self.validate_post_window_order(&order, sql_ordinals, select)?;
                 }
@@ -3881,6 +3888,7 @@ impl Binder<'_> {
             self.pending_windows = prev_pending_windows;
             return Err(unsupported("window-call", "generator alongside window function"));
         }
+        let (mut held, mut stop) = (None, None);
         let loop_res: Result<()> = (|| {
         for e in exprs {
             if let E::Star { target, plan_id } = e {
@@ -3949,7 +3957,14 @@ impl Binder<'_> {
                 }
                 continue;
             }
-            let (label, x) = self.expr(&e)?;
+            let (label, x) = match self.expr(&e) {
+                Ok(v) => v,
+                Err(err) if self.hold_check_error(&err, &mut stop) => {
+                    aggregate::hold(&mut held, err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             let name = project_name(&e, label);
             let direct_col = if let E::Column { name: parts, plan_id } = &e
                 && matches!(x.kind, Kind::Ref(_))
@@ -3994,8 +4009,12 @@ impl Binder<'_> {
                 out.push(attr)
             }
         }
-        Ok(())
-        })();
+        held.clone().map_or(Ok(()), Err)
+        })()
+        .map_err(|e| aggregate::after_held(held, e));
+        if let Err(e) = &loop_res {
+            self.stop_at_unresolved(stop, e);
+        }
         self.allow_window = prev_allow_window;
         let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending_windows);
         loop_res?;
@@ -5121,6 +5140,9 @@ impl Binder<'_> {
                         [format!("\"{}\"", names[0]), format!("\"{}\"", types::spark_sql_type(&args[0].ty))],
                     ));
                 }
+                if random::is_random(&name) {
+                    return random::bind(&name, args, names, ctx, &mut self.budget, self.random_errors.as_mut());
+                }
                 let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);
                 let x = expand_marked(&name, args, &names, &label, ctx, &mut self.budget)?;
                 drop(names_scope);
@@ -5566,53 +5588,6 @@ fn expand(
     ctx: &Ctx,
     budget: &mut Budget,
 ) -> Result<Expr> {
-    if name == "randn" {
-        if a.len() > 1 {
-            return Err(plain_analysis(
-                "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-                [
-                    "`randn`".into(),
-                    "[0, 1]".into(),
-                    a.len().to_string(),
-                    "https://spark.apache.org/docs/latest".into(),
-                ],
-            ));
-        }
-        let seed = if let Some(s) = a.pop() {
-            if !matches!(s.ty, T::Int | T::Long | T::Null) {
-                return Err(analysis(
-                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
-                    [
-                        format!(r#""{call_label}""#),
-                        "first".into(),
-                        r#"("INT" or "BIGINT")"#.into(),
-                        format!(r#""{}""#, arg_names[0]),
-                        format!(r#""{}""#, types::spark_sql_type(&s.ty)),
-                    ],
-                ));
-            }
-            let folded = if s.atom() {
-                s
-            } else if s.foldable() {
-                simplify::simplify(s, false, &HashMap::new(), &mut facts::Columns::new(), budget)?
-            } else {
-                return Err(unsupported("seed", "non-foldable random seed"));
-            };
-            match folded.kind {
-                Kind::Lit(L::Int(v)) => Some(i64::from(v)),
-                Kind::Lit(L::Long(v)) => Some(v),
-                Kind::Lit(L::Null(_)) => Some(0),
-                _ => return Err(unsupported("seed", "non-literal random seed")),
-            }
-        } else {
-            None
-        };
-        let mut x = Func::Randn.definition().bind_with(vec![], Params { seed, ..Params::default() }, ctx)?;
-        if let Kind::Call(b, _) = &mut x.kind {
-            Arc::make_mut(b).occurrence_id = Some(budget.occurrence()?);
-        }
-        return Ok(x);
-    }
     // `Ascii` casts atomic inputs to STRING implicitly; complex types have no such cast.
     if name == "ascii" && a.len() == 1 && matches!(a[0].ty, T::Array(..) | T::Map(..) | T::Struct(_)) {
         return Err(analysis(
@@ -5780,7 +5755,8 @@ fn expand(
         }
         if a.len() == 2 {
             let scale = &a[1];
-            if !scale.foldable()
+            // A function Spark keeps non-foldable while it analyzes (`nvl`) fails too.
+            if !scale.spark_foldable()
                 || scale.ty != T::Int
                 || matches!(scale.kind, Kind::Lit(L::Null(_)))
             {
@@ -5791,15 +5767,48 @@ fn expand(
             }
         }
     }
-    if name == "regexp_replace" && a.len() == 4 && !a[3].foldable() {
+    // Spark checks these with `Expression.foldable`, for which a call it keeps non-foldable
+    // until optimization (`nvl(1, 2)`, `nullif(1, 2)`) is not foldable in either mode.
+    let constant_input = match name {
+        "regexp_replace" if a.len() == 4 => Some((3, "`position`")),
+        "round" | "bround" if a.len() == 2 => Some((1, "`scale`")),
+        _ => None,
+    };
+    if let Some((i, input)) = constant_input
+        && !a[i].spark_foldable()
+    {
+        // `RoundBase` and `RegExpReplace` check the input types first, under the implicit
+        // casts `ImplicitCastInputTypes` allows: STRING to a number, and any atomic type to
+        // STRING (a bare INTERVAL too under ANSI coercion).
+        for (j, x) in a.iter().enumerate() {
+            let number = types::is_numeric(&x.ty) || matches!(x.ty, T::String | T::Null);
+            let text = match x.ty {
+                T::Array(..) | T::Map(..) | T::Struct(..) => false,
+                T::CalendarInterval => ctx.mode == Mode::Ansi,
+                _ => true,
+            };
+            let (required, ok) = match j {
+                0 if name != "regexp_replace" => ("\"NUMERIC\"", number),
+                _ if j == i => ("\"INT\"", number),
+                _ => ("\"STRING\"", text),
+            };
+            if !ok {
+                let ordinal = ["first", "second", "third", "4th"][j];
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        format!("\"{call_label}\""),
+                        ordinal.into(),
+                        required.into(),
+                        format!("\"{}\"", arg_names[j]),
+                        format!("\"{}\"", types::spark_sql_type(&x.ty)),
+                    ],
+                ));
+            }
+        }
         return Err(analysis(
             "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
-            [
-                format!("\"{call_label}\""),
-                "`position`".into(),
-                "\"INT\"".into(),
-                format!("\"{}\"", arg_names[3]),
-            ],
+            [format!("\"{call_label}\""), input.into(), "\"INT\"".into(), format!("\"{}\"", arg_names[i])],
         ));
     }
     if expanded(name) {
@@ -6012,8 +6021,17 @@ fn expand(
     if a.len() == 2 && matches!(canonical, "trim" | "ltrim" | "rtrim") {
         a.swap(0, 1);
     }
+    // `ToTimestamp.nullable` reads the pattern before the optimizer folds it.
+    let mut nullable_pattern = false;
+    // A constant argument that ConstantFolding, not NullPropagation, makes NULL.
+    let mut constant_null = false;
     for (i, x) in a.iter_mut().enumerate() {
         if def.folds_argument(i) && x.foldable() && !x.atom() {
+            nullable_pattern |= x.nullable;
+            let propagated = simplify::propagates_null(x, &HashMap::new());
+            // Spark may evaluate the argument itself (`randstr` evaluates its length, and
+            // with it this call): a part that fails must not vanish in `simplify`.
+            let failing = if x.fallible() { random::failing_parts(x, budget)? } else { 0 };
             *x = simplify::simplify(
                 std::mem::replace(x, Expr::null(T::Null)),
                 false,
@@ -6021,6 +6039,10 @@ fn expand(
                 &mut facts::Columns::new(),
                 budget,
             )?;
+            if failing > 0 && random::failing_parts(x, budget)? < failing {
+                return Err(unsupported("constant-fold", format!("{name} argument with a dropped fallible part")));
+            }
+            constant_null |= !propagated && matches!(x.kind, Kind::Lit(L::Null(_)));
             if let Kind::Call(b, inner) = &x.kind
                 && b.def.id == Func::Cast
                 && inner.len() == 1
@@ -6102,6 +6124,12 @@ fn expand(
         }
     }
     let (args, mut params) = def.extract(a)?;
+    if nullable_pattern && matches!(def.id, Func::UnixTimestamp | Func::ToUnixTimestamp) {
+        params.options.push(("nullable_pattern".into(), "1".into()));
+    }
+    if constant_null && scalar::marks_constant_null(def.id) {
+        params.options.push((scalar::CONSTANT_NULL.into(), "1".into()));
+    }
     if name == "getbit" {
         params.options.push(("alias".into(), "getbit".into()));
     }

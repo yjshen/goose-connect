@@ -15,8 +15,8 @@ import time
 import runner
 
 from extract import ANSI, blocks, config, select, single_row
-from golden import (SESSION_ZONE, TIME_ZONE, ansi_off, classify, compare_rows, encode, exact,
-                    format_date, format_timestamp, hive, ordered, zone_info)
+from golden import (EXACT_GOLDENS, SEEDED_GOLDENS, SESSION_ZONE, TIME_ZONE, ansi_off, classify, compare_rows,
+                    encode, exact, format_date, format_timestamp, hive, ordered, zone_info)
 
 
 def block(query, schema="struct<>", output=""):
@@ -236,13 +236,45 @@ class GoldenTest(unittest.TestCase):
             "conf": {"spark.sql.ansi.enabled": "true"}, "schema": "struct<rand(0):double>",
             "expected": {"rows": ["0.7604953758285915"]},
         }
-        good = {"case": "g_random_1", "schema": "struct<rand(0):double>",
-                "fields": [["rand(0)", "double", False]], "rows": [[0.193]]}
-        bad = {**good, "rows": [[1.5]]}
-        bad_null = {**good, "fields": [["rand(0)", "double", True]]}
-        self.assertEqual(classify(c_rand, good, {}), ("D8", "D8-seeded-random"))
-        self.assertEqual(classify(c_rand, bad, {}), ("mismatch", None))
-        self.assertEqual(classify(c_rand, bad_null, {}), ("mismatch", None))
+        rand0 = {"case": "g_random_1", "schema": "struct<rand(0):double>",
+                 "fields": [["rand(0)", "double", False]], "rows": [[0.7604953758285915]]}
+        self.assertNotIn("g_random_1", SEEDED_GOLDENS)
+        self.assertIn("g_random_1", EXACT_GOLDENS)
+        self.assertEqual(classify(c_rand, rand0, {}), ("equal", None))
+        for bad in ({**rand0, "rows": [[0.193]]},
+                    {**rand0, "rows": [["0.7604953758285915"]]},
+                    {**rand0, "fields": [["rand(0)", "double", True]]},
+                    {**rand0, "fields": [["rand(0)", "float", False]]},
+                    {**rand0, "rows": [[0.7604953758285915], [0.7604953758285915]]}):
+            self.assertEqual(classify(c_rand, bad, {}), ("mismatch", None))
+
+        c_values = {
+            "case": "g_random_61", "file": "random.sql.out",
+            "query": "SELECT randstr(10, 0) AS result FROM VALUES (0), (1), (2) tab(col)",
+            "conf": {"spark.sql.ansi.enabled": "true"}, "schema": "struct<result:string>",
+            "expected": {"rows": ["ceV0PXaR2I", "fYxVfArnv7", "iSIv0VT2XL"]},
+        }
+        good = {"case": "g_random_61", "schema": "struct<result:string>",
+                "fields": [["result", "string", False]],
+                "rows": [["ceV0PXaR2I"], ["lBhHi56d0u"], ["CtuwSOTLiL"]]}
+        self.assertEqual(classify(c_values, good, {}), ("D8", "D8-seeded-random"))
+        for bad in ({**good, "rows": [["ceV0PXaR2I"], ["lBhHi56d0u"]]},
+                    {**good, "rows": [["ceV0PXaR2I"], ["lBhHi56d0u"], ["CtuwSOTLi!"]]},
+                    {**good, "rows": [["ceV0PXaR2I"], ["lBhHi56d0u"], ["short"]]},
+                    {**good, "fields": [["result", "string", True]]}):
+            self.assertEqual(classify(c_values, bad, {}), ("mismatch", None))
+        c_uniform = {
+            "case": "g_random_26", "file": "random.sql.out",
+            "query": "SELECT uniform(10, 20, 0) AS result FROM VALUES (0), (1), (2) tab(col)",
+            "conf": {"spark.sql.ansi.enabled": "true"}, "schema": "struct<result:int>",
+            "expected": {"rows": ["15", "16", "17"]},
+        }
+        ints = {"case": "g_random_26", "schema": "struct<result:int>",
+                "fields": [["result", "int", False]], "rows": [[17], [15], [10]]}
+        self.assertEqual(classify(c_uniform, ints, {}), ("D8", "D8-seeded-random"))
+        self.assertEqual(classify(c_uniform, {**ints, "rows": [[17], [15], [21]]}, {}), ("mismatch", None))
+        self.assertEqual(classify(c_uniform, {**ints, "rows": [[17], [15], [20]]}, {}), ("mismatch", None))
+        self.assertEqual(classify(c_uniform, {**ints, "rows": [[17], [15], [1.5]]}, {}), ("mismatch", None))
 
         err_case = {
             "case": "g_cast_1", "file": "cast.sql.out", "query": "SELECT CAST('a' AS INT)",

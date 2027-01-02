@@ -178,6 +178,40 @@ impl Expr {
     pub fn spark_foldable(&self) -> bool {
         self.foldable() && self.spark_fold() == crate::scalar::SparkFold::Plain
     }
+    /// A column, outer reference, subquery or draw: never foldable in Spark.
+    pub fn row_dependent(&self) -> bool {
+        fn walk(e: &Expr, scoped: &mut Vec<Id>) -> bool {
+            match &e.kind {
+                Kind::Lit(_) => false,
+                Kind::Ref(id) => !scoped.contains(id),
+                Kind::Call(b, a) => {
+                    b.def.stability == crate::scalar::Stability::Volatile || a.iter().any(|x| walk(x, scoped))
+                }
+                Kind::With(id, value, body) => {
+                    walk(value, scoped) || {
+                        scoped.push(*id);
+                        let r = walk(body, scoped);
+                        scoped.pop();
+                        r
+                    }
+                }
+                Kind::Guard(id, _, x) => !scoped.contains(id) || walk(x, scoped),
+                Kind::OuterRef { .. } | Kind::ScalarSubquery { .. } | Kind::Exists { .. } | Kind::InSubquery { .. } => {
+                    true
+                }
+            }
+        }
+        walk(self, &mut Vec::new())
+    }
+    /// Whether Spark's `ConstantFolding` evaluates `self` before any rule that could drop a
+    /// part of it. Unlike `foldable`, this does not depend on which calls Goose can fold
+    /// (`can_fold`): every call over constants counts, except the ones Spark keeps
+    /// non-foldable (`raise_error`, a draw, a call it defers until optimization).
+    pub fn spark_constant(&self) -> bool {
+        !self.row_dependent()
+            && self.spark_fold() == crate::scalar::SparkFold::Plain
+            && !self.any(|b| b.def.id == crate::scalar::Func::RaiseError)
+    }
     /// The strongest deferral mark anywhere inside.
     pub fn spark_fold(&self) -> crate::scalar::SparkFold {
         use crate::scalar::SparkFold;

@@ -47,7 +47,7 @@ use crate::spark_kernels::{
     IntervalRangePayload, KERNEL_VERSION, LegacyNarrowPayload, LikePayload, MakeTimePayload,
     MakeTimestampDateTimePayload, MakeTimestampPayload, MapExtractPayload, MapSortPayload,
     MaskPayload, ParseDtPatternPayload, ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload,
-    SPARK_NAMESPACE, SeedPayload, SortArrayPayload, SparkAggMode, SparkAggPayload,
+    Draw, Layout, RandomPayload, SPARK_NAMESPACE, SortArrayPayload, SparkAggMode, SparkAggPayload,
     SparkFirstLastPayload, SparkIntervalAggPayload, StrLenMode, StrLenPayload,
     StructExtractPayload, TimeFormatPayload, TimeFromUnit, TimeFromUnitsPayload, TimePartField, TimePartPayload, TimeToUnit, TimeToUnitsPayload, TimestampUnitPayload,
     ToBinaryPayload, ToCharNumPayload, ToTimePayload, TrimMode, TrimPayload, TryPayload,
@@ -225,6 +225,7 @@ pub fn compile(
         fallible_ids: HashSet::new(),
         cte_fallible_cols: HashMap::new(),
         next_hoist_id: DUMMY_ROW_ID - 1,
+        single_row_draws: false,
     };
 
     let (root, _) = builder.lower_stage(&read.plan, 1, StageTarget::Root)?;
@@ -364,6 +365,9 @@ struct PlanBuilder<'a> {
     cte_fallible_cols: HashMap<CteId, Vec<bool>>,
     /// Descending synthetic slot IDs for hoisted `InSubquery` LHS projections.
     next_hoist_id: Id,
+    /// The op being lowered sees at most one row of a `OneRowRelation`, a one-row `VALUES` or
+    /// a global aggregate (followed only by projections and filters).
+    single_row_draws: bool,
 }
 
 impl PlanBuilder<'_> {
@@ -919,7 +923,9 @@ impl PlanBuilder<'_> {
         let prev_aliases = std::mem::replace(&mut self.guard_aliases, opt.aliases);
         let prev_true_guards = std::mem::replace(&mut self.true_guards_of, opt.true_guards_of);
         let prev_inlined = std::mem::replace(&mut self.inlined_guards, opt.inlined_guards);
+        let prev_single_row = self.single_row_draws;
         let result = self.finish_stage_inner(stage, target, node, env, has_ordinal);
+        self.single_row_draws = prev_single_row;
         self.guard_aliases = prev_aliases;
         self.true_guards_of = prev_true_guards;
         self.inlined_guards = prev_inlined;
@@ -987,8 +993,19 @@ impl PlanBuilder<'_> {
             expr.refs(&mut refs);
             !refs.is_empty() && refs.iter().all(|id| gk.contains(id))
         };
+        // Spark evaluates a one-row source in partition 0; only rows before any
+        // Aggregate/Window/Sort/Limit (which may repartition) keep that guarantee.
+        // A global aggregate's single row is in partition 0 too.
+        let single_row_source = match &stage.input {
+            Input::Leaf(Leaf::One) => true,
+            Input::Leaf(Leaf::Values { rows, .. }) => rows.len() == 1,
+            _ => false,
+        };
         let mut op_idx = 0usize;
         while op_idx < stage.ops.len() {
+            self.single_row_draws = single_row_source
+                && stage.ops[..op_idx].iter().all(|op| matches!(op, Op::Let(_) | Op::Filter(_)))
+                || crate::analyze::place::after_global_aggregate(&stage.ops[..op_idx]);
             if let Op::Let(Binding::Slot { id, .. }) = &stage.ops[op_idx]
                 && (self.guard_aliases.contains_key(id) || self.inlined_guards.contains_key(id))
             {
@@ -4913,6 +4930,41 @@ impl PlanBuilder<'_> {
         }
     }
 
+    /// `spark.random_stream@1`: one `XORShiftRandom(seed + partitionIndex)` stream per
+    /// occurrence and driver. A draw on a single-row source uses Spark's partition 0.
+    fn lower_random_stream(&mut self, bound: &crate::scalar::Bound) -> Result<ExprId, Status> {
+        let internal = |what: &str| Status::internal(format!("random_stream {what}"));
+        let draw = match bound.def.id {
+            Func::Rand => Draw::Rand {},
+            Func::Randn => Draw::Randn {},
+            Func::RandStr => match bound.params.literals.as_slice() {
+                [(0, L::Int(n))] => Draw::RandStr {
+                    length: u32::try_from(*n).map_err(|_| internal("length"))?,
+                },
+                _ => return Err(internal("length")),
+            },
+            Func::Uniform => match crate::scalar::uniform_endpoints(&bound.params) {
+                Some((min, max)) => Draw::Uniform { min, max, ansi: bound.params.mode(&bound.ctx) == Mode::Ansi },
+                // A NULL endpoint: Spark's replacement `Literal(null)`, after every analysis check.
+                None => return self.push_lit(PlanLiteral::Null(lower_type(&bound.ret)?)),
+            },
+            _ => return Err(internal("function")),
+        };
+        let layout = if self.single_row_draws { Layout::SingleRow {} } else { Layout::Driver {} };
+        let payload = RandomPayload { seed: bound.params.seed, layout, draw };
+        // Re-derive the kernel's result type so a plan never disagrees with `restore()`.
+        payload.return_type().map_err(Status::internal)?;
+        self.push_expr(ExprNode::ExternalScalar {
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: "random_stream".into(),
+                version: KERNEL_VERSION,
+                payload: payload.encode().map_err(Status::internal)?,
+            },
+            args: Vec::new(),
+        })
+    }
+
     #[inline(never)]
     fn lower_call(
         &mut self,
@@ -4921,6 +4973,9 @@ impl PlanBuilder<'_> {
         ret_ty: &T,
         env: &[SlotEntry],
     ) -> Result<ExprId, Status> {
+        if crate::scalar::lowers_by_template(bound) {
+            return self.lower_tpl_as(bound, &bound.body, args, ret_ty, env);
+        }
         let mode = bound.params.mode(&bound.ctx);
         match bound.def.id {
             Func::RaiseError => self.lower_raise_error_call(&args[0], ret_ty, env),
@@ -5726,7 +5781,7 @@ impl PlanBuilder<'_> {
             | Func::ToUnixTimestamp => {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
                 if matches!(bound.def.id, Func::UnixTimestamp | Func::ToUnixTimestamp)
-                    && args[0].ty == T::Timestamp
+                    && matches!(args[0].ty, T::Timestamp | T::TimestampNtz)
                 {
                     let payload = UnixEpochPayload { unit: UnixEpochUnit::TruncSeconds }
                         .encode()
@@ -6008,20 +6063,8 @@ impl PlanBuilder<'_> {
                 },
                 args: Vec::new(),
             }),
-            Func::Randn => {
-                let payload = SeedPayload { seed: bound.params.seed }
-                    .encode()
-                    .map_err(Status::internal)?;
-                self.push_expr(ExprNode::ExternalScalar {
-                    func: PlanExternalFunc {
-                        namespace: SPARK_NAMESPACE.into(),
-                        name: "randn".into(),
-                        version: KERNEL_VERSION,
-                        payload,
-                    },
-                    args: Vec::new(),
-                })
-            }
+            Func::Randn | Func::Uniform | Func::RandStr => self.lower_random_stream(bound),
+            Func::Rand if bound.params.seed.is_some() => self.lower_random_stream(bound),
             Func::BitwiseAnd | Func::BitwiseOr | Func::BitwiseXor => {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
                 let a1 = self.lower_call_arg(bound, args, 1, env)?;
@@ -6953,37 +6996,6 @@ impl PlanBuilder<'_> {
             Tpl::Raise(site, param_tpls) => {
                 self.lower_raise_site(Some(bound), *site, param_tpls, args, ret_ty, env)
             }
-            Tpl::Seeded(seed) => {
-                let seed_lit = self.push_lit(PlanLiteral::Int64(*seed))?;
-                let ord_col = self.push_col(env, Ordinal.id())?;
-                let hash = self.push_expr(ExprNode::ScalarFunction {
-                    name: "XXHASH64".into(),
-                    args: vec![seed_lit, ord_col],
-                })?;
-                let modulus = self.push_lit(PlanLiteral::Int64(9_007_199_254_740_992))?;
-                let rem = self.push_expr(ExprNode::Binary {
-                    left: hash,
-                    op: PlanBinaryOp::Mod,
-                    right: modulus,
-                })?;
-                let abs_rem = self.push_expr(ExprNode::ScalarFunction {
-                    name: "abs".into(),
-                    args: vec![rem],
-                })?;
-                let as_f64 = self.push_expr(ExprNode::Cast {
-                    expr: abs_rem,
-                    data_type: PlanType::Float64,
-                    try_cast: false,
-                })?;
-                let denom = self.push_lit(PlanLiteral::Float64(PlanFloat64::Finite(
-                    9_007_199_254_740_992.0,
-                )))?;
-                self.push_expr(ExprNode::Binary {
-                    left: as_f64,
-                    op: PlanBinaryOp::Div,
-                    right: denom,
-                })
-            }
         }
     }
 
@@ -7147,10 +7159,6 @@ fn spark_arith_kernel(func: Func, mode: Mode, ret_ty: &T, args: &[Expr]) -> Opti
         | (Mode::Legacy, Func::Rem, T::Decimal(..)) => Some("try_mod"),
         _ => None,
     }
-}
-
-fn expr_uses_seeded(expr: &Expr) -> bool {
-    expr.any(|b| b.body.any(|t| matches!(t, Tpl::Seeded(_))))
 }
 
 enum FusedConjunct<'a> {
@@ -7680,9 +7688,6 @@ fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>
             Op::Let(Binding::Slot { id, expr, .. }) => {
                 live.remove(id);
                 expr.refs(&mut live);
-                if expr_uses_seeded(expr) {
-                    live.insert(Ordinal.id());
-                }
             }
             Op::Let(Binding::Project(items)) => {
                 for (id, _) in items {
@@ -7690,16 +7695,10 @@ fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>
                 }
                 for (_, expr) in items {
                     expr.refs(&mut live);
-                    if expr_uses_seeded(expr) {
-                        live.insert(Ordinal.id());
-                    }
                 }
             }
             Op::Filter(cond) => {
                 cond.refs(&mut live);
-                if expr_uses_seeded(cond) {
-                    live.insert(Ordinal.id());
-                }
             }
             Op::Sort(keys) => {
                 for k in keys {
@@ -7715,22 +7714,13 @@ fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>
                 live.clear();
                 for (_, expr) in keys {
                     expr.refs(&mut live);
-                    if expr_uses_seeded(expr) {
-                        live.insert(Ordinal.id());
-                    }
                 }
                 for (_, call) in calls {
                     if let Some(arg) = &call.arg {
                         arg.refs(&mut live);
-                        if expr_uses_seeded(arg) {
-                            live.insert(Ordinal.id());
-                        }
                     }
                     if let Some(filter) = &call.filter {
                         filter.refs(&mut live);
-                        if expr_uses_seeded(filter) {
-                            live.insert(Ordinal.id());
-                        }
                     }
                 }
             }
@@ -7748,9 +7738,6 @@ fn compute_live_after(stage: &Stage, target: StageTarget<'_>) -> Vec<HashSet<Id>
                     .chain(calls.iter().flat_map(|(_, c)| c.filter.iter().chain(&c.args)))
                 {
                     expr.refs(&mut live);
-                    if expr_uses_seeded(expr) {
-                        live.insert(Ordinal.id());
-                    }
                 }
             }
         }
@@ -8390,7 +8377,7 @@ mod tests {
             expected_days
         );
 
-        // `rand(7)` lowers via `Tpl::Seeded` keeping `_0` live across intermediate slots.
+        // Seeded `rand(7)` across intermediate slots is reproducible and in [0, 1).
         let sql = "SELECT x, rand(7) FROM (SELECT id + 10 AS x FROM range(5))";
         let run1 = run_plan_sql(sql, &[]).unwrap();
         let run2 = run_plan_sql(sql, &[]).unwrap();
@@ -8558,6 +8545,7 @@ mod tests {
             fallible_ids: HashSet::new(),
             cte_fallible_cols: HashMap::new(),
             next_hoist_id: DUMMY_ROW_ID - 1,
+            single_row_draws: false,
         };
         let leaf = builder
             .push_node(PlanNode::Values {
@@ -9058,13 +9046,13 @@ mod tests {
 
     #[test]
     fn volatile_barrier_preserves_draw_order_multi_use_and_filter_barriers() {
-        // Count draw calls (`XXHASH64` / `spark_rand` / `random` / `randn`) inside an expr subtree.
+        // Count draw calls (native `random` / `spark.random_stream@1` / `spark.randn@1`) in an expr subtree.
         fn count_draws_in_expr(exprs: &[ExprNode], eid: ExprId) -> usize {
             match &exprs[eid.0 as usize] {
                 ExprNode::ScalarFunction { name, args } => {
                     let self_draw = usize::from(matches!(
                         name.as_str(),
-                        "XXHASH64" | "spark_rand" | "random" | "spark_randn"
+                        "random"
                     ));
                     self_draw
                         + args
@@ -9095,7 +9083,7 @@ mod tests {
                 ExprNode::ExternalScalar { func, args, .. } => {
                     let self_draw = usize::from(matches!(
                         func.name.as_str(),
-                        "spark_rand" | "randn"
+                        "random_stream" | "randn"
                     ));
                     self_draw
                         + args

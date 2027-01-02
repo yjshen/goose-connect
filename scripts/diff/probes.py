@@ -88,6 +88,7 @@ REJECTIONS = {
     "U-overflow": "SELECT width_bucket(INTERVAL '0' SECOND, make_dt_interval(0, 0, 0, -9007199254.740992), "
                   "INTERVAL '0.000001' SECOND, 9223372036854775806)",
     "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",
+    "U-randstr-size": "SELECT randstr(2000000, 0)",
     "U-regexp": "SELECT rlike('ab', '(?=b)\\\\w+')",
     "U-round-double-range": "SELECT round(1e16, -1)",
     "U-round-precision": "SELECT round(CAST(1 AS DECIMAL(38,0)), 0)",

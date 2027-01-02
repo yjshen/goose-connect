@@ -1319,9 +1319,11 @@ pub(crate) mod tests {
             b[0].column(0).as_any().downcast_ref::<arrow_array::Int32Array>().unwrap().values().as_ref(),
             &[7, 9]
         );
-        // S6 drops a trailing WHEN that agrees with ELSE.
-        let b =
-            run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 9 ELSE 9 END FROM range(2)", &[]).unwrap();
+        // A trailing WHEN that agrees with ELSE still runs its fallible condition unless every
+        // branch does (Spark `SimplifyConditionals`): ANSI fails for id = 0, legacy gives NULL there.
+        let sql = "SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 9 ELSE 9 END FROM range(2)";
+        assert!(run(sql, &[]).unwrap_err().message().starts_with("[DIVIDE_BY_ZERO]"));
+        let b = run(sql, &[("spark.sql.ansi.enabled", "false")]).unwrap();
         assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int32Type>().values().as_ref(), &[9, 7]);
         let err = run("SELECT CASE WHEN id=1 THEN 7 WHEN 1 DIV id=1 THEN 8 ELSE 9 END FROM range(2)", &[])
             .unwrap_err();

@@ -128,7 +128,7 @@ fn value(col: &ArrayRef, i: usize, limit: usize, remaining: usize) -> Result<Str
         ArrowType::Float32 => analyze::float32_name(col.as_primitive::<Float32Type>().value(i)),
         ArrowType::Float64 => {
             let v = col.as_primitive::<Float64Type>().value(i);
-            analyze::float_name(v, format!("{v:?}"), format!("{v:e}"))
+            analyze::float_name(v)
         }
         ArrowType::Date32 => {
             let days = col.as_primitive::<Date32Type>().value(i);

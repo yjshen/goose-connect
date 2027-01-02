@@ -91,7 +91,7 @@ For every query `goose-connect` answers without error or rejection, column names
 
 A projection materializes each random draw once. A later expression reading that value stays lazy. Cast-chain checks still inspect its producer. If a fallible input or its evaluation depends on a draw, the planner returns `U-random-guard`.
 
-- **`rand(seed)` / `randn(seed)`**: Spark initializes seeded RNG per physical partition (`XORShiftRandom(seed + partitionIndex)`), so Spark produces different values between `local[1]` and `local[4]`. With the experimental E1 extension, seeded rand uses Spark's partition-local XORShiftRandom stream. A default build uses xxhash64 of the seed and source ordinal. Its values differ even from single-partition Spark. D8 checks domain, sharing of equal seeds, schema and deterministic outputs for the 21 named SEEDED probes. It does not certify bit-for-bit equality.
+- **`rand(seed)` / `randn(seed)`**: Spark initializes seeded RNG per physical partition (`XORShiftRandom(seed + partitionIndex)`), so Spark produces different values between `local[1]` and `local[4]`. Seeded `rand`, `randn`, `uniform` and `randstr` draw Spark's `XORShiftRandom(seed + partitionIndex)` stream, so a draw on a one-row source (partition 0) is bit-exact. Over more rows the partition index is GooseDB's driver index, which need not match Spark's session layout (D8). D8 checks domain, sharing of equal seeds, schema and deterministic outputs for the named SEEDED probes. It does not certify bit-for-bit equality.
 
 ---
 

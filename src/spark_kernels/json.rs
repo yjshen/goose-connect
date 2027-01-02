@@ -954,7 +954,7 @@ impl<'a> JsonScanner<'a> {
                             return false;
                         }
                         Ok(v) if v.is_finite() => {
-                            out.push_str(&float_name(v, format!("{v:?}"), format!("{v:e}")));
+                            out.push_str(&float_name(v));
                         }
                         Ok(v) => out.push_str(non_finite(v.is_sign_negative())),
                         Err(_) => return false,
@@ -1439,7 +1439,7 @@ fn catalyst_key_to_string(
                 out.push_str(if v.is_sign_negative() { "-Infinity" } else { "Infinity" });
             } else {
                 refuse_subnormal(v)?;
-                out.push_str(&float_name(v, format!("{v:?}"), format!("{v:e}")));
+                out.push_str(&float_name(v));
             }
         }
         (JsonTypeNode::Decimal(_, scale), VariantRef::Decimal(u, _)) => {
@@ -1871,7 +1871,7 @@ impl SparkToJsonState {
                     out.push_str(if v.is_sign_negative() { "\"-Infinity\"" } else { "\"Infinity\"" });
                 } else {
                     refuse_subnormal(v)?;
-                    out.push_str(&float_name(v, format!("{v:?}"), format!("{v:e}")));
+                    out.push_str(&float_name(v));
                 }
             }
             (JsonTypeNode::Decimal(_, scale), VariantRef::Decimal(u, _)) => {

@@ -2687,7 +2687,7 @@ pub fn guava_round_to_i32_half_up(x: f64) -> Result<i32, UdfValueError> {
     } else {
         Err(plain_arithmetic_error(format!(
             "rounded value is out of range for input {} and rounding mode HALF_UP",
-            float_name(x, format!("{x:?}"), format!("{x:e}"))
+            float_name(x)
         )))
     }
 }
@@ -2711,7 +2711,7 @@ pub fn guava_round_to_i64_half_up(x: f64) -> Result<i64, UdfValueError> {
     } else {
         Err(plain_arithmetic_error(format!(
             "rounded value is out of range for input {} and rounding mode HALF_UP",
-            float_name(x, format!("{x:?}"), format!("{x:e}"))
+            float_name(x)
         )))
     }
 }

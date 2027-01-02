@@ -332,47 +332,9 @@ pub fn float32_name(v: f32) -> String {
     text
 }
 
-pub fn float_name(value: f64, plain: String, scientific: String) -> String {
-    if value.is_infinite() {
-        return if value.is_sign_negative() { "-Infinity" } else { "Infinity" }.into();
-    }
-    if value != 0.0
-        && !(1e-3..1e7).contains(&value.abs())
-        && let Some((mantissa, exponent)) = scientific.split_once('e')
-    {
-        // Java 17 prints at least two significant digits and excludes
-        // decimal strings exactly halfway to either neighboring double.
-        if !mantissa.contains('.') && value.abs() == f64::from_bits(1) {
-            return format!("{value:.1E}");
-        }
-        // FloatingDecimal's exact-integer fast path drops insignificant
-        // low decimal digits before formatting the significand.
-        let power = ((value.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-        if (52..=62).contains(&power) {
-            return integer_scientific(value, power, 53);
-        }
-        if let Ok(n @ 16..=37) = exponent.parse::<u32>()
-            && let Ok(m) = mantissa.replace('.', "").parse::<i128>()
-            && let Some(shift) = n.checked_sub(mantissa.split_once('.').map_or(0, |(_, d)| d.len() as u32))
-            && let Some(decimal) = m.checked_mul(10i128.pow(shift))
-        {
-            let distance = decimal.abs_diff(value as i128);
-            let half_ulp = (value.abs().next_up() - value.abs()) / 2.0;
-            if distance > 0 && distance as f64 == half_ulp {
-                let short = format!("{value:.15E}");
-                let (digits, _) = short.split_once('E').unwrap();
-                if digits.trim_end_matches('0').trim_end_matches('.') != mantissa
-                    && short.parse::<f64>() == Ok(value)
-                {
-                    return short;
-                }
-                return format!("{value:.16E}");
-            }
-        }
-        let suffix = if mantissa.contains('.') { "" } else { ".0" };
-        return format!("{mantissa}{suffix}E{exponent}");
-    }
-    plain
+/// Java 17 `Double.toString`, as Spark 4.3 prints a DOUBLE on the reference JVM.
+pub fn float_name(value: f64) -> String {
+    super::java_double::java_double_to_string(value)
 }
 
 fn format_spark_key(v: VariantRef<'_>, key_is_float32: bool) -> String {
@@ -389,7 +351,7 @@ fn format_spark_key(v: VariantRef<'_>, key_is_float32: bool) -> String {
             } else if f == 0.0 {
                 "0.0".into()
             } else {
-                float_name(f, format!("{f:?}"), format!("{f:e}"))
+                float_name(f)
             }
         }
         VariantRef::Decimal(val, scale) => {

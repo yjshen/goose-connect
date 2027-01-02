@@ -465,6 +465,7 @@ fn without_params(e: Expr, params: &[Id]) -> Expr {
 
 /// A check of a higher-order call that Spark only runs in `CheckAnalysis`, after the whole
 /// plan is resolved.
+#[derive(Clone)]
 struct Deferred {
     error: Status,
     /// A collection argument failed its check, so Spark leaves the call unresolved.
@@ -480,7 +481,7 @@ struct Deferred {
 /// arguments of every higher-order call before anything else. The binder stops at its first
 /// error instead, so that error only stands where no call it has not reached could change
 /// the answer; every order that is not proven is refused.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Checks {
     deferred: Option<Deferred>,
     /// Changes whenever the binder moves on to another operator.
@@ -757,7 +758,7 @@ impl Binder<'_> {
                 return Err(plain_analysis("INVALID_EXTRACT_BASE_FIELD_TYPE", [quoted(&sql), sql_type(&x.ty)]));
             }
             let map = matches!(x.ty, T::Map(..));
-            x = extract_field(x, &sql, field, &self.rules.ctx)?;
+            x = extract_field(x, &sql, field, &self.rules.ctx).map_err(aggregate::lambda_stage)?;
             sql = if map { format!("{sql}[{field}]") } else { format!("{sql}.{field}") };
         }
         Ok((sql, x))

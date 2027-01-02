@@ -264,6 +264,7 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "CANNOT_PARSE_TIMESTAMP" => (Some("22007"), "<message>. Use <func> to tolerate invalid input string and return NULL instead.", &["message", "func"]),
         "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Filter expression <filter> of type <type> is not a boolean.", &["sqlExpr", "filter", "type"]),
         "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <paramIndex> parameter requires the <requiredType> type, however <inputSql> has the type <inputType>.", &["sqlExpr", "paramIndex", "requiredType", "inputSql", "inputType"]),
+        "SEED_EXPRESSION_IS_UNFOLDABLE" => (Some("42K08"), "The seed expression <seedExpr> of the expression <exprWithSeed> must be foldable.", &["seedExpr", "exprWithSeed"]),
         "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the input <inputName> should be a foldable <inputType> expression; however, got <inputExpr>.", &["sqlExpr", "inputName", "inputType", "inputExpr"]),
         "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the left and right operands of the binary operator have incompatible types (<left> and <right>).", &["sqlExpr", "left", "right"]),
         "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: the binary operator requires the input type <inputType>, not <actualDataType>.", &["sqlExpr", "inputType", "actualDataType"]),
@@ -739,6 +740,17 @@ pub(crate) fn decode_error_info(s: &Status) -> (String, String, Vec<(String, Str
     let mut metadata: Vec<_> = info.metadata.into_iter().collect();
     metadata.sort();
     (info.reason, info.domain, metadata)
+}
+
+/// `(exception class, error class, SQLSTATE, message parameters)` of a wire error.
+#[cfg(test)]
+pub(crate) fn decode_error_full(s: Status) -> (String, String, String, BTreeMap<String, String>) {
+    let mut info = tests::decode(s);
+    let params = serde_json::from_str(&info.metadata.remove("messageParameters").unwrap_or_else(|| "{}".into()))
+        .expect("messageParameters is a string map");
+    let class = info.metadata.remove("errorClass").unwrap_or_default();
+    let state = info.metadata.remove("sqlState").unwrap_or_default();
+    (info.reason, class, state, params)
 }
 
 #[cfg(test)]

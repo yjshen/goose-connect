@@ -43,10 +43,10 @@ use crate::lower_plan::lower_read_to_plan;
 use crate::sources::{self, EvidenceMap};
 use crate::spark_kernels::spark_udf_registry;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "gc-wave2-{prefix}-{}-{}",
@@ -57,7 +57,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -111,14 +111,14 @@ impl Drop for HttpServerGuard {
     }
 }
 
-struct DistributedCluster {
+pub(super) struct DistributedCluster {
     server: HttpServerGuard,
     worker_addrs: Vec<String>,
     _workers: Vec<WorkerNode>,
 }
 
 impl DistributedCluster {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let registry = spark_udf_registry();
         let mut cfg = ControlPlaneConfig {
             num_threads: 2,
@@ -173,7 +173,7 @@ impl DistributedCluster {
         resp.json::<Value>().await.expect("decode job record")
     }
 
-    async fn execute_and_assert_two_workers(
+    pub(super) async fn execute_and_assert_two_workers(
         &self,
         envelope: &goose_plan::PlanEnvelope,
         label: &str,
@@ -217,12 +217,12 @@ impl DistributedCluster {
         exec.batches
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.server.stop().await;
     }
 }
 
-fn open_embedded_db() -> Arc<Database> {
+pub(super) fn open_embedded_db() -> Arc<Database> {
     Database::open(
         ":memory:",
         DatabaseOptions::new()
@@ -233,7 +233,7 @@ fn open_embedded_db() -> Arc<Database> {
     .expect("open embedded Database")
 }
 
-fn analyze_sql(sql: &str, ansi: bool) -> Result<Read, tonic::Status> {
+pub(super) fn analyze_sql(sql: &str, ansi: bool) -> Result<Read, tonic::Status> {
     let plan = crate::from_sql::parse_query(sql)?;
     let mut settings = HashMap::new();
     settings.insert(
@@ -293,7 +293,7 @@ fn eval_embedded_result_tz(
     Ok((read, batches))
 }
 
-fn eval_embedded_result(
+pub(super) fn eval_embedded_result(
     db: &Arc<Database>,
     sql: &str,
     ansi: bool,
@@ -363,7 +363,7 @@ fn assert_spark_error(
     );
 }
 
-fn col_str(batches: &[RecordBatch], col: usize) -> Vec<Option<String>> {
+pub(super) fn col_str(batches: &[RecordBatch], col: usize) -> Vec<Option<String>> {
     let mut out = Vec::new();
     for b in batches {
         let a = b.column(col);
@@ -737,7 +737,7 @@ fn wave2_sql_clauses_shifts_named_args_and_randn_parity() {
     assert_spark_error(&db, "SELECT GEO '(10,-6)'", true, "UNSUPPORTED_TYPED_LITERAL", "0A000");
 }
 
-fn write_wave2_parquet(dir: &Path, filename: &str, ids: &[i64]) {
+pub(super) fn write_wave2_parquet(dir: &Path, filename: &str, ids: &[i64]) {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", ArrowType::Int64, false),
         ArrowField::new("grp", ArrowType::Utf8, false),

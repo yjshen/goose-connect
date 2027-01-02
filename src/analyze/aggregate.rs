@@ -1,6 +1,7 @@
 //! Bind one SELECT at a time. The binder's output remains the input scope
 //! until every grouped expression and private aggregate has been resolved.
 use super::*;
+use super::higher_order::Checks;
 
 #[derive(Default, PartialEq)]
 enum Clause {
@@ -26,6 +27,9 @@ pub(super) struct Grouping {
     plan_id: Option<i64>,
     key_inputs: std::collections::HashSet<Id>,
     from_group_by_all: bool,
+    /// The first aggregate with a nondeterministic argument. CheckAnalysis reports it
+    /// (`assertValidAggregation`) after every expression error of the aggregate's operator.
+    nondeterministic: Option<String>,
 }
 
 // Tuple arguments exist only while binding this SELECT. Each filter can
@@ -376,7 +380,219 @@ fn present(args: &[Expr], ctx: &Ctx) -> Result<Expr> {
     Func::And.bind(vec![present(l, ctx)?, present(r, ctx)?], ctx)
 }
 
+fn check_deterministic(g: &mut Grouping) -> Result<()> {
+    match g.nondeterministic.take() {
+        Some(label) => Err(analysis("AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION", [format!("\"{label}\"")])),
+        None => Ok(()),
+    }
+}
+
+/// An error the analyzer's `FunctionResolution` raises (arity, named arguments, aggregate
+/// FILTER, a builder's foldability check), before CheckAnalysis. An unknown function name is
+/// refused at that point too: Spark may fail to resolve it (`UNRESOLVED_ROUTINE`), so no held
+/// error hides it.
+pub(super) fn resolution_error(e: &Status) -> bool {
+    [
+        "[WRONG_NUM_ARGS",
+        "[NAMED_PARAMETERS_NOT_SUPPORTED]",
+        "[UNEXPECTED_POSITIONAL_ARGUMENT]",
+        "[DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.",
+        "[REQUIRED_PARAMETER_NOT_FOUND]",
+        "[UNRECOGNIZED_PARAMETER_NAME]",
+        "[INVALID_AGGREGATE_FILTER.",
+        "[NON_FOLDABLE_ARGUMENT]",
+        "UNIMPLEMENTED [U-function-name]",
+        // An arity Connect cannot report as Spark's `WRONG_NUM_ARGS` (`abs(1, 2)`).
+        "UNIMPLEMENTED [U-argument-count]",
+    ]
+    .iter()
+    .any(|p| e.message().starts_with(p))
+}
+
+/// An error a constant argument raises while Spark evaluates it to resolve its call
+/// (`RandStr.checkInputDataTypes` casts its length): after `FunctionResolution`, but before
+/// every CheckAnalysis error.
+fn eval_error(e: &Status) -> bool {
+    ["[CAST_INVALID_INPUT]", "[CAST_OVERFLOW]", "[DIVIDE_BY_ZERO]", "[ARITHMETIC_OVERFLOW]"]
+        .iter()
+        .any(|p| e.message().starts_with(p))
+}
+
+/// An error `ResolveLambdaVariables` or `ResolveHigherOrderFunctions` raises: after
+/// `FunctionResolution` has resolved every call of the operator, but before any constant
+/// argument is evaluated (`randstr('bad')`).
+fn lambda_error(e: &Status) -> bool {
+    e.metadata().contains_key(LAMBDA_STAGE)
+        || [
+            "[INVALID_LAMBDA_FUNCTION_CALL.NUM_ARGS_MISMATCH]",
+            "[INVALID_LAMBDA_FUNCTION_CALL.DUPLICATE_ARG_NAMES]",
+            "[INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION]",
+        ]
+        .iter()
+        .any(|p| e.message().starts_with(p))
+}
+
+const LAMBDA_STAGE: &str = "goose-lambda-stage";
+
+/// Marks a lambda parameter's field error (`x -> x.g`), which `ResolveLambdaVariables` raises:
+/// its message is the same as a later phase's (`named_struct('a', 1).b`, `x -> x['g']`).
+pub(super) fn lambda_stage(mut e: Status) -> Status {
+    e.metadata_mut().insert(LAMBDA_STAGE, tonic::metadata::MetadataValue::from_static("1"));
+    e
+}
+
+/// Spark's phase of an analysis error: `FunctionResolution` or a Connect refusal (4), lambda
+/// resolution (3), a resolution-time evaluation (2), a missing struct field (1), CheckAnalysis
+/// (0). A missing field wins over every CheckAnalysis error, in any item order.
+fn rank(e: &Status) -> u8 {
+    if resolution_error(e) || e.message().starts_with("UNIMPLEMENTED [U-") {
+        4
+    } else if lambda_error(e) {
+        3
+    } else if eval_error(e) {
+        2
+    } else {
+        u8::from(e.message().starts_with("[FIELD_NOT_FOUND]"))
+    }
+}
+
+/// The error Spark reports of two, `first` being the earlier one: a later phase's loses.
+pub(super) fn pick(first: Status, second: Status) -> Status {
+    if rank(&second) > rank(&first) { second } else { first }
+}
+
+/// Records `e` in a deferral slot unless the slot's error comes first.
+pub(super) fn hold(slot: &mut Option<Status>, e: Status) {
+    *slot = Some(match slot.take() {
+        Some(h) => pick(h, e),
+        None => e,
+    });
+}
+
+/// The error of a SELECT item after an earlier item's held error (`hold_check_error`): only an
+/// error of an earlier phase comes before the held one. A later item's refusal does not: Spark
+/// reports the earlier item's error unless the refused item fails in `FunctionResolution`.
+pub(super) fn after_held(held: Option<Status>, e: Status) -> Status {
+    match held {
+        Some(h) if !resolution_error(&e) && e.message().starts_with("UNIMPLEMENTED [U-") => h,
+        Some(h) => pick(h, e),
+        None => e,
+    }
+}
+
+/// `FunctionResolution`'s aggregate FILTER checks, for window aggregates too: a
+/// nondeterministic filter first, then a non-BOOLEAN one, both plain `AnalysisException`s.
+pub(super) fn check_filter(x: &Expr, text: &str) -> Result<()> {
+    if x.produces_draw() {
+        return Err(plain_analysis("INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC", [format!("\"{text}\"")]));
+    }
+    if x.ty != T::Boolean {
+        return Err(plain_analysis("INVALID_AGGREGATE_FILTER.NOT_BOOLEAN", [format!("\"{text}\"")]));
+    }
+    Ok(())
+}
+
 impl Binder<'_> {
+    /// Binds with `rand` / `randn` seed errors deferred (`random::bind`), returning the first
+    /// one. Spark raises those in CheckAnalysis, after `FunctionResolution` has checked an
+    /// aggregate's FILTER.
+    pub(super) fn defer_random<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> (Result<R>, Option<Status>) {
+        let outer = self.random_errors.replace(None);
+        let result = f(self);
+        let deferred = std::mem::replace(&mut self.random_errors, outer).flatten();
+        (result, deferred)
+    }
+
+    /// Runs `f` with `rand` / `randn` seed errors deferred. The first one is handed to an
+    /// enclosing scope, together with the result of `f`, so a later item's resolution error
+    /// still wins there; without one it is returned. An error of `f` itself comes first only
+    /// if `FunctionResolution` or lambda resolution raises it (`rank`), or if it is a Connect
+    /// refusal, which no Spark error of an unproved query may hide; CheckAnalysis would report the
+    /// earlier seed error before any other.
+    pub(super) fn deferring<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        match self.defer_random(f) {
+            (Err(e), _) if rank(&e) >= 3 => Err(e),
+            (result, Some(d)) if let Some(slot) = &mut self.random_errors => {
+                hold(slot, d);
+                result
+            }
+            (Err(e), Some(d)) => Err(pick(d, e)),
+            (_, Some(d)) => Err(d),
+            (result, None) => result,
+        }
+    }
+
+    /// Binds `items` in order, the order in which CheckAnalysis checks them: a seed error is
+    /// deferred as by `deferring` only while no earlier item has failed, and otherwise comes
+    /// after that item's error (`lag(randstr(-1), rand(id))`).
+    pub(super) fn bind_in_order<I, R>(
+        &mut self,
+        items: impl IntoIterator<Item = I>,
+        mut f: impl FnMut(&mut Self, I) -> Result<R>,
+    ) -> Result<Vec<R>> {
+        self.deferring(|this| {
+            let mut error = None;
+            let mut out = Vec::new();
+            for item in items {
+                let (result, seed) = this.defer_random(|t| f(t, item));
+                if let Some(s) = seed {
+                    match (&error, &mut this.random_errors) {
+                        (None, Some(slot)) => hold(slot, s),
+                        _ => hold(&mut error, s),
+                    }
+                }
+                match result {
+                    Ok(v) => out.push(v),
+                    Err(e) => hold(&mut error, e),
+                }
+            }
+            error.map_or(Ok(out), Err)
+        })
+    }
+
+    /// Holds a SELECT item's `checkInputDataTypes` error (`randstr(-1)`), lambda error or
+    /// resolution-time evaluation error (`randstr('bad')`) in the enclosing `deferring` scope, as
+    /// a seed error is: Spark raises the first in CheckAnalysis, and the others after
+    /// `FunctionResolution` has resolved every item (`rand(1, 2)` in a later item wins). So is an
+    /// unresolved column, which CheckAnalysis reports in item order (`missing, rand(1, 2)` gives
+    /// `WRONG_NUM_ARGS`, `randstr(-1), missing` the range error), and a missing struct field
+    /// (`missing, named_struct('a', 1).b, rand(1, 2)`). Returns whether it is held.
+    /// `stop` keeps the higher-order checks as they were at the first unresolved column
+    /// (`stop_at_unresolved`).
+    pub(super) fn hold_check_error(&mut self, e: &Status, stop: &mut Option<Checks>) -> bool {
+        let m = e.message();
+        let column = m.starts_with("[UNRESOLVED_COLUMN.");
+        let held = column || rank(e) == 1 || m.starts_with("[DATATYPE_MISMATCH.") || eval_error(e) || lambda_error(e);
+        match &mut self.random_errors {
+            Some(slot) if held => {
+                hold(slot, e.clone());
+                if column && stop.is_none() {
+                    *stop = Some(self.hof.clone());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Binding goes on past an unresolved column only for a later item's error of an earlier
+    /// phase. A SELECT list that fails with `e`, of no earlier phase, fails as if binding had
+    /// stopped at the column: the higher-order checks are restored to `stop`, so a call reached
+    /// since cannot make the order unproven (`nosuch, (SELECT transform(1, x -> x))` gives
+    /// `UNRESOLVED_COLUMN`).
+    pub(super) fn stop_at_unresolved(&mut self, stop: Option<Checks>, e: &Status) {
+        if let Some(checks) = stop
+            && rank(e) == 0
+        {
+            self.hof = checks;
+        }
+    }
+
+    /// Whether an enclosing `deferring` scope holds a seed error, so the query fails anyway.
+    fn seed_error_pending(&self) -> bool {
+        self.random_errors.as_ref().is_some_and(Option::is_some)
+    }
+
     fn push_aggregate(
         &mut self,
         keys: Items,
@@ -627,69 +843,82 @@ impl Binder<'_> {
         if value_args.iter().any(contains) {
             return Err(analysis("NESTED_AGGREGATE_FUNCTION", []));
         }
-        let mut labels = vec![];
-        let mut inputs = vec![];
-        if func == AggFunc::Count && matches!(value_args, [E::Star { target: None, plan_id: None }]) {
-            if *distinct {
-                return Err(unsupported("distinct-call", "COUNT(DISTINCT *)"));
+        let (func, labels, mut inputs, filter) = self.deferring(|this| {
+            let mut labels = vec![];
+            let mut inputs = vec![];
+            if func == AggFunc::Count && matches!(value_args, [E::Star { target: None, plan_id: None }]) {
+                if *distinct {
+                    return Err(unsupported("distinct-call", "COUNT(DISTINCT *)"));
+                }
+                func = AggFunc::CountStar;
+                labels.push("1".into());
+            } else {
+                for arg in value_args {
+                    let (label, mut x) = match this.bind_expr(arg, None) {
+                        Ok(v) => v,
+                        // The aggregate stays unresolved, so `FunctionResolution` skips its FILTER
+                        // checks, but it has resolved the functions inside the FILTER first.
+                        Err(e) => {
+                            if rank(&e) < 4
+                                && let Some(pred) = filter
+                                && !contains(pred)
+                                && !contains_window(pred)
+                                && let (Err(f), _) = this.defer_random(|t| t.expr(pred))
+                            {
+                                return Err(pick(e, f));
+                            }
+                            return Err(e);
+                        }
+                    };
+                    labels.push(label);
+                    // Use the scalar Spark parser, including its ANSI and hex-float
+                    // handling. Implicit casts never enter the display name.
+                    if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
+                        && x.ty == T::String
+                    {
+                        x = types::implicit_cast(x, &T::Double, &this.rules.ctx)?;
+                    }
+                    if is_first_last && x.fallible() {
+                        return Err(unsupported("first-last", "fallible first/last input"));
+                    }
+                    if matches!(func, AggFunc::Min | AggFunc::Max) && types::contains_map(&x.ty) {
+                        return Err(analysis(
+                            "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+                            [
+                                format!("\"{name}({})\"", labels.last().cloned().unwrap_or_default()),
+                                format!("`{name}`"),
+                                format!("\"{}\"", types::spark_sql_type(&x.ty)),
+                            ],
+                        ));
+                    }
+                    if types::contains_calendar_interval(&x.ty) {
+                        return Err(unsupported("type", "INTERVAL in an aggregate"));
+                    }
+                    if *distinct && !groupable_key_type(&x.ty) && x.ty != T::Null {
+                        return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
+                    }
+                    if !g.map_sort_replacements.is_empty() {
+                        x = replace_map_sort_expr(x, &g.map_sort_replacements)?;
+                    }
+                    inputs.push(x);
+                }
             }
-            func = AggFunc::CountStar;
-            labels.push("1".into());
-        } else {
-            for arg in value_args {
-                let (label, mut x) = self.bind_expr(arg, None)?;
-                labels.push(label);
-                // Use the scalar Spark parser, including its ANSI and hex-float
-                // handling. Implicit casts never enter the display name.
-                if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::TrySum | AggFunc::TryAvg)
-                    && x.ty == T::String
-                {
-                    x = types::implicit_cast(x, &T::Double, &self.rules.ctx)?;
+            let filter = match filter {
+                Some(pred) if contains(pred) || contains_window(pred) => {
+                    return Err(unsupported("agg-filter", "aggregate or window in FILTER"));
                 }
-                if is_first_last && x.fallible() {
-                    return Err(unsupported("first-last", "fallible first/last input"));
+                Some(pred) => {
+                    let (text, x) = this.expr(pred)?;
+                    check_filter(&x, &text)?;
+                    Some((text, x))
                 }
-                if matches!(func, AggFunc::Min | AggFunc::Max) && types::contains_map(&x.ty) {
-                    return Err(analysis(
-                        "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
-                        [
-                            format!("\"{name}({})\"", labels.last().cloned().unwrap_or_default()),
-                            format!("`{name}`"),
-                            format!("\"{}\"", types::spark_sql_type(&x.ty)),
-                        ],
-                    ));
-                }
-                if types::contains_calendar_interval(&x.ty) {
-                    return Err(unsupported("type", "INTERVAL in an aggregate"));
-                }
-                if *distinct && !groupable_key_type(&x.ty) && x.ty != T::Null {
-                    return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
-                }
-                if !g.map_sort_replacements.is_empty() {
-                    x = replace_map_sort_expr(x, &g.map_sort_replacements)?;
-                }
-                inputs.push(x);
-            }
-        }
+                None => None,
+            };
+            Ok((func, labels, inputs, filter))
+        })?;
         let prefix = if *distinct { "DISTINCT " } else { "" };
         let mut label = format!("{name}({prefix}{})", labels.join(", "));
-        if inputs.iter().any(Expr::produces_draw) {
-            return Err(analysis(
-                "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
-                [format!("\"{label}\"")],
-            ));
-        }
-        let filter = if let Some(pred) = filter {
-            if contains(pred) || contains_window(pred) {
-                return Err(unsupported("agg-filter", "aggregate or window in FILTER"));
-            }
-            let (text, mut x) = self.expr(pred)?;
-            if x.produces_draw() {
-                return Err(analysis("INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC", [format!("\"{text}\"")]));
-            }
-            if x.ty != T::Boolean {
-                return Err(analysis("INVALID_AGGREGATE_FILTER.NOT_BOOLEAN", [format!("\"{text}\"")]));
-            }
+        let filter = if let Some((text, mut x)) = filter {
             if !g.map_sort_replacements.is_empty() {
                 x = replace_map_sort_expr(x, &g.map_sort_replacements)?;
             }
@@ -698,6 +927,10 @@ impl Binder<'_> {
         } else {
             None
         };
+        // A deferred seed error leaves an unseeded stand-in draw, which is no error of its own.
+        if !self.seed_error_pending() && inputs.iter().any(Expr::produces_draw) {
+            g.nondeterministic.get_or_insert_with(|| label.clone());
+        }
         if tuple {
             let tuple = match &mut g.tuple {
                 None => g.tuple.insert(TupleCount { args: inputs, counts: vec![] }),
@@ -742,7 +975,9 @@ impl Binder<'_> {
         if function(name).is_none() {
             return Err(unknown());
         }
-        let (label, _) = self.aggregate_slot(e, &mut Grouping::default())?;
+        let mut g = Grouping::default();
+        let (label, _) = self.aggregate_slot(e, &mut g)?;
+        check_deterministic(&mut g)?;
         let sql = match &args[0] {
             E::Column { name: parts, plan_id } => {
                 let column = self.column(parts, *plan_id)?.ok_or_else(unknown)?;
@@ -1082,13 +1317,20 @@ impl Binder<'_> {
         let prev_allow_window = self.allow_window;
         let prev_pending_windows = std::mem::take(&mut self.pending_windows);
         self.allow_window = select.iter().any(window::contains);
+        let (mut held, mut stop) = (None, None);
         for e in &select {
             let res = self.scoped_expr(e, Some(&mut g));
             let (label, x) = match res {
                 Ok(v) => v,
+                Err(err) if self.hold_check_error(&err, &mut stop) => {
+                    hold(&mut held, err);
+                    continue;
+                }
                 Err(err) => {
                     self.allow_window = prev_allow_window;
                     self.pending_windows = prev_pending_windows;
+                    let err = after_held(held, err);
+                    self.stop_at_unresolved(stop, &err);
                     return Err(err);
                 }
             };
@@ -1111,7 +1353,13 @@ impl Binder<'_> {
             g.output.push(a);
         }
         self.allow_window = prev_allow_window;
+        if let Some(err) = held {
+            self.pending_windows = prev_pending_windows;
+            self.stop_at_unresolved(stop, &err);
+            return Err(err);
+        }
         let extracted_windows = std::mem::replace(&mut self.pending_windows, prev_pending_windows);
+        check_deterministic(&mut g)?;
         if g.output.is_empty() {
             return Err(unsupported("empty-project", "empty aggregate output"));
         }
@@ -1198,6 +1446,7 @@ impl Binder<'_> {
                 self.forbid_subquery = prev_forbid;
             }
         }
+        check_deterministic(&mut g)?;
         if !pre_map_sorts.is_empty() {
             self.ops.push(Op::Let(Binding::Project(pre_map_sorts)));
         }

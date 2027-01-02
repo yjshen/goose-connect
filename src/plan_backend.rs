@@ -48,6 +48,8 @@ mod wave1_tests;
 #[cfg(test)]
 mod wave2_tests;
 #[cfg(test)]
+mod random_suite_tests;
+#[cfg(test)]
 mod wave3_tests;
 
 use std::sync::Arc;

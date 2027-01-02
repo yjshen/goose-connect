@@ -1,6 +1,7 @@
 //! Spark scalar semantics. Each signature binds the physical template and
 //! argument evaluation order together, before any plan rewrites.
 use crate::ir::{DataType as T, Literal};
+use crate::spark_kernels::Number;
 use crate::logical::*;
 use crate::types::implicit_cast as cast;
 use crate::types::{common_type, is_fractional, is_integral, is_numeric};
@@ -130,6 +131,8 @@ pub enum Func {
     Upper,
     Uuid,
     Randn,
+    Uniform,
+    RandStr,
     BitwiseAnd,
     BitwiseOr,
     BitwiseXor,
@@ -421,6 +424,8 @@ const fn scalar(
             | Func::Locate
             | Func::SortArray => (arity, arity + 1),
             Func::Rand | Func::Randn => (0, 1),
+            Func::Uniform => (2, 3),
+            Func::RandStr => (1, 2),
             Func::UnixTimestamp | Func::MakeYmInterval => (0, 2),
             Func::MakeDtInterval => (0, 4),
             Func::MakeInterval => (0, 7),
@@ -472,6 +477,15 @@ const fn scalar(
                 ConstSpec::Positions(&[(0, ConstRole::Literal(Need::SparkLiteral))])
             }
             Func::Rand | Func::Randn => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
+            Func::Uniform => ConstSpec::Positions(&[
+                (0, ConstRole::Literal(Need::LoweringRequired)),
+                (1, ConstRole::Literal(Need::LoweringRequired)),
+                (2, ConstRole::Seed(Need::SparkLiteral)),
+            ]),
+            Func::RandStr => ConstSpec::Positions(&[
+                (0, ConstRole::Literal(Need::LoweringRequired)),
+                (1, ConstRole::Seed(Need::SparkLiteral)),
+            ]),
             Func::Cast | Func::FromJson => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
             Func::HigherOrder => ConstSpec::TailFrom(0, ConstRole::TargetType),
             _ => ConstSpec::None,
@@ -483,13 +497,17 @@ const fn scalar(
             _ => InputSpec::Custom,
         },
         stability: match id {
-            Func::Rand | Func::Randn | Func::Uuid => Stability::Volatile,
+            Func::Rand | Func::Randn | Func::Uniform | Func::RandStr | Func::Uuid => Stability::Volatile,
             Func::CurrentTimestamp | Func::CurrentDate | Func::LocalTimestamp | Func::UnixTimestamp => {
                 Stability::Stable
             }
             _ => Stability::Immutable,
         },
-        state: if matches!(id, Func::Rand | Func::Randn) { StateKind::OrderedStream } else { StateKind::None },
+        state: if matches!(id, Func::Rand | Func::Randn | Func::Uniform | Func::RandStr) {
+            StateKind::OrderedStream
+        } else {
+            StateKind::None
+        },
         positional: matches!(id, Func::Uuid),
         // Opt in only functions with a literal result when all children are literals.
         can_fold: matches!(
@@ -1493,6 +1511,8 @@ const TABLE: &[FuncDef] = {
         scalar(bind_case_convert, F::Upper, "upper", 1, true, Always, Never, &[]),
         scalar(bind_uuid, F::Uuid, "uuid", 0, false, Always, Never, &[]),
         scalar(bind_randn, F::Randn, "randn", 0, false, Always, Never, &[]),
+        scalar(bind_uniform, F::Uniform, "uniform", 2, false, Always, Never, &[]),
+        scalar(bind_randstr, F::RandStr, "randstr", 1, false, Always, Never, &[]),
         scalar(bind_bitwise_bin, F::BitwiseAnd, "&", 2, true, StrictRight, Never, &[]),
         scalar(bind_bitwise_bin, F::BitwiseOr, "|", 2, true, StrictRight, Never, &[]),
         scalar(bind_bitwise_bin, F::BitwiseXor, "^", 2, true, StrictRight, Never, &[]),
@@ -1637,9 +1657,6 @@ pub enum Tpl {
     Cast(Box<Tpl>, T, bool),
     Case(Box<Tpl>, Box<Tpl>, Box<Tpl>),
     Raise(SparkErrorSite, Vec<Tpl>),
-    // The default engine has no seed argument for random(). Use a
-    // deterministic sample indexed by seed and source ordinal until E1.
-    Seeded(i64),
 }
 
 impl Tpl {
@@ -1654,7 +1671,7 @@ impl Tpl {
                 Fn(_, a) | Raise(_, a) => a.iter().any(|x| x.any(check)),
                 Case(c, a, b) => c.any(check) || a.any(check) || b.any(check),
                 Neg(x) | Cast(x, ..) | Post(x, _) => x.any(check),
-                Lit(_) | Seeded(_) | Arg(_) => false,
+                Lit(_) | Arg(_) => false,
             }
     }
 
@@ -1699,7 +1716,7 @@ impl Tpl {
                 b.uses(counts, def)?;
             }
             Neg(x) | Cast(x, ..) | Post(x, _) => x.uses(counts, def)?,
-            Lit(_) | Seeded(_) => {}
+            Lit(_) => {}
         }
         Ok(())
     }
@@ -2914,7 +2931,9 @@ fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Exp
             );
             true
         }
-        (T::Date, i) if is_integral(i) && mode == Mode::Legacy => return Ok(Expr::null(t.clone())),
+        (T::Date, i) if is_integral(i) && mode == Mode::Legacy => {
+            return null_call_with(Func::Cast.definition(), vec![x], params, ctx, t.clone(), NullArgs::Evaluated);
+        }
         (T::Date, i) if is_integral(i) => {
             return Err(analysis(
                 "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
@@ -2954,7 +2973,9 @@ fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Exp
             };
             body = Arg(0).post("IS NULL").branch(Lit(Literal::Null(t.clone())), checked(arg, t, failure));
         } else {
-            if mode == Mode::Legacy && x.ty != T::String {
+            // An input that is always NULL (`ceil(NULL, 1)`) has nothing to narrow.
+            let always_null = matches!(&x.kind, Kind::Call(b, _) if is_null_body(b));
+            if mode == Mode::Legacy && x.ty != T::String && !always_null {
                 return Err(unsupported("legacy-narrowing", "legacy narrowing"));
             }
             nullable = true;
@@ -3105,13 +3126,8 @@ impl FuncDef {
                 ConstRole::TargetType => {
                     return Err(Status::internal("cast target must be supplied by analysis"));
                 }
-                ConstRole::Seed(_) => {
-                    p.seed = Some(match x.kind {
-                        Kind::Lit(Literal::Int(v)) => v.into(),
-                        Kind::Lit(Literal::Long(v)) => v,
-                        _ => return Err(unsupported("seed", "non-literal random seed")),
-                    })
-                }
+                // `analyze::random` folds and validates every seed before binding.
+                ConstRole::Seed(_) => return Err(Status::internal("random seed must be bound by analysis")),
                 ConstRole::Literal(need) => match &x.kind {
                     Kind::Lit(l) => p.literals.push((i, l.clone())),
                     _ if need == Need::LoweringOptional => continue,
@@ -3210,6 +3226,13 @@ impl FuncDef {
                         | Func::Cast
                         | Func::Hour
                         | Func::HigherOrder
+                        | Func::UnixTimestamp
+                        | Func::ToUnixTimestamp
+                        | Func::ToDate
+                        | Func::ToTimestamp
+                        | Func::TryToTimestamp
+                        | Func::DateFormat
+                        | Func::RegexpReplace
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -3338,12 +3361,12 @@ fn bind_convert(_: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     bind_cast(a.remove(0), &t, params, ctx)
 }
 
+// Seeded draws, and every `randn` / `uniform` / `randstr`, lower to `spark.random_stream@1`
+// by function id; `RANDOM_STREAM` only names that template. Unseeded `rand()` stays native.
+const RANDOM_STREAM: &str = "spark_random_stream";
+
 fn bind_rand(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    let body = match params.seed {
-        Some(s) if cfg!(feature = "e1") => Fn("spark_rand", vec![Lit(Literal::Long(s))]),
-        Some(s) => Seeded(s),
-        None => Fn("random", vec![]),
-    };
+    let body = Fn(if params.seed.is_some() { RANDOM_STREAM } else { "random" }, vec![]);
     d.finish(a, params, T::Double, false, ctx, body, false)
 }
 
@@ -3688,10 +3711,8 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                     return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
                 }
                 if !a[0].fallible() && !a[1].fallible() {
-                    return Ok(Expr::null(T::DayTimeInterval(
-                        crate::ir::DayTimeField::Hour,
-                        crate::ir::DayTimeField::Second,
-                    )));
+                    let ty = T::DayTimeInterval(crate::ir::DayTimeField::Hour, crate::ir::DayTimeField::Second);
+                    return null_call(d, a, params, ctx, ty);
                 }
                 for x in &mut a {
                     if x.ty == T::Null {
@@ -3706,7 +3727,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                 }
                 let prec = (*p).max(6);
                 if !a[0].fallible() && !a[1].fallible() {
-                    return Ok(Expr::null(T::Time(prec)));
+                    return null_call(d, a, params, ctx, T::Time(prec));
                 }
                 // The NULL is an `INTERVAL DAY TO SECOND` (`DayTimeIntervalType.DEFAULT`).
                 let i = usize::from(a[0].ty == T::Null);
@@ -3804,7 +3825,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                     && !a[0].fallible()
                     && !a[1].fallible()
                 {
-                    return Ok(Expr::null(iv_ty));
+                    return null_call(d, a, params, ctx, iv_ty);
                 }
                 for x in &mut a {
                     if x.ty == T::Null {
@@ -3852,7 +3873,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                     )?;
                 } else if a[1].ty == T::Null {
                     if is_null_lit(&a[1]) && !a[0].fallible() && !a[1].fallible() {
-                        return Ok(Expr::null(ret_ty));
+                        return null_call(d, a, params, ctx, ret_ty);
                     }
                     a[1] = cast(take(&mut a[1]), &T::Double, ctx)?;
                 }
@@ -3891,7 +3912,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                     )?;
                 } else if a[1].ty == T::Null {
                     if is_null_lit(&a[1]) && !a[0].fallible() && !a[1].fallible() {
-                        return Ok(Expr::null(ret_ty));
+                        return null_call(d, a, params, ctx, ret_ty);
                     }
                     a[1] = cast(take(&mut a[1]), &T::Double, ctx)?;
                 }
@@ -3931,7 +3952,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                     && !a[0].fallible()
                     && !a[1].fallible()
                 {
-                    return Ok(Expr::null(T::Long));
+                    return null_call(d, a, params, ctx, T::Long);
                 }
                 for x in &mut a {
                     if x.ty == T::Null {
@@ -4305,7 +4326,7 @@ pub(crate) fn literal_sql(l: &Literal) -> Result<String> {
                 types::decimal_str(*value, *scale)
             }
         }
-        Literal::Double(v) => crate::spark_kernels::float_name(*v, format!("{v:?}"), format!("{v:e}")),
+        Literal::Double(v) => crate::spark_kernels::float_name(*v),
         Literal::Float(v) => crate::spark_kernels::float32_name(*v),
         _ => types::literal(l)?.name,
     })
@@ -4438,6 +4459,124 @@ fn mismatch_sql(sql_expr: String, x: &Expr, index: usize, required: &str) -> Sta
 fn take(x: &mut Expr) -> Expr {
     std::mem::replace(x, Expr::null(T::Null))
 }
+
+/// How Spark treats the arguments of a call that is always NULL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullArgs {
+    /// `NullPropagation` (a null-intolerant call with a NULL literal child), a `Literal(null)`
+    /// replacement, or a call that never evaluates its arguments (`RoundBase.eval` with a NULL
+    /// scale, see `check_null_scale`): the body reads no argument.
+    Folded,
+    /// The call evaluates its arguments first (`ToTimestamp.eval` for a STRING input with a
+    /// NULL pattern, legacy `Cast` of a DATE to an integral type).
+    Evaluated,
+}
+
+/// A call whose result is always NULL. Spark keeps the call through analysis, so unless every
+/// argument is foldable, deterministic and infallible and NullPropagation derives the NULL, the
+/// bound call stays: seed foldability, constant argument (`check_fallible_parts`) and aggregate
+/// determinism checks still see its arguments. A `Folded` call can still fail when Spark
+/// evaluates it during analysis, since `NullPropagation` only runs later. Its body reads its
+/// argument when Spark evaluates it and the argument can fail; otherwise the body is a NULL
+/// literal and `simplify` folds the call after analysis.
+fn null_call_with(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx, ty: T, how: NullArgs) -> Result<Expr> {
+    let evaluated = how == NullArgs::Evaluated;
+    let inert = a.iter().all(|x| x.spark_foldable() && !x.produces_draw() && !x.fallible());
+    // Only a NULL that NullPropagation derives may become a NULL literal here. Any other stays
+    // a call (`propagates` is false for it): Spark folds it only in ConstantFolding, which
+    // evaluates its parent's other arguments too (`(1 DIV 0) + round(1, NULL)` and
+    // `(1 DIV 0) + unix_timestamp('x', NULL)` fail).
+    if inert && !evaluated && propagates_def(d.id, &params) {
+        return Ok(Expr::null(ty));
+    }
+    let body = if evaluated && !inert {
+        // Every `Evaluated` call has exactly one argument.
+        if a.len() != 1 {
+            return Err(Status::internal("null call reads one argument"));
+        }
+        null_after(&ty)
+    } else {
+        null(&ty)
+    };
+    let mut x = template_call(d, a, params, ctx, ty, body)?;
+    // `simplify` folds a NULL body over foldable arguments (a seed `unix_timestamp('x', NULL)`).
+    if let Kind::Call(b, args) = &mut x.kind
+        && is_null_body(b)
+    {
+        Arc::make_mut(b).foldable = args.iter().all(Expr::foldable);
+    }
+    Ok(x)
+}
+
+fn null_call(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx, ty: T) -> Result<Expr> {
+    null_call_with(d, a, params, ctx, ty, NullArgs::Folded)
+}
+
+/// Marks a call bound with a NULL constant argument (a pattern, a position) that only
+/// ConstantFolding made NULL (`IF(true, NULL, 'yyyy')`): NullPropagation cannot fold the call.
+pub const CONSTANT_NULL: &str = "constant_null";
+
+/// The functions that may be bound with a `CONSTANT_NULL` argument.
+pub fn marks_constant_null(id: Func) -> bool {
+    matches!(
+        id,
+        Func::DateFormat
+            | Func::RegexpReplace
+            | Func::UnixTimestamp
+            | Func::ToUnixTimestamp
+            | Func::ToDate
+            | Func::ToTimestamp
+            | Func::TryToTimestamp
+    )
+}
+
+fn propagates_def(id: Func, params: &Params) -> bool {
+    // `RoundBase` (`round`, `bround`, and `ceil` / `floor` with a scale) is not
+    // `NullIntolerant`, nor is `GetTimestamp` / `ToUnixTimestamp` / `UnixTimestamp`, which
+    // `to_date`, `to_timestamp` and `to_unix_timestamp` become.
+    let round_base = matches!(id, Func::Round | Func::BRound)
+        || matches!(id, Func::Ceil | Func::Floor) && !params.literals.is_empty();
+    let timestamp = matches!(
+        id,
+        Func::ToDate | Func::ToTimestamp | Func::TryToTimestamp | Func::ToUnixTimestamp | Func::UnixTimestamp
+    );
+    !round_base && !timestamp && !params.options.iter().any(|(k, _)| k == CONSTANT_NULL)
+}
+
+/// Whether Spark's NullPropagation folds this call when an argument is a NULL literal, without
+/// evaluating the others.
+pub fn propagates(b: &Bound) -> bool {
+    b.null_intolerant && propagates_def(b.def.id, &b.params)
+}
+
+/// A nullable call whose infallible `body` lowers as a template (see `lowers_by_template`).
+fn template_call(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx, ty: T, body: Tpl) -> Result<Expr> {
+    let mut x = d.finish(a, params, ty, true, ctx, body, false)?;
+    // The body never fails (`interval div NULL` is not a `Quotient` that can).
+    if let Kind::Call(b, _) = &mut x.kind {
+        std::sync::Arc::make_mut(b).fallible = false;
+    }
+    Ok(x)
+}
+
+/// Reads the argument, then gives NULL.
+fn null_after(ty: &T) -> Tpl {
+    Arg(0).post("IS NULL").branch(null(ty), null(ty))
+}
+
+/// Whether a bound call is a `null_call` whose body evaluates no argument.
+pub fn is_null_body(b: &Bound) -> bool {
+    matches!(b.body, Tpl::Lit(Literal::Null(_)))
+}
+
+/// Whether a bound call comes from `template_call`, so it lowers by its body rather than by
+/// its function (a `to_date` with a NULL pattern has no pattern to compile).
+pub fn lowers_by_template(b: &Bound) -> bool {
+    is_null_body(b)
+        || b.inputs.len() == 1 && b.body == null_after(&b.ret)
+        || matches!(b.def.id, Func::ToTimestamp | Func::TryToTimestamp) && b.body == Arg(0)
+}
+
 fn constant(params: &Params) -> Result<Option<&Literal>> {
     Ok(params.literals.first().map(|(_, l)| l))
 }
@@ -4531,7 +4670,7 @@ fn bind_round(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
         _ => t.clone(),
     };
     let Some(n) = scale else {
-        return Ok(Expr::null(ty));
+        return null_call(d, a, params, ctx, ty);
     };
     let ansi = ctx.mode == Mode::Ansi;
     let digits = Lit(Literal::Int(n));
@@ -5072,7 +5211,7 @@ fn bind_time_cast(x: Expr, t: &T, params: Params, mode: Mode, ctx: &Ctx) -> Resu
                 Kind::Lit(Literal::Long(v)) => v.to_string(),
                 Kind::Lit(Literal::Float(v)) => crate::spark_kernels::float32_name(*v),
                 Kind::Lit(Literal::Double(v)) => {
-                    crate::spark_kernels::float_name(*v, format!("{v:?}"), format!("{v:e}"))
+                    crate::spark_kernels::float_name(*v)
                 }
                 _ => types::spark_sql_type(&x.ty),
             };
@@ -5100,7 +5239,7 @@ fn bind_make_time(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
         return Err(mismatch(d.name, &a[2], 2, "DECIMAL(16,6)"));
     }
     if a.iter().any(|x| x.ty == T::Null) && a.iter().all(|x| !x.fallible()) {
-        return Ok(Expr::null(T::Time(6)));
+        return null_call(d, a, params, ctx, T::Time(6));
     }
     for i in 0..2 {
         if a[i].ty != T::Int {
@@ -5149,7 +5288,7 @@ fn bind_time_trunc(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         _ => return Err(mismatch(d.name, &a[1], 1, "TIME")),
     };
     if (a[0].ty == T::Null || a[1].ty == T::Null) && a.iter().all(|x| !x.fallible()) {
-        return Ok(Expr::null(ret));
+        return null_call(d, a, params, ctx, ret);
     }
     if a[0].ty == T::Null {
         a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
@@ -5183,7 +5322,7 @@ fn bind_time_diff(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
         }
     }
     if a.iter().any(|x| x.ty == T::Null) && a.iter().all(|x| !x.fallible()) {
-        return Ok(Expr::null(T::Long));
+        return null_call(d, a, params, ctx, T::Long);
     }
     if a[0].ty == T::Null {
         a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
@@ -5280,7 +5419,12 @@ fn bind_to_time(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> 
     // Spark ToTime extends ExpectsInputTypes (not ImplicitCastInputTypes):
     // bare NullType in either child is replaced by typed NULL before evaluation / TryEval.
     if a[0].ty == T::Null || (a.len() == 2 && a[1].ty == T::Null) {
-        return Ok(Expr::null(T::Time(6)));
+        for x in &mut a {
+            if x.ty == T::Null {
+                *x = Expr::null(T::String);
+            }
+        }
+        return null_call(d, a, params, ctx, T::Time(6));
     }
     // Spark TryToTime wraps ToTime in TryEval(ToTime(...)), covering fallible child expressions.
     if is_try && a.iter().any(|x| x.fallible()) {
@@ -5386,15 +5530,20 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     }
     let fmt = match constant(&params)? {
         None => return cast(a.remove(0), &T::Date, ctx),
-        Some(Literal::String(f)) => f.clone(),
-        Some(Literal::Null(_)) => return Ok(Expr::null(T::Date)),
+        Some(Literal::String(f)) => Some(f.clone()),
+        Some(Literal::Null(_)) => None,
         Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
     };
+    // `GetTimestamp` reads the pattern only for a STRING input, after evaluating it.
     match a[0].ty {
         T::String => {}
-        T::Null => return cast(a.remove(0), &T::Date, ctx),
+        T::Null => {}
         _ => return Err(unsupported("to-date-input", "to_date input type")),
     }
+    // `GetTimestamp` is not null-intolerant: a NULL input stays a call too.
+    let Some(fmt) = fmt.filter(|_| a[0].ty != T::Null) else {
+        return null_call_with(d, a, params, ctx, T::Date, NullArgs::Evaluated);
+    };
     // Validate Spark DateTimeFormatter pattern rules first (including SparkUpgradeException).
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
     if compiled.has_zone
@@ -5444,7 +5593,15 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
             );
         }
         Some(Literal::String(f)) => f.clone(),
-        Some(Literal::Null(_)) => return Ok(Expr::null(T::Timestamp)),
+        // `GetTimestamp` reads the pattern only for a STRING input, after evaluating it.
+        Some(Literal::Null(_)) => {
+            return match a[0].ty {
+                // `GetTimestamp` is nullable with a NULL pattern child.
+                T::Timestamp => template_call(d, a, params, ctx, T::Timestamp, Arg(0)),
+                T::String | T::Null => null_call_with(d, a, params, ctx, T::Timestamp, NullArgs::Evaluated),
+                _ => Err(unsupported("to-date-input", "to_timestamp input type with a NULL pattern")),
+            };
+        }
         Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
     };
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
@@ -5452,7 +5609,9 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         return Err(unsupported("datetime-pattern", "unsupported to_timestamp pattern field"));
     }
     if a[0].ty == T::Null {
-        return Ok(Expr::null(T::Timestamp));
+        // As in `unix_timestamp`: `GetTimestamp` is not null-intolerant.
+        a[0] = Expr::null(T::Null);
+        return null_call(d, a, params, ctx, T::Timestamp);
     }
     if a[0].ty == T::Timestamp {
         return Ok(a.remove(0));
@@ -5480,16 +5639,30 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
     d.finish(a, params, T::Timestamp, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), true)
 }
 
+/// `ToTimestamp.nullable`: any child under ANSI (the pattern is one, as it was before the
+/// optimizer folded it), always otherwise.
+fn date_input_nullable(x: &Expr, params: &Params, ctx: &Ctx) -> bool {
+    ctx.mode != Mode::Ansi
+        || x.nullable
+        || matches!(params.literals.first(), Some((_, Literal::Null(_))))
+        || params.options.iter().any(|(k, _)| k == "nullable_pattern")
+}
+
 fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
     if a.is_empty() {
         return Expr::lit(Literal::Long(ctx.now.div_euclid(1_000_000)));
     }
     if a[0].ty == T::Null {
-        return Ok(Expr::null(T::Long));
+        // `ExpectsInputTypes` replaces the NULL input with a literal, and the call stays:
+        // `UnixTimestamp` is not null-intolerant.
+        a[0] = Expr::null(T::Null);
+        return null_call(d, a, params, ctx, T::Long);
     }
     // Spark UnixTimestamp ignores the format argument (even NULL) when input is Date or Timestamp.
-    if a[0].ty == T::Timestamp {
-        let nullable = a[0].nullable;
+    // `ToTimestamp.eval` divides the epoch microseconds of either timestamp type, so a
+    // TIMESTAMP_NTZ reads its wall clock as UTC.
+    if matches!(a[0].ty, T::Timestamp | T::TimestampNtz) {
+        let nullable = date_input_nullable(&a[0], &params, ctx);
         return d.finish(
             a,
             params,
@@ -5502,7 +5675,7 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
     }
     if a[0].ty == T::Date {
         a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
-        let nullable = a[0].nullable;
+        let nullable = date_input_nullable(&a[0], &params, ctx);
         return d.finish(
             a,
             params,
@@ -5519,12 +5692,16 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
             "yyyy-MM-dd HH:mm:ss".to_string()
         }
         Some(Literal::String(f)) => f.clone(),
-        Some(Literal::Null(_)) => return Ok(Expr::null(T::Long)),
+        // Evaluated first, then the NULL pattern gives NULL.
+        Some(Literal::Null(_)) if a[0].ty == T::String => {
+            return null_call_with(d, a, params, ctx, T::Long, NullArgs::Evaluated);
+        }
+        Some(Literal::Null(_)) => return Err(pattern_input_mismatch(d.name, &a[0], &params, UNIX_TS_INPUT)),
         Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
     };
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
     if a[0].ty != T::String {
-        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+        return Err(pattern_input_mismatch(d.name, &a[0], &params, UNIX_TS_INPUT));
     }
     // An era refusal takes precedence over the zone one, as in `to_timestamp` and `to_date`.
     if crate::spark_kernels::has_era_field(&compiled) {
@@ -5545,15 +5722,48 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
         crate::spark_kernels::ParseDtReturnKind::UnixSeconds,
         "`try_to_timestamp`",
     )?;
-    let nullable = !ansi || a[0].nullable;
+    let nullable = date_input_nullable(&a[0], &params, ctx);
     // `long overflow` and the zone and pattern refusals are raised in every mode.
     d.finish(a, params, T::Long, nullable, ctx, Fn("spark_parse_dt_pattern", vec![Arg(0)]), true)
+}
+
+const UNIX_TS_INPUT: &str = "(\"STRING\" or \"DATE\" or \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")";
+const DATE_FORMAT_INPUT: &str = "(\"TIMESTAMP\" or \"TIME\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")";
+
+/// An input type error of a call whose pattern `extract` moved into `params`: `sqlExpr` still
+/// lists the pattern, as Spark's does.
+fn pattern_input_mismatch(what: &str, input: &Expr, params: &Params, required: &str) -> Status {
+    let mut args = vec![input.clone()];
+    if let Some((_, l)) = params.literals.first() {
+        match Expr::lit(l.clone()) {
+            Ok(x) => args.push(x),
+            Err(e) => return e,
+        }
+    }
+    mismatch_call(what, &args, 0, required)
 }
 
 fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     let fmt = match constant(&params)? {
         Some(Literal::String(f)) => f.clone(),
-        Some(Literal::Null(_)) => return Ok(Expr::null(T::String)),
+        // `ImplicitCastInputTypes` checks the input and casts a STRING to TIMESTAMP before
+        // the NULL pattern can fold the call, and a constant argument check evaluates that cast.
+        Some(Literal::Null(_)) => {
+            match a[0].ty {
+                // A literal that converts in the session zone cannot fail, and the pattern
+                // ignores the value. The zone matters: a wall clock near the range's end
+                // overflows in one zone and not in another.
+                T::String
+                    if matches!(&a[0].kind, Kind::Lit(Literal::String(s))
+                        if crate::spark_kernels::resolve_spark_zone(&ctx.tz).is_some_and(|z| {
+                            matches!(crate::spark_kernels::parse_spark_timestamp_str_checked(s, z, Ok(ctx.now)), Ok(Some(_)))
+                        })) => {}
+                T::String => a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?,
+                T::Null | T::Date | T::Timestamp | T::TimestampNtz | T::Time(..) => {}
+                _ => return Err(pattern_input_mismatch(d.name, &a[0], &params, DATE_FORMAT_INPUT)),
+            }
+            return null_call(d, a, params, ctx, T::String);
+        }
         _ => return Err(unsupported("datetime-pattern", "non-string date_format pattern")),
     };
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, false);
@@ -5561,8 +5771,17 @@ fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> 
         return Err(crate::spark_kernels::PatternError::UnsupportedLength.into_status());
     }
     if a[0].ty == T::Null {
-        if !a[0].fallible() {
+        if is_null_lit(&a[0]) {
             return Ok(Expr::null(T::String));
+        }
+        // Any other NULL input (`IF(true, NULL, NULL)`, a column) folds only in ConstantFolding
+        // or at run time, so the call stays.
+        if !a[0].fallible() {
+            let mut params = params;
+            if !params.options.iter().any(|(k, _)| k == CONSTANT_NULL) {
+                params.options.push((CONSTANT_NULL.into(), "1".into()));
+            }
+            return null_call(d, a, params, ctx, T::String);
         }
         // Cast fallible NullType via String -> Timestamp so physical Int32 -> Utf8 ->
         // spark_cast_str_to_timestamp evaluates the child without hitting Int32 -> TimestampMicros.
@@ -5602,7 +5821,7 @@ fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> 
         a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
     }
     if !matches!(a[0].ty, T::Date | T::Timestamp | T::TimestampNtz) {
-        return Err(mismatch(d.name, &a[0], 0, "TIMESTAMP"));
+        return Err(pattern_input_mismatch(d.name, &a[0], &params, DATE_FORMAT_INPUT));
     }
     if compiled.is_ok() {
         let encoded = crate::spark_kernels::DateFormatPayload {
@@ -6251,7 +6470,7 @@ fn bind_regexp_replace(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
     }
     if let Some(pos_lit) = constant(&params)? {
         let Some(pos) = eval_regexp_replace_pos(pos_lit, ctx.mode == Mode::Ansi)? else {
-            return Ok(Expr::null(T::String));
+            return null_call(d, a, params, ctx, T::String);
         };
         if pos <= 0 {
             return Err(analysis(
@@ -6425,11 +6644,84 @@ fn bind_uuid(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr
 }
 
 fn bind_randn(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    let body = match params.seed {
-        Some(seed) => Seeded(seed),
-        None => Fn("spark_randn", vec![]),
+    d.finish(a, params, T::Double, false, ctx, Fn(RANDOM_STREAM, vec![]), false)
+}
+
+/// `uniform(min, max[, seed])` with constant endpoints in `params.literals`; the analyzer
+/// has already lowered NULL endpoints to a typed NULL.
+fn bind_uniform(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let [(0, min), (1, max)] = params.literals.as_slice() else {
+        return Err(Status::internal("uniform endpoints"));
     };
-    d.finish(a, params, T::Double, false, ctx, body, false)
+    let ty = uniform_shape(min)
+        .zip(uniform_shape(max))
+        .and_then(|(min, max)| crate::spark_kernels::uniform_type(&min, &max).ok())
+        .and_then(|t| from_number_type(&t))
+        .ok_or_else(|| Status::internal("uniform endpoints"))?;
+    // Connect marks a NULL endpoint's result nullable where Spark reports `nullable = false`.
+    let null = uniform_endpoints(&params).is_none();
+    d.finish(a, params, ty, null, ctx, Fn(RANDOM_STREAM, vec![]), false)
+}
+
+/// The constant `(min, max)` endpoints of a bound `uniform`; `None` for a NULL endpoint.
+pub fn uniform_endpoints(params: &Params) -> Option<(Number, Number)> {
+    match params.literals.as_slice() {
+        [(0, min), (1, max)] => Some((uniform_number(min)?, uniform_number(max)?)),
+        _ => None,
+    }
+}
+
+/// A `uniform` endpoint for `Uniform.dataType`: a NULL endpoint is a zero of its type, and a
+/// NullType one is implicitly cast to DOUBLE.
+pub fn uniform_shape(l: &Literal) -> Option<Number> {
+    let Literal::Null(t) = l else { return uniform_number(l) };
+    uniform_number(&match t {
+        T::Null | T::Double => Literal::Double(0.0),
+        T::Float => Literal::Float(0.0),
+        T::Byte => Literal::Byte(0),
+        T::Short => Literal::Short(0),
+        T::Int => Literal::Int(0),
+        T::Long => Literal::Long(0),
+        T::Decimal(precision, scale) => Literal::Decimal { value: 0, precision: *precision, scale: *scale },
+        _ => return None,
+    })
+}
+
+/// A non-NULL numeric literal as a `uniform` endpoint.
+pub fn uniform_number(l: &Literal) -> Option<Number> {
+    Some(match l {
+        Literal::Byte(v) => Number::I8 { v: *v },
+        Literal::Short(v) => Number::I16 { v: *v },
+        Literal::Int(v) => Number::I32 { v: *v },
+        Literal::Long(v) => Number::I64 { v: *v },
+        Literal::Float(v) => Number::F32 { bits: v.to_bits() },
+        Literal::Double(v) => Number::F64 { bits: v.to_bits() },
+        Literal::Decimal { value, precision, scale } => {
+            Number::Decimal { unscaled: value.to_string(), precision: *precision, scale: *scale }
+        }
+        _ => return None,
+    })
+}
+
+pub fn from_number_type(t: &goose_types::DataType) -> Option<T> {
+    use goose_types::DataType as D;
+    Some(match t {
+        D::Int8 => T::Byte,
+        D::Int16 => T::Short,
+        D::Int32 => T::Int,
+        D::Int64 => T::Long,
+        D::Float32 => T::Float,
+        D::Float64 => T::Double,
+        D::Decimal(p, s) => T::Decimal(*p, *s),
+        _ => return None,
+    })
+}
+
+fn bind_randstr(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !matches!(params.literals.as_slice(), [(0, Literal::Int(n))] if *n >= 0) {
+        return Err(Status::internal("randstr length"));
+    }
+    d.finish(a, params, T::String, false, ctx, Fn(RANDOM_STREAM, vec![]), false)
 }
 
 fn bind_bitwise_bin(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
@@ -8571,7 +8863,7 @@ fn bind_bround(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resul
         _ => t.clone(),
     };
     let Some(n) = scale else {
-        return Ok(Expr::null(ty));
+        return null_call(d, a, params, ctx, ty);
     };
     // Spark `RoundBase`: negative-scale Decimal throws NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION
     // in BOTH ANSI and legacy; ANSI negative-scale Integral throws ARITHMETIC_OVERFLOW.
@@ -8602,7 +8894,9 @@ fn bind_ceil_floor(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                 let ns = 18i64.min(i64::from(n));
                 ((least + ns).min(38) as u8, ns as i8)
             };
-            return Ok(Expr::null(T::Decimal(out_p, out_s)));
+            // `RoundBase` is not null-intolerant: only ConstantFolding makes it NULL, and it
+            // evaluates the parent's other arguments (`(1 DIV 0) + ceil(NULL, 1)` fails).
+            return null_call(d, a, params, ctx, T::Decimal(out_p, out_s));
         } else if a[0].ty == T::Null {
             a[0] = cast(take(&mut a[0]), &T::Decimal(38, 18), ctx)?;
             (38u8, 18i8, false)

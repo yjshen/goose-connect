@@ -473,12 +473,92 @@ fn eval_lag_lead_offset(e: &Expr, call_sql: &str, arg_sql: &str) -> Result<i32> 
 }
 
 impl Binder<'_> {
+    /// Binds PARTITION BY and ORDER BY against the current stage scope.
+    fn bind_window_spec(
+        &mut self,
+        spec: &ir::WindowSpec,
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(Vec<String>, Vec<Expr>, Vec<String>, Vec<WindowSortKey>)> {
+        // Every key resolves, so a later key's resolution error
+        // (`PARTITION BY randstr(-1) ORDER BY rand(1, 2)`) wins over an earlier one's check, and
+        // an earlier key's check error over a later one's seed error.
+        let partition = spec.partition.iter().map(|p| (p, "PARTITION BY"));
+        let keys = partition.chain(spec.order.iter().map(|o| (&o.expr, "ORDER BY")));
+        let mut keys = self.bind_in_order(keys, |this, (e, what)| {
+            let (lbl, x) = this.scoped_expr(e, group.as_deref_mut())?;
+            if !aggregate::key_type(&x.ty) && x.ty != T::Null {
+                return Err(unsupported("window-call", format!("unsupported window {what} type")));
+            }
+            Ok((lbl, x))
+        })?;
+        let order = keys.split_off(spec.partition.len());
+        let (part_labels, partition) = keys.into_iter().unzip();
+        let (order_labels, order) = spec
+            .order
+            .iter()
+            .zip(order)
+            .map(|(o, (lbl, x))| {
+                let first = o.nulls_first.unwrap_or(!o.desc);
+                let dir = if o.desc { "DESC" } else { "ASC" };
+                let nulls = if first { "NULLS FIRST" } else { "NULLS LAST" };
+                (format!("{lbl} {dir} {nulls}"), WindowSortKey { expr: x, desc: o.desc, first })
+            })
+            .unzip();
+        Ok((part_labels, partition, order_labels, order))
+    }
+
+    /// A window aggregate's argument. When it fails, the aggregate stays unresolved and
+    /// `FunctionResolution` skips its FILTER checks, but it has resolved the functions inside
+    /// the FILTER first, so an error of an earlier phase there comes first, as for a plain
+    /// aggregate.
+    fn window_agg_arg(
+        &mut self,
+        a: &E,
+        filter: Option<&E>,
+        mut group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        match self.scoped_expr(a, group.as_deref_mut()) {
+            Err(e) if let Some(f) = filter && !contains(f) && !aggregate::contains(f) => {
+                match self.defer_random(|t| t.scoped_expr(f, group.as_deref_mut())) {
+                    (Err(fe), _) => Err(aggregate::pick(e, fe)),
+                    _ => Err(e),
+                }
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn bind_window_expr(
         &mut self,
         function: &E,
         spec: &ir::WindowSpec,
         sql_ignore_nulls: Option<bool>,
+        group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, ExtractedWindow)> {
+        // CheckAnalysis checks the window function before its spec, so a seed error in the spec
+        // waits for the function: it is deferred once the function has bound.
+        let mut spec_seed = None;
+        match (self.bind_window_call(function, spec, sql_ignore_nulls, group, &mut spec_seed), spec_seed) {
+            // A spec seed error is CheckAnalysis' (rank 0), so the function's own error wins.
+            (Err(e), Some(_)) => Err(e),
+            (Ok(v), Some(s)) => match &mut self.random_errors {
+                Some(slot) => {
+                    aggregate::hold(slot, s);
+                    Ok(v)
+                }
+                None => Err(s),
+            },
+            (result, None) => result,
+        }
+    }
+
+    fn bind_window_call(
+        &mut self,
+        function: &E,
+        spec: &ir::WindowSpec,
+        sql_ignore_nulls: Option<bool>,
         mut group: Option<&mut aggregate::Grouping>,
+        spec_seed: &mut Option<Status>,
     ) -> Result<(String, ExtractedWindow)> {
         if contains(function)
             || spec.partition.iter().any(contains)
@@ -493,33 +573,89 @@ impl Binder<'_> {
             return Err(unsupported("window-call", "DISTINCT in window function"));
         }
 
-        // Bind partition_by and order_by against the current stage scope.
-        let mut part_labels = Vec::with_capacity(spec.partition.len());
-        let mut partition = Vec::with_capacity(spec.partition.len());
-        for p in &spec.partition {
-            let (lbl, x) = self.scoped_expr(p, group.as_deref_mut())?;
-            if !aggregate::key_type(&x.ty) && x.ty != T::Null {
-                return Err(unsupported("window-call", "unsupported window PARTITION BY type"));
-            }
-            part_labels.push(lbl);
-            partition.push(x);
-        }
-
-        let mut order_labels = Vec::with_capacity(spec.order.len());
-        let mut order = Vec::with_capacity(spec.order.len());
-        for o in &spec.order {
-            let (lbl, x) = self.scoped_expr(&o.expr, group.as_deref_mut())?;
-            if !aggregate::key_type(&x.ty) && x.ty != T::Null {
-                return Err(unsupported("window-call", "unsupported window ORDER BY type"));
-            }
-            let first = o.nulls_first.unwrap_or(!o.desc);
-            let dir = if o.desc { "DESC" } else { "ASC" };
-            let nulls = if first { "NULLS FIRST" } else { "NULLS LAST" };
-            order_labels.push(format!("{lbl} {dir} {nulls}"));
-            order.push(WindowSortKey { expr: x, desc: o.desc, first });
-        }
-
         let canon = name.to_ascii_lowercase();
+        let is_agg_window = matches!(canon.as_str(), "count" | "min" | "max" | "sum" | "avg" | "mean");
+        if filter.is_some() && !is_agg_window {
+            return Err(unsupported("agg-filter", "FILTER on non-aggregate window function"));
+        }
+        // `FunctionResolution` resolves a `lag` / `lead` only once its arguments are, so an
+        // argument's error (`lag(randstr(-1), ..)`) comes before the arity, which it checks
+        // after the window spec's functions.
+        let (arg_error, arity) = if matches!(canon.as_str(), "lag" | "lead") && args.len() > 4 {
+            // Every argument resolves, so a later argument's resolution error
+            // (`lag(randstr(-1), rand(1, 2), ..)`) wins over an earlier one's check.
+            let bound =
+                self.bind_in_order(args, |this, a| this.scoped_expr(a, group.as_deref_mut()).map(drop));
+            match bound {
+                Err(e) => (Some(e), None),
+                Ok(_) => (
+                    None,
+                    Some(crate::errors::plain_analysis(
+                        "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                        [
+                            format!("`{canon}`"),
+                            "[0, 1, 2, 3, 4]".into(),
+                            args.len().to_string(),
+                            "https://spark.apache.org/docs/latest".into(),
+                        ],
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+        let (bound, seed) = self.defer_random(|this| this.bind_window_spec(spec, group.as_deref_mut()));
+        let (part_labels, partition, order_labels, order) = match bound {
+            Ok(bound) => {
+                if let Some(a) = arg_error.or(arity) {
+                    return Err(a);
+                }
+                *spec_seed = seed;
+                bound
+            }
+            Err(e) => {
+                let e = match seed {
+                    Some(d) => aggregate::pick(d, e),
+                    None => e,
+                };
+                if let Some(a) = arg_error {
+                    return Err(aggregate::pick(a, e));
+                }
+                if let Some(a) = arity {
+                    return Err(aggregate::pick(e, a));
+                }
+                // Spark resolves the window function (its arguments, then an aggregate's FILTER)
+                // before the window spec, and CheckAnalysis checks them in the same order. So the
+                // function's error comes first unless only the spec's is a resolution error or a
+                // refusal.
+                // Every argument resolves in order, and a FILTER too, as in `window_agg_arg`.
+                let mut first = self
+                    .bind_in_order(args.iter().filter(|a| !matches!(a, E::Star { .. })), |this, a| {
+                        this.scoped_expr(a, group.as_deref_mut()).map(drop)
+                    })
+                    .err();
+                match (filter, first) {
+                    (Some(f), None) => {
+                        first = self
+                            .scoped_expr(f, group.as_deref_mut())
+                            .and_then(|(flbl, fx)| aggregate::check_filter(&fx, &flbl))
+                            .err();
+                    }
+                    (Some(f), Some(a)) if !contains(f) && !aggregate::contains(f) => {
+                        first = Some(match self.defer_random(|t| t.scoped_expr(f, group.as_deref_mut())) {
+                            (Err(fe), _) => aggregate::pick(a, fe),
+                            _ => a,
+                        });
+                    }
+                    (_, a) => first = a,
+                }
+                return Err(match first {
+                    Some(a) => aggregate::pick(a, e),
+                    None => e,
+                });
+            }
+        };
+
         let require_order = |wf_name: &str, wf_expr: &str| -> Result<()> {
             if order.is_empty() {
                 return Err(analysis(
@@ -528,24 +664,6 @@ impl Binder<'_> {
                 ));
             }
             Ok(())
-        };
-
-        let is_agg_window = matches!(canon.as_str(), "count" | "min" | "max" | "sum" | "avg" | "mean");
-        if filter.is_some() && !is_agg_window {
-            return Err(unsupported("agg-filter", "FILTER on non-aggregate window function"));
-        }
-
-        let bound_filter = if let Some(f_expr) = filter {
-            let (flbl, fx) = self.scoped_expr(f_expr, group.as_deref_mut())?;
-            if fx.ty != T::Boolean {
-                return Err(analysis("INVALID_AGGREGATE_FILTER.NOT_BOOLEAN", [flbl]));
-            }
-            if fx.produces_draw() || place::seeded(&fx) {
-                return Err(analysis("INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC", [flbl]));
-            }
-            Some((flbl, fx))
-        } else {
-            None
         };
 
         let mut func_label: String;
@@ -668,7 +786,13 @@ impl Binder<'_> {
                 if args.is_empty() || args.len() > 4 {
                     return Err(unsupported("window-call", format!("{canon} takes 1 to 4 arguments")));
                 }
-                let (val_lbl, val_expr) = self.scoped_expr(&args[0], group.as_deref_mut())?;
+                // Every argument resolves before the call, so a later argument's resolution
+                // error (`lag(randstr(-1), rand(1, 2))`) wins over an earlier one's check, which
+                // wins over a later one's seed error, and the offset is read only once all of
+                // them have resolved.
+                let bound = self.bind_in_order(args, |this, a| this.scoped_expr(a, group.as_deref_mut()))?;
+                let mut bound = bound.into_iter();
+                let (val_lbl, val_expr) = bound.next().expect("lag / lead has a value");
                 if types::contains_timestamp_nanos(&val_expr.ty) {
                     return Err(unsupported("type", "nanosecond timestamp window function argument"));
                 }
@@ -676,22 +800,18 @@ impl Binder<'_> {
                     return Err(unsupported("window-call", format!("unsupported {canon} value type")));
                 }
                 let mut offset: i32 = 1;
-                if let Some(off_e) = args.get(1) {
-                    let (off_lbl, off_x) = self.scoped_expr(off_e, group.as_deref_mut())?;
+                if let Some((off_lbl, off_x)) = bound.next() {
                     let call_sql = format!("{canon}({val_lbl}, {off_lbl})");
                     offset = eval_lag_lead_offset(&off_x, &call_sql, &off_lbl)?;
                 }
-                let (def_lbl, mut def_expr) = if let Some(def_e) = args.get(2) {
-                    let (dl, dx) = self.scoped_expr(def_e, group.as_deref_mut())?;
-                    (Some(dl), Some(dx))
-                } else {
-                    (None, None)
+                let (def_lbl, mut def_expr) = match bound.next() {
+                    Some((dl, dx)) => (Some(dl), Some(dx)),
+                    None => (None, None),
                 };
-                if let Some(ign_e) = args.get(3) {
+                if let Some((_, ign_x)) = bound.next() {
                     if sql_ignore_nulls.is_some() {
                         return Err(unsupported("window-call", "duplicate ignoreNulls specification"));
                     }
-                    let (_, ign_x) = self.scoped_expr(ign_e, group.as_deref_mut())?;
                     resolved_ignore_nulls = eval_bool_literal(&ign_x)?;
                 }
 
@@ -893,7 +1013,7 @@ impl Binder<'_> {
                         func_label = "count(1)".into();
                     }
                     [a] => {
-                        let (lbl, x) = self.scoped_expr(a, group.as_deref_mut())?;
+                        let (lbl, x) = self.window_agg_arg(a, filter.as_deref(), group.as_deref_mut())?;
                         resolved_func = WindowFunc::Count;
                         func_label = format!("count({lbl})");
                         resolved_args.push(x);
@@ -928,7 +1048,7 @@ impl Binder<'_> {
                 let [a] = args.as_slice() else {
                     return Err(unsupported("window-call", format!("{canon} takes 1 argument")));
                 };
-                let (lbl, x) = self.scoped_expr(a, group.as_deref_mut())?;
+                let (lbl, x) = self.window_agg_arg(a, filter.as_deref(), group.as_deref_mut())?;
                 if !aggregate::key_type(&x.ty) {
                     return Err(unsupported("window-call", format!("unsupported window {canon} type")));
                 }
@@ -963,7 +1083,7 @@ impl Binder<'_> {
                 let [a] = args.as_slice() else {
                     return Err(unsupported("window-call", "sum takes 1 argument"));
                 };
-                let (lbl, x) = self.scoped_expr(a, group.as_deref_mut())?;
+                let (lbl, x) = self.window_agg_arg(a, filter.as_deref(), group.as_deref_mut())?;
                 if matches!(x.ty, T::Decimal(..)) {
                     return Err(unsupported("window-call", "decimal window SUM"));
                 }
@@ -1004,7 +1124,7 @@ impl Binder<'_> {
                 let [a] = args.as_slice() else {
                     return Err(unsupported("window-call", "avg takes 1 argument"));
                 };
-                let (lbl, x) = self.scoped_expr(a, group.as_deref_mut())?;
+                let (lbl, x) = self.window_agg_arg(a, filter.as_deref(), group.as_deref_mut())?;
                 if matches!(x.ty, T::Decimal(..)) {
                     return Err(unsupported("window-call", "decimal window AVG"));
                 }
@@ -1042,9 +1162,16 @@ impl Binder<'_> {
             return Err(unsupported("type", "nanosecond timestamp window function argument"));
         }
 
-        if let Some((flbl, _)) = &bound_filter {
+        // The arguments bind first, as for a plain aggregate: an input error leaves the
+        // aggregate unresolved, and `FunctionResolution` never checks its FILTER.
+        let bound_filter = if let Some(f_expr) = filter {
+            let (flbl, fx) = self.scoped_expr(f_expr, group.as_deref_mut())?;
+            aggregate::check_filter(&fx, &flbl)?;
             func_label = format!("{func_label} FILTER (WHERE {flbl})");
-        }
+            Some((flbl, fx))
+        } else {
+            None
+        };
 
         let mut spec_parts = Vec::new();
         if !part_labels.is_empty() {

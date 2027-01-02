@@ -21,6 +21,7 @@ mod datetime_interval;
 mod decimal;
 mod dt_format;
 mod interval;
+mod java_double;
 mod json;
 mod math;
 mod raise_error;
@@ -42,8 +43,9 @@ pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
     SparkZone, ZoneConvError, is_safe_date_to_ts_day, parse_spark_date_str,
     parse_spark_decimal_str, parse_spark_int_str, parse_spark_timestamp_ntz_str,
-    parse_spark_timestamp_str, parse_spark_timestamp_str_checked, resolve_spark_zone,
-    resolve_spark_zone_exact, safe_date_literal_to_fixed_ts_micros,
+    parse_spark_timestamp_ntz_str_without_zone, parse_spark_timestamp_str,
+    parse_spark_timestamp_str_checked, resolve_spark_zone, resolve_spark_zone_exact,
+    safe_date_literal_to_fixed_ts_micros,
 };
 pub use cast::{
     ParsedTs, days_in_month_civil, is_special_datetime_word, is_unverified_zone_id, java_trim, names_unverified_zone, parse_spark_ts_segments,
@@ -88,7 +90,10 @@ pub use json::{
     NEGATIVE_SCALE_CONF, SchemaOfJsonPayload, ToJsonPayload, infer_json_schema, raw_json_copy_probe,
 };
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
-pub use random::{BarrierPayload, SeedPayload};
+pub use random::{
+    BarrierPayload, Draw, Layout, MAX_RANDSTR_LEN, Number, RandomPayload, SeedPayload, SparkXorShiftRandom,
+    UniformValue, fdlibm_log, uniform_cast, uniform_range_proof, uniform_type,
+};
 pub use regexp::{RegexpTranslateErr, validate_java_regex_pattern};
 pub use string::{
     ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, ToBinaryPayload,

@@ -146,7 +146,9 @@ Every evaluation of an expression on a row produces either a Spark value or `⊥
 - `Empty` registers its typed columns with zero rows and no ordinal. Rule S
   eliminates undemanded work before scheduling. A sort supplies no ordinal
   for seeded draws (`U-seed-source`). Live volatile scan projections would
-  require unbounded materialization and give `U-draw-scan`.
+  require unbounded materialization and give `U-draw-scan`. The single row of
+  a global aggregate, followed only by projections and filters, needs neither:
+  Spark evaluates it in partition 0, so its draws use the one-row stream.
 - GooseDB's `ConstantFolding` never folds `ExternalScalar` (`spark.raise_error`),
   and zero-column scans retain physical row multiplicity (known-empty files lower
   to a zero-row `Values`, non-empty scans project a physical column for row count).

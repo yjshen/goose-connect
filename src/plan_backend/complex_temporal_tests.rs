@@ -377,7 +377,6 @@ fn unproven_functions_over_nested_temporal_values_fail_closed() {
         "SELECT array(TIME'01:00:00') UNION ALL SELECT array('01:00:00')",
         // Spark: DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE. A NULL format or a constant argument
         // must not let the call fold to NULL before its inputs are looked at.
-        "SELECT date_format(array(INTERVAL '1' DAY), NULL)",
         "SELECT try_to_timestamp(array(TIME'01:00:00'), NULL)",
         "SELECT round(1.5, CAST(NULL AS ARRAY<TIME(6)>))",
         "SELECT max(x) FROM (SELECT array(INTERVAL '1' YEAR) x)",

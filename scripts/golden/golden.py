@@ -62,11 +62,19 @@ SHORT_IDS = {
     "PST": "America/Los_Angeles", "SST": "Pacific/Guadalcanal", "VST": "Asia/Ho_Chi_Minh",
     "EST": "-05:00", "MST": "-07:00", "HST": "-10:00",
 }
+# Seeded draws whose Spark value depends on the test session's partition layout
+# (`VALUES` split over two local cores) or the draw position: field, row count, domain.
 SEEDED_GOLDENS = {
-    "g_random_1": ("rand(0)", "double", False),
-    "g_predicate_functions_82": ("between(rand(123), 0.1, 0.2)", "boolean", False),
-    "g_predicate_functions_88": ("(NOT between(rand(123), 0.1, 0.2))", "boolean", False),
+    "g_predicate_functions_82": (("between(rand(123), 0.1, 0.2)", "boolean", False), 1,
+                                 lambda v: type(v) is bool),
+    "g_predicate_functions_88": (("(NOT between(rand(123), 0.1, 0.2))", "boolean", False), 1,
+                                 lambda v: type(v) is bool),
+    "g_random_26": (("result", "int", False), 3, lambda v: type(v) is int and 10 <= v < 20),
+    "g_random_61": (("result", "string", False), 3,
+                    lambda v: type(v) is str and re.fullmatch("[0-9a-zA-Z]{10}", v) is not None),
 }
+# Seeded single-row draws Connect reproduces bit for bit: the exact field and IEEE value.
+EXACT_GOLDENS = {"g_random_1": (["rand(0)", "double", False], 0.7604953758285915)}
 STRICT_ERROR_PARAMS = {"ansiConfig", "config", "sourceType", "targetType", "inputType", "paramIndex"}
 
 
@@ -740,18 +748,15 @@ def compare_seeded(case, actual):
     if not fields or any(len(f) != 3 or not isinstance(f[0], str) or not isinstance(f[1], str)
                          or type(f[2]) is not bool for f in fields):
         raise ValueError("invalid field metadata")
-    expected_field = list(SEEDED_GOLDENS[case["case"]])
+    expected_field, count, valid = SEEDED_GOLDENS[case["case"]]
     schema = "struct<" + ",".join(f"{name}:{typ}" for name, typ, _ in fields) + ">"
-    if fields != [expected_field] or schema != actual["schema"] or case["schema"] != schema:
+    if fields != [list(expected_field)] or schema != actual["schema"] or case["schema"] != schema:
         return "mismatch", None
     rows = actual["rows"]
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) != 1:
+    if (not isinstance(rows, list) or len(rows) != count or len(case["expected"]["rows"]) != count
+            or any(not isinstance(r, list) or len(r) != 1 for r in rows)):
         return "mismatch", None
-    val = rows[0][0]
-    if case["case"] == "g_random_1":
-        ok = type(val) is float and 0.0 <= val < 1.0
-    else:
-        ok = type(val) is bool
+    ok = all(valid(r[0]) for r in rows)
     return ("D8", "D8-seeded-random") if ok else ("mismatch", None)
 
 
@@ -793,6 +798,13 @@ def classify(case, actual, oracles, witness=None):
             return "mismatch", None
         if case.get("case") in SEEDED_GOLDENS:
             return compare_seeded(case, actual)
+        if case.get("case") in EXACT_GOLDENS:
+            field, value = EXACT_GOLDENS[case["case"]]
+            rows = actual["rows"]
+            same = (actual.get("fields") == [field] and isinstance(rows, list) and len(rows) == 1
+                    and isinstance(rows[0], list) and len(rows[0]) == 1
+                    and type(rows[0][0]) is float and rows[0][0].hex() == value.hex())
+            return ("equal" if same and compare_rows(case, actual) == "equal" else "mismatch"), None
         return compare_rows(case, actual), None
     if failure:
         same = (actual["grpc_code"] == "INTERNAL" and actual.get("domain") == "org.apache.spark"

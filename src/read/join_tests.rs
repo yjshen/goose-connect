@@ -190,12 +190,14 @@ fn unproved_joins_fail_closed() {
         let err = run(sql, &[]).expect_err(sql);
         assert!(err.message().starts_with("[DIVIDE_BY_ZERO]"), "{sql}: {err}");
     }
-    check("SELECT * FROM range(2) a JOIN range(2) b ON (10 / 0 = 1) AND FALSE", &[]);
-    // `((...) AND FALSE)` simplifies to FALSE, so `FALSE = (r.id > 0)` matches `r.id = 0` for all `l`.
-    check(
-        "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON ((l.id > 0 AND 1 / 0 = 1) AND FALSE) = (r.id > 0)",
-        &["0", "1", "2"],
-    );
+    // Spark evaluates the foldable left side first (DIVIDE_BY_ZERO); GooseDB would drop it.
+    refused("SELECT * FROM range(2) a JOIN range(2) b ON (10 / 0 = 1) AND FALSE", "constant-fold");
+    // ConstantFolding evaluates `1 / 0` under the AND that does not fold, so Spark fails here
+    // too. Under legacy `((...) AND FALSE)` simplifies to FALSE, so `FALSE = (r.id > 0)`
+    // matches `r.id = 0` for all `l`.
+    let semi = "SELECT l.id FROM range(3) l LEFT SEMI JOIN range(3) r ON ((l.id > 0 AND 1 / 0 = 1) AND FALSE) = (r.id > 0)";
+    refused(semi, "constant-fold");
+    check_with(semi, &[("spark.sql.ansi.enabled", "false")], &["0", "1", "2"]);
     check("SELECT * FROM range(2) a JOIN range(2) b ON a.id + b.id > 0", &["0\t1", "1\t0", "1\t1"]);
     // Single-side fallible INNER JOIN predicates and lossy cast chains now execute cleanly.
     check("SELECT * FROM VALUES (1) a(x) JOIN VALUES ('1') b(s) ON a.x < b.s", &[]);

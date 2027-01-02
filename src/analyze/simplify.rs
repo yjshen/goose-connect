@@ -13,6 +13,119 @@ fn lit(e: &Expr) -> Option<&L> {
 fn null(e: &Expr) -> bool {
     matches!(lit(e), Some(L::Null(_)))
 }
+/// Whether Spark's NullPropagation turns `e` into a NULL literal: a NULL, or a null-intolerant
+/// call over one, or a `coalesce` of only those. Anything else (`IF(true, NULL, NULL)`,
+/// `round(1, NULL)`) becomes NULL only in ConstantFolding, which evaluates its siblings.
+/// `RoundBase` and `GetTimestamp` are not `NullIntolerant` in Spark (`scalar::propagates`).
+/// A reference to a NULL binding counts, as FoldablePropagation inlines it first
+/// (`NULL BETWEEN 1 AND 1 DIV 0`).
+pub(super) fn propagates_null(e: &Expr, aliases: &HashMap<Id, Expr>) -> bool {
+    match &e.kind {
+        Kind::Lit(L::Null(_)) => true,
+        Kind::Ref(id) => aliases.get(id).is_some_and(null),
+        Kind::Call(b, a) if scalar::propagates(b) => a.iter().any(|x| propagates_null(x, aliases)),
+        Kind::Call(b, a) if b.def.id == F::Coalesce => a.iter().all(|x| propagates_null(x, aliases)),
+        _ => false,
+    }
+}
+/// Whether Spark's ConstantFolding evaluates `e` whole: it reads no column, subquery or draw
+/// and holds no `raise_error`. Unlike `spark_constant`, a call Spark only defers until
+/// optimization (`to_date`, `nvl`) counts, but `arrays_zip` and the higher-order functions,
+/// which never override `foldable`, do not: ConstantFolding evaluates their constant parts
+/// instead (`round(size(arrays_zip(array(1 DIV 0))), NULL)` fails).
+pub(super) fn folds_whole(e: &Expr) -> bool {
+    !e.row_dependent() && !e.any(|b| matches!(b.def.id, F::RaiseError | F::ArraysZip | F::HigherOrder))
+}
+
+/// The largest parts of `e` that ConstantFolding evaluates whole (`folds_whole`).
+pub(super) fn constant_parts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if folds_whole(e) {
+        out.push(e);
+        return;
+    }
+    match &e.kind {
+        Kind::Call(_, a) => a.iter().for_each(|x| constant_parts(x, out)),
+        Kind::With(_, value, body) => {
+            constant_parts(value, out);
+            constant_parts(body, out);
+        }
+        Kind::Guard(_, _, x) | Kind::InSubquery { expr: x, .. } => constant_parts(x, out),
+        _ => {}
+    }
+}
+
+/// Whether a constant part of `a`, already simplified, can still fail: ConstantFolding would
+/// evaluate it before a NULL it does not derive in NullPropagation folds its parent.
+fn fallible_constant_part(a: &[Expr]) -> bool {
+    let mut parts = Vec::new();
+    a.iter().for_each(|x| constant_parts(x, &mut parts));
+    parts.iter().any(|x| x.fallible())
+}
+
+/// NullPropagation may make a conditional whose children this pass folds as branches fold whole
+/// before ConstantFolding runs, once its children are simplified or `coalesce` is truncated at
+/// its first non-nullable argument (`IF(isnotnull(id), IF(1 DIV IF(isnull(id), 1, 0) = 0, 1, 1),
+/// 2)`, `coalesce(IF(1 DIV 0 = 0, 1L, 1L), id)`): Spark then evaluates all of it, a fallible part
+/// swallowed as a branch included. `orig` holds the original arguments of such a conditional
+/// over a fallible part, `a` the simplified ones.
+fn refuse_swallowed(
+    orig: Option<&[Expr]>,
+    a: &[Expr],
+    aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
+    budget: &mut Budget,
+) -> Result<()> {
+    if let Some(orig) = orig
+        && a.iter().all(folds_whole)
+        && constant_fallible(orig, &mut Vec::new(), aliases, cols, budget)?
+    {
+        return Err(unsupported("constant-fold", "conditional that folds once simplified, over a part that can fail"));
+    }
+    Ok(())
+}
+
+/// Whether a fallible call in `a`, simplified on its own as a branch so that no part of it is
+/// refused, has a fallible constant part (`1 DIV IF(isnull(id), 1, 0)` is `1 DIV 0`). One that
+/// keeps reading a column is never evaluated by ConstantFolding (`IF(isnotnull(id), IF(1 DIV id
+/// = 0, 1, 1), 2)` is 1), nor is one a rewrite removes (`(id + 9223372036854775807) * 0` is 0).
+/// One over a `With` binding in `scoped` counts, as the binding is not in scope on its own.
+fn constant_fallible(
+    a: &[Expr],
+    scoped: &mut Vec<Id>,
+    aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
+    budget: &mut Budget,
+) -> Result<bool> {
+    for e in a {
+        let found = match &e.kind {
+            Kind::Call(b, args) => {
+                let mut refs = HashSet::new();
+                e.refs(&mut refs);
+                b.fallible
+                    && (refs.iter().any(|id| scoped.contains(id))
+                        || fallible_constant_part(&[simplify_in(e.clone(), false, true, aliases, cols, budget)?]))
+                    || constant_fallible(args, scoped, aliases, cols, budget)?
+            }
+            Kind::With(id, value, body) => {
+                constant_fallible(std::slice::from_ref(value), scoped, aliases, cols, budget)? || {
+                    scoped.push(*id);
+                    let res = constant_fallible(std::slice::from_ref(body), scoped, aliases, cols, budget);
+                    scoped.pop();
+                    res?
+                }
+            }
+            Kind::Guard(_, _, x) | Kind::InSubquery { expr: x, .. } => {
+                constant_fallible(std::slice::from_ref(x), scoped, aliases, cols, budget)?
+            }
+            _ => false,
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn boolean(e: &Expr) -> Option<bool> {
     if let Some(L::Boolean(v)) = lit(e) { Some(*v) } else { None }
 }
@@ -418,6 +531,39 @@ pub(super) fn contains_nullable_index_rejection(
     walk(e, aliases, cols, &mut Vec::new())
 }
 
+/// Folds `CAST(<FLOAT | DOUBLE | DECIMAL literal> AS <integral>)` whose truncated value fits the
+/// target, where every Spark mode truncates toward zero alike. Only constant random-function
+/// arguments use it: `rewrite` keeps such casts, whose Spark result is nullable.
+pub(super) fn fold_integral_cast(e: Expr) -> Result<Expr> {
+    if let Kind::Call(b, args) = &e.kind
+        && b.def.id == F::Cast
+        && types::is_integral(&e.ty)
+        && let [arg] = args.as_slice()
+    {
+        let whole = |v: f64| (v.is_finite() && v.abs() < 1e30).then(|| v.trunc() as i128);
+        let n = match lit(arg) {
+            Some(L::Float(v)) => whole(f64::from(*v)),
+            Some(L::Double(v)) => whole(*v),
+            // Non-legacy `Decimal.roundToInt/Short/Byte` truncate a `BigDecimal`-backed value
+            // through `toDouble`; the cast binder refuses an input whose representation is
+            // unknown where that differs from the exact truncation of BIGINT and legacy casts.
+            Some(L::Decimal { value, scale, .. })
+                if *scale >= 0 && e.ty != T::Long && b.params.mode(&b.ctx) != Mode::Legacy =>
+            {
+                format!("{value}e-{scale}").parse::<f64>().ok().and_then(whole)
+            }
+            Some(L::Decimal { value, scale, .. }) if *scale >= 0 => {
+                10_i128.checked_pow(*scale as u32).map(|p| value / p)
+            }
+            _ => None,
+        };
+        if let Some(v) = n.and_then(|n| number(n, &e.ty)) {
+            return Expr::lit(v);
+        }
+    }
+    Ok(e)
+}
+
 pub(super) fn simplify(
     e: Expr,
     predicate: bool,
@@ -425,35 +571,61 @@ pub(super) fn simplify(
     cols: &mut Columns,
     budget: &mut Budget,
 ) -> Result<Expr> {
-    let x = rewrite(e, predicate, aliases, cols, budget)?;
+    simplify_in(e, predicate, false, aliases, cols, budget)
+}
+
+/// `branch`: `e` lies under a conditional that does not fold whole, whose children Spark's
+/// ConstantFolding folds as conditional branches (`isConditionalBranch`): a failure there is
+/// swallowed and the part is kept, for BooleanSimplification and SimplifyConditionals to drop.
+fn simplify_in(
+    e: Expr,
+    predicate: bool,
+    branch: bool,
+    aliases: &HashMap<Id, Expr>,
+    cols: &mut Columns,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    let x = rewrite(e, predicate, branch, aliases, cols, budget)?;
     if predicate && null(&x) { Expr::lit(L::Boolean(false)) } else { Ok(x) }
 }
 
 fn rewrite(
     e: Expr,
     predicate: bool,
+    branch: bool,
     aliases: &HashMap<Id, Expr>,
     cols: &mut Columns,
     budget: &mut Budget,
 ) -> Result<Expr> {
+    // Spark's conditional expressions here are `IF` (`nvl2`), CASE and `coalesce` (`nvl`). A
+    // binding FoldablePropagation inlines as a literal may make one fold whole, so a conditional
+    // that reads one does not make its children branches.
+    let child_branch = branch
+        || matches!(&e.kind, Kind::Call(b, _) if matches!(b.def.id, F::If | F::CaseWhen | F::Coalesce))
+            && !folds_whole(&e)
+            && {
+                let mut refs = HashSet::new();
+                e.refs(&mut refs);
+                !refs.iter().any(|id| aliases.get(id).is_some_and(|v| lit(v).is_some()))
+            };
     let (b, mut a) = match e.kind {
         Kind::Ref(id) if aliases.get(&id).is_some_and(Expr::atom) => {
             budget.charge(aliases[&id].size())?;
             return Ok(aliases[&id].clone());
         }
         Kind::With(id, value, body) => {
-            let value = simplify(*value, false, aliases, cols, budget)?;
+            let value = simplify_in(*value, false, branch, aliases, cols, budget)?;
             let prev = cols.insert(id, infer(&value, cols));
             let res = if value.atom() {
                 let mut scoped = aliases.clone();
                 scoped.insert(id, value);
-                simplify(*body, predicate, &scoped, cols, budget)
+                simplify_in(*body, predicate, branch, &scoped, cols, budget)
             } else {
                 // Preserve sharing while allowing self-comparison against the
                 // original deterministic expression (e.g. the upper BETWEEN bound).
                 let mut scoped = aliases.clone();
                 scoped.insert(id, value.clone());
-                simplify(*body, predicate, &scoped, cols, budget).map(|body| {
+                simplify_in(*body, predicate, branch, &scoped, cols, budget).map(|body| {
                     let mut refs = HashSet::new();
                     body.refs(&mut refs);
                     if !refs.contains(&id) {
@@ -474,7 +646,7 @@ fn rewrite(
             return res;
         }
         Kind::InSubquery { expr, subquery, negated, outer_refs, body_fallible } => {
-            let expr = simplify(*expr, false, aliases, cols, budget)?;
+            let expr = simplify_in(*expr, false, branch, aliases, cols, budget)?;
             // Spark 4.3.0 NullPropagation (`expressions.scala:960-963`):
             // An uncorrelated `NULL IN (sub)` simplifies to `IF(EXISTS(sub), NULL, FALSE)`,
             // and `NULL NOT IN (sub)` to `IF(EXISTS(sub), NULL, TRUE)`.
@@ -520,18 +692,77 @@ fn rewrite(
         _ => return Ok(e),
     };
     let op = b.def.id;
+    // ReplaceExpressions turns a NULL-endpoint `uniform` into a NULL literal before the
+    // optimizer runs (`IF((1 DIV 0 = 0) AND nvl(false, true), uniform(NULL, 1, 0), 1D)` folds).
+    if op == F::Uniform && scalar::uniform_endpoints(&b.params).is_none() {
+        return Ok(Expr::null(e.ty));
+    }
+    // A `null_call` whose body is a NULL literal keeps its arguments only for analysis.
+    // NullPropagation folds it without evaluating them, and so does `RoundBase.eval` with a
+    // NULL scale when ConstantFolding evaluates the whole call. Otherwise ConstantFolding still
+    // evaluates their constant parts (`round(id + (1 DIV 0), NULL)`,
+    // `date_format(CAST(1 DIV 0 AS TIMESTAMP), IF(true, NULL, 'yyyy'))`).
+    if scalar::is_null_body(&b) {
+        let skipped = scalar::propagates(&b) || matches!(op, F::Round | F::BRound) && a.iter().all(folds_whole);
+        if !skipped {
+            for x in a.iter_mut() {
+                let arg = std::mem::replace(x, Expr::null(T::Null));
+                *x = simplify_in(arg, false, branch, aliases, cols, budget)?;
+            }
+            if fallible_constant_part(&a) {
+                return Err(unsupported("constant-fold", "NULL call over a constant part that can fail"));
+            }
+        }
+        return Ok(Expr::null(e.ty));
+    }
+    // Spark's ConstantFolding evaluates a foldable call (`Expression.eval`) before the rules
+    // below run, so a rule may drop a fallible part of one only where `eval` skips it too.
+    // Foldable means foldable once ReplaceExpressions has run (`folds_whole`): a call Spark
+    // defers during analysis (`nvl`) folds by then. Under a conditional that does not fold,
+    // a failure is swallowed instead.
+    let evaluated = |a: &[Expr]| {
+        !branch
+            && b.def.stability != scalar::Stability::Volatile
+            && !matches!(op, F::RaiseError | F::ArraysZip | F::HigherOrder)
+            && a.iter().all(folds_whole)
+    };
+    // Whether ConstantFolding evaluates a part of `x` that can fail, where a rewrite would drop
+    // `x`: all of it when the call folds whole, else its largest constant parts, in both cases
+    // unless swallowed under a conditional.
+    let evaluates = |x: &Expr| !branch && fallible_constant_part(std::slice::from_ref(x));
+    // Spark's NullPropagation runs before ConstantFolding, so a NULL it derives folds a
+    // null-intolerant parent without evaluating the other arguments; any other NULL is
+    // evaluated with them.
+    let propagated = scalar::propagates(&b) && a.iter().any(|x| propagates_null(x, aliases));
+    // A conditional whose children are branches, over a fallible part: see `refuse_swallowed`.
+    let orig = (child_branch && !branch && a.iter().any(Expr::fallible)).then(|| a.clone());
+    // ConstantFolding runs before the rewrites that make an AND / OR fold whole, so it evaluates
+    // the constant parts of both sides of one that did not (`IF(id = 0, false, false) AND
+    // (1 DIV 0 = 0)`, `false AND (IF(id = 0, 1L, 1L) = 1 DIV 0)`). A rewrite outside a branch
+    // never drops such a part, so the simplified side still shows it.
+    let whole = matches!(op, F::And | F::Or) && a.iter().all(folds_whole);
     let last = a.len().saturating_sub(1);
     for (i, x) in a.iter_mut().enumerate() {
         let pred = matches!(op, F::If | F::CaseWhen) && i < last && i % 2 == 0
             || predicate && matches!(op, F::And | F::Or)
             || predicate && e.ty == T::Boolean && matches!(op, F::If | F::CaseWhen);
-        *x = simplify(std::mem::replace(x, Expr::null(T::Null)), pred, aliases, cols, budget)?;
+        let arg = std::mem::replace(x, Expr::null(T::Null));
+        *x = simplify_in(arg, pred, child_branch, aliases, cols, budget)?;
+    }
+    // A `coalesce` checks only the arguments truncation leaves (below).
+    if !matches!(op, F::Coalesce) {
+        refuse_swallowed(orig.as_deref(), &a, aliases, cols, budget)?;
     }
     let truth = |v| Expr::lit(L::Boolean(v));
     // A non-nullable ANSI element_at / subscript with a NULL index must retain its
     // explicit runtime rejection. Its analyzed schema cannot carry a NULL.
     let ambiguous_index = matches!(op, F::ElementAt | F::Subscript) && !e.nullable && null(&a[1]);
     if b.null_intolerant && !ambiguous_index && a.iter().any(null) && !a.iter().any(Expr::produces_draw) {
+        // ConstantFolding evaluates every constant part first, whether or not the call folds
+        // whole (`(1 DIV 0) + year(to_date(NULL, 'yyyy'))` fails).
+        if !propagated && fallible_constant_part(&a) {
+            return Err(unsupported("constant-fold", "foldable call over a NULL with a fallible argument"));
+        }
         return Ok(Expr::null(e.ty));
     }
     match op {
@@ -552,7 +783,13 @@ fn rewrite(
                     .and_then(|(_, v)| v.parse::<usize>().ok())
                 && ord < inner_a.len()
                 && !inner_a.iter().enumerate().any(|(i, x)| i != ord && x.produces_draw())
+                && !(inner_a.iter().enumerate().any(|(i, x)| i != ord && x.fallible())
+                    && inner_a.iter().all(Expr::spark_constant))
             {
+                // ConstantFolding evaluates the constant parts of the other fields first.
+                if inner_a.iter().enumerate().any(|(i, x)| i != ord && evaluates(x)) {
+                    return Err(unsupported("constant-fold", "struct field extraction dropping a part that can fail"));
+                }
                 return Ok(inner_a.swap_remove(ord));
             }
         }
@@ -565,6 +802,7 @@ fn rewrite(
                     matches!(&el.kind, Kind::Call(eb, _) if eb.def.id == F::Struct)
                 })
                 && !inner_a.iter().any(Expr::produces_draw)
+                && !(inner_a.iter().any(Expr::fallible) && inner_a.iter().all(Expr::spark_constant))
             {
                 let mut mapped = Vec::with_capacity(inner_a.len());
                 for elem in inner_a {
@@ -580,7 +818,7 @@ fn rewrite(
                     arr_params.options.push(("cn".into(), "1".into()));
                 }
                 let rebuilt = F::Array.definition().bind_with(mapped, arr_params, &b.ctx)?;
-                return simplify(rebuilt, predicate, aliases, cols, budget);
+                return simplify_in(rebuilt, predicate, branch, aliases, cols, budget);
             }
         }
         F::Subscript | F::Get => {
@@ -594,25 +832,33 @@ fn rewrite(
             // Spark `SimplifyExtractValueOps` (`ComplexTypes.scala:56`) matches `IntegerLiteral`
             // on `GetArrayItem` (`[]`, so `Byte`/`Short`/`Long` ordinals never fold), whereas
             // `Get` implicitly casts its index to `IntegerType` first so `get(arr, 2S)` folds.
-            let can_fold_array_item = op == F::Get
+            let can_fold_array_item = (op == F::Get
                 || (a[1].ty == T::Int
-                    && !b.params.options.iter().any(|(k, _)| k == "non_int_idx"));
+                    && !b.params.options.iter().any(|(k, _)| k == "non_int_idx")))
+                && !(a[0].fallible() && evaluated(&a));
             if can_fold_array_item
                 && let Some(ord) = scalar::eval_const_int_ordinal(&a[1])
                 && let Kind::Call(inner_b, inner_a) = &mut a[0].kind
                 && inner_b.def.id == F::Array
             {
+                // ConstantFolding evaluates the constant parts of the dropped elements first.
+                let refuse = |keep: usize| match inner_a.iter().enumerate().any(|(i, x)| i != keep && evaluates(x)) {
+                    true => Err(unsupported("constant-fold", "array item extraction dropping a part that can fail")),
+                    false => Ok(()),
+                };
                 if ord >= 0 && (ord as usize) < inner_a.len() {
                     if !inner_a
                         .iter()
                         .enumerate()
                         .any(|(i, x)| i != ord as usize && x.produces_draw())
                     {
+                        refuse(ord as usize)?;
                         return Ok(inner_a.swap_remove(ord as usize));
                     }
                 } else if (op == F::Get || b.ctx.mode != Mode::Ansi)
                     && !inner_a.iter().any(Expr::produces_draw)
                 {
+                    refuse(usize::MAX)?;
                     return Ok(Expr::null(e.ty));
                 }
             }
@@ -621,6 +867,11 @@ fn rewrite(
                 && inner_b.def.id == F::Map
                 && (1..inner_a.len()).step_by(2).any(|i| inner_a[i].fallible())
             {
+                // ConstantFolding evaluates a constant map, every value included, before
+                // SimplifyExtractValueOps can pick one.
+                if a[0].spark_constant() {
+                    return Err(unsupported("constant-fold", "subscript on a constant map with a fallible value"));
+                }
                 if scalar::map_keys_statically_safe(inner_a)
                     && !inner_a.iter().any(Expr::produces_draw)
                     && !a[1].produces_draw()
@@ -635,7 +886,7 @@ fn rewrite(
                     }
                     case_args.push(Expr::null(e.ty.clone()));
                     let rewritten = F::CaseWhen.bind(case_args, &b.ctx)?;
-                    return simplify(rewritten, predicate, aliases, cols, budget);
+                    return simplify_in(rewritten, predicate, branch, aliases, cols, budget);
                 }
                 return Err(unsupported(
                     "collection-call",
@@ -655,13 +906,26 @@ fn rewrite(
             return F::IsNull.bind(vec![a.remove(i)], &b.ctx);
         }
         F::Coalesce => {
+            let kept: Vec<usize> = (0..a.len()).filter(|&i| !null(&a[i])).collect();
             a.retain(|x| !null(x));
-            if let Some(i) = a
+            // NullPropagation replaces a `coalesce` left with one argument by that argument,
+            // which is then no branch (`coalesce(NULL, IF(1 DIV 0 = 0, 1L, 1L) = id)`). If that one
+            // folds whole, the arguments before it may have folded with it first
+            // (`coalesce(IF(1 DIV 0 = 0, NULL, NULL), 1L, IF(id = 0, NULL, NULL))`).
+            if let (Some(orig), [i]) = (&orig, kept.as_slice()) {
+                refuse_swallowed(Some(&orig[..=*i]), &a, aliases, cols, budget)?;
+                return simplify_in(orig[*i].clone(), predicate, branch, aliases, cols, budget);
+            }
+            // Truncation leaves the arguments after the first non-nullable one unevaluated.
+            let reach = a
                 .iter()
                 .position(|x| !x.nullable && !contains_nullable_index_rejection(x, aliases, cols))
-            {
-                a.truncate(i + 1);
-            }
+                .map(|i| {
+                    a.truncate(i + 1);
+                    kept[i] + 1
+                });
+            let orig = orig.as_deref().map(|o| &o[..reach.unwrap_or(o.len())]);
+            refuse_swallowed(orig, &a, aliases, cols, budget)?;
             if a.is_empty() {
                 return Ok(Expr::null(e.ty));
             }
@@ -704,7 +968,7 @@ fn rewrite(
                         .iter()
                         .map(|arg| {
                             let n = F::Not.bind(vec![arg.clone()], &b.ctx)?;
-                            simplify(n, predicate, aliases, cols, budget)
+                            simplify_in(n, predicate, branch, aliases, cols, budget)
                         })
                         .collect::<Result<Vec<_>>>()?;
                     return dual.bind(negated, &b.ctx);
@@ -721,7 +985,7 @@ fn rewrite(
                         Ok(other)
                     } else {
                         let n = F::Not.bind(vec![other], &b.ctx)?;
-                        simplify(n, predicate, aliases, cols, budget)
+                        simplify_in(n, predicate, branch, aliases, cols, budget)
                     };
                 }
             }
@@ -735,6 +999,7 @@ fn rewrite(
                     // Two compounds may order their shared partial terms differently.
                     if let [term] = terms[i].as_slice()
                         && terms[1 - i].iter().any(|u| same_pred_with(u, term, Some(cols)))
+                        && !evaluates(&a[1 - i])
                     {
                         return Ok(a.remove(i));
                     }
@@ -744,6 +1009,7 @@ fn rewrite(
                 && !contains_nullable_index_rejection(&a[0], aliases, cols)
                 && !contains_nullable_index_rejection(&a[1], aliases, cols)
                 && opposite(&a[0], &a[1], !stop, cols)
+                && !a.iter().any(evaluates)
             {
                 return truth(stop);
             }
@@ -752,6 +1018,14 @@ fn rewrite(
                     if v != stop {
                         return Ok(a.remove(1 - i));
                     }
+                    // `And.eval` / `Or.eval` read the left side first and skip the right one
+                    // when the left decides; a call that does not fold has its constant parts
+                    // evaluated on either side. GooseDB would still drop such a part, so it is
+                    // refused (`(1 DIV 0 = 0) AND nvl(false, true)`, `false AND (id = 1 DIV 0)`).
+                    let other = &a[1 - i];
+                    if evaluates(other) && (i == 1 || !whole) {
+                        return Err(unsupported("constant-fold", "AND / OR dropping a part that can fail"));
+                    }
                     if i == 0 || !a[0].produces_draw() {
                         return truth(stop);
                     }
@@ -759,6 +1033,7 @@ fn rewrite(
             }
         }
         F::If | F::CaseWhen => {
+            let evaluated = evaluated(&a);
             let mut kept = vec![];
             let mut it = a.into_iter();
             let otherwise = loop {
@@ -772,11 +1047,27 @@ fn rewrite(
                     None => kept.extend([cond, value]),
                 }
             };
+            // Spark's SimplifyConditionals drops conditions only when every branch has the else
+            // value, and ConstantFolding evaluates a foldable conditional's conditions first
+            // (`IF(1 DIV 0 = 0, nvl(1, 2), 1)`, once `nvl` is replaced): otherwise only an
+            // infallible condition may go. GooseDB would still drop one of a foldable
+            // conditional, so that is refused. One that does not fold has its conditions folded
+            // as branches, so a fallible condition of it goes (`IF(1 DIV 0 = 0, id, id)`).
+            let uniform = kept.chunks(2).all(|p| p[1] == otherwise);
             while kept.len() >= 2
                 && !kept[kept.len() - 2].produces_draw()
                 && kept.last() == Some(&otherwise)
                 && !otherwise.produces_draw()
             {
+                let cond = &kept[kept.len() - 2];
+                if cond.fallible() {
+                    if evaluated {
+                        return Err(unsupported("constant-fold", "foldable conditional with a fallible condition"));
+                    }
+                    if !uniform {
+                        break;
+                    }
+                }
                 kept.truncate(kept.len() - 2);
             }
             if kept.is_empty() {
@@ -818,6 +1109,7 @@ fn rewrite(
         _ if op.comparison()
             && same(&a[0], &a[1], aliases, cols)
             && !a[0].produces_draw()
+            && !(a[0].fallible() && evaluated(&a))
             && !contains_nullable_index_rejection(&a[0], aliases, cols)
             && !contains_nullable_index_rejection(&a[1], aliases, cols)
             && (!a[0].nullable || op == F::NullSafe) =>
@@ -832,6 +1124,15 @@ fn rewrite(
     {
         if let Some(v) = fold(op, &call.ty, args) {
             return Expr::lit(v);
+        }
+        // Legacy integral `DIV`, `%` and `pmod` by zero are NULL.
+        if matches!(op, F::Quotient | F::Rem | F::Pmod)
+            && !bound.fallible
+            && bound.params.mode(&bound.ctx) == Mode::Legacy
+            && args.iter().all(|x| types::is_integral(&x.ty) && lit(x).is_some())
+            && lit(&args[1]).and_then(integer) == Some(0)
+        {
+            return Ok(Expr::null(call.ty));
         }
         // For an integral or boolean TRY_CAST, fold accepts the exact Spark
         // literal grammar. A failed parse or narrowing yields NULL.

@@ -475,7 +475,6 @@ fn errors_ahead_of_calls_the_binder_has_not_reached() {
         "SELECT 1 FROM range(1) WHERE nosuch > 0 UNION ALL SELECT size(transform(array(1), (a, a) -> a))",
         // Also behind a collection check that was already deferred, or one the binder
         // stopped in.
-        "SELECT transform(1, x -> x), nosuch, upper(y -> y)",
         "SELECT transform(1, x -> x), upper(y -> y) FROM range(1) WHERE nosuch > 0",
         "SELECT transform(1, x -> x) FROM range(1) ORDER BY upper(y -> y)",
         "SELECT transform(nosuch, x -> upper(y -> y))",
@@ -522,6 +521,12 @@ fn errors_ahead_of_calls_the_binder_has_not_reached() {
     ] {
         assert_error(sql, refused);
     }
+    // The binder goes on past an unresolved column in the SELECT list, so a later item's
+    // lambda resolution error is reached and wins, as in Spark.
+    assert_error(
+        "SELECT transform(1, x -> x), nosuch, upper(y -> y)",
+        "[INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION]",
+    );
     // A lateral view, whose aliases may repeat a column name, is refused as a whole.
     assert_error(
         "SELECT zip_with(array(1, true), array(a), (x, y) -> x) FROM (SELECT 1 AS a) s LATERAL VIEW explode(array(2)) g AS a",

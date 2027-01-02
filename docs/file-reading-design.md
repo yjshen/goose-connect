@@ -45,12 +45,12 @@ if has_ordinal && (!unique || keys.is_empty()) {
 - **Explicit product tradeoff**: Rejecting fallible expressions above unsorted `LIMIT`/`show()` on `Op::Scan` is intentional until GooseDB provides a deterministic file-row ordinal virtual column.
 - **Unordered `LIMIT` differential comparator**: For unordered `LIMIT n`, verify exact cardinality `min(n, full_len)` and multiset inclusion in the full result; for `ORDER BY k LIMIT n` with ties, compare the ordered key sequence with Spark. NULL and NaN each match their own kind. Signed zeros tie for sorting and remain distinct for row membership.
 
-### 1.3 `Tpl::Seeded`, `Op::Boundary`, and `verify_placed`
-- **`Tpl::Seeded`**: Rejected in `schedule()` with `U-seed-source` whenever `!has_ordinal` (even after `Op::Sort`).
+### 1.3 Seeded draws, `Op::Boundary`, and `verify_placed`
+- **Seeded draws**: A seeded `rand` / `randn` / `uniform` / `randstr` is rejected in `schedule()` with `U-seed-source` whenever `!has_ordinal` (even after `Op::Sort`), unless it sits on a global aggregate's single row.
 - **`Op::Boundary`**: Volatile projections (`rand()`, `uuid()`, etc.) over `Op::Scan` are rejected in Slice 1A with `U-draw-scan` rather than silently materializing arbitrarily large files via `AS MATERIALIZED`.
 - **`verify_placed`**: Independently reconstructs `(has_ordinal, effective_order)` from `ops[0]`:
   - `Op::Scan` may appear ONLY at `ops[0]`, with unique non-zero column IDs.
-  - When `!has_ordinal`: `Limit.order` must not contain `id == 0`; `Limit.order` may be empty if no `Op::Sort` precedes it; neither `Tpl::Seeded` nor `Op::Boundary` may appear.
+  - When `!has_ordinal`: `Limit.order` must not contain `id == 0`; `Limit.order` may be empty if no `Op::Sort` precedes it; neither a seeded draw (outside a global aggregate's row) nor `Op::Boundary` may appear.
   - When `has_ordinal`: `Limit.order` must be non-empty, and `id == 0` is permitted only in `Limit.order`.
   - On ordered sources, unsorted slices and non-unique sort prefixes require the ascending source ordinal as their last key. The verifier reconstructs uniqueness from source and expression facts.
   - A filter consumes its last boolean slot directly or under a TRUE guard on a previously passed filter. Only truth of the terminal slot discharges its predecessor guards. Other consumers still require ordinary guard dominance.

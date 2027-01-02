@@ -233,7 +233,6 @@ fn nullable_singletons_do_not_prove_a_unique_sort() {
 #[test]
 fn aggregate_admission() {
     for (sql, reason) in [
-        ("SELECT rand(1),count(*) FROM range(2)", "seed-source"),
         (
             "SELECT 1 DIV (count(*) - 1) FROM (SELECT rand() < 0.5e0 AS k FROM range(2)) t GROUP BY k",
             "random-guard",
@@ -256,6 +255,8 @@ fn aggregate_admission() {
         assert!(e.message().contains(&format!("[U-{reason}]")), "{sql}: {e}");
     }
     check("SELECT count(r) FROM (SELECT rand(7) r FROM range(3))", &["3"]);
+    // A global aggregate's one row is Spark partition 0 (verified on 4.3.0 with 7 partitions).
+    check("SELECT rand(1),count(*) FROM range(0, 100, 1, 7)", &["0.6363787615254752\t100"]);
     // Native spark.sum@1 / spark.avg@1 now compute exact Spark ANSI behavior directly.
     let overflow = run("SELECT sum(x) FROM VALUES(9223372036854775807L),(1L),(-1L) t(x)", &[]).unwrap_err();
     assert!(overflow.message().starts_with("[ARITHMETIC_OVERFLOW]"), "{overflow}");

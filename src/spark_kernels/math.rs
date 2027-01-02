@@ -295,20 +295,24 @@ fn bround_integral_i128(val: i128, scale: i32) -> i128 {
     q * d
 }
 
-/// Parses the shortest IEEE-754 decimal representation of a finite non-zero `f64`
-/// (equivalent to Java `BigDecimal.valueOf(double)` / `Double.toString`) into
-/// `(is_negative, significant_digits, exp10)` where `|v| = digits[0].digits[1..] * 10^exp10`.
+/// Parses Java 17 `Double.toString` of a finite non-zero `f64` (the digits of Scala
+/// `BigDecimal(double)`, which are not always the shortest: `1e23` is `9.999999999999999E22`)
+/// into `(is_negative, significant_digits, exp10)` where
+/// `|v| = digits[0].digits[1..] * 10^exp10`.
 fn f64_to_sci_digits(v: f64) -> (bool, Vec<u8>, i64) {
     let neg = v.is_sign_negative();
-    let s = format!("{:e}", v.abs());
-    let (mant, exp_str) = s.split_once('e').expect("scientific format has 'e'");
-    let exp10: i64 = exp_str.parse().expect("valid f64 exponent");
-    let digits: Vec<u8> = mant
-        .bytes()
-        .filter(|&b| b != b'.')
-        .map(|b| b - b'0')
-        .collect();
-    (neg, digits, exp10)
+    let a = v.abs();
+    let java = super::float_name(a);
+    let (mant, exp) = java.split_once('E').unwrap_or((&java, "0"));
+    let exp: i64 = exp.parse().expect("valid f64 exponent");
+    let int_len = mant.find('.').unwrap_or(mant.len()) as i64;
+    let all: Vec<u8> = mant.bytes().filter(|&b| b != b'.').map(|b| b - b'0').collect();
+    let lead = all.iter().position(|&d| d != 0).expect("non-zero value");
+    let mut digits = all[lead..].to_vec();
+    while digits.len() > 1 && digits.last() == Some(&0) {
+        digits.pop();
+    }
+    (neg, digits, exp + int_len - 1 - lead as i64)
 }
 
 /// Exact decimal HALF_EVEN rounding of a finite `f64`, matching Spark
@@ -381,6 +385,14 @@ fn bround_f64(v: f64, scale: i32) -> f64 {
     if res == 0.0 { 0.0 } else { res }
 }
 
+/// Spark `Cast(DOUBLE, DECIMAL(p, s))` without an overflow error: `Decimal(double)`
+/// (`Double.toString` digits) then HALF_UP `changePrecision`. `None` for NaN, +/-Infinity
+/// or overflow.
+pub(super) fn f64_to_decimal_half_up(v: f64, p: u8, s: i8) -> Option<i128> {
+    // With `ansi = false` the conversion reports overflow as `Ok(None)` and never errors.
+    f64_to_decimal_i128(v, p, s, false).ok().flatten()
+}
+
 /// Converts a `Double` (or widened `Float`) to `Decimal(p, s)` with HALF_UP rounding,
 /// matching Spark `Cast(Double/Float, DecimalType.forType)` for 2-arg `ceil`/`floor`:
 /// - `NaN` / `±Infinity` -> `Ok(None)` (NULL even in ANSI mode).
@@ -402,7 +414,9 @@ fn f64_to_decimal_i128(
     if keep < 0 {
         return Ok(Some(0));
     }
-    if keep > i64::from(p) + 1 {
+    // `keep` digits before rounding: more than `p` overflows, and keeping at most 38
+    // digits bounds the `u128` accumulator below 10^38.
+    if keep > i64::from(p) {
         return if ansi {
             Err(numeric_value_out_of_range_with_suggestion(
                 format!("{v}"),
