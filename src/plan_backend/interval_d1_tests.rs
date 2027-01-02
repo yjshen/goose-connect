@@ -1579,14 +1579,11 @@ fn d1_sql_literal_grammar_errors_type_isolation_and_d2_deferrals() {
         assert_eq!(rows_lazy, vec![vec!["date:0".to_string()]]);
     }
 
-    // 3. Deferred Batch D2 & CalendarInterval features stay cleanly UNIMPLEMENTED
+    // 3. Deferred temporal-interval arithmetic & CalendarInterval features stay cleanly UNIMPLEMENTED
     for sql in [
-        "SELECT INTERVAL '1' YEAR + INTERVAL '1' MONTH",
-        "SELECT INTERVAL '1' YEAR * 2",
-        "SELECT INTERVAL '1' DAY / 2",
-        "SELECT ABS(INTERVAL '-1' YEAR)",
-        "SELECT CAST(1 AS INTERVAL YEAR)",
-        "SELECT CAST(INTERVAL '1' YEAR AS INT)",
+        "SELECT DATE '2024-01-01' + INTERVAL '1' HOUR",
+        "SELECT TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1' HOUR",
+        "SELECT TIME '08:00:00' + INTERVAL '1' HOUR",
         "SELECT make_interval(1, 2)",
         "SELECT CAST('1 second' AS INTERVAL)",
     ] {

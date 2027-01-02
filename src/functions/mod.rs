@@ -1503,6 +1503,10 @@ pub struct Bound {
     pub occurrence_id: Option<OccurrenceId>,
     pub state: StateKind,
     pub fallible: bool,
+    // Spark wraps this call in `TryEval`, which also catches errors raised while
+    // evaluating its arguments, including any producer projection the optimizer
+    // collapses into them. Placement fails closed on such producers.
+    pub try_eval: bool,
     pub def: FuncDef,
     pub params: Params,
     pub ctx: Ctx,
@@ -1597,6 +1601,9 @@ impl Bound {
         if let Kind::Call(b, _) = &mut x.kind {
             Arc::make_mut(b).occurrence_id = self.occurrence_id;
         }
+        if self.try_eval {
+            mark_try_eval(&mut x)?;
+        }
         Ok(x)
     }
 
@@ -1632,7 +1639,8 @@ impl Bound {
         let Kind::Call(canonical, _) = expected.kind else {
             return Err(Status::internal("noncanonical call"));
         };
-        if nullable != expected.nullable
+        // `TryEval` is nullable whatever call it wraps (see `mark_try_eval`).
+        if nullable != (expected.nullable || self.try_eval)
             || self.body != canonical.body
             || self.contract != canonical.contract
             || self.ret != canonical.ret
@@ -1713,7 +1721,17 @@ impl FuncDef {
         let mut eval: Vec<_> =
             counts.into_iter().enumerate().map(|(arg, uses)| ArgEval { arg, uses, when: vec![] }).collect();
         let mode = params.mode(ctx);
-        match self.policy {
+        let effective_policy = if self.id == Func::Div
+            && matches!(
+                args.first().map(|a| &a.ty),
+                Some(T::YearMonthInterval(..) | T::DayTimeInterval(..))
+            )
+        {
+            Policy::StrictRight
+        } else {
+            self.policy
+        };
+        match effective_policy {
             Policy::DivisorFirst => {
                 let test = if mode == Mode::Ansi { Test::NotNull } else { Test::NonZero };
                 eval[0].when = vec![(1, test)];
@@ -1759,9 +1777,20 @@ impl FuncDef {
         let fallible = match self.failure {
             Fallibility::Never => false,
             Fallibility::AnsiIntegral => {
-                (self.id == Func::Negative
-                    && matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
-                    && checked_cast)
+                let interval_fallible = match self.id {
+                    Func::Negative | Func::Abs
+                        if matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
+                    {
+                        checked_cast
+                    }
+                    Func::Add | Func::Sub | Func::Mul
+                        if matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
+                    {
+                        mode != Mode::Try && checked_cast
+                    }
+                    _ => false,
+                };
+                interval_fallible
                     || (mode == Mode::Ansi
                         && (is_integral(&ty)
                             || (matches!(self.id, Func::Add | Func::Sub | Func::Mul)
@@ -1771,6 +1800,13 @@ impl FuncDef {
                                     && matches!(ty, T::Decimal(38, s) if proven_decimal_mul(&args[0], &args[1], 38, s))))))
             }
             Fallibility::AnsiDivision => {
+                let interval_div = (self.id == Func::Div
+                    && matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                    && mode != Mode::Try)
+                    || (self.id == Func::Quotient
+                        && args.first().is_some_and(|a| {
+                            matches!(a.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                        }));
                 // Spark Decimal.% (`Decimal.scala:557-565`) uses `BigDecimal.remainder(MathContext(39))`,
                 // which throws `ArithmeticException: Division impossible` in ANSI, legacy, and TRY modes
                 // whenever `p1 - s1 + s2 >= 40` allows a >= 40-digit quotient (`>= 10^39`) after stripping trailing zeros.
@@ -1781,7 +1817,8 @@ impl FuncDef {
                         (T::Decimal(p1, s1), T::Decimal(_, s2))
                             if i32::from(*p1) - i32::from(*s1) + i32::from(*s2) >= 40
                     );
-                wide_decimal_mod
+                interval_div
+                    || wide_decimal_mod
                     || (mode == Mode::Ansi
                         && (!proven_divisor(self.id, &args[1])
                             || matches!(self.id, Func::Div | Func::Pmod) && matches!(ty, T::Decimal(..))))
@@ -1800,6 +1837,7 @@ impl FuncDef {
             params,
             ctx: ctx.clone(),
             fallible,
+            try_eval: false,
             inputs: args.iter().map(|a| a.ty.clone()).collect(),
             ret: ty.clone(),
             contract: EvalContract { args: eval },
@@ -1926,6 +1964,15 @@ fn promote_decimal(a: &mut [Expr], ctx: &Ctx) -> Result<()> {
 
 fn sql_type(t: &T) -> String {
     format!("\"{}\"", types::spark_sql_type(t))
+}
+// Spark `Cast.sql`: a complex target type renders only the child.
+fn cast_sql(x: &Expr, t: &T, mode: Mode) -> String {
+    let child = arg_pretty_sql(Some(0), x);
+    if matches!(t, T::Array(..) | T::Map(..) | T::Struct(_)) {
+        return format!("\"{child}\"");
+    }
+    let op = if mode == Mode::Try { "TRY_CAST" } else { "CAST" };
+    format!("\"{op}({child} AS {})\"", types::spark_sql_type(t))
 }
 fn decimal_error(v: Tpl, t: &T) -> Tpl {
     let T::Decimal(p, s) = t else { unreachable!() };
@@ -2065,7 +2112,7 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             ComplexCastCheck::Disallowed => {
                 return Err(analysis(
                     "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-                    ["CAST".into(), sql_type(&x.ty), sql_type(t)],
+                    [cast_sql(&x, t, mode), sql_type(&x.ty), sql_type(t)],
                 ));
             }
             ComplexCastCheck::Unsupported => {
@@ -2090,11 +2137,12 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         if matches!(&x.ty, T::Time(_)) || matches!(t, T::Time(_)) {
             return bind_time_cast(x, t, params, mode, ctx);
         }
-        // ANSI INTERVAL casts: same-family qualifier cast (with endField truncation),
-        // interval -> string (ANSI style), string -> interval (Spark Cast.scala:1097-1135).
+        // ANSI INTERVAL casts: same-family qualifier cast (truncates when `from != to`
+        // and target `endField` is coarser than Month/Second; identity cast already returned
+        // `Arg(0)` above), interval <-> string, and numeric/decimal <-> interval.
         match (&x.ty, t) {
-            (T::YearMonthInterval(_, e1), T::YearMonthInterval(_, e2)) => {
-                let body = if e2 < e1 {
+            (T::YearMonthInterval(..), T::YearMonthInterval(_, e2)) => {
+                let body = if *e2 != crate::ir::YearMonthField::Month {
                     Fn("spark_cast_ym_to_ym", vec![Arg(0)])
                 } else {
                     Arg(0)
@@ -2102,8 +2150,8 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 let nullable = x.nullable;
                 return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, false);
             }
-            (T::DayTimeInterval(_, e1), T::DayTimeInterval(_, e2)) => {
-                let body = if e2 < e1 {
+            (T::DayTimeInterval(..), T::DayTimeInterval(_, e2)) => {
+                let body = if *e2 != crate::ir::DayTimeField::Second {
                     Fn("spark_cast_dt_to_dt", vec![Arg(0)])
                 } else {
                     Arg(0)
@@ -2159,16 +2207,37 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                     fallible,
                 );
             }
-            // Integral/Decimal <-> ANSI interval casts are valid in Spark (deferred to Batch D2).
             (T::YearMonthInterval(..) | T::DayTimeInterval(..), dst)
-                if is_integral(dst) || matches!(dst, T::Decimal(..)) =>
+                if is_integral(dst)
+                    || matches!(dst, T::Decimal(p, s) if (1..=38).contains(p) && *s >= 0 && *s <= *p as i8) =>
             {
-                return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
+                let fallible = mode != Mode::Try && *dst != T::Long;
+                let nullable = matches!(dst, T::Decimal(..)) || x.nullable || mode == Mode::Try;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    nullable,
+                    ctx,
+                    Fn("spark_cast_interval_to_num", vec![Arg(0)]),
+                    fallible,
+                );
             }
             (src, T::YearMonthInterval(..) | T::DayTimeInterval(..))
-                if is_integral(src) || matches!(src, T::Decimal(..)) =>
+                if is_integral(src)
+                    || matches!(src, T::Decimal(p, s) if (1..=38).contains(p) && *s >= -38 && *s <= *p as i8) =>
             {
-                return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
+                let fallible = mode != Mode::Try;
+                let nullable = x.nullable || mode == Mode::Try;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    nullable,
+                    ctx,
+                    Fn("spark_cast_num_to_interval", vec![Arg(0)]),
+                    fallible,
+                );
             }
             // All other casts involving ANSI intervals (e.g. YM <-> DT, interval <-> Boolean/Date/Timestamp/Float/Double/Binary)
             // are disallowed in Spark in both ANSI and Legacy modes.
@@ -2176,7 +2245,7 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             | (_, T::YearMonthInterval(..) | T::DayTimeInterval(..)) => {
                 return Err(analysis(
                     "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-                    ["CAST".into(), sql_type(&x.ty), sql_type(t)],
+                    [cast_sql(&x, t, mode), sql_type(&x.ty), sql_type(t)],
                 ));
             }
             _ => return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty))),
@@ -2244,8 +2313,20 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         }
         (f, i) if (is_fractional(f) || matches!(f, T::Decimal(..))) && is_integral(i) => {
             nullable = true;
-            if matches!(f, T::Decimal(..)) && *i != T::Long {
-                // Use the decimal text to avoid double rounding the unscaled integer.
+            if let T::Decimal(p, s) = f
+                && *i != T::Long
+            {
+                // Spark `Decimal.roundToInt/Short/Byte` truncate a compact (unscaled long)
+                // value exactly but a `BigDecimal`-backed one through `toDouble`, and which one
+                // a row holds depends on where it came from. The two agree except when DOUBLE
+                // rounding can cross an integer inside the target range: 16 or more digits with
+                // at least 7 fractional ones (0.99999999999999999 is 0 or 1). Widening the
+                // precision at the same scale (`a + b`, `CAST(n AS DECIMAL(19,17))`) can keep a
+                // value compact, so there is no upper bound. A SQL literal is always
+                // `BigDecimal`-backed.
+                if *p >= 16 && *s >= 7 && mode != Mode::Legacy && !matches!(x.kind, Kind::Lit(_)) {
+                    return Err(unsupported("cast-pair", format!("cast {:?} to {t:?} rounds by representation", x.ty)));
+                }
                 arg = arg.cast(&T::String).cast(&T::Double);
             }
             arg = Fn("trunc", vec![arg]);
@@ -2778,7 +2859,67 @@ impl FuncDef {
                 })
                 .collect::<Result<_>>()?,
         };
-        (self.bind)(self, a, params, ctx)
+        let try_eval = spark_try_eval(self.id, &a, &params, ctx);
+        let child_fallible = try_eval && a.iter().any(fallible_under_try);
+        let mut x = (self.bind)(self, a, params, ctx)?;
+        // After binding, so analysis errors keep Spark's precedence. Placement repeats this
+        // check for producers that reach the call through a column reference. A binder that
+        // folded to a NULL literal is exact: `TryEval` of anything null-folded is NULL.
+        if child_fallible && matches!(x.kind, Kind::Call(..)) {
+            return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+        }
+        if try_eval {
+            mark_try_eval(&mut x)?;
+        }
+        Ok(x)
+    }
+}
+
+// `TryEval` is always nullable: its result is NULL whenever the wrapped call fails, even
+// if the rewritten call (e.g. `DateAdd` for `try_add(date, int)`) has non-null inputs.
+fn mark_try_eval(x: &mut Expr) -> Result<()> {
+    match &mut x.kind {
+        Kind::Call(b, _) => {
+            Arc::make_mut(b).try_eval = true;
+            x.nullable = true;
+        }
+        // A binder drops the call only by folding to NULL, which is also Spark's
+        // `TryEval(NULL)` result and references nothing the guard would inspect.
+        Kind::Lit(Literal::Null(_)) => {}
+        // Anything else would silently lose the guard.
+        _ => return Err(Status::internal("TryEval binder returned neither a call nor NULL")),
+    }
+    Ok(())
+}
+
+// Whether a `TryEval` argument can raise an error that Spark's `TryEval` would catch.
+// `TRY_CAST(String AS Float/Double)` (inserted for `try_multiply`/`try_divide`) lowers to a
+// non-throwing cast although `Fallibility::Conversion` conservatively tags it; only its
+// input counts, so a rebind does not falsely reject it.
+pub(crate) fn fallible_under_try(e: &Expr) -> bool {
+    if let Kind::Call(b, cargs) = &e.kind
+        && b.def.id == Func::Cast
+        && b.params.mode(&b.ctx) == Mode::Try
+        && cargs.len() == 1
+        && cargs[0].ty == T::String
+        && is_fractional(&e.ty)
+    {
+        return cargs[0].fallible();
+    }
+    e.fallible()
+}
+
+// Spark functions whose replacement is `TryEval(..)`: `try_add`/`try_subtract`/`try_multiply`/
+// `try_divide`/`try_mod` unless both operands are numeric (`TryEval.scala`), `try_to_binary`,
+// and `try_to_time` (`timeExpressions.scala`). Other TRY forms (`try_cast`, numeric `try_*`,
+// `try_sum`/`try_avg`) use `EvalMode.TRY` and let argument errors propagate.
+fn spark_try_eval(id: Func, a: &[Expr], params: &Params, ctx: &Ctx) -> bool {
+    match id {
+        Func::TryToBinary | Func::TryToTime => true,
+        Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem => {
+            params.mode(ctx) == Mode::Try && !a.iter().all(|x| is_numeric(&x.ty))
+        }
+        _ => false,
     }
 }
 
@@ -3204,10 +3345,191 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         let is_interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
         let is_dt_or_ts = |t: &T| matches!(t, T::Date | T::Timestamp | T::TimestampNtz);
         let is_num_or_str = |t: &T| is_numeric(t) || *t == T::String;
+
+        // Pure ANSI INTERVAL arithmetic (+, -, *, /, DIV, try_*).
+        match (n, &a[0].ty, &a[1].ty) {
+            ("+" | "-", T::YearMonthInterval(..), T::YearMonthInterval(..))
+            | ("+" | "-", T::DayTimeInterval(..), T::DayTimeInterval(..)) => {
+                if mode == Mode::Try && a.iter().any(fallible_under_try) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                let widened = types::common_type(&a[0].ty, &a[1].ty, ansi)
+                    .ok_or_else(|| Status::internal("same-family interval common_type"))?;
+                for x in &mut a {
+                    if x.ty != widened {
+                        *x = cast(take(x), &widened, ctx)?;
+                    }
+                }
+                let nullable = mode == Mode::Try || a[0].nullable || a[1].nullable;
+                let kname = if n == "+" { "spark_interval_add" } else { "spark_interval_sub" };
+                return d.finish(
+                    a,
+                    params,
+                    widened,
+                    nullable,
+                    ctx,
+                    Fn(kname, vec![Arg(0), Arg(1)]),
+                    mode != Mode::Try,
+                );
+            }
+            ("+" | "-", l, T::Null) | ("+" | "-", T::Null, l) if is_interval(l) => {
+                if mode == Mode::Try && a.iter().any(fallible_under_try) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                let iv_ty = l.clone();
+                if a.iter().any(|x| x.ty == T::Null && is_null_lit(x))
+                    && !a[0].fallible()
+                    && !a[1].fallible()
+                {
+                    return Ok(Expr::null(iv_ty));
+                }
+                for x in &mut a {
+                    if x.ty == T::Null {
+                        *x = cast(take(x), &iv_ty, ctx)?;
+                    }
+                }
+                let kname = if n == "+" { "spark_interval_add" } else { "spark_interval_sub" };
+                return d.finish(
+                    a,
+                    params,
+                    iv_ty,
+                    true,
+                    ctx,
+                    Fn(kname, vec![Arg(0), Arg(1)]),
+                    mode != Mode::Try,
+                );
+            }
+            ("*", l, r)
+                if (is_interval(l) && (is_num_or_str(r) || *r == T::Null))
+                    || ((is_num_or_str(l) || *l == T::Null) && is_interval(r)) =>
+            {
+                if mode == Mode::Try && a.iter().any(fallible_under_try) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                if !is_interval(&a[0].ty) {
+                    a.swap(0, 1);
+                }
+                let ret_ty = match a[0].ty {
+                    T::YearMonthInterval(..) => T::YearMonthInterval(
+                        crate::ir::YearMonthField::Year,
+                        crate::ir::YearMonthField::Month,
+                    ),
+                    T::DayTimeInterval(..) => T::DayTimeInterval(
+                        crate::ir::DayTimeField::Day,
+                        crate::ir::DayTimeField::Second,
+                    ),
+                    _ => unreachable!(),
+                };
+                if a[1].ty == T::String {
+                    let cast_mode = (mode == Mode::Try).then_some(Mode::Try);
+                    a[1] = Func::Cast.definition().bind_with(
+                        vec![take(&mut a[1])],
+                        Params { target: Some(T::Double), eval_mode: cast_mode, ..Params::default() },
+                        ctx,
+                    )?;
+                } else if a[1].ty == T::Null {
+                    if is_null_lit(&a[1]) && !a[0].fallible() && !a[1].fallible() {
+                        return Ok(Expr::null(ret_ty));
+                    }
+                    a[1] = cast(take(&mut a[1]), &T::Double, ctx)?;
+                }
+                let nullable = mode == Mode::Try || a[0].nullable || a[1].nullable;
+                return d.finish(
+                    a,
+                    params,
+                    ret_ty,
+                    nullable,
+                    ctx,
+                    Fn("spark_interval_mul", vec![Arg(0), Arg(1)]),
+                    mode != Mode::Try,
+                );
+            }
+            ("/", l, r) if is_interval(l) && (is_num_or_str(r) || *r == T::Null) => {
+                if mode == Mode::Try && a.iter().any(fallible_under_try) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                let ret_ty = match a[0].ty {
+                    T::YearMonthInterval(..) => T::YearMonthInterval(
+                        crate::ir::YearMonthField::Year,
+                        crate::ir::YearMonthField::Month,
+                    ),
+                    T::DayTimeInterval(..) => T::DayTimeInterval(
+                        crate::ir::DayTimeField::Day,
+                        crate::ir::DayTimeField::Second,
+                    ),
+                    _ => unreachable!(),
+                };
+                if a[1].ty == T::String {
+                    let cast_mode = (mode == Mode::Try).then_some(Mode::Try);
+                    a[1] = Func::Cast.definition().bind_with(
+                        vec![take(&mut a[1])],
+                        Params { target: Some(T::Double), eval_mode: cast_mode, ..Params::default() },
+                        ctx,
+                    )?;
+                } else if a[1].ty == T::Null {
+                    if is_null_lit(&a[1]) && !a[0].fallible() && !a[1].fallible() {
+                        return Ok(Expr::null(ret_ty));
+                    }
+                    a[1] = cast(take(&mut a[1]), &T::Double, ctx)?;
+                }
+                let nullable = mode == Mode::Try || a[0].nullable || a[1].nullable;
+                return d.finish(
+                    a,
+                    params,
+                    ret_ty,
+                    nullable,
+                    ctx,
+                    Fn("spark_interval_div", vec![Arg(0), Arg(1)]),
+                    mode != Mode::Try,
+                );
+            }
+            ("div", T::YearMonthInterval(..), T::YearMonthInterval(..))
+            | ("div", T::DayTimeInterval(..), T::DayTimeInterval(..)) => {
+                let widened = types::common_type(&a[0].ty, &a[1].ty, ansi)
+                    .ok_or_else(|| Status::internal("same-family interval common_type"))?;
+                for x in &mut a {
+                    if x.ty != widened {
+                        *x = cast(take(x), &widened, ctx)?;
+                    }
+                }
+                return d.finish(
+                    a,
+                    params,
+                    T::Long,
+                    true,
+                    ctx,
+                    Fn("spark_interval_int_div", vec![Arg(0), Arg(1)]),
+                    true,
+                );
+            }
+            ("div", l, T::Null) | ("div", T::Null, l) if is_interval(l) => {
+                let iv_ty = l.clone();
+                if a.iter().any(|x| x.ty == T::Null && is_null_lit(x))
+                    && !a[0].fallible()
+                    && !a[1].fallible()
+                {
+                    return Ok(Expr::null(T::Long));
+                }
+                for x in &mut a {
+                    if x.ty == T::Null {
+                        *x = cast(take(x), &iv_ty, ctx)?;
+                    }
+                }
+                return d.finish(
+                    a,
+                    params,
+                    T::Long,
+                    true,
+                    ctx,
+                    Fn("spark_interval_int_div", vec![Arg(0), Arg(1)]),
+                    true,
+                );
+            }
+            _ => {}
+        }
+
         let valid_in_spark = match (n, &a[0].ty, &a[1].ty) {
-            ("+" | "-" | "div", T::YearMonthInterval(..), T::YearMonthInterval(..))
-            | ("+" | "-" | "div", T::DayTimeInterval(..), T::DayTimeInterval(..))
-            | ("-", T::Time(..), T::Time(..))
+            ("-", T::Time(..), T::Time(..))
             | ("+" | "-", T::Time(..), T::DayTimeInterval(..))
             | ("+", T::DayTimeInterval(..), T::Time(..)) => true,
             ("+" | "-", l, r) if is_dt_or_ts(l) && is_interval(r) => true,
@@ -3215,16 +3537,19 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             // Spark DateTimeOperations coerces STRING +/- DayTimeInterval via TimestampAddInterval.
             ("+" | "-", T::String, T::DayTimeInterval(..))
             | ("+", T::DayTimeInterval(..), T::String) => true,
-            ("*", l, r) if (is_interval(l) && is_num_or_str(r)) || (is_num_or_str(l) && is_interval(r)) => true,
-            ("/", l, r) if is_interval(l) && is_num_or_str(r) => true,
-            ("+" | "-" | "*" | "/" | "div", l, T::Null) if is_interval(l) => true,
-            ("+" | "-" | "*" | "div", T::Null, r) if is_interval(r) => true,
             ("-" | "+", T::Time(..), T::Null) | ("-" | "+", T::Null, T::Time(..)) => true,
             _ => false,
         };
         if valid_in_spark {
             return Err(unsupported("type", format!("temporal arithmetic ({n})")));
         }
+        // `sqlExpr` follows the Spark node each form is rewritten to: BinaryArithmetic,
+        // SubtractDates/Timestamps, MultiplyInterval and DivideInterval parenthesize;
+        // TimestampAddInterval does not.
+        // By position: equal typed NULLs (`CAST(NULL ..)` and `TRY_CAST(NULL ..)`) are distinct
+        // arguments with distinct names.
+        let sql = |i: usize| arg_pretty_sql(Some(i), &a[i]);
+        let paren_sql = |l: usize, r: usize| format!("\"({} {n} {})\"", sql(l), sql(r));
         // Spark BinaryArithmeticWithDatetimeResolver.scala:143-153 rewrites
         // `(interval - date)` to `SubtractDates(interval, date)` and
         // `(interval - timestamp[_ntz])` to `SubtractTimestamps(interval, timestamp[_ntz])`,
@@ -3238,10 +3563,10 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             return Err(analysis(
                 "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
                 [
-                    format!("\"({n})\""),
+                    paren_sql(0, 1),
                     "first".into(),
                     required.into(),
-                    format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+                    format!("\"{}\"", sql(0)),
                     sql_type(&a[0].ty),
                 ],
             ));
@@ -3254,25 +3579,26 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         if matches!(n, "*") && (is_interval(&a[0].ty) || is_interval(&a[1].ty))
             || matches!(n, "/") && is_interval(&a[0].ty)
         {
-            let bad = if matches!(n, "/") {
-                &a[1]
+            let bad_idx = if matches!(n, "/") {
+                1
             } else if matches!(a[0].ty, T::YearMonthInterval(..)) {
-                &a[1]
+                1
             } else if matches!(a[1].ty, T::YearMonthInterval(..)) {
-                &a[0]
+                0
             } else if matches!(a[0].ty, T::DayTimeInterval(..)) {
-                &a[1]
+                1
             } else {
-                &a[0]
+                0
             };
             return Err(analysis(
                 "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
                 [
-                    format!("\"({n})\""),
+                    // The interval operand always becomes the first child.
+                    paren_sql(1 - bad_idx, bad_idx),
                     "second".into(),
                     "\"NUMERIC\"".into(),
-                    format!("\"{}\"", types::spark_sql_type(&bad.ty)),
-                    sql_type(&bad.ty),
+                    format!("\"{}\"", sql(bad_idx)),
+                    sql_type(&a[bad_idx].ty),
                 ],
             ));
         }
@@ -3282,22 +3608,29 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             (n, &a[0].ty, &a[1].ty),
             ("+" | "-", _, T::DayTimeInterval(..)) | ("+", T::DayTimeInterval(..), _)
         ) {
-            let bad = if matches!(a[0].ty, T::DayTimeInterval(..)) { &a[1] } else { &a[0] };
+            let (bad, iv) = if matches!(a[0].ty, T::DayTimeInterval(..)) { (1, 0) } else { (0, 1) };
+            // TimestampAddInterval(bad, iv); `x - iv` adds `UnaryMinus(iv)`.
+            let iv_sql = if n == "-" { format!("(- {})", sql(iv)) } else { sql(iv) };
             return Err(analysis(
                 "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
                 [
-                    format!("\"({n})\""),
+                    format!("\"{} + {iv_sql}\"", sql(bad)),
                     "first".into(),
                     "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")".into(),
-                    format!("\"{}\"", types::spark_sql_type(&bad.ty)),
-                    sql_type(&bad.ty),
+                    format!("\"{}\"", sql(bad)),
+                    sql_type(&a[bad].ty),
                 ],
             ));
         }
+        let op_sql = if n == "pmod" {
+            format!("\"pmod({}, {})\"", sql(0), sql(1))
+        } else {
+            paren_sql(0, 1)
+        };
         if a[0].ty != a[1].ty {
             return Err(analysis(
                 "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
-                [format!("\"({n})\""), sql_type(&a[0].ty), sql_type(&a[1].ty)],
+                [op_sql, sql_type(&a[0].ty), sql_type(&a[1].ty)],
             ));
         }
         let expected = match n {
@@ -3307,7 +3640,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         };
         return Err(analysis(
             "DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE",
-            [format!("\"({n})\""), expected.into(), sql_type(&a[0].ty)],
+            [op_sql, expected.into(), sql_type(&a[0].ty)],
         ));
     }
     promote_decimal(&mut a, ctx)?;
@@ -3319,22 +3652,14 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                 if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
                     return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
                 }
-                let mut e = Func::DateAdd.definition().bind(a, ctx)?;
-                if mode == Mode::Try {
-                    e.nullable = true;
-                }
-                return Ok(e);
+                return Func::DateAdd.definition().bind(a, ctx);
             }
             (T::Byte | T::Short | T::Int, T::Date) => {
                 if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
                     return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
                 }
                 a.swap(0, 1);
-                let mut e = Func::DateAdd.definition().bind(a, ctx)?;
-                if mode == Mode::Try {
-                    e.nullable = true;
-                }
-                return Ok(e);
+                return Func::DateAdd.definition().bind(a, ctx);
             }
             (T::Date, T::Null) | (T::Null, T::Date) => {
                 return Ok(Expr::null(T::Timestamp));
@@ -3390,11 +3715,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
             return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
         }
-        let mut e = Func::DateSub.definition().bind(a, ctx)?;
-        if mode == Mode::Try {
-            e.nullable = true;
-        }
-        return Ok(e);
+        return Func::DateSub.definition().bind(a, ctx);
     }
     // Spark TryAdd/TrySubtract/TryMultiply/TryDivide/TryMod lower non-numeric operands to
     // TryEval(Op(l, r, ANSI)), which enforces ANSI type rules BEFORE NULL widening
@@ -3527,26 +3848,147 @@ fn null(t: &T) -> Tpl {
 fn any_null(n: usize) -> Tpl {
     (1..n).fold(Arg(0).post("IS NULL"), |c, i| c.op("OR", Arg(i).post("IS NULL")))
 }
-fn mismatch(what: &str, x: &Expr, index: usize, required: &str) -> Status {
-    let input = match &x.kind {
+// Spark `Literal.toString`, which `toPrettySQL` uses for every non-string literal.
+pub(crate) fn literal_sql(l: &Literal) -> Result<String> {
+    Ok(match l {
+        Literal::Null(_) => "NULL".into(),
+        // `java.math.BigDecimal.toString` switches to scientific notation below 1E-6.
+        Literal::Decimal { value, scale, .. } if *scale > 6 => {
+            let digits = value.unsigned_abs().to_string();
+            let exponent = digits.len() as i32 - i32::from(*scale) - 1;
+            if exponent < -6 {
+                let point = if digits.len() > 1 { "." } else { "" };
+                let sign = if *value < 0 { "-" } else { "" };
+                format!("{sign}{}{point}{}E{exponent}", &digits[..1], &digits[1..])
+            } else {
+                types::decimal_str(*value, *scale)
+            }
+        }
+        Literal::Double(v) => crate::spark_kernels::float_name(*v, format!("{v:?}"), format!("{v:e}")),
+        Literal::Float(v) => crate::spark_kernels::float32_name(*v),
+        _ => types::literal(l)?.name,
+    })
+}
+
+thread_local! {
+    // The analyzer's Spark `toPrettySQL` text for the arguments of the call being bound, by
+    // position. Binder signatures carry no display names, and Spark renders columns by name
+    // and drops implicit casts, so error parameters look the top-level arguments up here.
+    static ARG_SQL: std::cell::RefCell<Vec<(Option<ArgKey>, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    // The lowercase name the call was written with: Spark's `FUNC_ALIAS` (`substr`).
+    static CALL_NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+enum ArgKey {
+    Lit(Literal),
+    Ref(Id),
+    With(Id),
+    // Identity, not structure: a rewritten argument is a different expression.
+    Call(Arc<Bound>),
+}
+
+impl ArgKey {
+    fn new(x: &Expr) -> Option<Self> {
+        match &x.kind {
+            Kind::Lit(l) => Some(Self::Lit(l.clone())),
+            Kind::Ref(id) => Some(Self::Ref(*id)),
+            Kind::With(id, ..) => Some(Self::With(*id)),
+            Kind::Call(b, _) => Some(Self::Call(b.clone())),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, x: &Expr) -> bool {
+        match (self, &x.kind) {
+            (Self::Lit(l), Kind::Lit(m)) => l == m,
+            (Self::Ref(a), Kind::Ref(b)) | (Self::With(a), Kind::With(b, ..)) => a == b,
+            (Self::Call(a), Kind::Call(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Names the arguments of one analyzer call for binder error parameters until dropped.
+pub(crate) struct ArgSqlScope(Vec<(Option<ArgKey>, String)>, String);
+
+impl ArgSqlScope {
+    pub(crate) fn enter(call: &str, args: &[Expr], names: &[String]) -> Self {
+        let keys = args.iter().zip(names).map(|(a, n)| (ArgKey::new(a), n.clone())).collect();
+        Self(ARG_SQL.with(|s| s.replace(keys)), CALL_NAME.with(|s| s.replace(call.to_string())))
+    }
+}
+
+impl Drop for ArgSqlScope {
+    fn drop(&mut self) {
+        ARG_SQL.with(|s| *s.borrow_mut() = std::mem::take(&mut self.0));
+        CALL_NAME.with(|s| *s.borrow_mut() = std::mem::take(&mut self.1));
+    }
+}
+
+// The alias of `d` the current call was written with, else its registered name.
+fn called_as(d: FuncDef) -> &'static str {
+    CALL_NAME.with(|s| d.aliases.iter().copied().find(|a| *a == *s.borrow()).unwrap_or(d.name))
+}
+
+// The name of `x` as argument `index` of the current call, or, without a position, the one
+// name every matching argument shares (equal typed NULLs from `CAST(NULL AS INT)` and
+// `TRY_CAST(NULL AS INT)` are ambiguous).
+fn arg_sql(index: Option<usize>, x: &Expr) -> Option<String> {
+    ARG_SQL.with(|s| {
+        let s = s.borrow();
+        let hit = |(k, _): &&(Option<ArgKey>, String)| k.as_ref().is_some_and(|k| k.matches(x));
+        if let Some(at) = index.and_then(|i| s.get(i)).filter(|e| hit(e)) {
+            return Some(at.1.clone());
+        }
+        let mut names = s.iter().filter(hit).map(|(_, n)| n);
+        let first = names.next()?;
+        names.all(|n| n == first).then(|| first.clone())
+    })
+}
+
+// Spark `toPrettySQL` of argument `index` (when known) of the call being bound.
+fn arg_pretty_sql(index: Option<usize>, x: &Expr) -> String {
+    if let Some(name) = arg_sql(index, x) {
+        return name;
+    }
+    match &x.kind {
+        // `toPrettySQL` renders string literals unquoted.
+        Kind::Lit(Literal::String(s)) => s.clone(),
+        // ponytail: only error text depends on this; an unrenderable literal shows its type.
+        Kind::Lit(l) => literal_sql(l).unwrap_or_else(|_| types::spark_sql_type(&x.ty)),
         Kind::Ref(id) => format!("_{id}"),
-        Kind::Lit(Literal::Boolean(v)) => v.to_string(),
-        Kind::Lit(Literal::Null(_)) => "NULL".into(),
         Kind::Call(b, _) => b.def.name.to_string(),
         _ => types::spark_sql_type(&x.ty),
-    };
+    }
+}
+
+pub(crate) fn expr_sql_preview(x: &Expr) -> String {
+    arg_pretty_sql(None, x)
+}
+// Like `mismatch`, but `sqlExpr` lists every argument as Spark does.
+fn mismatch_call(what: &str, args: &[Expr], index: usize, required: &str) -> Status {
+    let call = args.iter().enumerate().map(|(i, x)| arg_pretty_sql(Some(i), x)).collect::<Vec<_>>().join(", ");
+    mismatch_sql(format!("\"{what}({call})\""), &args[index], index, required)
+}
+fn mismatch(what: &str, x: &Expr, index: usize, required: &str) -> Status {
+    mismatch_sql(format!("\"{what}({})\"", expr_sql_preview(x)), x, index, required)
+}
+fn mismatch_sql(sql_expr: String, x: &Expr, index: usize, required: &str) -> Status {
+    let input = arg_pretty_sql(Some(index), x);
     let ordinal = match index {
         0 => "first".into(),
         1 => "second".into(),
         2 => "third".into(),
         _ => format!("{}th", index + 1),
     };
+    // A type collection such as `("INT" or "BIGINT")` is already quoted per member.
+    let required = if required.starts_with('(') { required.to_owned() } else { format!("\"{required}\"") };
     analysis(
         "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
         [
-            format!("\"{what}({input})\""),
+            sql_expr,
             ordinal,
-            format!("\"{required}\""),
+            required,
             format!("\"{input}\""),
             sql_type(&x.ty),
         ],
@@ -3574,9 +4016,15 @@ fn wrap(v: Tpl, t: &T) -> Tpl {
 
 fn bind_abs(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     // Abs.scala: numeric or ANSI interval input, same result type; integral MIN overflows
-    // under ANSI and stays MIN otherwise (Math.abs).
+    // under ANSI and stays MIN otherwise (Math.abs); interval MIN overflows in BOTH modes.
     if matches!(a[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
-        return Err(unsupported("type", "abs(interval)"));
+        let (ty, nullable) = (a[0].ty.clone(), a[0].nullable);
+        let proven_safe = match &a[0].kind {
+            Kind::Lit(Literal::YearMonthInterval { months, .. }) => months.checked_abs().is_some(),
+            Kind::Lit(Literal::DayTimeInterval { micros, .. }) => micros.checked_abs().is_some(),
+            _ => false,
+        };
+        return d.finish(a, params, ty, nullable, ctx, Fn("spark_interval_abs", vec![Arg(0)]), !proven_safe);
     }
     if matches!(a[0].ty, T::String | T::Null) {
         a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
@@ -3723,16 +4171,22 @@ fn bind_substring(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
     if a.len() == 2 {
         a.push(Expr::lit(Literal::Int(i32::MAX))?);
     }
-    match a[0].ty {
-        T::String => {}
-        T::Binary => return Err(unsupported("binary-substring", "binary substring")),
-        _ => a[0] = cast(take(&mut a[0]), &T::String, ctx)?,
+    // Spark `ImplicitCastInputTypes` reports the first parameter, in order, that cannot be
+    // implicitly cast; `sqlExpr` renders the arguments before implicit casts.
+    if !(can_implicit_cast_to_string(&a[0].ty) || a[0].ty == T::Binary) {
+        return Err(mismatch_call(called_as(d), &a, 0, "(\"STRING\" or \"BINARY\")"));
     }
-    for (i, x) in a[1..].iter_mut().enumerate() {
+    if let Some(i) = (1..a.len()).find(|&i| !can_implicit_cast_to_int(&a[i].ty)) {
+        return Err(mismatch_call(called_as(d), &a, i, "INT"));
+    }
+    if a[0].ty == T::Binary {
+        return Err(unsupported("binary-substring", "binary substring"));
+    }
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    for x in &mut a[1..] {
         if x.ty != T::Int {
-            if !(is_integral(&x.ty) || x.ty == T::Null) {
-                return Err(mismatch("substring position or length", x, i + 1, "INT"));
-            }
             *x = cast(take(x), &T::Int, ctx)?;
         }
     }
@@ -4514,9 +4968,15 @@ fn bind_regexp_extract(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
         a.push(Expr::lit(Literal::Int(1))?);
     }
     for i in [0, 1] {
+        if !can_implicit_cast_to_string(&a[i].ty) {
+            return Err(mismatch(d.name, &a[i], i, "STRING"));
+        }
         if a[i].ty != T::String {
             a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
         }
+    }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
     }
     if a[2].ty != T::Int {
         a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
@@ -4526,8 +4986,12 @@ fn bind_regexp_extract(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
     d.finish(a, params, T::String, nullable, ctx, Fn("spark_regexp_extract", vec![Arg(0), Arg(1), Arg(2)]), true)
 }
 
+// Spark `Cast.canANSIStoreAssign` / `TypeCoercion.implicitCast`: every AtomicType,
+// including ANSI intervals and TIME, implicitly casts to STRING.
 fn can_implicit_cast_to_string(ty: &T) -> bool {
-    *ty == T::Null || is_atomic(ty)
+    *ty == T::Null
+        || is_atomic(ty)
+        || matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(_))
 }
 
 fn can_implicit_cast_to_int(ty: &T) -> bool {
@@ -4549,7 +5013,7 @@ fn bind_split(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
         }
     }
     if !can_implicit_cast_to_int(&a[2].ty) {
-        return Err(mismatch(d.name, &a[2], 2, "INT"));
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
     }
     if is_null_lit(&a[2]) {
         a[2] = Expr::null(T::Int);
@@ -4577,7 +5041,7 @@ fn bind_regexp_extract_all(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &C
         }
     }
     if !can_implicit_cast_to_int(&a[2].ty) {
-        return Err(mismatch(d.name, &a[2], 2, "INT"));
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
     }
     if is_null_lit(&a[2]) {
         a[2] = Expr::null(T::Int);
@@ -5095,9 +5559,15 @@ fn bind_regexp_instr(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         a.push(Expr::lit(Literal::Int(0))?);
     }
     for i in [0, 1] {
+        if !can_implicit_cast_to_string(&a[i].ty) {
+            return Err(mismatch(d.name, &a[i], i, "STRING"));
+        }
         if a[i].ty != T::String {
             a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
         }
+    }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
     }
     if a[2].ty != T::Int {
         a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
@@ -5163,9 +5633,15 @@ fn bind_locate(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resul
         a.push(Expr::lit(Literal::Int(1))?);
     }
     for i in [0, 1] {
+        if !can_implicit_cast_to_string(&a[i].ty) {
+            return Err(mismatch(d.name, &a[i], i, "STRING"));
+        }
         if a[i].ty != T::String {
             a[i] = cast(take(&mut a[i]), &T::String, ctx)?;
         }
+    }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
     }
     if a[2].ty != T::Int {
         a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
@@ -6964,6 +7440,19 @@ fn bind_pad(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
     let is_binary = (a[0].ty == T::Binary && matches!(a[2].ty, T::Binary | T::Null))
         || (matches!(a[0].ty, T::Binary | T::Null) && a[2].ty == T::Binary);
     let str_target = if is_binary { T::Binary } else { T::String };
+    // Spark `ImplicitCastInputTypes` reports the first parameter, in order, that cannot be
+    // implicitly cast; `sqlExpr` renders the arguments before implicit casts.
+    for i in 0..3 {
+        let ok = if i == 1 {
+            can_implicit_cast_to_int(&a[1].ty)
+        } else {
+            is_binary || can_implicit_cast_to_string(&a[i].ty)
+        };
+        if !ok {
+            let required = if i == 1 { "INT" } else { "STRING" };
+            return Err(mismatch_call(d.name, &a, i, required));
+        }
+    }
     for idx in [0, 2] {
         if a[idx].ty != str_target {
             a[idx] = cast(take(&mut a[idx]), &str_target, ctx)?;
@@ -7018,6 +7507,9 @@ fn bind_split_part(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             a[idx] = cast(take(&mut a[idx]), &T::String, ctx)?;
         }
     }
+    if !can_implicit_cast_to_int(&a[2].ty) {
+        return Err(mismatch_call(d.name, &a, 2, "INT"));
+    }
     if a[2].ty != T::Int {
         a[2] = cast(take(&mut a[2]), &T::Int, ctx)?;
     }
@@ -7036,6 +7528,9 @@ fn bind_left_right(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         }
         T::String
     };
+    if !can_implicit_cast_to_int(&a[1].ty) {
+        return Err(mismatch_call(d.name, &a, 1, "INT"));
+    }
     if a[1].ty != T::Int {
         a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
     }
@@ -7324,6 +7819,9 @@ fn bind_conv(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
         a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
     }
     for idx in [1, 2] {
+        if !can_implicit_cast_to_int(&a[idx].ty) {
+            return Err(mismatch_call(d.name, &a, idx, "INT"));
+        }
         if a[idx].ty != T::Int {
             a[idx] = cast(take(&mut a[idx]), &T::Int, ctx)?;
         }
@@ -7343,6 +7841,9 @@ fn bind_width_bucket(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         if a[idx].ty != T::Double {
             a[idx] = cast(take(&mut a[idx]), &T::Double, ctx)?;
         }
+    }
+    if !can_implicit_cast_to_int(&a[3].ty) {
+        return Err(mismatch_call(d.name, &a, 3, "BIGINT"));
     }
     if matches!(a[3].ty, T::Decimal(..)) {
         // Spark casts Decimal numBucket via Cast(..., LongType).

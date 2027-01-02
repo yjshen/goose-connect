@@ -2042,15 +2042,13 @@ pub(crate) mod tests {
 
     #[test]
     fn decimal_narrowing_and_float_zero() {
-        let b = run(
-            "SELECT CAST(IF(id=0,0.99999999999999999,NULL) AS INT), \
-                     CAST(0.99999999999999999 AS BIGINT), CAST(-0e0 AS FLOAT) FROM range(2)",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int32Type>().value(0), 1);
-        assert_eq!(b[0].column(1).as_primitive::<arrow_array::types::Int64Type>().value(0), 0);
-        assert!(b[0].column(2).as_primitive::<arrow_array::types::Float32Type>().value(0).is_sign_negative());
+        // Spark gives 0 for a compact (row-materialized) value and 1 for a `BigDecimal`-backed
+        // one, so narrowing this decimal below BIGINT is refused.
+        let err = run("SELECT CAST(IF(id=0,0.99999999999999999,NULL) AS INT) FROM range(2)", &[]).unwrap_err();
+        assert!(err.message().contains("[U-cast-pair]"), "{err}");
+        let b = run("SELECT CAST(0.99999999999999999 AS BIGINT), CAST(-0e0 AS FLOAT) FROM range(2)", &[]).unwrap();
+        assert_eq!(b[0].column(0).as_primitive::<arrow_array::types::Int64Type>().value(0), 0);
+        assert!(b[0].column(1).as_primitive::<arrow_array::types::Float32Type>().value(0).is_sign_negative());
     }
     #[test]
     fn integral_try_cast_literals_match_row_parsing() {

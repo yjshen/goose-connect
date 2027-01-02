@@ -445,13 +445,18 @@ fn exact_double(n: u64, (l, h): Interval) -> bool {
 /// proven non-overflowing). Used by `place.rs` so fallible aggregates propagate stage
 /// fallibility into multi-ref CTE and post-join safety guards.
 pub(super) fn agg_call_can_overflow(call: &AggCall, rows: Rows, cols: &Columns) -> bool {
-    if !call.ansi {
-        return false;
-    }
     let Some(arg) = call.arg.as_ref() else {
         return false;
     };
     if rows.static_max_rows == 0 || matches!(arg.kind, Kind::Lit(L::Null(_))) {
+        return false;
+    }
+    if matches!(call.func, AggFunc::Sum | AggFunc::Avg)
+        && matches!(arg.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+    {
+        return true;
+    }
+    if !call.ansi {
         return false;
     }
     match call.func {
@@ -779,11 +784,23 @@ pub(super) fn infer(e: &Expr, cols: &Columns) -> Fact {
             f.integral_text = op == F::Cast && e.ty == T::String && types::is_integral(&args[0].ty);
             let safe = match op {
                 F::Cast if e.ty == T::Long && a[0].integral_text => true,
-                F::Div if a[1].nonzero && !matches!(e.ty, T::Decimal(..)) => true,
+                F::Div
+                    if a[1].nonzero
+                        && !matches!(
+                            e.ty,
+                            T::Decimal(..) | T::YearMonthInterval(..) | T::DayTimeInterval(..)
+                        ) =>
+                {
+                    true
+                }
                 F::Add | F::Sub | F::Mul | F::Negative | F::Abs | F::Cast => f.range.is_some(),
                 F::Div | F::Quotient | F::Rem | F::Pmod => {
-                    !matches!(e.ty, T::Decimal(..))
-                        && a[1].nonzero
+                    !matches!(
+                        e.ty,
+                        T::Decimal(..) | T::YearMonthInterval(..) | T::DayTimeInterval(..)
+                    ) && !args.first().is_some_and(|x| {
+                        matches!(x.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                    }) && a[1].nonzero
                         && (op != F::Quotient
                             || a[1].range.is_some_and(|(lo, hi)| lo > 0 || hi < -1)
                             || a[0].range.is_some_and(|(min, _)| min > i64::MIN as i128))

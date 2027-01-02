@@ -1,5 +1,5 @@
 {
-  "U-aggregate-call": 22,
+  "U-aggregate-call": 6,
   "U-arithmetic-operands": 32,
   "U-distinct-call": 1,
   "U-field-extract": 1,
@@ -22,8 +22,8 @@
   "U-star": 1,
   "U-statistic": 2,
   "U-subquery": 5,
-  "U-try-eval": 74,
-  "U-type": 443,
+  "U-try-eval": 8,
+  "U-type": 291,
   "U-wildcard-modifier": 1,
   "U-window-call": 17
 }

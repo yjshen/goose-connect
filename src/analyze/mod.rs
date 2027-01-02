@@ -3927,24 +3927,7 @@ impl Binder<'_> {
                         let wall = types::civil_ts(*us);
                         format!("TIMESTAMP_NTZ '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
                     }
-                    L::Decimal { value, scale, .. } if *scale > 6 => {
-                        let digits = value.unsigned_abs().to_string();
-                        let exponent = digits.len() as i32 - i32::from(*scale) - 1;
-                        if exponent < -6 {
-                            let point = if digits.len() > 1 { "." } else { "" };
-                            format!(
-                                "{}{}{point}{}E{exponent}",
-                                if *value < 0 { "-" } else { "" },
-                                &digits[..1],
-                                &digits[1..]
-                            )
-                        } else {
-                            types::decimal_str(*value, *scale)
-                        }
-                    }
-                    L::Double(v) => float_name(*v, format!("{v:?}"), format!("{v:e}")),
-                    L::Float(v) => float32_name(*v),
-                    _ => types::literal(l)?.name,
+                    _ => scalar::literal_sql(l)?,
                 };
                 Ok((name, Expr::lit(l.clone())?))
             }
@@ -3963,6 +3946,7 @@ impl Binder<'_> {
                     ir::EvalMode::Unspecified => None,
                 };
                 let op = if params.mode(ctx) == Mode::Try { "TRY_CAST" } else { "CAST" };
+                let _names = scalar::ArgSqlScope::enter("cast", std::slice::from_ref(&x), std::slice::from_ref(&label));
                 let name = if matches!(to, T::Array(..) | T::Map(..) | T::Struct(_)) {
                     label
                 } else {
@@ -4263,6 +4247,12 @@ impl Binder<'_> {
                     {
                         format!("{l} - {r}")
                     }
+                    ("*", [l, r])
+                        if !matches!(args[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                            && matches!(args[1].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
+                    {
+                        format!("({r} * {l})")
+                    }
                     ("-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>" | "<<" | ">>" | ">>>" | "&" | "|" | "^", [l, r]) => {
                         format!("({l} {name} {r})")
                     }
@@ -4342,7 +4332,9 @@ impl Binder<'_> {
                     ("[]", [base, key]) => format!("{base}[{key}]"),
                     _ => format!("{name}({})", names.join(", ")),
                 };
+                let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);
                 let x = expand(&name, args, &names, &label, ctx, &mut self.budget)?;
+                drop(names_scope);
                 let label = if name == "[]"
                     && names.len() == 2
                     && matches!(
@@ -5235,7 +5227,16 @@ fn expand(
     }
     if canonical != name {
         let supported = args.iter().all(|x| {
-            types::is_numeric(&x.ty) || matches!(x.ty, T::String | T::Date | T::Time(..) | T::Null)
+            types::is_numeric(&x.ty)
+                || matches!(
+                    x.ty,
+                    T::String
+                        | T::Date
+                        | T::Time(..)
+                        | T::YearMonthInterval(..)
+                        | T::DayTimeInterval(..)
+                        | T::Null
+                )
         });
         if !supported {
             return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));

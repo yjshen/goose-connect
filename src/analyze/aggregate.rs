@@ -205,6 +205,25 @@ impl AggFunc {
             {
                 Some((T::Decimal((p + 4).min(38), (*s + 4).min(38)), true))
             }
+            (Self::Sum | Self::TrySum, Some(x))
+                if matches!(x.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
+            {
+                Some((x.ty.clone(), true))
+            }
+            (Self::Avg | Self::TryAvg, Some(Expr { ty: T::YearMonthInterval(..), .. })) => Some((
+                T::YearMonthInterval(
+                    crate::ir::YearMonthField::Year,
+                    crate::ir::YearMonthField::Month,
+                ),
+                true,
+            )),
+            (Self::Avg | Self::TryAvg, Some(Expr { ty: T::DayTimeInterval(..), .. })) => Some((
+                T::DayTimeInterval(
+                    crate::ir::DayTimeField::Day,
+                    crate::ir::DayTimeField::Second,
+                ),
+                true,
+            )),
             _ => None,
         }
     }

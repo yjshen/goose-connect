@@ -534,6 +534,10 @@ fn rewrite(
         return Ok(Expr::null(e.ty));
     }
     match op {
+        // A `TryEval` call must reach placement intact: rewriting it into one of its arguments
+        // (`x + 0`, `x * 1`, identity casts) would drop the guard. A parent `IS NULL` is kept
+        // from folding by the call's `nullable = true`, not by this arm.
+        _ if b.try_eval => {}
         F::Positive => return Ok(a.remove(0)),
         F::StructExtract => {
             // Spark SimplifyExtractValueOps: `GetStructField(CreateStruct(..), ord) -> args[ord]`.

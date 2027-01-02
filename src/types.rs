@@ -22,6 +22,25 @@ pub(crate) fn implicit_cast(
     if x.ty == *target {
         return Ok(x);
     }
+    // Spark never performs implicit casts between ANSI intervals and numeric types
+    // (only explicit `CAST` / `TRY_CAST` is permitted).
+    let is_iv = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
+    if (is_iv(&x.ty) && is_numeric(target)) || (is_numeric(&x.ty) && is_iv(target)) {
+        return Err(crate::errors::SparkErrorSite::new(
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+            crate::errors::SparkExceptionKind::Analysis,
+        )
+        .error(vec![
+            "\"implicit_cast\"".into(),
+            "first".into(),
+            format!("\"{}\"", spark_sql_type(target)),
+            // ponytail: the caller and parameter index are unknown here, so `sqlExpr` and
+            // `paramIndex` stay generic; binders with exact params check before casting.
+            format!("\"{}\"", crate::scalar::expr_sql_preview(&x)),
+            format!("\"{}\"", spark_sql_type(&x.ty)),
+        ])
+        .into_status());
+    }
     // Keep implicitly widened divisors atomic in deep division chains.
     // Explicit integer casts retain their provenance for aggregate proofs.
     if let (crate::logical::Kind::Lit(Literal::Int(i)), T::Double) = (&x.kind, target) {

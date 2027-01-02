@@ -58,9 +58,13 @@ pub use dt_format::{
     has_unsupported_dt_field,
 };
 pub use interval::{
-    CalendarInterval, CastStrIntervalPayload, DayTimeField as KernelDtField, IntervalEndPayload,
-    IntervalParseErr, IntervalRangePayload, YearMonthField as KernelYmField,
-    cast_string_to_dt_interval, cast_string_to_ym_interval, get_duration_micros,
+    CalendarInterval, CastIntervalToNumPayload, CastNumToIntervalPayload, CastStrIntervalPayload,
+    DayTimeField as KernelDtField, IntervalArithPayload, IntervalEndPayload, IntervalFamily,
+    IntervalFamilyPayload, IntervalIntDivPayload, IntervalNumTarget, IntervalParseErr,
+    IntervalRangePayload, SparkIntervalAggPayload, YearMonthField as KernelYmField,
+    cast_string_to_dt_interval, cast_string_to_ym_interval, decimal128_mul_then_half_up_to_signed_u128,
+    div_i128_half_up, get_duration_micros, guava_round_to_i32_half_up, guava_round_to_i64_half_up,
+    interval_div_decimal_to_signed_u128, interval_mul_decimal_to_signed_u128,
     make_ym_interval_checked, string_to_interval, string_to_interval_with_units, truncate_dt,
     truncate_ym, try_cast_string_to_dt_interval, try_cast_string_to_ym_interval,
 };

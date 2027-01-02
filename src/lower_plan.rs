@@ -38,17 +38,18 @@ use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
     AnsiPayload, ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload,
     ArrayStructExtractPayload, BRoundPayload, BarrierPayload, BitGetPayload, CaseConvertPayload,
-    CastDateTsPayload, CastStrDecPayload, CastStrIntervalPayload, CastStrTimePayload,
-    CastStrTsPayload, CastTimeDecimalPayload, CastTimeIntPayload, CastTimeTsPayload,
-    CastTsTimePayload, CastTsTzPayload, CeilFloorPayload, CollectionSizePayload,
-    ComplexWidenPayload, ConvPayload, CreateMapPayload, DateFormatPayload, DatePartField,
-    DatePartPayload, ILikePayload, IntervalEndPayload, IntervalRangePayload, KERNEL_VERSION,
-    LegacyNarrowPayload, LikePayload, MakeTimePayload, MakeTimestampDateTimePayload,
-    MakeTimestampPayload, MapExtractPayload, MapSortPayload, MaskPayload, ParseDtPatternPayload,
-    ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload,
-    SortArrayPayload, SparkAggMode, SparkAggPayload, SparkFirstLastPayload, StrLenMode,
-    StrLenPayload, StructExtractPayload, TimeFormatPayload, TimeFromUnit, TimeFromUnitsPayload,
-    TimePartField, TimePartPayload, TimeToUnit, TimeToUnitsPayload, TimestampUnitPayload,
+    CastDateTsPayload, CastIntervalToNumPayload, CastNumToIntervalPayload, CastStrDecPayload,
+    CastStrIntervalPayload, CastStrTimePayload, CastStrTsPayload, CastTimeDecimalPayload,
+    CastTimeIntPayload, CastTimeTsPayload, CastTsTimePayload, CastTsTzPayload, CeilFloorPayload,
+    CollectionSizePayload, ComplexWidenPayload, ConvPayload, CreateMapPayload, DateFormatPayload,
+    DatePartField, DatePartPayload, ILikePayload, IntervalArithPayload, IntervalEndPayload,
+    IntervalFamily, IntervalFamilyPayload, IntervalIntDivPayload, IntervalNumTarget,
+    IntervalRangePayload, KERNEL_VERSION, LegacyNarrowPayload, LikePayload, MakeTimePayload,
+    MakeTimestampDateTimePayload, MakeTimestampPayload, MapExtractPayload, MapSortPayload,
+    MaskPayload, ParseDtPatternPayload, ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload,
+    SPARK_NAMESPACE, SeedPayload, SortArrayPayload, SparkAggMode, SparkAggPayload,
+    SparkFirstLastPayload, SparkIntervalAggPayload, StrLenMode, StrLenPayload,
+    StructExtractPayload, TimeFormatPayload, TimeFromUnit, TimeFromUnitsPayload, TimePartField, TimePartPayload, TimeToUnit, TimeToUnitsPayload, TimestampUnitPayload,
     ToBinaryPayload, ToCharNumPayload, ToTimePayload, TrimMode, TrimPayload, TryPayload,
     UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
 };
@@ -3025,49 +3026,73 @@ impl PlanBuilder<'_> {
                     let arg_id = call.arg.ok_or_else(|| {
                         Status::internal("SUM/AVG aggregate missing argument")
                     })?;
-                    let (name, mode) = match call.func {
+                    let (is_avg, mode) = match call.func {
                         AggFunc::Sum => (
-                            "sum",
+                            false,
                             if call.ansi {
                                 SparkAggMode::Ansi
                             } else {
                                 SparkAggMode::Legacy
                             },
                         ),
-                        AggFunc::TrySum => ("sum", SparkAggMode::Try),
+                        AggFunc::TrySum => (false, SparkAggMode::Try),
                         AggFunc::Avg => (
-                            "avg",
+                            true,
                             if call.ansi {
                                 SparkAggMode::Ansi
                             } else {
                                 SparkAggMode::Legacy
                             },
                         ),
-                        AggFunc::TryAvg => ("avg", SparkAggMode::Try),
+                        AggFunc::TryAvg => (true, SparkAggMode::Try),
                         _ => unreachable!(),
                     };
-                    let (out_precision, out_scale) = match call.ty {
-                        T::Decimal(p, s) => (Some(p), Some(s)),
-                        _ => (None, None),
-                    };
-                    let payload = SparkAggPayload {
-                        mode,
-                        out_precision,
-                        out_scale,
-                    }
-                    .encode()
-                    .map_err(Status::internal)?;
-                    PlanAggExpr::External {
-                        func: PlanExternalFunc {
-                            namespace: SPARK_NAMESPACE.into(),
-                            name: name.into(),
-                            version: KERNEL_VERSION,
-                            payload,
-                        },
-                        args: vec![arg_id],
-                        distinct: call.distinct,
-                        filter: call.filter,
-                        alias: alias.clone(),
+                    if let Some(family) = match call.ty {
+                        T::YearMonthInterval(..) => Some(IntervalFamily::YearMonth),
+                        T::DayTimeInterval(..) => Some(IntervalFamily::DayTime),
+                        _ => None,
+                    } {
+                        let name = if is_avg { "interval_avg" } else { "interval_sum" };
+                        let payload = SparkIntervalAggPayload { mode, family }
+                            .encode()
+                            .map_err(Status::internal)?;
+                        PlanAggExpr::External {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: name.into(),
+                                version: KERNEL_VERSION,
+                                payload,
+                            },
+                            args: vec![arg_id],
+                            distinct: call.distinct,
+                            filter: call.filter,
+                            alias: alias.clone(),
+                        }
+                    } else {
+                        let name = if is_avg { "avg" } else { "sum" };
+                        let (out_precision, out_scale) = match call.ty {
+                            T::Decimal(p, s) => (Some(p), Some(s)),
+                            _ => (None, None),
+                        };
+                        let payload = SparkAggPayload {
+                            mode,
+                            out_precision,
+                            out_scale,
+                        }
+                        .encode()
+                        .map_err(Status::internal)?;
+                        PlanAggExpr::External {
+                            func: PlanExternalFunc {
+                                namespace: SPARK_NAMESPACE.into(),
+                                name: name.into(),
+                                version: KERNEL_VERSION,
+                                payload,
+                            },
+                            args: vec![arg_id],
+                            distinct: call.distinct,
+                            filter: call.filter,
+                            alias: alias.clone(),
+                        }
                     }
                 }
                 AggFunc::First { ignore_nulls } | AggFunc::Last { ignore_nulls } => {
@@ -4275,6 +4300,69 @@ impl PlanBuilder<'_> {
                             .map_err(Status::internal)?;
                             ("cast_str_to_dt", p)
                         }
+                        "spark_cast_num_to_interval" => {
+                            let (family, start, end) = match *ret_ty {
+                                T::YearMonthInterval(s, e) => {
+                                    (IntervalFamily::YearMonth, s as u8, e as u8)
+                                }
+                                T::DayTimeInterval(s, e) => {
+                                    (IntervalFamily::DayTime, s as u8, e as u8)
+                                }
+                                _ => {
+                                    return Err(Status::internal(
+                                        "cast_num_to_interval non-interval ret_ty",
+                                    ));
+                                }
+                            };
+                            let p = CastNumToIntervalPayload {
+                                family,
+                                start,
+                                end,
+                                try_mode: mode == Mode::Try,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_num_to_interval", p)
+                        }
+                        "spark_cast_interval_to_num" => {
+                            let (family, start, end) = match args[0].ty {
+                                T::YearMonthInterval(s, e) => {
+                                    (IntervalFamily::YearMonth, s as u8, e as u8)
+                                }
+                                T::DayTimeInterval(s, e) => {
+                                    (IntervalFamily::DayTime, s as u8, e as u8)
+                                }
+                                _ => {
+                                    return Err(Status::internal(
+                                        "cast_interval_to_num non-interval input",
+                                    ));
+                                }
+                            };
+                            let target = match *ret_ty {
+                                T::Byte => IntervalNumTarget::Byte {},
+                                T::Short => IntervalNumTarget::Short {},
+                                T::Int => IntervalNumTarget::Int {},
+                                T::Long => IntervalNumTarget::Long {},
+                                T::Decimal(precision, scale) => {
+                                    IntervalNumTarget::Decimal { precision, scale }
+                                }
+                                _ => {
+                                    return Err(Status::internal(
+                                        "cast_interval_to_num unsupported target",
+                                    ));
+                                }
+                            };
+                            let p = CastIntervalToNumPayload {
+                                family,
+                                start,
+                                end,
+                                target,
+                                try_mode: mode == Mode::Try,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_interval_to_num", p)
+                        }
                         "spark_cast_str_to_time" => {
                             let T::Time(precision) = *ret_ty else {
                                 return Err(Status::internal("cast_str_to_time non-time ret_ty"));
@@ -4758,6 +4846,66 @@ impl PlanBuilder<'_> {
             Func::RaiseError => self.lower_raise_error_call(&args[0], ret_ty, env),
             Func::Cast => self.lower_cast_call(bound, args, ret_ty, mode, env),
             Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Quotient | Func::Rem => {
+                if let Tpl::Fn(kname, _) = &bound.body
+                    && matches!(
+                        *kname,
+                        "spark_interval_add"
+                            | "spark_interval_sub"
+                            | "spark_interval_mul"
+                            | "spark_interval_div"
+                            | "spark_interval_int_div"
+                    )
+                {
+                    let family = match args[0].ty {
+                        T::YearMonthInterval(..) => IntervalFamily::YearMonth,
+                        T::DayTimeInterval(..) => IntervalFamily::DayTime,
+                        _ => {
+                            return Err(Status::internal(format!(
+                                "{kname} expected interval lhs, got {:?}",
+                                args[0].ty
+                            )));
+                        }
+                    };
+                    let lhs = self.lower_call_arg(bound, args, 0, env)?;
+                    let rhs = self.lower_call_arg(bound, args, 1, env)?;
+                    let (name, payload) = if *kname == "spark_interval_int_div" {
+                        (
+                            "interval_int_div",
+                            IntervalIntDivPayload {
+                                family,
+                                ansi: mode == Mode::Ansi,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?,
+                        )
+                    } else {
+                        let name = match *kname {
+                            "spark_interval_add" => "interval_add",
+                            "spark_interval_sub" => "interval_sub",
+                            "spark_interval_mul" => "interval_mul",
+                            "spark_interval_div" => "interval_div",
+                            _ => unreachable!(),
+                        };
+                        (
+                            name,
+                            IntervalArithPayload {
+                                family,
+                                try_mode: mode == Mode::Try,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?,
+                        )
+                    };
+                    return self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: name.into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
+                        args: vec![lhs, rhs],
+                    });
+                }
                 if let Some(kernel_name) = spark_arith_kernel(bound.def.id, mode, ret_ty, args) {
                     let (lhs, rhs) = if matches!(ret_ty, T::Decimal(..)) {
                         (
@@ -4798,6 +4946,26 @@ impl PlanBuilder<'_> {
                     });
                 }
                 self.lower_tpl_as(bound, &bound.body, args, ret_ty, env)
+            }
+            Func::Abs if matches!(ret_ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) => {
+                let family = match ret_ty {
+                    T::YearMonthInterval(..) => IntervalFamily::YearMonth,
+                    T::DayTimeInterval(..) => IntervalFamily::DayTime,
+                    _ => unreachable!(),
+                };
+                let child = self.lower_expr(&args[0], env)?;
+                let payload = IntervalFamilyPayload { family }
+                    .encode()
+                    .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "interval_abs".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: vec![child],
+                })
             }
             Func::Positive => self.lower_expr(&args[0], env),
             Func::Negative => {
@@ -7459,6 +7627,8 @@ fn zero_literal(ty: &T) -> Result<PlanLiteral, Status> {
             precision: *p,
             scale: *s,
         },
+        T::YearMonthInterval(..) => PlanLiteral::Int32(0),
+        T::DayTimeInterval(..) => PlanLiteral::Int64(0),
         other => return Err(Status::internal(format!("zero literal for type {other:?}"))),
     })
 }

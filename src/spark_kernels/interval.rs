@@ -1,5 +1,5 @@
 //! Spark 4.3.0 ANSI INTERVAL (`YearMonthInterval` & `DayTimeInterval`) parsers,
-//! truncation helpers, and vectorized scalar UDF kernels:
+//! truncation helpers, vectorized scalar UDF kernels, and aggregate UDAFs:
 //! - `spark.make_ym_interval@1`
 //! - `spark.make_dt_interval@1`
 //! - `spark.negate_ym_interval@1`
@@ -10,24 +10,42 @@
 //! - `spark.cast_dt_to_str@1`
 //! - `spark.cast_str_to_ym@1`
 //! - `spark.cast_str_to_dt@1`
+//! - `spark.interval_add@1`
+//! - `spark.interval_sub@1`
+//! - `spark.interval_mul@1`
+//! - `spark.interval_div@1`
+//! - `spark.interval_int_div@1`
+//! - `spark.interval_abs@1`
+//! - `spark.cast_num_to_interval@1`
+//! - `spark.cast_interval_to_num@1`
+//! - `spark.interval_sum@1` (ExternalAggregate)
+//! - `spark.interval_avg@1` (ExternalAggregate)
 
 use std::sync::Arc;
 
 use goose_common::{ErrorCode, UserErrorDetail};
 use goose_function::{
-    BoundUdf, DriverContext, EvalContext, FunctionError, FunctionId, NullHandling, ResolveRequest,
-    ResolvedSignature, ScalarBatch, ScalarUdf, UdfArg, UdfError, UdfFacts, UdfFatalError,
+    AggregateFacts, AggregateUdf, BoundAggregate, BoundUdf, DriverContext, EvalContext,
+    FunctionError, FunctionId, GroupsAccumulator, NullHandling, ResolveRequest, ResolvedSignature,
+    ScalarBatch, ScalarUdf, StateField, UdfArg, UdfError, UdfFacts, UdfFatalError,
     UdfRegistryBuilder, UdfState, UdfValueError,
 };
-use goose_ir::{Fallibility, Volatility};
+use goose_ir::{ExternalScalarRef, Fallibility, Volatility};
 use goose_types::DataType;
-use goose_vector::{FlatVector, MutableBitmap, MutableBuffer, StringViewBuilder, Vector};
+use goose_value::ScalarValue;
+use goose_vector::{
+    AlignedBuffer, FlatVector, MutableBitmap, MutableBuffer, SelectivityVector, StringViewBuilder,
+    Vector,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::errors::{SparkErrorSite, SparkExceptionKind};
+use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind};
 
-use super::vec_util::flat_decimal_slice;
-use super::{KERNEL_VERSION, SPARK_NAMESPACE};
+use super::agg::SparkAggMode;
+use super::decimal::{MAX_DECIMAL_U128, U512};
+use super::raise_error::decimal_str_param;
+use super::vec_util::{bool_flat_vector, flat_decimal_slice};
+use super::{KERNEL_VERSION, SPARK_NAMESPACE, float_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -177,6 +195,16 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkCastDtToStrUdf))?;
     builder.register_scalar(Arc::new(SparkCastStrToYmUdf))?;
     builder.register_scalar(Arc::new(SparkCastStrToDtUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalAddUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalSubUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalMulUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalDivUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalIntDivUdf))?;
+    builder.register_scalar(Arc::new(SparkIntervalAbsUdf))?;
+    builder.register_scalar(Arc::new(SparkCastNumToIntervalUdf))?;
+    builder.register_scalar(Arc::new(SparkCastIntervalToNumUdf))?;
+    builder.register_aggregate(Arc::new(SparkIntervalSumUdf))?;
+    builder.register_aggregate(Arc::new(SparkIntervalAvgUdf))?;
     Ok(())
 }
 
@@ -2296,6 +2324,2694 @@ impl UdfState for SparkCastStrToDtState {
             values: out.freeze(),
             nulls: nulls.map(MutableBitmap::freeze),
         }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ANSI INTERVAL Arithmetic, Cast & Aggregate Payloads, Math Helpers & Kernels
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalFamily {
+    YearMonth,
+    DayTime,
+}
+
+impl IntervalFamily {
+    #[inline]
+    fn phys_type(self) -> DataType {
+        match self {
+            Self::YearMonth => DataType::Int32,
+            Self::DayTime => DataType::Int64,
+        }
+    }
+}
+
+fn encode_bounded<T: Serialize>(v: &T, label: &str) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(v).map_err(|e| format!("serialize {label}: {e}"))?;
+    if bytes.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "{label} size {} exceeds maximum {}",
+            bytes.len(),
+            ExternalScalarRef::MAX_PAYLOAD_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_bounded<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> Result<T, UdfError> {
+    if bytes.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
+        return Err(UdfFatalError::InvalidPayload(format!(
+            "{label} size {} exceeds maximum {}",
+            bytes.len(),
+            ExternalScalarRef::MAX_PAYLOAD_BYTES
+        ))
+        .into());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(format!("invalid {label}: {e}"))))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntervalArithPayload {
+    pub family: IntervalFamily,
+    pub try_mode: bool,
+}
+
+impl IntervalArithPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "interval arith payload")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntervalIntDivPayload {
+    pub family: IntervalFamily,
+    pub ansi: bool,
+}
+
+impl IntervalIntDivPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "interval int div payload")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntervalFamilyPayload {
+    pub family: IntervalFamily,
+}
+
+impl IntervalFamilyPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "interval family payload")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CastNumToIntervalPayload {
+    pub family: IntervalFamily,
+    pub start: u8,
+    pub end: u8,
+    pub try_mode: bool,
+}
+
+impl CastNumToIntervalPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "cast num to interval payload")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IntervalNumTarget {
+    // Empty struct variants (not unit variants): serde's internally tagged unit
+    // visitor ignores extra map entries, defeating `deny_unknown_fields`.
+    Byte {},
+    Short {},
+    Int {},
+    Long {},
+    Decimal { precision: u8, scale: i8 },
+}
+
+impl IntervalNumTarget {
+    fn phys_type(self) -> DataType {
+        match self {
+            Self::Byte {} => DataType::Int8,
+            Self::Short {} => DataType::Int16,
+            Self::Int {} => DataType::Int32,
+            Self::Long {} => DataType::Int64,
+            Self::Decimal { precision, scale } => DataType::Decimal(precision, scale),
+        }
+    }
+
+    fn sql_type(self) -> String {
+        match self {
+            Self::Byte {} => "\"TINYINT\"".into(),
+            Self::Short {} => "\"SMALLINT\"".into(),
+            Self::Int {} => "\"INT\"".into(),
+            Self::Long {} => "\"BIGINT\"".into(),
+            Self::Decimal { precision, scale } => format!("\"DECIMAL({precision},{scale})\""),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CastIntervalToNumPayload {
+    pub family: IntervalFamily,
+    pub start: u8,
+    pub end: u8,
+    pub target: IntervalNumTarget,
+    pub try_mode: bool,
+}
+
+impl CastIntervalToNumPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "cast interval to num payload")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SparkIntervalAggPayload {
+    pub mode: SparkAggMode,
+    pub family: IntervalFamily,
+}
+
+impl SparkIntervalAggPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        encode_bounded(self, "interval agg payload")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spark 4.3.0 structured error helpers for interval arithmetic/casts/aggregates
+// ---------------------------------------------------------------------------
+
+fn spark_structured_err(
+    code: ErrorCode,
+    condition: &'static str,
+    kind: SparkExceptionKind,
+    params: Vec<String>,
+) -> UdfValueError {
+    let spark = SparkErrorSite::new(condition, kind).error(params);
+    UdfValueError::Structured {
+        code,
+        message: spark.to_string(),
+        detail: UserErrorDetail {
+            error_class: condition.into(),
+            sqlstate: spark.sql_state.map(Into::into),
+            exception_kind: Some(kind.wire_name().into()),
+            parameters: spark
+                .params
+                .into_iter()
+                .map(|(k, v)| (k.into_owned(), v))
+                .collect(),
+        },
+    }
+}
+
+fn interval_overflow_with_suggestion(function_name: &str) -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION",
+        SparkExceptionKind::Arithmetic,
+        vec![function_name.into()],
+    )
+}
+
+fn interval_divided_by_zero_error() -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::DivisionByZero,
+        "INTERVAL_DIVIDED_BY_ZERO",
+        SparkExceptionKind::Arithmetic,
+        vec![],
+    )
+}
+
+fn divide_by_zero_error() -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::DivisionByZero,
+        "DIVIDE_BY_ZERO",
+        SparkExceptionKind::Arithmetic,
+        vec![ANSI.into()],
+    )
+}
+
+fn interval_div_overflow_error() -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "ARITHMETIC_OVERFLOW",
+        SparkExceptionKind::Arithmetic,
+        vec![
+            "Overflow in integral divide".into(),
+            " Use 'try_divide' to tolerate overflow and return NULL instead.".into(),
+            ANSI.into(),
+        ],
+    )
+}
+
+fn plain_arithmetic_error(msg: impl Into<String>) -> UdfValueError {
+    UdfValueError::Structured {
+        code: ErrorCode::Overflow,
+        message: msg.into(),
+        detail: UserErrorDetail {
+            error_class: String::new(),
+            sqlstate: None,
+            exception_kind: Some(SparkExceptionKind::PlainArithmetic.wire_name().into()),
+            parameters: Vec::new(),
+        },
+    }
+}
+
+fn abs_overflow_error() -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "ARITHMETIC_OVERFLOW",
+        SparkExceptionKind::Arithmetic,
+        vec!["overflow".into(), String::new(), ANSI.into()],
+    )
+}
+
+fn avg_count_overflow_error() -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "ARITHMETIC_OVERFLOW",
+        SparkExceptionKind::Arithmetic,
+        vec![
+            "long overflow".into(),
+            " Use 'try_add' to tolerate overflow and return NULL instead.".into(),
+            ANSI.into(),
+        ],
+    )
+}
+
+fn cast_overflow_error(value: String, source_type: String, target_type: String) -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "CAST_OVERFLOW",
+        SparkExceptionKind::Arithmetic,
+        vec![value, source_type, target_type, ANSI.into()],
+    )
+}
+
+fn numeric_out_of_range_error(value: String, precision: u8, scale: i8) -> UdfValueError {
+    spark_structured_err(
+        ErrorCode::Overflow,
+        "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+        SparkExceptionKind::Arithmetic,
+        vec![value, precision.to_string(), scale.to_string(), ANSI.into()],
+    )
+}
+
+fn ym_sql_type_quoted(start: YearMonthField, end: YearMonthField) -> String {
+    let s = start.as_str().to_ascii_uppercase();
+    let e = end.as_str().to_ascii_uppercase();
+    if start == end {
+        format!("\"INTERVAL {s}\"")
+    } else {
+        format!("\"INTERVAL {s} TO {e}\"")
+    }
+}
+
+fn dt_sql_type_quoted(start: DayTimeField, end: DayTimeField) -> String {
+    let s = start.as_str().to_ascii_uppercase();
+    let e = end.as_str().to_ascii_uppercase();
+    if start == end {
+        format!("\"INTERVAL {s}\"")
+    } else {
+        format!("\"INTERVAL {s} TO {e}\"")
+    }
+}
+
+#[inline]
+fn dt_unit_micros(end: DayTimeField) -> i64 {
+    match end {
+        DayTimeField::Day => MICROS_PER_DAY,
+        DayTimeField::Hour => MICROS_PER_HOUR,
+        DayTimeField::Minute => MICROS_PER_MINUTE,
+        DayTimeField::Second => MICROS_PER_SECOND,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure math & rounding primitives (Spark 4.3.0 exact contracts)
+// ---------------------------------------------------------------------------
+
+/// Exact signed integer division `num / den` with `RoundingMode.HALF_UP` (half away from zero).
+/// Precondition: `den != 0`. Shared by `DivideYMInterval`, `DivideDTInterval`, and interval `AVG`.
+#[inline]
+pub fn div_i128_half_up(num: i128, den: i128) -> i128 {
+    debug_assert!(den != 0);
+    let a = num.unsigned_abs();
+    let b = den.unsigned_abs();
+    let mut q = a / b;
+    let r = a % b;
+    // Equivalent to `2 * r >= b` without risking u128 overflow.
+    if r >= b - r {
+        q += 1;
+    }
+    if q == 0 {
+        0
+    } else if (num < 0) ^ (den < 0) {
+        -(q as i128)
+    } else {
+        q as i128
+    }
+}
+
+/// Exact Guava `DoubleMath.roundToInt(x, RoundingMode.HALF_UP)`.
+#[inline]
+pub fn guava_round_to_i32_half_up(x: f64) -> Result<i32, UdfValueError> {
+    if !x.is_finite() {
+        return Err(plain_arithmetic_error("input is infinite or NaN"));
+    }
+    let z = x.round_ties_even();
+    let rounded = if (x - z).abs() == 0.5 {
+        x + 0.5_f64.copysign(x)
+    } else {
+        z
+    };
+    const MIN_I32: f64 = -2_147_483_648.0;
+    const MAX_I32: f64 = 2_147_483_647.0;
+    if (MIN_I32..=MAX_I32).contains(&rounded) {
+        Ok(rounded as i32)
+    } else {
+        Err(plain_arithmetic_error(format!(
+            "rounded value is out of range for input {} and rounding mode HALF_UP",
+            float_name(x, format!("{x:?}"), format!("{x:e}"))
+        )))
+    }
+}
+
+/// Exact Guava `DoubleMath.roundToLong(x, RoundingMode.HALF_UP)`.
+#[inline]
+pub fn guava_round_to_i64_half_up(x: f64) -> Result<i64, UdfValueError> {
+    if !x.is_finite() {
+        return Err(plain_arithmetic_error("input is infinite or NaN"));
+    }
+    let z = x.round_ties_even();
+    let rounded = if (x - z).abs() == 0.5 {
+        x + 0.5_f64.copysign(x)
+    } else {
+        z
+    };
+    const MIN_I64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact in f64)
+    const MAX_I64_EXCL: f64 = 9_223_372_036_854_775_808.0; // +2^63 (exact in f64)
+    if (MIN_I64..MAX_I64_EXCL).contains(&rounded) {
+        Ok(rounded as i64)
+    } else {
+        Err(plain_arithmetic_error(format!(
+            "rounded value is out of range for input {} and rounding mode HALF_UP",
+            float_name(x, format!("{x:?}"), format!("{x:e}"))
+        )))
+    }
+}
+
+#[inline]
+fn signed_u128_to_i32(mag: u128, neg: bool) -> Option<i32> {
+    if neg {
+        if mag == (1u128 << 31) {
+            Some(i32::MIN)
+        } else if mag < (1u128 << 31) {
+            Some(-(mag as i32))
+        } else {
+            None
+        }
+    } else if mag <= i32::MAX as u128 {
+        Some(mag as i32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn signed_u128_to_i64(mag: u128, neg: bool) -> Option<i64> {
+    if neg {
+        if mag == (1u128 << 63) {
+            Some(i64::MIN)
+        } else if mag < (1u128 << 63) {
+            Some(-(mag as i64))
+        } else {
+            None
+        }
+    } else if mag <= i64::MAX as u128 {
+        Some(mag as i64)
+    } else {
+        None
+    }
+}
+
+/// Exact `iv * (d_unscaled * 10^-scale)` rounded with `HALF_UP` to integer magnitude.
+/// Matches Spark `((new Decimal).set(iv) * num).toJavaBigDecimal.setScale(0, HALF_UP)`.
+pub fn interval_mul_decimal_to_signed_u128(
+    iv: i64,
+    d_unscaled: i128,
+    scale: i8,
+) -> (bool, Option<u128>) {
+    if iv == 0 || d_unscaled == 0 {
+        return (false, Some(0));
+    }
+    let neg = (iv < 0) ^ (d_unscaled < 0);
+    let prod = U512::from_u128(u128::from(iv.unsigned_abs())).mul_u128(d_unscaled.unsigned_abs());
+    let mag = if scale > 0 {
+        U512::div_round_half_up(prod, U512::pow10(scale as u32))
+    } else if scale < 0 {
+        prod.mul_pow10((-scale) as u32)
+    } else {
+        prod
+    };
+    (neg, mag.to_u128())
+}
+
+/// Exact `iv / (d_unscaled * 10^-scale)` rounded with `HALF_UP` to integer magnitude.
+/// Precondition: `d_unscaled != 0`.
+pub fn interval_div_decimal_to_signed_u128(
+    iv: i64,
+    d_unscaled: i128,
+    scale: i8,
+) -> (bool, Option<u128>) {
+    debug_assert!(d_unscaled != 0);
+    if iv == 0 {
+        return (false, Some(0));
+    }
+    let neg = (iv < 0) ^ (d_unscaled < 0);
+    let (num, den) = if scale >= 0 {
+        (
+            U512::from_u128(u128::from(iv.unsigned_abs())).mul_pow10(scale as u32),
+            U512::from_u128(d_unscaled.unsigned_abs()),
+        )
+    } else {
+        (
+            U512::from_u128(u128::from(iv.unsigned_abs())),
+            U512::from_u128(d_unscaled.unsigned_abs()).mul_pow10((-scale) as u32),
+        )
+    };
+    let mag = U512::div_round_half_up(num, den);
+    (neg, mag.to_u128())
+}
+
+/// Exact Scala `BigDecimal(DECIMAL128)` multiplication by `unit` (34-digit `HALF_EVEN`)
+/// followed by `setScale(0, HALF_UP)`, matching Spark `IntervalUtils.decimalToYearMonthInterval`
+/// and `decimalToDayTimeInterval`.
+pub fn decimal128_mul_then_half_up_to_signed_u128(
+    d_unscaled: i128,
+    scale: i8,
+    unit: u64,
+) -> (bool, Option<u128>) {
+    if d_unscaled == 0 {
+        return (false, Some(0));
+    }
+    let neg = d_unscaled < 0;
+    let mut eff_s = i32::from(scale);
+    let mut val = U512::from_u128(d_unscaled.unsigned_abs());
+    if unit > 1 {
+        val = val.mul_u64(unit);
+        let digits = val.decimal_digits();
+        if digits > 34 {
+            let drop = digits - 34;
+            val = U512::div_round_half_even(val, U512::pow10(drop));
+            eff_s -= drop as i32;
+            if val.decimal_digits() > 34 {
+                let (q, _) = val.div_rem_u64(10);
+                val = q;
+                eff_s -= 1;
+            }
+        }
+    }
+    let mag = if eff_s > 0 {
+        if eff_s > 80 {
+            U512::ZERO
+        } else {
+            U512::div_round_half_up(val, U512::pow10(eff_s as u32))
+        }
+    } else if eff_s < 0 {
+        if -eff_s > 38 {
+            return (neg, None);
+        }
+        val.mul_pow10((-eff_s) as u32)
+    } else {
+        val
+    };
+    (neg, mag.to_u128())
+}
+
+/// Rescales an intermediate signed decimal `(raw, src_scale)` to `Decimal(out_p, out_s)`
+/// with `HALF_UP` rounding and range checking.
+fn rescale_decimal_half_up(raw: i128, src_scale: i8, out_p: u8, out_s: i8) -> Option<i128> {
+    if out_p == 0 || out_p > 38 || out_s < 0 || out_s > out_p as i8 {
+        return None;
+    }
+    if raw == 0 {
+        return Some(0);
+    }
+    let neg = raw < 0;
+    let limit = MAX_DECIMAL_U128[usize::from(out_p)];
+    let shift = i32::from(out_s) - i32::from(src_scale);
+    let mag = if shift >= 0 {
+        if shift > 38 {
+            return None;
+        }
+        U512::from_u128(raw.unsigned_abs()).mul_pow10(shift as u32)
+    } else {
+        U512::div_round_half_up(
+            U512::from_u128(raw.unsigned_abs()),
+            U512::pow10((-shift) as u32),
+        )
+    };
+    let u = mag.to_u128()?;
+    if u > limit {
+        return None;
+    }
+    let v = u as i128;
+    Some(if neg && v != 0 { -v } else { v })
+}
+
+fn validate_decimal_type(p: u8, s: i8) -> Result<(), UdfError> {
+    if !(1..=38).contains(&p) || s < -38 || s > p as i8 {
+        return Err(UdfFatalError::InvalidPayload(format!(
+            "invalid Decimal({p}, {s}) in interval kernel"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn is_supported_scale_rhs(dt: &DataType) -> Result<(), UdfError> {
+    match dt {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64 => Ok(()),
+        DataType::Decimal(p, s) => validate_decimal_type(*p, *s),
+        other => Err(UdfFatalError::ContractViolation(format!(
+            "interval mul/div unsupported numeric operand type {other}"
+        ))
+        .into()),
+    }
+}
+
+fn decimal_nulls(v: &Vector) -> Option<&goose_vector::Bitmap> {
+    match v {
+        Vector::Flat(FlatVector::Decimal128 { nulls, .. })
+        | Vector::Flat(FlatVector::Int64 { nulls, .. }) => nulls.as_ref(),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11 & 12. spark.interval_add@1 & spark.interval_sub@1
+// ---------------------------------------------------------------------------
+
+struct SparkIntervalAddUdf;
+impl ScalarUdf for SparkIntervalAddUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_add", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument("interval_add expects 2 args".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalArithPayload = decode_bounded(payload, "interval_add payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone(), phys.clone()] {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_add {:?} expects ({phys}, {phys}), got {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: phys,
+                volatility: Volatility::Immutable,
+                fallibility: if cfg.try_mode {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalAddSubBound {
+                family: cfg.family,
+                is_sub: false,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+
+struct SparkIntervalSubUdf;
+impl ScalarUdf for SparkIntervalSubUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_sub", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument("interval_sub expects 2 args".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalArithPayload = decode_bounded(payload, "interval_sub payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone(), phys.clone()] {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_sub {:?} expects ({phys}, {phys}), got {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: phys,
+                volatility: Volatility::Immutable,
+                fallibility: if cfg.try_mode {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalAddSubBound {
+                family: cfg.family,
+                is_sub: true,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+
+struct SparkIntervalAddSubBound {
+    family: IntervalFamily,
+    is_sub: bool,
+    try_mode: bool,
+}
+impl BoundUdf for SparkIntervalAddSubBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkIntervalAddSubState {
+            family: self.family,
+            is_sub: self.is_sub,
+            try_mode: self.try_mode,
+        }))
+    }
+}
+struct SparkIntervalAddSubState {
+    family: IntervalFamily,
+    is_sub: bool,
+    try_mode: bool,
+}
+impl UdfState for SparkIntervalAddSubState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let suggest = if self.is_sub { "`try_subtract`" } else { "`try_add`" };
+        match self.family {
+            IntervalFamily::YearMonth => {
+                let (
+                    Vector::Flat(FlatVector::Int32 { values: lv, nulls: ln }),
+                    Vector::Flat(FlatVector::Int32 { values: rv, nulls: rn }),
+                ) = (&batch.args()[0], &batch.args()[1])
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval add/sub YM expects flat Int32".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i32>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i))
+                        || rn.as_ref().is_some_and(|b| !b.is_set(i))
+                    {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let res = if self.is_sub {
+                        lv[i].checked_sub(rv[i])
+                    } else {
+                        lv[i].checked_add(rv[i])
+                    };
+                    match res {
+                        Some(v) => out.push(v),
+                        None if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        None => return Err(interval_overflow_with_suggestion(suggest).into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalFamily::DayTime => {
+                let (
+                    Vector::Flat(FlatVector::Int64 { values: lv, nulls: ln }),
+                    Vector::Flat(FlatVector::Int64 { values: rv, nulls: rn }),
+                ) = (&batch.args()[0], &batch.args()[1])
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval add/sub DT expects flat Int64".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i64>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i))
+                        || rn.as_ref().is_some_and(|b| !b.is_set(i))
+                    {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let res = if self.is_sub {
+                        lv[i].checked_sub(rv[i])
+                    } else {
+                        lv[i].checked_add(rv[i])
+                    };
+                    match res {
+                        Some(v) => out.push(v),
+                        None if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        None => return Err(interval_overflow_with_suggestion(suggest).into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13 & 14. spark.interval_mul@1 & spark.interval_div@1
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum ScaleRhsKind {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Decimal { scale: i8 },
+}
+
+impl ScaleRhsKind {
+    fn from_data_type(dt: &DataType) -> Result<Self, UdfError> {
+        is_supported_scale_rhs(dt)?;
+        Ok(match dt {
+            DataType::Int8 => Self::Int8,
+            DataType::Int16 => Self::Int16,
+            DataType::Int32 => Self::Int32,
+            DataType::Int64 => Self::Int64,
+            DataType::Float32 => Self::Float32,
+            DataType::Float64 => Self::Float64,
+            DataType::Decimal(_, s) => Self::Decimal { scale: *s },
+            _ => unreachable!(),
+        })
+    }
+}
+
+struct SparkIntervalMulUdf;
+impl ScalarUdf for SparkIntervalMulUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_mul", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument("interval_mul expects 2 args".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalArithPayload = decode_bounded(payload, "interval_mul payload")?;
+        if arg_types.len() != 2 || arg_types[0] != cfg.family.phys_type() {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_mul {:?} unexpected arg types {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        let rhs = ScaleRhsKind::from_data_type(&arg_types[1])?;
+        Ok((
+            UdfFacts {
+                return_type: cfg.family.phys_type(),
+                volatility: Volatility::Immutable,
+                fallibility: if cfg.try_mode {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalScaleBound {
+                family: cfg.family,
+                rhs,
+                is_div: false,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+
+struct SparkIntervalDivUdf;
+impl ScalarUdf for SparkIntervalDivUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_div", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(UdfValueError::InvalidArgument("interval_div expects 2 args".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalArithPayload = decode_bounded(payload, "interval_div payload")?;
+        if arg_types.len() != 2 || arg_types[0] != cfg.family.phys_type() {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_div {:?} unexpected arg types {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        let rhs = ScaleRhsKind::from_data_type(&arg_types[1])?;
+        Ok((
+            UdfFacts {
+                return_type: cfg.family.phys_type(),
+                volatility: Volatility::Immutable,
+                fallibility: if cfg.try_mode {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalScaleBound {
+                family: cfg.family,
+                rhs,
+                is_div: true,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+
+struct SparkIntervalScaleBound {
+    family: IntervalFamily,
+    rhs: ScaleRhsKind,
+    is_div: bool,
+    try_mode: bool,
+}
+impl BoundUdf for SparkIntervalScaleBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkIntervalScaleState {
+            family: self.family,
+            rhs: self.rhs,
+            is_div: self.is_div,
+            try_mode: self.try_mode,
+        }))
+    }
+}
+struct SparkIntervalScaleState {
+    family: IntervalFamily,
+    rhs: ScaleRhsKind,
+    is_div: bool,
+    try_mode: bool,
+}
+
+#[inline]
+fn eval_ym_scale(
+    months: i32,
+    rhs: ScaleRhsKind,
+    is_div: bool,
+    num_int: i64,
+    num_f64: f64,
+    num_dec: i128,
+) -> Result<i32, UdfValueError> {
+    if !is_div {
+        match rhs {
+            ScaleRhsKind::Int8 | ScaleRhsKind::Int16 | ScaleRhsKind::Int32 => months
+                .checked_mul(num_int as i32)
+                .ok_or_else(|| plain_arithmetic_error("integer overflow")),
+            ScaleRhsKind::Int64 => i64::from(months)
+                .checked_mul(num_int)
+                .ok_or_else(|| plain_arithmetic_error("long overflow"))
+                .and_then(|v| {
+                    i32::try_from(v).map_err(|_| plain_arithmetic_error("integer overflow"))
+                }),
+            ScaleRhsKind::Float32 | ScaleRhsKind::Float64 => {
+                guava_round_to_i32_half_up(f64::from(months) * num_f64)
+            }
+            ScaleRhsKind::Decimal { scale } => {
+                let (neg, mag) = interval_mul_decimal_to_signed_u128(i64::from(months), num_dec, scale);
+                mag.and_then(|m| signed_u128_to_i32(m, neg))
+                    .ok_or_else(|| plain_arithmetic_error("Overflow"))
+            }
+        }
+    } else {
+        match rhs {
+            ScaleRhsKind::Int8 | ScaleRhsKind::Int16 | ScaleRhsKind::Int32 | ScaleRhsKind::Int64 => {
+                if num_int == 0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                if months == i32::MIN && num_int == -1 {
+                    return Err(interval_overflow_with_suggestion("`try_divide`"));
+                }
+                Ok(div_i128_half_up(i128::from(months), i128::from(num_int)) as i32)
+            }
+            ScaleRhsKind::Float32 | ScaleRhsKind::Float64 => {
+                if num_f64 == 0.0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                guava_round_to_i32_half_up(f64::from(months) / num_f64)
+            }
+            ScaleRhsKind::Decimal { scale } => {
+                if num_dec == 0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                let (neg, mag) = interval_div_decimal_to_signed_u128(i64::from(months), num_dec, scale);
+                mag.and_then(|m| signed_u128_to_i32(m, neg))
+                    .ok_or_else(|| plain_arithmetic_error("Overflow"))
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_dt_scale(
+    micros: i64,
+    rhs: ScaleRhsKind,
+    is_div: bool,
+    num_int: i64,
+    num_f64: f64,
+    num_dec: i128,
+) -> Result<i64, UdfValueError> {
+    if !is_div {
+        match rhs {
+            ScaleRhsKind::Int8 | ScaleRhsKind::Int16 | ScaleRhsKind::Int32 | ScaleRhsKind::Int64 => {
+                micros
+                    .checked_mul(num_int)
+                    .ok_or_else(|| plain_arithmetic_error("long overflow"))
+            }
+            ScaleRhsKind::Float32 | ScaleRhsKind::Float64 => {
+                guava_round_to_i64_half_up((micros as f64) * num_f64)
+            }
+            ScaleRhsKind::Decimal { scale } => {
+                let (neg, mag) = interval_mul_decimal_to_signed_u128(micros, num_dec, scale);
+                mag.and_then(|m| signed_u128_to_i64(m, neg))
+                    .ok_or_else(|| plain_arithmetic_error("Overflow"))
+            }
+        }
+    } else {
+        match rhs {
+            ScaleRhsKind::Int8 | ScaleRhsKind::Int16 | ScaleRhsKind::Int32 | ScaleRhsKind::Int64 => {
+                if num_int == 0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                if micros == i64::MIN && num_int == -1 {
+                    return Err(interval_overflow_with_suggestion("`try_divide`"));
+                }
+                Ok(div_i128_half_up(i128::from(micros), i128::from(num_int)) as i64)
+            }
+            ScaleRhsKind::Float32 | ScaleRhsKind::Float64 => {
+                if num_f64 == 0.0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                guava_round_to_i64_half_up((micros as f64) / num_f64)
+            }
+            ScaleRhsKind::Decimal { scale } => {
+                if num_dec == 0 {
+                    return Err(interval_divided_by_zero_error());
+                }
+                let (neg, mag) = interval_div_decimal_to_signed_u128(micros, num_dec, scale);
+                mag.and_then(|m| signed_u128_to_i64(m, neg))
+                    .ok_or_else(|| plain_arithmetic_error("Overflow"))
+            }
+        }
+    }
+}
+
+enum RhsReader<'a> {
+    Int8(&'a [i8], Option<&'a goose_vector::Bitmap>),
+    Int16(&'a [i16], Option<&'a goose_vector::Bitmap>),
+    Int32(&'a [i32], Option<&'a goose_vector::Bitmap>),
+    Int64(&'a [i64], Option<&'a goose_vector::Bitmap>),
+    Float32(&'a [f32], Option<&'a goose_vector::Bitmap>),
+    Float64(&'a [f64], Option<&'a goose_vector::Bitmap>),
+    Decimal(super::vec_util::DecimalSlice<'a>, Option<&'a goose_vector::Bitmap>),
+}
+
+impl<'a> RhsReader<'a> {
+    fn from_vec(v: &'a Vector, kind: ScaleRhsKind, n: usize) -> Result<Self, UdfError> {
+        match (kind, v) {
+            (ScaleRhsKind::Int8, Vector::Flat(FlatVector::Int8 { values, nulls })) => {
+                Ok(Self::Int8(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Int16, Vector::Flat(FlatVector::Int16 { values, nulls })) => {
+                Ok(Self::Int16(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Int32, Vector::Flat(FlatVector::Int32 { values, nulls })) => {
+                Ok(Self::Int32(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Int64, Vector::Flat(FlatVector::Int64 { values, nulls })) => {
+                Ok(Self::Int64(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Float32, Vector::Flat(FlatVector::Float32 { values, nulls })) => {
+                Ok(Self::Float32(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Float64, Vector::Flat(FlatVector::Float64 { values, nulls })) => {
+                Ok(Self::Float64(&values[..n], nulls.as_ref()))
+            }
+            (ScaleRhsKind::Decimal { .. }, _) => {
+                let slice = flat_decimal_slice(v, n)?;
+                Ok(Self::Decimal(slice, decimal_nulls(v)))
+            }
+            _ => Err(UdfFatalError::ContractViolation(format!(
+                "interval scale rhs type mismatch: expected {kind:?}, got {}",
+                v.data_type()
+            ))
+            .into()),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, i: usize) -> bool {
+        let nulls = match self {
+            Self::Int8(_, n)
+            | Self::Int16(_, n)
+            | Self::Int32(_, n)
+            | Self::Int64(_, n)
+            | Self::Float32(_, n)
+            | Self::Float64(_, n)
+            | Self::Decimal(_, n) => *n,
+        };
+        nulls.is_some_and(|b| !b.is_set(i))
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> (i64, f64, i128) {
+        match self {
+            Self::Int8(s, _) => (i64::from(s[i]), 0.0, 0),
+            Self::Int16(s, _) => (i64::from(s[i]), 0.0, 0),
+            Self::Int32(s, _) => (i64::from(s[i]), 0.0, 0),
+            Self::Int64(s, _) => (s[i], 0.0, 0),
+            Self::Float32(s, _) => (0, f64::from(s[i]), 0),
+            Self::Float64(s, _) => (0, s[i], 0),
+            Self::Decimal(s, _) => (0, 0.0, s.get(i)),
+        }
+    }
+}
+
+impl UdfState for SparkIntervalScaleState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let reader = RhsReader::from_vec(&batch.args()[1], self.rhs, n)?;
+        match self.family {
+            IntervalFamily::YearMonth => {
+                let Vector::Flat(FlatVector::Int32 { values: lv, nulls: ln }) = &batch.args()[0]
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval scale YM expects flat Int32".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i32>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i)) || reader.is_null(i) {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (ni, nf, nd) = reader.get(i);
+                    match eval_ym_scale(lv[i], self.rhs, self.is_div, ni, nf, nd) {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalFamily::DayTime => {
+                let Vector::Flat(FlatVector::Int64 { values: lv, nulls: ln }) = &batch.args()[0]
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval scale DT expects flat Int64".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i64>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i)) || reader.is_null(i) {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (ni, nf, nd) = reader.get(i);
+                    match eval_dt_scale(lv[i], self.rhs, self.is_div, ni, nf, nd) {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. spark.interval_int_div@1 (`YM DIV YM`, `DT DIV DT`)
+// ---------------------------------------------------------------------------
+
+struct SparkIntervalIntDivUdf;
+impl ScalarUdf for SparkIntervalIntDivUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_int_div", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 2 {
+            return Err(
+                UdfValueError::InvalidArgument("interval_int_div expects 2 args".into()).into(),
+            );
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalIntDivPayload = decode_bounded(payload, "interval_int_div payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone(), phys] {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_int_div {:?} unexpected arg types {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: !cfg.ansi,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalIntDivBound {
+                family: cfg.family,
+                ansi: cfg.ansi,
+            }),
+        ))
+    }
+}
+struct SparkIntervalIntDivBound {
+    family: IntervalFamily,
+    ansi: bool,
+}
+impl BoundUdf for SparkIntervalIntDivBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkIntervalIntDivState {
+            family: self.family,
+            ansi: self.ansi,
+        }))
+    }
+}
+struct SparkIntervalIntDivState {
+    family: IntervalFamily,
+    ansi: bool,
+}
+impl UdfState for SparkIntervalIntDivState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let mut out = MutableBuffer::<i64>::with_capacity(n);
+        let mut nulls: Option<MutableBitmap> = None;
+        match self.family {
+            IntervalFamily::YearMonth => {
+                let (
+                    Vector::Flat(FlatVector::Int32 { values: lv, nulls: ln }),
+                    Vector::Flat(FlatVector::Int32 { values: rv, nulls: rn }),
+                ) = (&batch.args()[0], &batch.args()[1])
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval_int_div YM expects flat Int32".into(),
+                    )
+                    .into());
+                };
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i))
+                        || rn.as_ref().is_some_and(|b| !b.is_set(i))
+                    {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (a, b) = (lv[i], rv[i]);
+                    if b == 0 {
+                        if self.ansi {
+                            return Err(divide_by_zero_error().into());
+                        }
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    if a == i32::MIN && b == -1 {
+                        return Err(interval_div_overflow_error().into());
+                    }
+                    out.push(i64::from(a / b));
+                }
+            }
+            IntervalFamily::DayTime => {
+                let (
+                    Vector::Flat(FlatVector::Int64 { values: lv, nulls: ln }),
+                    Vector::Flat(FlatVector::Int64 { values: rv, nulls: rn }),
+                ) = (&batch.args()[0], &batch.args()[1])
+                else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval_int_div DT expects flat Int64".into(),
+                    )
+                    .into());
+                };
+                for i in 0..n {
+                    if ln.as_ref().is_some_and(|b| !b.is_set(i))
+                        || rn.as_ref().is_some_and(|b| !b.is_set(i))
+                    {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (a, b) = (lv[i], rv[i]);
+                    if b == 0 {
+                        if self.ansi {
+                            return Err(divide_by_zero_error().into());
+                        }
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    if a == i64::MIN && b == -1 {
+                        return Err(interval_div_overflow_error().into());
+                    }
+                    out.push(a / b);
+                }
+            }
+        }
+        Ok(Vector::Flat(FlatVector::Int64 {
+            values: out.freeze(),
+            nulls: nulls.map(MutableBitmap::freeze),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. spark.interval_abs@1 (`ABS(YM)`, `ABS(DT)`)
+// ---------------------------------------------------------------------------
+
+struct SparkIntervalAbsUdf;
+impl ScalarUdf for SparkIntervalAbsUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_abs", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument("interval_abs expects 1 arg".into()).into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: IntervalFamilyPayload = decode_bounded(payload, "interval_abs payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone()] {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_abs {:?} unexpected arg types {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: phys,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkIntervalAbsBound { family: cfg.family }),
+        ))
+    }
+}
+struct SparkIntervalAbsBound {
+    family: IntervalFamily,
+}
+impl BoundUdf for SparkIntervalAbsBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkIntervalAbsState { family: self.family }))
+    }
+}
+struct SparkIntervalAbsState {
+    family: IntervalFamily,
+}
+impl UdfState for SparkIntervalAbsState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        match self.family {
+            IntervalFamily::YearMonth => {
+                let Vector::Flat(FlatVector::Int32 { values, nulls }) = &batch.args()[0] else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval_abs YM expects flat Int32".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i32>::with_capacity(n);
+                for i in 0..n {
+                    if nulls.as_ref().is_some_and(|b| !b.is_set(i)) {
+                        out.push(0);
+                    } else {
+                        out.push(values[i].checked_abs().ok_or_else(abs_overflow_error)?);
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: nulls.clone(),
+                }))
+            }
+            IntervalFamily::DayTime => {
+                let Vector::Flat(FlatVector::Int64 { values, nulls }) = &batch.args()[0] else {
+                    return Err(UdfFatalError::ContractViolation(
+                        "interval_abs DT expects flat Int64".into(),
+                    )
+                    .into());
+                };
+                let mut out = MutableBuffer::<i64>::with_capacity(n);
+                for i in 0..n {
+                    if nulls.as_ref().is_some_and(|b| !b.is_set(i)) {
+                        out.push(0);
+                    } else {
+                        out.push(values[i].checked_abs().ok_or_else(abs_overflow_error)?);
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.clone(),
+                }))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. spark.cast_num_to_interval@1 (Integral/Decimal -> YM/DT)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum CastNumSrc {
+    Byte,
+    Short,
+    Int,
+    Long,
+    Decimal { precision: u8, scale: i8 },
+}
+
+impl CastNumSrc {
+    fn from_data_type(dt: &DataType) -> Result<Self, UdfError> {
+        match dt {
+            DataType::Int8 => Ok(Self::Byte),
+            DataType::Int16 => Ok(Self::Short),
+            DataType::Int32 => Ok(Self::Int),
+            DataType::Int64 => Ok(Self::Long),
+            DataType::Decimal(p, s) => {
+                validate_decimal_type(*p, *s)?;
+                Ok(Self::Decimal {
+                    precision: *p,
+                    scale: *s,
+                })
+            }
+            other => Err(UdfFatalError::ContractViolation(format!(
+                "cast_num_to_interval unsupported source type {other}"
+            ))
+            .into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IntervalSpec {
+    Ym(YearMonthField, YearMonthField),
+    Dt(DayTimeField, DayTimeField),
+}
+
+struct SparkCastNumToIntervalUdf;
+impl ScalarUdf for SparkCastNumToIntervalUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "cast_num_to_interval", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument(
+                "cast_num_to_interval expects 1 arg".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: CastNumToIntervalPayload =
+            decode_bounded(payload, "cast_num_to_interval payload")?;
+        if arg_types.len() != 1 {
+            return Err(UdfFatalError::ContractViolation(
+                "cast_num_to_interval expects 1 arg".into(),
+            )
+            .into());
+        }
+        let src = CastNumSrc::from_data_type(&arg_types[0])?;
+        let spec = match cfg.family {
+            IntervalFamily::YearMonth => {
+                let (s, e) = validate_ym_range(cfg.start, cfg.end)?;
+                IntervalSpec::Ym(s, e)
+            }
+            IntervalFamily::DayTime => {
+                let (s, e) = validate_dt_range(cfg.start, cfg.end)?;
+                IntervalSpec::Dt(s, e)
+            }
+        };
+        Ok((
+            UdfFacts {
+                return_type: cfg.family.phys_type(),
+                volatility: Volatility::Immutable,
+                fallibility: if cfg.try_mode {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkCastNumToIntervalBound {
+                src,
+                spec,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+struct SparkCastNumToIntervalBound {
+    src: CastNumSrc,
+    spec: IntervalSpec,
+    try_mode: bool,
+}
+impl BoundUdf for SparkCastNumToIntervalBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkCastNumToIntervalState {
+            src: self.src,
+            spec: self.spec,
+            try_mode: self.try_mode,
+        }))
+    }
+}
+struct SparkCastNumToIntervalState {
+    src: CastNumSrc,
+    spec: IntervalSpec,
+    try_mode: bool,
+}
+
+impl SparkCastNumToIntervalState {
+    fn convert_int_to_ym(
+        &self,
+        v: i64,
+        start: YearMonthField,
+        end: YearMonthField,
+    ) -> Result<i32, UdfValueError> {
+        // Match Spark `IntervalUtils.intToYearMonthInterval`: narrow `BIGINT -> INT` first
+        // (reporting `"BIGINT"` with `L` suffix if out of `i32`), then multiply by 12 in `INT`
+        // (reporting `"INT"` without `L` suffix if `vi * 12` overflows `i32`).
+        let vi = i32::try_from(v).map_err(|_| {
+            cast_overflow_error(
+                format!("{v}L"),
+                "\"BIGINT\"".into(),
+                ym_sql_type_quoted(start, end),
+            )
+        })?;
+        match end {
+            YearMonthField::Year => vi.checked_mul(12).ok_or_else(|| {
+                cast_overflow_error(
+                    vi.to_string(),
+                    "\"INT\"".into(),
+                    ym_sql_type_quoted(start, end),
+                )
+            }),
+            YearMonthField::Month => Ok(vi),
+        }
+    }
+
+    fn convert_int_to_dt(
+        &self,
+        v: i64,
+        start: DayTimeField,
+        end: DayTimeField,
+    ) -> Result<i64, UdfValueError> {
+        v.checked_mul(dt_unit_micros(end)).ok_or_else(|| {
+            let (val_str, src_ty) = match self.src {
+                CastNumSrc::Long => (format!("{v}L"), "\"BIGINT\"".into()),
+                _ => (v.to_string(), "\"INT\"".into()),
+            };
+            cast_overflow_error(val_str, src_ty, dt_sql_type_quoted(start, end))
+        })
+    }
+
+    fn convert_dec_to_ym(
+        &self,
+        raw: i128,
+        p: u8,
+        s: i8,
+        start: YearMonthField,
+        end: YearMonthField,
+    ) -> Result<i32, UdfValueError> {
+        let unit = match end {
+            YearMonthField::Year => 12u64,
+            YearMonthField::Month => 1u64,
+        };
+        let (neg, mag) = decimal128_mul_then_half_up_to_signed_u128(raw, s, unit);
+        mag.and_then(|m| signed_u128_to_i32(m, neg)).ok_or_else(|| {
+            cast_overflow_error(
+                format!("{}BD", decimal_str_param(raw, s)),
+                format!("\"DECIMAL({p},{s})\""),
+                ym_sql_type_quoted(start, end),
+            )
+        })
+    }
+
+    fn convert_dec_to_dt(
+        &self,
+        raw: i128,
+        p: u8,
+        s: i8,
+        start: DayTimeField,
+        end: DayTimeField,
+    ) -> Result<i64, UdfValueError> {
+        let unit = dt_unit_micros(end) as u64;
+        let (neg, mag) = decimal128_mul_then_half_up_to_signed_u128(raw, s, unit);
+        mag.and_then(|m| signed_u128_to_i64(m, neg)).ok_or_else(|| {
+            cast_overflow_error(
+                format!("{}BD", decimal_str_param(raw, s)),
+                format!("\"DECIMAL({p},{s})\""),
+                dt_sql_type_quoted(start, end),
+            )
+        })
+    }
+}
+
+impl UdfState for SparkCastNumToIntervalState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let arg = &batch.args()[0];
+        let rhs_kind = match self.src {
+            CastNumSrc::Byte => ScaleRhsKind::Int8,
+            CastNumSrc::Short => ScaleRhsKind::Int16,
+            CastNumSrc::Int => ScaleRhsKind::Int32,
+            CastNumSrc::Long => ScaleRhsKind::Int64,
+            CastNumSrc::Decimal { scale, .. } => ScaleRhsKind::Decimal { scale },
+        };
+        let reader = RhsReader::from_vec(arg, rhs_kind, n)?;
+        match self.spec {
+            IntervalSpec::Ym(start, end) => {
+                let mut out = MutableBuffer::<i32>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if reader.is_null(i) {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (ni, _, nd) = reader.get(i);
+                    let res = match self.src {
+                        CastNumSrc::Decimal { precision, scale } => {
+                            self.convert_dec_to_ym(nd, precision, scale, start, end)
+                        }
+                        _ => self.convert_int_to_ym(ni, start, end),
+                    };
+                    match res {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalSpec::Dt(start, end) => {
+                let mut out = MutableBuffer::<i64>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    if reader.is_null(i) {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    }
+                    let (ni, _, nd) = reader.get(i);
+                    let res = match self.src {
+                        CastNumSrc::Decimal { precision, scale } => {
+                            self.convert_dec_to_dt(nd, precision, scale, start, end)
+                        }
+                        _ => self.convert_int_to_dt(ni, start, end),
+                    };
+                    match res {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. spark.cast_interval_to_num@1 (YM/DT -> Integral/Decimal)
+// ---------------------------------------------------------------------------
+
+struct SparkCastIntervalToNumUdf;
+impl ScalarUdf for SparkCastIntervalToNumUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "cast_interval_to_num", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument(
+                "cast_interval_to_num expects 1 arg".into(),
+            )
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: req.argument_types.to_vec(),
+        })
+    }
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let cfg: CastIntervalToNumPayload =
+            decode_bounded(payload, "cast_interval_to_num payload")?;
+        if arg_types != [cfg.family.phys_type()] {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "cast_interval_to_num {:?} unexpected arg types {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        let spec = match cfg.family {
+            IntervalFamily::YearMonth => {
+                let (s, e) = validate_ym_range(cfg.start, cfg.end)?;
+                IntervalSpec::Ym(s, e)
+            }
+            IntervalFamily::DayTime => {
+                let (s, e) = validate_dt_range(cfg.start, cfg.end)?;
+                IntervalSpec::Dt(s, e)
+            }
+        };
+        if let IntervalNumTarget::Decimal { precision, scale } = cfg.target {
+            if !(1..=38).contains(&precision) || scale < 0 || scale > precision as i8 {
+                return Err(UdfFatalError::InvalidPayload(format!(
+                    "cast_interval_to_num invalid target Decimal({precision}, {scale})"
+                ))
+                .into());
+            }
+        }
+        Ok((
+            UdfFacts {
+                return_type: cfg.target.phys_type(),
+                volatility: Volatility::Immutable,
+                // Interval -> BIGINT never overflows (matches the logical cast facts).
+                fallibility: if cfg.try_mode || matches!(cfg.target, IntervalNumTarget::Long {}) {
+                    Fallibility::Infallible
+                } else {
+                    Fallibility::Fallible
+                },
+                nullable: cfg.try_mode,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkCastIntervalToNumBound {
+                spec,
+                target: cfg.target,
+                try_mode: cfg.try_mode,
+            }),
+        ))
+    }
+}
+struct SparkCastIntervalToNumBound {
+    spec: IntervalSpec,
+    target: IntervalNumTarget,
+    try_mode: bool,
+}
+impl BoundUdf for SparkCastIntervalToNumBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkCastIntervalToNumState {
+            spec: self.spec,
+            target: self.target,
+            try_mode: self.try_mode,
+        }))
+    }
+}
+struct SparkCastIntervalToNumState {
+    spec: IntervalSpec,
+    target: IntervalNumTarget,
+    try_mode: bool,
+}
+
+impl SparkCastIntervalToNumState {
+    fn format_src_err(&self, raw: i64) -> (String, String) {
+        match self.spec {
+            IntervalSpec::Ym(s, e) => (format_ym_ansi(raw as i32, s, e), ym_sql_type_quoted(s, e)),
+            IntervalSpec::Dt(s, e) => (format_dt_ansi(raw, s, e), dt_sql_type_quoted(s, e)),
+        }
+    }
+
+    #[inline]
+    fn to_unit_i64(&self, raw: i64) -> i64 {
+        match self.spec {
+            IntervalSpec::Ym(_, YearMonthField::Year) => (raw as i32 / 12) as i64,
+            IntervalSpec::Ym(_, YearMonthField::Month) => (raw as i32) as i64,
+            IntervalSpec::Dt(_, end) => raw / dt_unit_micros(end),
+        }
+    }
+
+    #[inline]
+    fn to_intermediate_decimal(&self, raw: i64) -> (i128, i8) {
+        match self.spec {
+            IntervalSpec::Dt(_, DayTimeField::Second) => (i128::from(raw), 6),
+            _ => (i128::from(self.to_unit_i64(raw)), 0),
+        }
+    }
+}
+
+impl UdfState for SparkCastIntervalToNumState {
+    fn invoke(&mut self, batch: &ScalarBatch<'_>, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        enum SrcVals<'a> {
+            I32(&'a [i32], Option<&'a goose_vector::Bitmap>),
+            I64(&'a [i64], Option<&'a goose_vector::Bitmap>),
+        }
+        let src = match (self.spec, &batch.args()[0]) {
+            (IntervalSpec::Ym(..), Vector::Flat(FlatVector::Int32 { values, nulls })) => {
+                SrcVals::I32(&values[..n], nulls.as_ref())
+            }
+            (IntervalSpec::Dt(..), Vector::Flat(FlatVector::Int64 { values, nulls })) => {
+                SrcVals::I64(&values[..n], nulls.as_ref())
+            }
+            _ => {
+                return Err(UdfFatalError::ContractViolation(
+                    "cast_interval_to_num input vector mismatch".into(),
+                )
+                .into());
+            }
+        };
+        let get_row = |i: usize| -> Option<i64> {
+            match src {
+                SrcVals::I32(vals, nulls) => {
+                    if nulls.is_some_and(|b| !b.is_set(i)) {
+                        None
+                    } else {
+                        Some(i64::from(vals[i]))
+                    }
+                }
+                SrcVals::I64(vals, nulls) => {
+                    if nulls.is_some_and(|b| !b.is_set(i)) {
+                        None
+                    } else {
+                        Some(vals[i])
+                    }
+                }
+            }
+        };
+        let target_sql = self.target.sql_type();
+        match self.target {
+            IntervalNumTarget::Byte {} => {
+                let mut out = MutableBuffer::<i8>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    let Some(raw) = get_row(i) else {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    };
+                    match i8::try_from(self.to_unit_i64(raw)) {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(_) => {
+                            let (vs, st) = self.format_src_err(raw);
+                            return Err(cast_overflow_error(vs, st, target_sql).into());
+                        }
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int8 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalNumTarget::Short {} => {
+                let mut out = MutableBuffer::<i16>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    let Some(raw) = get_row(i) else {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    };
+                    match i16::try_from(self.to_unit_i64(raw)) {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(_) => {
+                            let (vs, st) = self.format_src_err(raw);
+                            return Err(cast_overflow_error(vs, st, target_sql).into());
+                        }
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int16 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalNumTarget::Int {} => {
+                let mut out = MutableBuffer::<i32>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    let Some(raw) = get_row(i) else {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    };
+                    match i32::try_from(self.to_unit_i64(raw)) {
+                        Ok(v) => out.push(v),
+                        Err(_) if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        Err(_) => {
+                            let (vs, st) = self.format_src_err(raw);
+                            return Err(cast_overflow_error(vs, st, target_sql).into());
+                        }
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalNumTarget::Long {} => {
+                let mut out = MutableBuffer::<i64>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    let Some(raw) = get_row(i) else {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    };
+                    out.push(self.to_unit_i64(raw));
+                }
+                Ok(Vector::Flat(FlatVector::Int64 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                }))
+            }
+            IntervalNumTarget::Decimal { precision, scale } => {
+                let mut out = MutableBuffer::<i128>::with_capacity(n);
+                let mut nulls: Option<MutableBitmap> = None;
+                for i in 0..n {
+                    let Some(raw) = get_row(i) else {
+                        out.push(0);
+                        nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        continue;
+                    };
+                    let (dec_raw, src_s) = self.to_intermediate_decimal(raw);
+                    match rescale_decimal_half_up(dec_raw, src_s, precision, scale) {
+                        Some(v) => out.push(v),
+                        None if self.try_mode => {
+                            out.push(0);
+                            nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                        }
+                        None => {
+                            return Err(numeric_out_of_range_error(
+                                decimal_str_param(dec_raw, src_s),
+                                precision,
+                                scale,
+                            )
+                            .into());
+                        }
+                    }
+                }
+                Ok(Vector::Flat(FlatVector::Decimal128 {
+                    values: out.freeze(),
+                    nulls: nulls.map(MutableBitmap::freeze),
+                    precision,
+                    scale,
+                }))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19 & 20. spark.interval_sum@1 & spark.interval_avg@1 (ExternalAggregate)
+// ---------------------------------------------------------------------------
+
+trait CheckedIntervalInt: Copy + Default + Send + Sync + 'static {
+    const ZERO: Self;
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+    fn to_i128(self) -> i128;
+    fn from_i128(v: i128) -> Self;
+    fn read_at(v: &Vector, row: usize) -> Result<Option<Self>, UdfError>;
+    fn read_non_null_at(v: &Vector, row: usize) -> Result<Self, UdfError> {
+        Self::read_at(v, row)?.ok_or_else(|| {
+            UdfFatalError::ContractViolation(
+                "unexpected NULL in non-nullable interval aggregate state vector".into(),
+            )
+            .into()
+        })
+    }
+    fn build_flat(vals: &[Self], nulls: Option<goose_vector::Bitmap>) -> Vector;
+    fn build_from_buf(vals: MutableBuffer<Self>, nulls: Option<goose_vector::Bitmap>) -> Vector;
+}
+
+#[inline]
+fn read_state_bool_at(v: &Vector, row: usize) -> Result<bool, UdfError> {
+    match v {
+        Vector::Flat(FlatVector::Boolean { values, nulls }) => {
+            if nulls.as_ref().is_some_and(|b| !b.is_set(row)) {
+                return Err(UdfFatalError::ContractViolation(
+                    "unexpected NULL in non-nullable interval aggregate boolean state".into(),
+                )
+                .into());
+            }
+            Ok(values.is_set(row))
+        }
+        _ => match v.get_scalar(row) {
+            ScalarValue::Boolean(b) => Ok(b),
+            other => Err(UdfFatalError::ContractViolation(format!(
+                "interval aggregate state expected Boolean, got {other:?}"
+            ))
+            .into()),
+        },
+    }
+}
+
+impl CheckedIntervalInt for i32 {
+    const ZERO: Self = 0;
+    #[inline]
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        i32::checked_add(self, rhs)
+    }
+    #[inline]
+    fn to_i128(self) -> i128 {
+        i128::from(self)
+    }
+    #[inline]
+    fn from_i128(v: i128) -> Self {
+        v as i32
+    }
+    #[inline]
+    fn read_at(v: &Vector, row: usize) -> Result<Option<Self>, UdfError> {
+        match v {
+            Vector::Flat(FlatVector::Int32 { values, nulls }) => {
+                if nulls.as_ref().is_some_and(|b| !b.is_set(row)) {
+                    Ok(None)
+                } else {
+                    Ok(Some(values[row]))
+                }
+            }
+            _ => match v.get_scalar(row) {
+                ScalarValue::Int32(x) => Ok(Some(x)),
+                ScalarValue::Null(_) => Ok(None),
+                other => Err(UdfFatalError::ContractViolation(format!(
+                    "interval aggregate expected Int32, got {other:?}"
+                ))
+                .into()),
+            },
+        }
+    }
+    fn build_flat(vals: &[Self], nulls: Option<goose_vector::Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Int32 {
+            values: AlignedBuffer::from_slice(vals),
+            nulls,
+        })
+    }
+    fn build_from_buf(vals: MutableBuffer<Self>, nulls: Option<goose_vector::Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Int32 {
+            values: vals.freeze(),
+            nulls,
+        })
+    }
+}
+
+impl CheckedIntervalInt for i64 {
+    const ZERO: Self = 0;
+    #[inline]
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        i64::checked_add(self, rhs)
+    }
+    #[inline]
+    fn to_i128(self) -> i128 {
+        i128::from(self)
+    }
+    #[inline]
+    fn from_i128(v: i128) -> Self {
+        v as i64
+    }
+    #[inline]
+    fn read_at(v: &Vector, row: usize) -> Result<Option<Self>, UdfError> {
+        match v {
+            Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+                if nulls.as_ref().is_some_and(|b| !b.is_set(row)) {
+                    Ok(None)
+                } else {
+                    Ok(Some(values[row]))
+                }
+            }
+            _ => match v.get_scalar(row) {
+                ScalarValue::Int64(x) => Ok(Some(x)),
+                ScalarValue::Null(_) => Ok(None),
+                other => Err(UdfFatalError::ContractViolation(format!(
+                    "interval aggregate expected Int64, got {other:?}"
+                ))
+                .into()),
+            },
+        }
+    }
+    fn build_flat(vals: &[Self], nulls: Option<goose_vector::Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(vals),
+            nulls,
+        })
+    }
+    fn build_from_buf(vals: MutableBuffer<Self>, nulls: Option<goose_vector::Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Int64 {
+            values: vals.freeze(),
+            nulls,
+        })
+    }
+}
+
+struct SparkIntervalSumUdf;
+impl AggregateUdf for SparkIntervalSumUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_sum", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        let [arg] = req.argument_types else {
+            return Err(UdfValueError::InvalidArgument(format!(
+                "spark.interval_sum expects 1 arg, got {}",
+                req.argument_types.len()
+            ))
+            .into());
+        };
+        if !matches!(arg, DataType::Int32 | DataType::Int64) {
+            return Err(UdfValueError::InvalidCast(format!(
+                "spark.interval_sum unsupported arg type {arg}"
+            ))
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![arg.clone()],
+        })
+    }
+    fn bind(&self, args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        let family = match args.first().map(|a| &a.data_type) {
+            Some(DataType::Int32) => IntervalFamily::YearMonth,
+            Some(DataType::Int64) => IntervalFamily::DayTime,
+            other => {
+                return Err(UdfFatalError::InvalidPayload(format!(
+                    "spark.interval_sum unsupported bind type {other:?}"
+                ))
+                .into());
+            }
+        };
+        SparkIntervalAggPayload {
+            mode: SparkAggMode::Ansi,
+            family,
+        }
+        .encode()
+        .map_err(|e| UdfFatalError::InvalidPayload(e).into())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        let cfg: SparkIntervalAggPayload = decode_bounded(payload, "interval_sum payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone()] {
+            return Err(UdfFatalError::InvalidPayload(format!(
+                "spark.interval_sum {:?} expects [{phys}], got {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        let mut state_fields = vec![
+            StateField {
+                name: "sum".into(),
+                data_type: phys.clone(),
+                nullable: false,
+            },
+            StateField {
+                name: "has_val".into(),
+                data_type: DataType::Boolean,
+                nullable: false,
+            },
+        ];
+        if cfg.mode == SparkAggMode::Try {
+            state_fields.push(StateField {
+                name: "overflowed".into(),
+                data_type: DataType::Boolean,
+                nullable: false,
+            });
+        }
+        let facts = AggregateFacts {
+            return_type: phys,
+            nullable: true,
+            state_fields,
+            bytes_per_group: 16,
+        };
+        let bound: Arc<dyn BoundAggregate> = match cfg.family {
+            IntervalFamily::YearMonth => Arc::new(IntervalSumBound::<i32> {
+                try_mode: cfg.mode == SparkAggMode::Try,
+                _marker: std::marker::PhantomData,
+            }),
+            IntervalFamily::DayTime => Arc::new(IntervalSumBound::<i64> {
+                try_mode: cfg.mode == SparkAggMode::Try,
+                _marker: std::marker::PhantomData,
+            }),
+        };
+        Ok((facts, bound))
+    }
+}
+
+struct IntervalSumBound<T: CheckedIntervalInt> {
+    try_mode: bool,
+    _marker: std::marker::PhantomData<T>,
+}
+impl<T: CheckedIntervalInt> BoundAggregate for IntervalSumBound<T> {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(IntervalSumAcc::<T> {
+            try_mode: self.try_mode,
+            sums: Vec::new(),
+            has_val: Vec::new(),
+            overflowed: Vec::new(),
+        })
+    }
+}
+
+struct IntervalSumAcc<T: CheckedIntervalInt> {
+    try_mode: bool,
+    sums: Vec<T>,
+    has_val: Vec<bool>,
+    overflowed: Vec<bool>,
+}
+impl<T: CheckedIntervalInt> IntervalSumAcc<T> {
+    #[inline]
+    fn add_one(&mut self, g: usize, v: T) -> Result<(), UdfError> {
+        if self.try_mode && self.overflowed[g] {
+            self.has_val[g] = true;
+            return Ok(());
+        }
+        if self.has_val[g] {
+            match self.sums[g].checked_add(v) {
+                Some(s) => self.sums[g] = s,
+                None if self.try_mode => {
+                    self.overflowed[g] = true;
+                    self.sums[g] = T::ZERO;
+                }
+                None => return Err(interval_overflow_with_suggestion("`try_add`").into()),
+            }
+        } else {
+            self.sums[g] = v;
+            self.has_val[g] = true;
+        }
+        Ok(())
+    }
+}
+impl<T: CheckedIntervalInt> GroupsAccumulator for IntervalSumAcc<T> {
+    fn resize(&mut self, total_groups: usize) {
+        self.sums.resize(total_groups, T::ZERO);
+        self.has_val.resize(total_groups, false);
+        if self.try_mode {
+            self.overflowed.resize(total_groups, false);
+        }
+    }
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let [input] = args else {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_sum update_batch expects 1 arg, got {}",
+                args.len()
+            ))
+            .into());
+        };
+        if let Some(mask) = active {
+            for row in mask.iter_selected() {
+                if let Some(v) = T::read_at(input, row)? {
+                    self.add_one(group_ids[row] as usize, v)?;
+                }
+            }
+        } else {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if let Some(v) = T::read_at(input, row)? {
+                    self.add_one(gid as usize, v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let expected = if self.try_mode { 3 } else { 2 };
+        if states.len() != expected {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_sum merge_batch expects {expected} state vectors, got {}",
+                states.len()
+            ))
+            .into());
+        }
+        let sums = states[0];
+        let has_vals = states[1];
+        let overflows = self.try_mode.then(|| states[2]);
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            // Validate every non-nullable state field, even for empty/overflowed partials.
+            let s = T::read_non_null_at(sums, row)?;
+            let hv = read_state_bool_at(has_vals, row)?;
+            let ov = match overflows {
+                Some(o) => read_state_bool_at(o, row)?,
+                None => false,
+            };
+            if !hv && !ov {
+                continue;
+            }
+            let g = gid as usize;
+            if ov {
+                self.has_val[g] = true;
+                self.overflowed[g] = true;
+                self.sums[g] = T::ZERO;
+            } else {
+                self.add_one(g, s)?;
+            }
+        }
+        Ok(())
+    }
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        let mut out = vec![T::build_flat(&self.sums, None), bool_flat_vector(&self.has_val)];
+        if self.try_mode {
+            out.push(bool_flat_vector(&self.overflowed));
+        }
+        Ok(out)
+    }
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = self.sums.len();
+        let mut nulls: Option<MutableBitmap> = None;
+        for i in 0..n {
+            let is_null = !self.has_val[i] || (self.try_mode && self.overflowed[i]);
+            if is_null {
+                nulls
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                    .unset(i);
+            }
+        }
+        Ok(T::build_flat(&self.sums, nulls.map(MutableBitmap::freeze)))
+    }
+    fn memory_bytes(&self) -> usize {
+        self.sums.capacity() * size_of::<T>()
+            + self.has_val.capacity()
+            + self.overflowed.capacity()
+    }
+}
+
+struct SparkIntervalAvgUdf;
+impl AggregateUdf for SparkIntervalAvgUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "interval_avg", KERNEL_VERSION)
+    }
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        let [arg] = req.argument_types else {
+            return Err(UdfValueError::InvalidArgument(format!(
+                "spark.interval_avg expects 1 arg, got {}",
+                req.argument_types.len()
+            ))
+            .into());
+        };
+        if !matches!(arg, DataType::Int32 | DataType::Int64) {
+            return Err(UdfValueError::InvalidCast(format!(
+                "spark.interval_avg unsupported arg type {arg}"
+            ))
+            .into());
+        }
+        Ok(ResolvedSignature {
+            argument_types: vec![arg.clone()],
+        })
+    }
+    fn bind(&self, args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        let family = match args.first().map(|a| &a.data_type) {
+            Some(DataType::Int32) => IntervalFamily::YearMonth,
+            Some(DataType::Int64) => IntervalFamily::DayTime,
+            other => {
+                return Err(UdfFatalError::InvalidPayload(format!(
+                    "spark.interval_avg unsupported bind type {other:?}"
+                ))
+                .into());
+            }
+        };
+        SparkIntervalAggPayload {
+            mode: SparkAggMode::Ansi,
+            family,
+        }
+        .encode()
+        .map_err(|e| UdfFatalError::InvalidPayload(e).into())
+    }
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        let cfg: SparkIntervalAggPayload = decode_bounded(payload, "interval_avg payload")?;
+        let phys = cfg.family.phys_type();
+        if arg_types != [phys.clone()] {
+            return Err(UdfFatalError::InvalidPayload(format!(
+                "spark.interval_avg {:?} expects [{phys}], got {arg_types:?}",
+                cfg.family
+            ))
+            .into());
+        }
+        let mut state_fields = vec![
+            StateField {
+                name: "sum".into(),
+                data_type: phys.clone(),
+                nullable: false,
+            },
+            StateField {
+                name: "count".into(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ];
+        if cfg.mode == SparkAggMode::Try {
+            state_fields.push(StateField {
+                name: "overflowed".into(),
+                data_type: DataType::Boolean,
+                nullable: false,
+            });
+        }
+        let facts = AggregateFacts {
+            return_type: phys,
+            nullable: true,
+            state_fields,
+            bytes_per_group: 24,
+        };
+        let bound: Arc<dyn BoundAggregate> = match cfg.family {
+            IntervalFamily::YearMonth => Arc::new(IntervalAvgBound::<i32> {
+                try_mode: cfg.mode == SparkAggMode::Try,
+                _marker: std::marker::PhantomData,
+            }),
+            IntervalFamily::DayTime => Arc::new(IntervalAvgBound::<i64> {
+                try_mode: cfg.mode == SparkAggMode::Try,
+                _marker: std::marker::PhantomData,
+            }),
+        };
+        Ok((facts, bound))
+    }
+}
+
+struct IntervalAvgBound<T: CheckedIntervalInt> {
+    try_mode: bool,
+    _marker: std::marker::PhantomData<T>,
+}
+impl<T: CheckedIntervalInt> BoundAggregate for IntervalAvgBound<T> {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(IntervalAvgAcc::<T> {
+            try_mode: self.try_mode,
+            sums: Vec::new(),
+            counts: Vec::new(),
+            overflowed: Vec::new(),
+        })
+    }
+}
+
+struct IntervalAvgAcc<T: CheckedIntervalInt> {
+    try_mode: bool,
+    sums: Vec<T>,
+    counts: Vec<i64>,
+    overflowed: Vec<bool>,
+}
+impl<T: CheckedIntervalInt> IntervalAvgAcc<T> {
+    #[inline]
+    fn add_partial(&mut self, g: usize, v: T, cnt: i64) -> Result<(), UdfError> {
+        if self.try_mode && self.overflowed[g] {
+            self.counts[g] = self.counts[g].checked_add(cnt).unwrap_or(1);
+            return Ok(());
+        }
+        match self.sums[g].checked_add(v) {
+            Some(s) => match self.counts[g].checked_add(cnt) {
+                Some(c) => {
+                    self.sums[g] = s;
+                    self.counts[g] = c;
+                }
+                None if self.try_mode => {
+                    self.overflowed[g] = true;
+                    self.sums[g] = T::ZERO;
+                    self.counts[g] = 1;
+                }
+                // Spark's `count + 1L` is an ANSI Long Add. Unreachable in practice (2^63 rows).
+                None => return Err(avg_count_overflow_error().into()),
+            },
+            None if self.try_mode => {
+                self.overflowed[g] = true;
+                self.sums[g] = T::ZERO;
+                self.counts[g] = self.counts[g].checked_add(cnt).unwrap_or(1);
+            }
+            None => return Err(interval_overflow_with_suggestion("`try_add`").into()),
+        }
+        Ok(())
+    }
+}
+impl<T: CheckedIntervalInt> GroupsAccumulator for IntervalAvgAcc<T> {
+    fn resize(&mut self, total_groups: usize) {
+        self.sums.resize(total_groups, T::ZERO);
+        self.counts.resize(total_groups, 0);
+        if self.try_mode {
+            self.overflowed.resize(total_groups, false);
+        }
+    }
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let [input] = args else {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_avg update_batch expects 1 arg, got {}",
+                args.len()
+            ))
+            .into());
+        };
+        if let Some(mask) = active {
+            for row in mask.iter_selected() {
+                if let Some(v) = T::read_at(input, row)? {
+                    self.add_partial(group_ids[row] as usize, v, 1)?;
+                }
+            }
+        } else {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if let Some(v) = T::read_at(input, row)? {
+                    self.add_partial(gid as usize, v, 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let expected = if self.try_mode { 3 } else { 2 };
+        if states.len() != expected {
+            return Err(UdfFatalError::ContractViolation(format!(
+                "interval_avg merge_batch expects {expected} state vectors, got {}",
+                states.len()
+            ))
+            .into());
+        }
+        let sums = states[0];
+        let counts = states[1];
+        let overflows = self.try_mode.then(|| states[2]);
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            // Validate every non-nullable state field, even for empty/overflowed partials.
+            let s = T::read_non_null_at(sums, row)?;
+            let cnt = i64::read_non_null_at(counts, row)?;
+            let ov = match overflows {
+                Some(o) => read_state_bool_at(o, row)?,
+                None => false,
+            };
+            if cnt == 0 && !ov {
+                continue;
+            }
+            let g = gid as usize;
+            if ov {
+                self.overflowed[g] = true;
+                self.sums[g] = T::ZERO;
+                self.counts[g] = self.counts[g].checked_add(cnt.max(1)).unwrap_or(1);
+            } else {
+                self.add_partial(g, s, cnt)?;
+            }
+        }
+        Ok(())
+    }
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        let mut out = vec![
+            T::build_flat(&self.sums, None),
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&self.counts),
+                nulls: None,
+            }),
+        ];
+        if self.try_mode {
+            out.push(bool_flat_vector(&self.overflowed));
+        }
+        Ok(out)
+    }
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let n = self.sums.len();
+        let mut out = MutableBuffer::<T>::with_capacity(n);
+        let mut nulls: Option<MutableBitmap> = None;
+        for i in 0..n {
+            if self.counts[i] == 0 || (self.try_mode && self.overflowed[i]) {
+                out.push(T::ZERO);
+                nulls
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                    .unset(i);
+            } else {
+                let q = div_i128_half_up(self.sums[i].to_i128(), i128::from(self.counts[i]));
+                out.push(T::from_i128(q));
+            }
+        }
+        Ok(T::build_from_buf(out, nulls.map(MutableBitmap::freeze)))
+    }
+    fn memory_bytes(&self) -> usize {
+        self.sums.capacity() * size_of::<T>()
+            + self.counts.capacity() * size_of::<i64>()
+            + self.overflowed.capacity()
     }
 }
 

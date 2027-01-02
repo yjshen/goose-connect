@@ -1884,6 +1884,18 @@ fn binary(op: &sql::BinaryOperator) -> Result<&'static str, Status> {
     })
 }
 
+fn cast_target_type(data_type: &sql::DataType) -> Result<DataType, Status> {
+    match data_type {
+        sql::DataType::DoublePrecision => Ok(DataType::Double),
+        sql::DataType::Bool => Ok(DataType::Boolean),
+        sql::DataType::Timestamp(None, sql::TimezoneInfo::WithoutTimeZone) => {
+            Ok(DataType::TimestampNtz)
+        }
+        sql::DataType::Timestamp(None, sql::TimezoneInfo::WithTimeZone) => Ok(DataType::Timestamp),
+        _ => ir::parse_ddl(&data_type.to_string()),
+    }
+}
+
 fn expr(e: &sql::Expr) -> Result<Expr, Status> {
     expr_at(e, 0, &[])
 }
@@ -1953,18 +1965,53 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::UnaryOp { op, expr: child } => match op {
             U::Plus => call("unary_plus", vec![expr(child)?]),
             U::Minus => {
-                // Fold the sign before choosing a width, including signed minimums
-                // (-128Y, -32768S, -2147483648, -9223372036854775808L) and float/BD ranges.
-                if let Some((tag, raw)) = extract_suffixed_lit(child) {
-                    Expr::Literal(parse_suffixed_literal(tag, &format!("-{raw}"))?)
-                } else if let E::Value(v) = child.as_ref()
-                    && let sql::Value::Number(n, false) = &v.value
-                {
-                    Expr::Literal(number(&format!("-{n}"))?)
-                } else if let E::Value(v) = child.as_ref()
-                    && let sql::Value::Number(n, true) = &v.value
-                {
-                    Expr::Literal(parse_suffixed_literal("l", &format!("-{n}"))?)
+                // Spark's grammar folds `-` into a signed numeric literal (`primaryExpression`)
+                // ahead of postfix `::` casts (`-10L :: interval second` => `CAST(-10L AS ...)`),
+                // while parenthesized `-(10L :: ...)` and `-col :: ...` stay `unary_minus`.
+                fn negate_numeric_or_colon_cast(
+                    node: &sql::Expr,
+                    depth: usize,
+                ) -> Result<Option<Expr>, Status> {
+                    if depth >= 64 {
+                        return Err(syntax("expression nesting limit exceeded"));
+                    }
+                    if let Some((tag, raw)) = extract_suffixed_lit(node) {
+                        return Ok(Some(Expr::Literal(parse_suffixed_literal(
+                            tag,
+                            &format!("-{raw}"),
+                        )?)));
+                    }
+                    if let E::Value(v) = node {
+                        if let sql::Value::Number(n, false) = &v.value {
+                            return Ok(Some(Expr::Literal(number(&format!("-{n}"))?)));
+                        }
+                        if let sql::Value::Number(n, true) = &v.value {
+                            return Ok(Some(Expr::Literal(parse_suffixed_literal(
+                                "l",
+                                &format!("-{n}"),
+                            )?)));
+                        }
+                    }
+                    if let E::Cast {
+                        kind: sql::CastKind::DoubleColon,
+                        expr: inner,
+                        data_type,
+                        format: None,
+                    } = node
+                        && let Some(neg_inner) = negate_numeric_or_colon_cast(inner, depth + 1)?
+                    {
+                        let to = cast_target_type(data_type)?;
+                        return Ok(Some(Expr::Cast {
+                            expr: Box::new(neg_inner),
+                            to,
+                            mode: ir::EvalMode::Unspecified,
+                            keep_name: false,
+                        }));
+                    }
+                    Ok(None)
+                }
+                if let Some(folded) = negate_numeric_or_colon_cast(child, depth + 1)? {
+                    folded
                 } else {
                     call("unary_minus", vec![expr(child)?])
                 }
@@ -2066,17 +2113,7 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             if format.is_some() || *kind == sql::CastKind::SafeCast {
                 return Err(unsup("CAST modifier"));
             }
-            let to = match data_type {
-                sql::DataType::DoublePrecision => DataType::Double,
-                sql::DataType::Bool => DataType::Boolean,
-                sql::DataType::Timestamp(None, sql::TimezoneInfo::WithoutTimeZone) => {
-                    DataType::TimestampNtz
-                }
-                sql::DataType::Timestamp(None, sql::TimezoneInfo::WithTimeZone) => {
-                    DataType::Timestamp
-                }
-                _ => ir::parse_ddl(&data_type.to_string())?,
-            };
+            let to = cast_target_type(data_type)?;
             Expr::Cast {
                 expr: Box::new(expr(x)?),
                 to,

@@ -57,11 +57,11 @@ impl U512 {
     }
 
     #[inline]
-    fn is_zero(self) -> bool {
+    pub(super) fn is_zero(self) -> bool {
         self.0.iter().all(|&w| w == 0)
     }
 
-    fn cmp_val(self, other: Self) -> Ordering {
+    pub(super) fn cmp_val(self, other: Self) -> Ordering {
         for i in (0..8).rev() {
             match self.0[i].cmp(&other.0[i]) {
                 Ordering::Equal => continue,
@@ -99,7 +99,7 @@ impl U512 {
         Self(out)
     }
 
-    fn mul_u64(self, rhs: u64) -> Self {
+    pub(super) fn mul_u64(self, rhs: u64) -> Self {
         let mut out = [0u64; 8];
         let mut carry = 0u128;
         let rhs = u128::from(rhs);
@@ -111,7 +111,7 @@ impl U512 {
         Self(out)
     }
 
-    fn mul_u128(self, rhs: u128) -> Self {
+    pub(super) fn mul_u128(self, rhs: u128) -> Self {
         let lo = rhs as u64;
         let hi = (rhs >> 64) as u64;
         let p_lo = self.mul_u64(lo);
@@ -136,11 +136,11 @@ impl U512 {
         self
     }
 
-    fn pow10(exp: u32) -> Self {
+    pub(super) fn pow10(exp: u32) -> Self {
         Self::ONE.mul_pow10(exp)
     }
 
-    fn div_rem_u64(self, rhs: u64) -> (Self, u64) {
+    pub(super) fn div_rem_u64(self, rhs: u64) -> (Self, u64) {
         let mut q = [0u64; 8];
         let mut rem = 0u128;
         let den = u128::from(rhs);
@@ -226,6 +226,37 @@ impl U512 {
         } else {
             q
         }
+    }
+
+    /// Exact unsigned quotient `num / den` with Java `RoundingMode.HALF_EVEN`
+    /// (round to even on exact half ties: `2 * rem == den`).
+    pub(super) fn div_round_half_even(num: Self, den: Self) -> Self {
+        let (q, r) = num.div_rem(den);
+        match r.shl1().cmp_val(den) {
+            Ordering::Greater => q.add(Self::ONE),
+            Ordering::Less => q,
+            Ordering::Equal => {
+                if (q.0[0] & 1) == 1 {
+                    q.add(Self::ONE)
+                } else {
+                    q
+                }
+            }
+        }
+    }
+
+    /// Number of base-10 digits in `self` (returns `1` for `0`).
+    pub(super) fn decimal_digits(mut self) -> u32 {
+        if self.is_zero() {
+            return 1;
+        }
+        let mut digits = 0u32;
+        while !self.is_zero() {
+            let (q, _) = self.div_rem_u64(10);
+            self = q;
+            digits += 1;
+        }
+        digits
     }
 
     pub(super) fn to_decimal_string(mut self, neg: bool, scale: i8) -> String {

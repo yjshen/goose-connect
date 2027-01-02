@@ -1217,56 +1217,8 @@ fn wave0_type_isolation_and_fail_closed_guards() {
             "[U-type]",
         ),
         (
-            "YM DIV YM (deferred to D2)",
-            pb_project(None, vec![pb_fn("div", vec![ym.clone(), ym.clone()])]),
-            "[U-type]",
-        ),
-        (
-            "DT DIV DT (deferred to D2)",
-            pb_project(None, vec![pb_fn("div", vec![dt.clone(), dt.clone()])]),
-            "[U-type]",
-        ),
-        (
-            "abs(YM) (deferred to D2)",
-            pb_project(None, vec![pb_fn("abs", vec![ym.clone()])]),
-            "[U-type]",
-        ),
-        (
             "TIME == STRING (deferred to E2)",
             pb_project(None, vec![pb_fn("==", vec![tm.clone(), pb_str("00:00:01")])]),
-            "[U-type]",
-        ),
-        (
-            "SUM(ym)",
-            pb::Relation {
-                rel_type: Some(pb::relation::RelType::Aggregate(Box::new(pb::Aggregate {
-                    input: Some(Box::new(pb_project(None, vec![pb_alias(ym.clone(), "ym")]))),
-                    group_type: pb::aggregate::GroupType::Groupby as i32,
-                    grouping_expressions: vec![],
-                    aggregate_expressions: vec![pb_fn("sum", vec![pb_col("ym")])],
-                    ..Default::default()
-                }))),
-                ..Default::default()
-            },
-            "[U-aggregate-call]",
-        ),
-        (
-            "AVG(dt)",
-            pb::Relation {
-                rel_type: Some(pb::relation::RelType::Aggregate(Box::new(pb::Aggregate {
-                    input: Some(Box::new(pb_project(None, vec![pb_alias(dt.clone(), "dt")]))),
-                    group_type: pb::aggregate::GroupType::Groupby as i32,
-                    grouping_expressions: vec![],
-                    aggregate_expressions: vec![pb_fn("avg", vec![pb_col("dt")])],
-                    ..Default::default()
-                }))),
-                ..Default::default()
-            },
-            "[U-aggregate-call]",
-        ),
-        (
-            "YM + YM (deferred to D2)",
-            pb_project(None, vec![pb_fn("+", vec![ym.clone(), ym.clone()])]),
             "[U-type]",
         ),
         (

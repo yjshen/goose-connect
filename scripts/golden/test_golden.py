@@ -306,7 +306,7 @@ class GoldenTest(unittest.TestCase):
         for bad in ("interval", "time", "time(10)", "time(-1)"):
             self.assertFalse(type_supported(parse_type(bad)), bad)
 
-        # YearMonthInterval HiveResult formatting (strictly aligned; unaligned values fail loudly).
+        # YearMonthInterval HiveResult formatting (truncates by endField like HiveResult.scala:150-154).
         self.assertEqual(hive({"ym_interval": 37}, "interval year to month"), "3-1")
         self.assertEqual(hive({"ym_interval": -10}, "interval year to month"), "-0-10")
         self.assertEqual(hive({"ym_interval": 0}, "interval year to month"), "0-0")
@@ -315,11 +315,13 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(hive({"ym_interval": -12}, "interval year"), "-1-0")
         self.assertEqual(hive({"ym_interval": -(1 << 31)}, "interval year to month"), "-178956970-8")
         self.assertEqual(hive({"ym_interval": -2147483640}, "interval year"), "-178956970-0")
-        for unaligned_ym in (25, -13, -(1 << 31)):
-            with self.assertRaisesRegex(ValueError, "unaligned ym_interval"):
-                hive({"ym_interval": unaligned_ym}, "interval year")
+        # Unaligned raw months from Decimal->Interval casts truncate toward zero in HiveResult.
+        self.assertEqual(hive({"ym_interval": -18}, "interval year"), "-1-0")
+        self.assertEqual(hive({"ym_interval": -6}, "interval year"), "0-0")
+        self.assertEqual(hive({"ym_interval": 25}, "interval year"), "2-0")
+        self.assertEqual(hive({"ym_interval": -(1 << 31)}, "interval year"), "-178956970-0")
 
-        # DayTimeInterval HiveResult formatting (strictly aligned; unaligned values fail loudly).
+        # DayTimeInterval HiveResult formatting (truncates by endField like HiveResult.scala:155-161).
         self.assertEqual(hive({"dt_interval": 0}, "interval day to second"), "0 00:00:00.000000000")
         self.assertEqual(hive({"dt_interval": -10_000_000}, "interval second"), "-0 00:00:10.000000000")
         self.assertEqual(hive({"dt_interval": -1}, "interval day to second"), "-0 00:00:00.000001000")
@@ -343,14 +345,24 @@ class GoldenTest(unittest.TestCase):
             hive({"dt_interval": -9_223_372_036_800_000_000}, "interval day to minute"),
             "-106751991 04:00:00.000000000",
         )
-        for unaligned_dt, typ in (
-            (4_839_259_260, "interval hour to minute"),
-            (-60_000_001, "interval day to minute"),
-            (-(1 << 63), "interval day to minute"),
-            (1, "interval day"),
-        ):
-            with self.assertRaisesRegex(ValueError, "unaligned dt_interval"):
-                hive({"dt_interval": unaligned_dt}, typ)
+        # Unaligned raw micros from Decimal->Interval casts (e.g. g_cast_157) truncate toward zero.
+        self.assertEqual(
+            hive({"dt_interval": 4_839_259_260}, "interval hour to minute"),
+            "0 01:20:00.000000000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -60_000_001}, "interval day to minute"),
+            "-0 00:01:00.000000000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -500_000}, "interval minute"),
+            "0 00:00:00.000000000",
+        )
+        self.assertEqual(
+            hive({"dt_interval": -(1 << 63)}, "interval day to minute"),
+            "-106751991 04:00:00.000000000",
+        )
+        self.assertEqual(hive({"dt_interval": 1}, "interval day"), "0 00:00:00.000000000")
 
         # Time(0..9) HiveResult formatting (midnight, trimmed fractional seconds, nanoseconds).
         self.assertEqual(hive({"time_ns": 0}, "time(0)"), "00:00:00")

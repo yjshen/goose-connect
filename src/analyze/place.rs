@@ -224,9 +224,13 @@ fn with_ctes_boundary_and_deps(
     let mut col_fallible = HashMap::new();
     let mut col_lower_barrier = HashMap::new();
     let mut col_overflow_agg_key = HashMap::new();
+    let mut risky = HashSet::new();
     let mut deps = Vec::new();
     for (pos, (out_attr, (_, fact))) in columns.iter().zip(&body_out.columns).enumerate() {
         facts.insert(out_attr.id, facts::join_column(*fact, false));
+        if body_out.col_risky.get(pos).copied().unwrap_or(false) {
+            risky.insert(out_attr.id);
+        }
         col_pushable.insert(
             out_attr.id,
             body_out.col_pushable.get(pos).copied().unwrap_or(false),
@@ -280,6 +284,7 @@ fn with_ctes_boundary_and_deps(
             fallible_set: false,
             peer_rows: body_out.peer_rows,
             has_filter: body_out.has_filter,
+            risky,
         }),
         deps,
     )
@@ -317,6 +322,11 @@ fn cte_ref_boundary_and_deps(
                 col.id,
                 cte_out.col_fallible.get(pos).copied().unwrap_or(false),
             );
+            // Spark inlines single-reference and deterministic CTEs
+            // (`InlineCTE.scala:77-88`), so a consumer TRY also covers them.
+            if cte_out.col_risky.get(pos).copied().unwrap_or(false) {
+                input.risky.insert(col.id);
+            }
             input.col_lower_barrier.insert(
                 col.id,
                 cte_out.col_lower_barrier.get(pos).copied().unwrap_or(false),
@@ -336,6 +346,44 @@ fn cte_ref_boundary_and_deps(
         }
     }
     (input, deps)
+}
+
+// A `TryEval` call catches errors from its whole argument subtree: a fallible argument
+// (e.g. `raise_error`) or a reference to a fallible producer projection that Spark
+// collapses into it. Goose cannot recover either, so fail closed.
+fn check_try_eval_args(args: &[Expr], risky: impl Fn(Id) -> bool) -> Result<()> {
+    let mut refs = HashSet::new();
+    for arg in args {
+        arg.refs(&mut refs);
+    }
+    if args.iter().any(crate::scalar::fallible_under_try) || refs.into_iter().any(risky) {
+        return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+    }
+    Ok(())
+}
+
+// Every `TryEval` call in `x`, at any depth, over the columns `risky` accepts.
+fn check_try_eval_expr(x: &Expr, risky: &dyn Fn(Id) -> bool) -> Result<()> {
+    match &x.kind {
+        Kind::Call(b, args) => {
+            if b.try_eval {
+                check_try_eval_args(args, risky)?;
+            }
+            args.iter().try_for_each(|a| check_try_eval_expr(a, risky))
+        }
+        Kind::With(id, c, body) => {
+            check_try_eval_expr(c, risky)?;
+            let mut refs = HashSet::new();
+            c.refs(&mut refs);
+            let (id, c_risky) = (*id, refs.into_iter().any(risky));
+            check_try_eval_expr(body, &|r| (r == id && c_risky) || risky(r))
+        }
+        Kind::Guard(_, _, inner) => check_try_eval_expr(inner, risky),
+        Kind::InSubquery { expr, .. } => check_try_eval_expr(expr, risky),
+        Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) | Kind::ScalarSubquery { .. } | Kind::Exists { .. } => {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Default)]
@@ -373,6 +421,13 @@ fn place_join_filter(
         return Err(unsupported("join", "fallible or volatile join condition"));
     }
     check_join_filter_values(&expr, &mut child_cols, 1)?;
+    // `PushPredicateThroughJoin` moves a single-side ON predicate into that child, where the
+    // child's producer projection collapses into any `TryEval` in it.
+    let risky: HashSet<Id> = [l, r]
+        .into_iter()
+        .flat_map(|side| side.columns.iter().zip(&side.col_risky).filter(|(_, r)| **r).map(|((a, _), _)| a.id))
+        .collect();
+    check_try_eval_expr(&expr, &|id| risky.contains(&id))?;
     let mut effects = SubqueryEffects::default();
     place_subqueries_in_expr(&mut expr, budget, ctx, ctes, &mut effects)?;
     Ok((expr, effects))
@@ -459,15 +514,18 @@ pub(crate) fn is_native_pushable_over(e: &Expr, allowed: &HashSet<Id>) -> bool {
 /// barriers) and `place.rs` (which tracks the exact same barrier closure so cross-stage
 /// post-aggregate grouping-key filters never drift from `lower_plan.rs`).
 pub(crate) fn agg_call_type_can_overflow(call: &AggCall) -> bool {
-    call.ansi
-        && match (call.func, call.arg.as_ref().map(|a| &a.ty)) {
-            (
-                AggFunc::Sum,
-                Some(T::Byte | T::Short | T::Int | T::Long | T::Decimal(_, _)),
-            )
-            | (AggFunc::Avg, Some(T::Decimal(_, _))) => true,
-            _ => false,
-        }
+    match (call.func, call.arg.as_ref().map(|a| &a.ty)) {
+        (
+            AggFunc::Sum | AggFunc::Avg,
+            Some(T::YearMonthInterval(..) | T::DayTimeInterval(..)),
+        ) => true,
+        (
+            AggFunc::Sum,
+            Some(T::Byte | T::Short | T::Int | T::Long | T::Decimal(_, _)),
+        )
+        | (AggFunc::Avg, Some(T::Decimal(_, _))) => call.ansi,
+        _ => false,
+    }
 }
 
 /// P2-1 (Astra Round 5, 6, 7 & 8; Opus Round 7 & 8): Reject post-aggregate pure grouping-key
@@ -2920,6 +2978,9 @@ struct Boundary {
     peer_rows: bool,
     // True when this boundary or any nested child stage contains an `Op::Filter`.
     has_filter: bool,
+    // Columns produced by a fallible row-level projection that Spark can inline
+    // into a consumer TRY (InlineCTE, PushProjectionThroughUnion, CollapseProject).
+    risky: HashSet<Id>,
 }
 
 // Prove unconditional demand backwards through renames and total widening
@@ -2980,6 +3041,7 @@ fn boundary(
     let mut col_fallible = HashMap::new();
     let mut col_lower_barrier = HashMap::new();
     let mut col_overflow_agg_key = HashMap::new();
+    let mut risky = HashSet::new();
     for (pos, ((out, (a, x)), (b, y))) in columns.iter().zip(&l.columns).zip(&r.columns).enumerate() {
         if !super::set_scalar(&out.ty)
             || out.ty != a.ty
@@ -2996,6 +3058,10 @@ fn boundary(
         let f = l.col_fallible.get(pos).copied().unwrap_or(false)
             || r.col_fallible.get(pos).copied().unwrap_or(false);
         col_fallible.insert(out.id, f);
+        // `PushProjectionThroughUnion` pushes a consumer TRY into both arms.
+        if l.col_risky.get(pos).copied().unwrap_or(false) || r.col_risky.get(pos).copied().unwrap_or(false) {
+            risky.insert(out.id);
+        }
         let lb = l.col_lower_barrier.get(pos).copied().unwrap_or(false)
             || r.col_lower_barrier.get(pos).copied().unwrap_or(false);
         col_lower_barrier.insert(out.id, lb);
@@ -3027,6 +3093,7 @@ fn boundary(
         fallible_set: fallible,
         peer_rows: l.peer_rows || r.peer_rows,
         has_filter: l.has_filter || r.has_filter,
+        risky,
     }))
 }
 
@@ -3089,6 +3156,7 @@ fn join_boundary(
     let mut col_fallible = HashMap::new();
     let mut col_lower_barrier = HashMap::new();
     let mut col_overflow_agg_key = HashMap::new();
+    let mut risky = HashSet::new();
     let mut origin = HashMap::new();
     let mut outputs: [HashMap<Id, (&T, bool)>; 2] = Default::default();
     for (side, child) in sides.iter().enumerate() {
@@ -3106,6 +3174,7 @@ fn join_boundary(
         } else {
             &r.col_overflow_agg_key
         };
+        let side_risky = if side == 0 { &l.col_risky } else { &r.col_risky };
         for (pos, (a, fact)) in child.iter().enumerate() {
             if outputs[1 - side].contains_key(&a.id) {
                 return invalid("join sides share a definition");
@@ -3133,6 +3202,9 @@ fn join_boundary(
             );
             if let Some(ok) = side_overflow_agg_key.get(pos).copied().flatten() {
                 col_overflow_agg_key.insert(out.id, ok);
+            }
+            if side_risky.get(pos).copied().unwrap_or(false) {
+                risky.insert(out.id);
             }
         }
     }
@@ -3226,6 +3298,10 @@ fn join_boundary(
         fallible_set: false,
         peer_rows: false,
         has_filter: l.has_filter || r.has_filter || filter.is_some(),
+        // A consumer TRY still covers a child's producer projection: `EliminateOuterJoin`
+        // and `PropagateEmptyRelation` remove the join before `CollapseProject`, and
+        // `PushPredicateThroughJoin` moves filters above any join into the child.
+        risky,
     }))
 }
 
@@ -3878,6 +3954,7 @@ struct Placement<'a> {
     cols: Columns,
     pending: HashMap<Id, Expr>,
     producers: HashMap<Id, Expr>,
+    risky_producers: HashSet<Id>,
     guards: HashMap<Id, Path>,
     prefixes: HashMap<Path, Id>,
     random_rows: bool,
@@ -4127,6 +4204,15 @@ impl Placement<'_> {
             Kind::Call(b, args) => (b, args),
             Kind::Guard(..) => return Err(Status::internal("preexisting guard")),
         };
+        // Spark's CollapseProject, InlineCTE and predicate pushdown move a fallible producer
+        // projection into a consumer `TryEval`, which then catches the producer's error (real
+        // Aggregate/Window boundaries clear `risky_producers`).
+        if b.try_eval {
+            check_try_eval_args(&args, |id| {
+                self.risky_producers.contains(&id)
+                    || (self.pending.contains_key(&id) && self.cols.get(&id).is_some_and(|f| f.risk))
+            })?;
+        }
         if let Some(seed) = b.params.seed {
             if !self.project {
                 return Err(unsupported("seed-position", "seeded draw outside projection"));
@@ -4446,6 +4532,7 @@ fn schedule_with(
         cols,
         pending: HashMap::new(),
         producers: HashMap::new(),
+        risky_producers: input.risky,
         guards: HashMap::new(),
         prefixes: HashMap::new(),
         random_rows: false,
@@ -4493,6 +4580,7 @@ fn schedule_with(
                 group_keys = keys.iter().map(|(id, _)| *id).collect();
                 p.pending.clear();
                 p.producers.clear();
+                p.risky_producers.clear();
                 p.guards.clear();
                 p.prefixes.clear();
                 p.filter_barrier = None;
@@ -4568,6 +4656,15 @@ fn schedule_with(
                     let produces_draw = x.produces_draw();
                     if !produces_draw {
                         p.producers.insert(id, x.clone());
+                    }
+                    // Facts of boundary inputs carry no risk, so propagate
+                    // inherited risky columns through renames explicitly.
+                    if fact.risk || {
+                        let mut refs = HashSet::new();
+                        x.refs(&mut refs);
+                        refs.iter().any(|r| p.risky_producers.contains(r))
+                    } {
+                        p.risky_producers.insert(id);
                     }
                     p.pending.insert(id, x);
                     if produces_draw {
@@ -4727,6 +4824,7 @@ fn schedule_with(
         &input.col_fallible,
         &agg_fallible_ids,
     );
+    let col_risky = plan.output.iter().map(|a| p.risky_producers.contains(&a.id)).collect();
     export(
         plan,
         &p.cols,
@@ -4735,6 +4833,7 @@ fn schedule_with(
         col_fallible,
         col_lower_barrier,
         col_overflow_agg_key,
+        col_risky,
         rows,
         ordered,
         p.fallible,
@@ -4772,6 +4871,9 @@ struct VerifiedOutput {
     fallible_ctes: HashSet<CteId>,
     peer_rows: bool,
     has_filter: bool,
+    // Per output: produced by a fallible row-level projection above the last
+    // aggregate (see `Boundary::risky`).
+    col_risky: Vec<bool>,
 }
 
 #[inline(never)]
@@ -4784,6 +4886,7 @@ fn export(
     col_fallible: Vec<bool>,
     col_lower_barrier: Vec<bool>,
     col_overflow_agg_key: Vec<Option<bool>>,
+    col_risky: Vec<bool>,
     rows: Rows,
     ordered: bool,
     fallible: bool,
@@ -4792,6 +4895,9 @@ fn export(
     peer_rows: bool,
     has_filter: bool,
 ) -> Result<Box<VerifiedOutput>> {
+    if col_risky.len() != plan.output.len() {
+        return Err(Status::internal("missing output TRY risk"));
+    }
     let columns = plan
         .output
         .iter()
@@ -4816,6 +4922,7 @@ fn export(
         fallible_ctes,
         peer_rows,
         has_filter,
+        col_risky,
     }))
 }
 
@@ -5096,7 +5203,10 @@ fn verify_pipeline(
                 }
                 let valid = match test {
                     Test::Null | Test::NotNull => true,
-                    Test::NonZero => seen.get(c).is_some_and(|ty| types::is_numeric(ty)),
+                    Test::NonZero => seen.get(c).is_some_and(|ty| {
+                        types::is_numeric(ty)
+                            || matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                    }),
                     Test::True | Test::NotTrue | Test::NotFalse => seen.get(c) == Some(&&T::Boolean),
                 };
                 if !valid || body.ty != x.ty {
@@ -5597,6 +5707,8 @@ fn verify_pipeline(
         col_fallible,
         col_lower_barrier,
         col_overflow_agg_key,
+        // Verification replays an already placed plan; placement alone enforces TRY risk.
+        vec![false; plan.output.len()],
         rows,
         has_ordinal || set_order.is_some() || unique,
         fallible,

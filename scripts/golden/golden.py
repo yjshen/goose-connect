@@ -190,18 +190,19 @@ def hive_map_key(key_str, k_parsed):
 
 
 def format_ym_interval(months, typ):
-    """Exact Spark 4.3.0 HiveResult formatting for YearMonthIntervalType (strict alignment)."""
+    """Exact Spark 4.3.0 HiveResult formatting for YearMonthIntervalType (HiveResult.scala:150-154)."""
     if type(months) is not int or not (-(1 << 31) <= months < (1 << 31)):
         raise ValueError(f"invalid ym_interval months: {months!r}")
-    if typ == "interval year" and months % 12 != 0:
-        raise ValueError(f"unaligned ym_interval {months} for {typ}")
+    if typ == "interval year":
+        trunc = (abs(months) // 12) * 12
+        months = -trunc if months < 0 else trunc
     sign = "-" if months < 0 else ""
     abs_m = abs(months)
     return f"{sign}{abs_m // 12}-{abs_m % 12}"
 
 
 def format_dt_interval(micros, typ):
-    """Exact Spark 4.3.0 HiveResult formatting for DayTimeIntervalType (strict alignment)."""
+    """Exact Spark 4.3.0 HiveResult formatting for DayTimeIntervalType (HiveResult.scala:155-161)."""
     if type(micros) is not int or not (-(1 << 63) <= micros < (1 << 63)):
         raise ValueError(f"invalid dt_interval micros: {micros!r}")
     end_field = typ.rsplit(" ", 1)[-1]
@@ -211,8 +212,9 @@ def format_dt_interval(micros, typ):
         "minute": MICROS_PER_MINUTE,
         "second": 1,
     }[end_field]
-    if unit > 1 and micros % unit != 0:
-        raise ValueError(f"unaligned dt_interval {micros} for {typ}")
+    if unit > 1:
+        trunc = (abs(micros) // unit) * unit
+        micros = -trunc if micros < 0 else trunc
     sign = "-" if micros < 0 else ""
     rest = abs(micros)
     seconds_with_frac = rest % MICROS_PER_MINUTE

@@ -215,6 +215,8 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_VECTOR_NORM_DEGREE" => (Some("22023"), "For the <functionName> function, degree must be 1.0, 2.0, or float('inf'), but got <degree>.", &["functionName", "degree"]),
         "VECTOR_DIMENSION_MISMATCH" => (Some("22000"), "Vectors passed to <functionName> must have the same dimension, but got <leftDim> and <rightDim>.", &["functionName", "leftDim", "rightDim"]),
         "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION" => (Some("22015"), "Integer overflow while operating with intervals. Try devising appropriate values for the interval parameters.", &[]),
+        "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION" => (Some("22015"), "Integer overflow while operating with intervals. Use <functionName> to tolerate overflow and return NULL instead.", &["functionName"]),
+        "INTERVAL_DIVIDED_BY_ZERO" => (Some("22012"), "Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead.", &[]),
         "PATH_NOT_FOUND" => (Some("42K03"), "Path does not exist: <path>.", &["path"]),
         "UNABLE_TO_INFER_SCHEMA" => (Some("42KD9"), "Unable to infer schema for <format>. It must be specified manually.", &["format"]),
         "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER" => (Some("KD001"), "Encountered error while reading file <path>. Could not read footer. Please ensure that the file is in either ORC or Parquet format. If not, please convert it to a valid format. If the file is in the valid format, please check if it is corrupt. If it is, you can choose to either ignore it or fix the corruption.", &["path"]),
