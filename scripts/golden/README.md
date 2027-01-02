@@ -22,7 +22,15 @@ scripts/golden/run sc://localhost:15440 tmp/golden.jsonl
 scripts/golden/compare tmp/golden.jsonl --strict --min-pass 557 --ratchet scripts/golden/ratchet.json
 ```
 
-The wrapper uses `tmp/compat/venv-4.3.0` and creates a session per query. Append
+The wrapper uses `tmp/compat/venv-4.3.0` and creates a session per query. Like
+SQLQueryTestSuite, each session sets `spark.sql.session.timeZone` to
+`America/Los_Angeles`. DATE and TIMESTAMP results are recorded as epoch days and
+microseconds and rendered in that zone. The comparator rejects timestamps observed
+in any other zone. Zone offsets come from Python's `zoneinfo` tzdb, not the JDK's,
+so far-future or rarely changed rules can differ. Valid region IDs are those in
+`zoneinfo.available_timezones()`, which differ slightly from the JDK's set (for
+example `SystemV/*` and `Factory`). Observation and `--ansi-witness`
+files recorded with string dates or timestamps must be re-recorded. Append
 case names after the output path to run a subset, e.g. `g_cast_1 g_nonansi_cast_1`.
 The comparator reports coverage and checks the supplied observations. It uses
 the full manifest for matching ANSI-off results. Both suites use the same
@@ -41,7 +49,8 @@ schemas without nullability, so nullability comparisons require a typed witness.
 Use --strict in CI. It rejects partial manifests, invalid records, mismatches,
 error-class differences and B-unverifiable results regardless of the ledger.
 The optional --ansi-witness argument takes trusted Spark runner output with
-the same SQL and an explicit ANSI-on configuration. An ANSI-off match alone
+the same SQL, an explicit ANSI-on configuration and the case's session zone.
+ANSI-off oracles from another session zone are ignored. An ANSI-off match alone
 never supplies evidence that a runtime failure was unnecessary.
 
 

@@ -11,7 +11,7 @@ os.environ["TZ"] = "UTC"
 time.tzset()
 
 from extract import CASES
-from golden import encode
+from golden import SESSION_ZONE, TIME_ZONE, encode
 
 
 def wire_info(rpc):
@@ -48,7 +48,8 @@ def _spark_type_kind(dt):
 
 def _has_temporal_arrow_type(dt):
     kind = _spark_type_kind(dt)
-    if kind in ("YearMonthIntervalType", "DayTimeIntervalType", "TimeType"):
+    if kind in ("YearMonthIntervalType", "DayTimeIntervalType", "TimeType",
+                "DateType", "TimestampType", "TimestampNTZType"):
         return True
     if kind == "ArrayType":
         return _has_temporal_arrow_type(dt.elementType)
@@ -59,11 +60,31 @@ def _has_temporal_arrow_type(dt):
     return False
 
 
-def _validate_and_physical_field(pa_field, spark_type):
-    """Validate Arrow wire contract recursively and return the zero-copy physical PyArrow field."""
+def _validate_and_physical_field(pa_field, spark_type, zones):
+    """Validate Arrow wire contract recursively and return the zero-copy physical PyArrow field.
+
+    Adds the Arrow time zone of every TIMESTAMP field to zones.
+    """
     import pyarrow as pa
 
     kind = _spark_type_kind(spark_type)
+    if kind == "DateType":
+        if not pa.types.is_date32(pa_field.type):
+            raise ValueError(f"expected Arrow Date32 for {pa_field.name}, got {pa_field.type}")
+        return pa.field(pa_field.name, pa.int32(), nullable=pa_field.nullable)
+
+    if kind in ("TimestampType", "TimestampNTZType"):
+        ntz = kind == "TimestampNTZType"
+        if not (pa.types.is_timestamp(pa_field.type) and pa_field.type.unit == "us"
+                and (pa_field.type.tz is None) == ntz):
+            raise ValueError(
+                f"expected Arrow Timestamp(Microsecond, {'no zone' if ntz else 'zone'}) "
+                f"for {pa_field.name}, got {pa_field.type}"
+            )
+        if not ntz:
+            zones.add(pa_field.type.tz)
+        return pa.field(pa_field.name, pa.int64(), nullable=pa_field.nullable)
+
     if kind == "YearMonthIntervalType":
         if pa_field.type.id != 21:
             raise ValueError(
@@ -96,7 +117,7 @@ def _validate_and_physical_field(pa_field, spark_type):
     if kind == "ArrayType":
         if not (pa.types.is_list(pa_field.type) or pa.types.is_large_list(pa_field.type)):
             raise ValueError(f"expected Arrow List for {pa_field.name}, got {pa_field.type}")
-        elem = _validate_and_physical_field(pa_field.type.value_field, spark_type.elementType)
+        elem = _validate_and_physical_field(pa_field.type.value_field, spark_type.elementType, zones)
         list_ty = pa.large_list(elem) if pa.types.is_large_list(pa_field.type) else pa.list_(elem)
         return pa.field(pa_field.name, list_ty, nullable=pa_field.nullable)
 
@@ -104,7 +125,7 @@ def _validate_and_physical_field(pa_field, spark_type):
         if not pa.types.is_struct(pa_field.type) or pa_field.type.num_fields != len(spark_type.fields):
             raise ValueError(f"expected Arrow Struct({len(spark_type.fields)}) for {pa_field.name}, got {pa_field.type}")
         children = [
-            _validate_and_physical_field(pa_field.type.field(i), sf.dataType)
+            _validate_and_physical_field(pa_field.type.field(i), sf.dataType, zones)
             for i, sf in enumerate(spark_type.fields)
         ]
         return pa.field(pa_field.name, pa.struct(children), nullable=pa_field.nullable)
@@ -112,18 +133,23 @@ def _validate_and_physical_field(pa_field, spark_type):
     if kind == "MapType":
         if not pa.types.is_map(pa_field.type):
             raise ValueError(f"expected Arrow Map for {pa_field.name}, got {pa_field.type}")
-        kf = _validate_and_physical_field(pa_field.type.key_field, spark_type.keyType)
-        vf = _validate_and_physical_field(pa_field.type.item_field, spark_type.valueType)
+        kf = _validate_and_physical_field(pa_field.type.key_field, spark_type.keyType, zones)
+        vf = _validate_and_physical_field(pa_field.type.item_field, spark_type.valueType, zones)
         return pa.field(pa_field.name, pa.map_(kf.type, vf), nullable=pa_field.nullable)
 
     return pa.field(pa_field.name, pa_field.type, nullable=pa_field.nullable)
 
 
-def _decode_arrow_array(arr, spark_type):
+def _decode_arrow_array(arr, spark_type, zone):
     """Convert a physical PyArrow Array into golden-JSON values guided by Spark DataType."""
-    import pyarrow as pa
-
     kind = _spark_type_kind(spark_type)
+    # Raw epoch values: Python dates only span years 1..9999.
+    if kind == "DateType":
+        return [None if v is None else {"date_days": v} for v in arr.to_pylist()]
+    if kind == "TimestampType":
+        return [None if v is None else {"timestamp_us": v, "zone": zone} for v in arr.to_pylist()]
+    if kind == "TimestampNTZType":
+        return [None if v is None else {"timestamp_ntz_us": v} for v in arr.to_pylist()]
     if kind == "YearMonthIntervalType":
         return [None if v is None else {"ym_interval": v} for v in arr.to_pylist()]
     if kind == "DayTimeIntervalType":
@@ -132,7 +158,7 @@ def _decode_arrow_array(arr, spark_type):
         return [None if v is None else {"time_ns": v} for v in arr.to_pylist()]
     if kind == "StructType":
         child_cols = [
-            _decode_arrow_array(arr.field(i), sf.dataType)
+            _decode_arrow_array(arr.field(i), sf.dataType, zone)
             for i, sf in enumerate(spark_type.fields)
         ]
         n = len(arr)
@@ -143,7 +169,7 @@ def _decode_arrow_array(arr, spark_type):
         ]
     if kind == "ArrayType":
         offsets = arr.offsets.to_pylist()
-        values = _decode_arrow_array(arr.values, spark_type.elementType)
+        values = _decode_arrow_array(arr.values, spark_type.elementType, zone)
         is_null = arr.is_null().to_pylist()
         return [
             None if is_null[r] else values[offsets[r] : offsets[r + 1]]
@@ -151,8 +177,8 @@ def _decode_arrow_array(arr, spark_type):
         ]
     if kind == "MapType":
         offsets = arr.offsets.to_pylist()
-        keys = _decode_arrow_array(arr.keys, spark_type.keyType)
-        items = _decode_arrow_array(arr.items, spark_type.valueType)
+        keys = _decode_arrow_array(arr.keys, spark_type.keyType, zone)
+        items = _decode_arrow_array(arr.items, spark_type.valueType, zone)
         is_null = arr.is_null().to_pylist()
         return [
             None
@@ -160,23 +186,25 @@ def _decode_arrow_array(arr, spark_type):
             else {"map": [[keys[k], items[k]] for k in range(offsets[r], offsets[r + 1])]}
             for r in range(len(arr))
         ]
-    vals = arr.to_pylist()
-    if pa.types.is_timestamp(arr.type) and arr.type.tz is not None:
-        vals = [v.replace(tzinfo=None) if v is not None else None for v in vals]
-    return [encode(v) for v in vals]
+    return [encode(v) for v in arr.to_pylist()]
 
 
-def extract_arrow_table(table, schema):
+def extract_arrow_table(table, schema, zone=None):
+    """Decode a result table. A given session zone must match every Arrow TIMESTAMP zone."""
     import pyarrow as pa
 
     if len(table.schema) != len(schema.fields):
         raise ValueError(
             f"Arrow table width {len(table.schema)} != Spark schema width {len(schema.fields)}"
         )
+    zones = set()
     phys_fields = [
-        _validate_and_physical_field(table.schema.field(i), f.dataType)
+        _validate_and_physical_field(table.schema.field(i), f.dataType, zones)
         for i, f in enumerate(schema.fields)
     ]
+    if len(zones) > 1 or zone is not None and zones - {zone}:
+        raise ValueError(f"Arrow TIMESTAMP zones {sorted(zones)} != session zone {zone}")
+    zone = next(iter(zones), zone)
     phys_struct_type = pa.struct(phys_fields)
     rows = []
     for batch in table.to_batches():
@@ -185,7 +213,7 @@ def extract_arrow_table(table, schema):
         # Zero-copy C++ view bypasses PyArrow's missing Python wrapper for month_interval (id=21).
         phys_struct = batch.to_struct_array().view(phys_struct_type)
         cols = [
-            _decode_arrow_array(phys_struct.field(c), f.dataType)
+            _decode_arrow_array(phys_struct.field(c), f.dataType, zone)
             for c, f in enumerate(schema.fields)
         ]
         for r in range(batch.num_rows):
@@ -198,8 +226,10 @@ def run(target, case):
     from pyspark.sql.connect.session import SparkSession
 
     session = SparkSession.builder.remote(target).create()
+    # SQLQueryTestSuite runs with the JVM default zone America/Los_Angeles.
+    conf = {TIME_ZONE: SESSION_ZONE, **case["conf"]}
     try:
-        for key, value in case["conf"].items():
+        for key, value in conf.items():
             session.conf.set(key, value)
         try:
             frame = session.sql(case["query"])
@@ -214,7 +244,7 @@ def run(target, case):
                     raise ValueError(
                         f"AnalyzePlan schema {schema.simpleString()} != ExecutePlan schema {exec_schema.simpleString()}"
                     )
-                rows = extract_arrow_table(table, schema)
+                rows = extract_arrow_table(table, schema, conf[TIME_ZONE])
             else:
                 rows = encode(frame.collect())
         except PySparkException as exc:

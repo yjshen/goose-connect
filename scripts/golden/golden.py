@@ -1,12 +1,14 @@
 """JSON observations and HiveResult comparison, independent of the PySpark client."""
 
 from collections import Counter
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+import functools
 import json
 import math
 import re
 import struct
+from zoneinfo import ZoneInfo, available_timezones
 
 from extract import ANSI, identifier, single_row, tokens
 
@@ -37,6 +39,29 @@ MICROS_PER_MINUTE = 60 * MICROS_PER_SECOND
 MICROS_PER_HOUR = 60 * MICROS_PER_MINUTE
 MICROS_PER_DAY = 24 * MICROS_PER_HOUR
 NANOS_PER_DAY = 86_400_000_000_000
+SECONDS_PER_DAY = 86_400
+DAYS_PER_400_YEARS = 146_097  # A whole number of weeks: the Gregorian calendar repeats.
+SECONDS_PER_400_YEARS = DAYS_PER_400_YEARS * SECONDS_PER_DAY
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Instants whose local time Python datetime can represent in any zone.
+SAFE_SECONDS = ((datetime(2, 1, 1, tzinfo=timezone.utc) - EPOCH) // timedelta(seconds=1),
+                (datetime(9998, 1, 1, tzinfo=timezone.utc) - EPOCH) // timedelta(seconds=1))
+TIME_ZONE = "spark.sql.session.timeZone"
+SESSION_ZONE = "America/Los_Angeles"  # SparkTestSuite's JVM default zone.
+# java.time.ZoneOffset.of: +h, +hh, +hhmm, +hh:mm, +hhmmss, +hh:mm:ss.
+OFFSET_ZONE = re.compile(r"([+-])([0-9][0-9]?|[0-9][0-9](:?)[0-9][0-9](?:\3[0-9][0-9])?)")  # ASCII, as in Java.
+# JDK 17 ZoneId.SHORT_IDS, as in src/spark_kernels/cast.rs. EST, MST and HST are fixed
+# offsets in Java, while tzdata 2024b links them to Panama, Phoenix and Honolulu.
+SHORT_IDS = {
+    "ACT": "Australia/Darwin", "AET": "Australia/Sydney", "AGT": "America/Argentina/Buenos_Aires",
+    "ART": "Africa/Cairo", "AST": "America/Anchorage", "BET": "America/Sao_Paulo", "BST": "Asia/Dhaka",
+    "CAT": "Africa/Harare", "CNT": "America/St_Johns", "CST": "America/Chicago", "CTT": "Asia/Shanghai",
+    "EAT": "Africa/Addis_Ababa", "ECT": "Europe/Paris", "IET": "America/Indiana/Indianapolis",
+    "IST": "Asia/Kolkata", "JST": "Asia/Tokyo", "MIT": "Pacific/Apia", "NET": "Asia/Yerevan",
+    "NST": "Pacific/Auckland", "PLT": "Asia/Karachi", "PNT": "America/Phoenix", "PRT": "America/Puerto_Rico",
+    "PST": "America/Los_Angeles", "SST": "Pacific/Guadalcanal", "VST": "Asia/Ho_Chi_Minh",
+    "EST": "-05:00", "MST": "-07:00", "HST": "-10:00",
+}
 SEEDED_GOLDENS = {
     "g_random_1": ("rand(0)", "double", False),
     "g_predicate_functions_82": ("between(rand(123), 0.1, 0.2)", "boolean", False),
@@ -55,10 +80,9 @@ def encode(value):
     if isinstance(value, Decimal):
         return format(value, "f")
     if isinstance(value, datetime):
-        stamp = value.isoformat(" ")
-        return stamp.rstrip("0") if value.microsecond else stamp
+        raise ValueError("timestamps have no zone here; decode them from Arrow")
     if isinstance(value, date):
-        return str(value)
+        return {"date_days": (value - date(1970, 1, 1)).days}
     if isinstance(value, time):
         nanos = ((value.hour * 3600 + value.minute * 60 + value.second) * 1_000_000 + value.microsecond) * 1000
         return {"time_ns": nanos}
@@ -173,6 +197,10 @@ def has_scalar(parsed, scalar):
     return any(has_scalar(p, scalar) for p in parsed[1:])
 
 
+def has_raw(parsed):
+    return any(has_scalar(parsed, s) for s in RAW)
+
+
 def format_type(parsed):
     kind = parsed[0]
     if kind == "scalar":
@@ -250,6 +278,82 @@ def format_time_ns(nanos):
     return f"{base}.{frac}"
 
 
+def format_date(days):
+    """Spark 4.3.0 HiveResult DATE text: proleptic Gregorian ISO_LOCAL_DATE.
+
+    Years beyond 9999 carry '+', negative years a sign and four digits.
+    """
+    eras, rest = divmod(days, DAYS_PER_400_YEARS)
+    day = date(1970, 1, 1) + timedelta(days=rest)
+    year = day.year + 400 * eras
+    text = f"-{-year:04d}" if year < 0 else f"+{year}" if year > 9999 else f"{year:04d}"
+    return f"{text}-{day.month:02d}-{day.day:02d}"
+
+
+def session_zone(conf):
+    return conf.get(TIME_ZONE, SESSION_ZONE)
+
+
+@functools.cache
+def zone_info(name):
+    """Spark 4.3.0 SparkDateTimeUtils.getZoneId: ZoneId.of(id, SHORT_IDS) after rewriting
+    the pre-3.0 (+|-)h: and (+|-)hh:m offsets. Region rules come from Python's tzdb."""
+    name = re.sub(r"([+-])([0-9]):", r"\g<1>0\2:", name, count=1)
+    name = re.sub(r"([+-])([0-9][0-9]):([0-9])$", r"\1\2:0\3", name, count=1)
+    name = SHORT_IDS.get(name, name)
+    offset = None
+    if len(name) <= 1 or name[0] in "+-":
+        offset = name
+    elif prefix := next((p for p in ("UTC", "GMT", "UT") if name.startswith(p)), None):
+        rest = name[len(prefix):]
+        if not rest or rest[0] in "+-":
+            offset = rest or "Z"
+    if offset is None:
+        if name not in available_timezones():  # Case-sensitive, as in Java.
+            raise ValueError(f"unknown time zone: {name!r}")
+        return ZoneInfo(name)
+    if offset == "Z":
+        return timezone.utc
+    if not (match := OFFSET_ZONE.fullmatch(offset)):
+        raise ValueError(f"invalid zone offset: {name!r}")
+    digits = match[2].replace(":", "")
+    hours, minutes, seconds = int(digits[:2]), int(digits[2:4] or 0), int(digits[4:] or 0)
+    total = hours * 3600 + minutes * 60 + seconds
+    if minutes > 59 or seconds > 59 or total > 18 * 3600:
+        raise ValueError(f"zone offset out of range: {name!r}")
+    return timezone(timedelta(seconds=-total if match[1] == "-" else total))
+
+
+def utc_offset_seconds(seconds, zone):
+    """Offset of zone at an epoch second, for any proleptic Gregorian year.
+
+    Outside Python's year range the instant moves by whole 400-year cycles, which keeps
+    the calendar and weekday: before 1883 Los Angeles has one LMT offset and after 2037
+    only recurring DST rules, as in java.time ZoneRules.
+    """
+    low, high = SAFE_SECONDS
+    if seconds < low:
+        seconds += -((seconds - low) // SECONDS_PER_400_YEARS) * SECONDS_PER_400_YEARS
+    elif seconds > high:
+        seconds -= -((high - seconds) // SECONDS_PER_400_YEARS) * SECONDS_PER_400_YEARS
+    instant = EPOCH + timedelta(seconds=seconds)
+    return instant.astimezone(zone).utcoffset() // timedelta(seconds=1)
+
+
+def format_timestamp(micros, zone=None):
+    """Spark 4.3.0 HiveResult fraction formatter: local time in zone (None for NTZ),
+    fractional seconds without trailing zeros."""
+    if type(micros) is not int or not (-(1 << 63) <= micros < (1 << 63)):
+        raise ValueError(f"invalid timestamp micros: {micros!r}")
+    seconds, fraction = divmod(micros, MICROS_PER_SECOND)
+    if zone is not None:
+        seconds += utc_offset_seconds(seconds, zone_info(zone))
+    days, rest = divmod(seconds, SECONDS_PER_DAY)
+    hours, rest = divmod(rest, 3600)
+    text = f"{format_date(days)} {hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
+    return f"{text}.{fraction:06d}".rstrip("0") if fraction else text
+
+
 def java_utf8(data):
     """Port of JDK 17 String.decodeUTF8_UTF16 with replacement, i.e. new String(bytes, UTF_8).
 
@@ -321,8 +425,10 @@ def java_order(text):
     return text.encode("utf-16-be", "surrogatepass")
 
 
-def hive(value, typ, nested=False):
-    """Format JSON values as in HiveResult.toHiveString, except floating point spelling."""
+def hive(value, typ, nested=False, zone=None):
+    """Format JSON values as in HiveResult.toHiveString, except floating point spelling.
+
+    zone: the effective session zone every TIMESTAMP observation must carry."""
     if value is None:
         return "null" if nested else "NULL"
     parsed = parse_type(typ) if isinstance(typ, str) else typ
@@ -330,26 +436,26 @@ def hive(value, typ, nested=False):
     if kind == "array":
         if not isinstance(value, list):
             raise ValueError(f"expected list for array, got {type(value).__name__}")
-        return "[" + ",".join(hive(v, parsed[1], True) for v in value) + "]"
+        return "[" + ",".join(hive(v, parsed[1], True, zone) for v in value) + "]"
     if kind == "struct":
         fields = parsed[1]
         if not isinstance(value, list) or len(value) != len(fields):
             raise ValueError(
                 f"struct width mismatch: expected {len(fields)}, got {len(value) if isinstance(value, list) else type(value).__name__}"
             )
-        return "{" + ",".join(f'"{name}":{hive(v, ft, True)}' for (name, ft), v in zip(fields, value)) + "}"
+        return "{" + ",".join(f'"{name}":{hive(v, ft, True, zone)}' for (name, ft), v in zip(fields, value)) + "}"
     if kind == "map":
         k_parsed, v_parsed = parsed[1], parsed[2]
         if isinstance(value, dict) and "map" in value and len(value) == 1 and isinstance(value["map"], list):
             pairs = value["map"]
             entries = sorted(
-                (f"{hive(k, k_parsed, True)}:{hive(v, v_parsed, True)}"
+                (f"{hive(k, k_parsed, True, zone)}:{hive(v, v_parsed, True, zone)}"
                  for k, v in pairs),
                 key=java_order,
             )
-        elif isinstance(value, dict) and not has_scalar(k_parsed, "binary"):
+        elif isinstance(value, dict) and not has_raw(k_parsed):  # Legacy text keys lose raw identity.
             entries = sorted(
-                (f"{hive_map_key(str(k), k_parsed)}:{hive(v, v_parsed, True)}"
+                (f"{hive_map_key(str(k), k_parsed)}:{hive(v, v_parsed, True, zone)}"
                  for k, v in value.items()),
                 key=java_order,
             )
@@ -369,6 +475,22 @@ def hive(value, typ, nested=False):
         if not (isinstance(value, dict) and set(value.keys()) == {"time_ns"}):
             raise ValueError(f"expected time_ns observation, got {value!r}")
         return format_time_ns(value["time_ns"])
+    if scalar == "date":
+        if not (isinstance(value, dict) and set(value.keys()) == {"date_days"}
+                and type(value["date_days"]) is int and -(1 << 31) <= value["date_days"] < (1 << 31)):
+            raise ValueError(f"expected date_days observation, got {value!r}")
+        return format_date(value["date_days"])
+    if scalar == "timestamp":
+        if not (isinstance(value, dict) and set(value.keys()) == {"timestamp_us", "zone"}
+                and isinstance(value["zone"], str)):
+            raise ValueError(f"expected timestamp_us observation, got {value!r}")
+        if zone is not None and value["zone"] != zone:
+            raise ValueError(f"timestamp observed in zone {value['zone']!r}, session zone is {zone!r}")
+        return format_timestamp(value["timestamp_us"], value["zone"])
+    if scalar == "timestamp_ntz":
+        if not (isinstance(value, dict) and set(value.keys()) == {"timestamp_ntz_us"}):
+            raise ValueError(f"expected timestamp_ntz_us observation, got {value!r}")
+        return format_timestamp(value["timestamp_ntz_us"])
     if scalar == "binary":
         # Unquoted even when nested (HiveResult.toHiveStringDefault has no nested case).
         if not (isinstance(value, dict) and set(value.keys()) == {"binary"} and isinstance(value["binary"], str)
@@ -382,10 +504,16 @@ def hive(value, typ, nested=False):
     return str(value)
 
 
-def exact(value, typ):
-    """Typed identity for typed references: raw bytes for binary at any depth, not lossy text."""
+RAW = {"binary": lambda v: bytes.fromhex(v["binary"]), "date": lambda v: v["date_days"],
+       "timestamp": lambda v: v["timestamp_us"], "timestamp_ntz": lambda v: v["timestamp_ntz_us"]}
+
+
+def exact(value, typ, zone=None):
+    """Typed identity for typed references: raw bytes, epoch days and epoch micros at any depth.
+
+    Text is lossy for binary, and depends on the zone for TIMESTAMP."""
     parsed = parse_type(typ)
-    hive(value, parsed)  # Validates the observation shape.
+    hive(value, parsed, zone=zone)  # Validates the observation shape and zone.
 
     def raw(v, p):
         if v is None:
@@ -400,7 +528,7 @@ def exact(value, typ):
             else:
                 items = [(hive_map_key(str(k), p[1]), raw(x, p[2])) for k, x in v.items()]
             return tuple(sorted(items, key=repr))
-        return bytes.fromhex(v["binary"]) if p[1] == "binary" else hive(v, p, True)
+        return RAW[p[1]](v) if p[1] in RAW else hive(v, p, True)
 
     return raw(value, parsed)
 
@@ -421,7 +549,7 @@ def float_key(value, typ):
     return "NaN" if math.isnan(number) else struct.pack(">f" if typ == "float" else ">d", number)
 
 
-def cell(value, typ, reference=False):
+def cell(value, typ, reference=False, zone=None):
     if value is None:
         return None
     scalar = scalar_type(typ)
@@ -435,7 +563,7 @@ def cell(value, typ, reference=False):
         raise ValueError("non-string observation")
     if not reference and typ == "boolean" and type(value) is not bool:
         raise ValueError("non-boolean observation")
-    return value if reference else hive(value, typ)
+    return value if reference else hive(value, typ, zone=zone)
 
 
 def null_literals(query, width):
@@ -463,8 +591,10 @@ def null_literals(query, width):
              or len(item) == 3 and item[1] == "as")}
 
 
-def compare_rows(case, actual, typed=False):
-    """typed: the reference is a trusted observation (rows of values), not Hive text."""
+def compare_rows(case, actual, typed=False, zone=None):
+    """typed: the reference is a trusted observation (rows of values), not Hive text.
+    zone: the effective session zone, by default the case's."""
+    zone = zone or session_zone(case.get("conf", {}))
     fields = actual["fields"]
     if not fields or any(len(f) != 3 or not isinstance(f[0], str) or not isinstance(f[1], str)
                          or type(f[2]) is not bool for f in fields):
@@ -482,12 +612,13 @@ def compare_rows(case, actual, typed=False):
     # the unquoted HiveResult NULL token. Never stringify observed nulls.
     strings = null_literals(case["query"], len(fields))
     binary = {i for i, t in enumerate(types) if has_scalar(parse_type(t), "binary")}
+    raw = {i for i, t in enumerate(types) if has_raw(parse_type(t))}
     rows = case["expected"]["rows"]
     if any(isinstance(row, list) != typed for row in rows):
         raise ValueError("reference rows do not match the typed flag")
 
     def value(i, v):
-        return exact(v, types[i]) if typed and i in binary else cell(v, types[i])
+        return exact(v, types[i], zone) if typed and i in raw else cell(v, types[i], zone=zone)
 
     observed = []
     for row in actual["rows"]:
@@ -644,10 +775,15 @@ def classify(case, actual, oracles, witness=None):
         return "mismatch", None
     if (witness and witness.get("conf", {}).get(ANSI) == "true"
             and witness.get("query") == case["query"] and "rows" in witness):
-        ref = {"expected": {"rows": witness["rows"]}, "fields": witness["fields"],
+        # Rows without a timestamp cell carry no zone, so check the recorded conf too.
+        if session_zone(witness["conf"]) != session_zone(case["conf"]):
+            raise ValueError("witness session zone differs from case")
+        ref ={"expected": {"rows": witness["rows"]}, "fields": witness["fields"],
                "schema": witness["schema"], "query": case["query"]}
-        return ("B-verified" if compare_rows(ref, actual, typed=True) == "equal" else "mismatch"), None
+        same = compare_rows(ref, actual, typed=True, zone=session_zone(case["conf"])) == "equal"
+        return ("B-verified" if same else "mismatch"), None
     other = oracles.get(case["query"])
-    if other and compare_rows(other, actual) == "mismatch":
+    if (other and session_zone(other.get("conf", {})) == session_zone(case["conf"])
+            and compare_rows(other, actual) == "mismatch"):
         return "mismatch", None
     return "B-unverifiable", None

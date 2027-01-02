@@ -1,6 +1,6 @@
 """Synthetic checks, with no Spark installation or server required."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import unittest
 import json
@@ -9,13 +9,14 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import time
 
 import runner
 
 from extract import ANSI, blocks, config, select, single_row
-from golden import ansi_off, classify, compare_rows, encode, hive, ordered
+from golden import (SESSION_ZONE, TIME_ZONE, ansi_off, classify, compare_rows, encode, exact,
+                    format_date, format_timestamp, hive, ordered, zone_info)
 
 
 def block(query, schema="struct<>", output=""):
@@ -82,8 +83,9 @@ class GoldenTest(unittest.TestCase):
     def test_hive(self):
         self.assertEqual(encode(Decimal("1.2300")), "1.2300")
         self.assertEqual(encode(Decimal("1E+4")), "10000")
-        self.assertEqual(encode(date(2020, 1, 2)), "2020-01-02")
-        self.assertEqual(encode(datetime(2020, 1, 2, 0, 3, 0, 1200)), "2020-01-02 00:03:00.0012")
+        self.assertEqual(encode(date(2020, 1, 2)), {"date_days": 18263})
+        with self.assertRaisesRegex(ValueError, "zone"):
+            encode(datetime(2020, 1, 2, 0, 3, 0, 1200))
         self.assertEqual(hive(None, "int"), "NULL")
         self.assertEqual(hive([True, False, None], "array<boolean>"), "[true,false,null]")
         self.assertEqual(hive([["a,b", None], []], "array<array<string>>"), '[["a,b",null],[]]')
@@ -165,7 +167,10 @@ class GoldenTest(unittest.TestCase):
             bad = dict(case, expected=dict(expected, exception=exception))
             self.assertEqual(classify(bad, null, oracles, witness)[0], "mismatch")
         self.assertEqual(classify(case, observed("bigint", [0]), oracles)[0], "mismatch")
-        u = dict(error, grpc_code="UNIMPLEMENTED", condition=None, sql_state=None,
+        # An oracle from another session zone cannot refute the case.
+        utc_off = dict(off, conf={ANSI: "false", TIME_ZONE: "UTC"})
+        self.assertEqual(classify(case, observed("bigint", [0]), ansi_off([utc_off]))[0], "B-unverifiable")
+        u =dict(error, grpc_code="UNIMPLEMENTED", condition=None, sql_state=None,
                  domain="goose-connect", reason="UNIMPLEMENTED", message="UNIMPLEMENTED [U-fake]: reason")
         with self.assertRaisesRegex(ValueError, "unnumbered"):
             classify(case, u, {})
@@ -734,6 +739,221 @@ class GoldenTest(unittest.TestCase):
             },
         }
         self.assertEqual(compare_rows(case, obs), "equal")
+
+    def test_datetime_hive_formatting(self):
+        # Expected text is Spark 4.3.0 HiveResult output (java8API, JVM zone America/Los_Angeles).
+        def days(*ymd):
+            return (date(*ymd) - date(1970, 1, 1)).days
+
+        def micros(*args):
+            return (datetime(*args) - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+
+        year_zero = days(1, 1, 1) - 366  # 0000 is a leap year.
+        for d, text in [(year_zero - 365 + 27, "-0001-01-28"), (year_zero, "0000-01-01"),
+                        (days(2024, 7, 1), "2024-07-01"), (days(9999, 12, 31) + 1, "+10000-01-01"),
+                        (days(1582, 10, 10), "1582-10-10"),
+                        (2**31 - 1, "+5881580-07-11"), (-2**31, "-5877641-06-23")]:
+            self.assertEqual(format_date(d), text)
+        # make_date(999999, 3, 18): 400-year cycles past 1970-01-01.
+        self.assertEqual(format_date(days(1999, 3, 18) + (999999 - 1999) // 400 * 146_097), "+999999-03-18")
+
+        la = SESSION_ZONE
+        second = 1_000_000
+        for value, zone, text in [
+            (micros(1500, 1, 1, 7, 52, 58), la, "1500-01-01 00:00:00"),  # LMT -07:52:58
+            (micros(1883, 11, 18, 20), la, "1883-11-18 12:00:00"),  # First PST instant
+            (micros(1, 1, 1) - 366 * 86_400 * second, la, "-0001-12-31 16:07:02"),
+            (micros(2024, 3, 10, 10, 30), la, "2024-03-10 03:30:00"),  # Local 02:30 is in the gap
+            (micros(2024, 11, 3, 8, 30), la, "2024-11-03 01:30:00"),  # Overlap, PDT
+            (micros(2024, 11, 3, 9, 30), la, "2024-11-03 01:30:00"),  # Overlap, PST
+            (micros(2020, 1, 1, 8) + 120_000, la, "2020-01-01 00:00:00.12"),
+            (micros(2100, 7, 1, 7), la, "2100-07-01 00:00:00"),
+            (micros(9999, 12, 31) + 86_400 * second, la, "9999-12-31 16:00:00"),
+            (micros(9999, 7, 1, 7) + 10_000 // 400 * 146_097 * 86_400 * second, la, "+19999-07-01 00:00:00"),
+            (2**63 - 1, "UTC", "+294247-01-10 04:00:54.775807"),
+            (-2**63, "UTC", "-290308-12-21 19:59:05.224192"),
+            (2**63 - 1, la, "+294247-01-09 20:00:54.775807"),
+            (-2**63, la, "-290308-12-21 12:06:07.224192"),
+            (0, "+01:00", "1970-01-01 01:00:00"),
+            (0, "-13:33:33", "1969-12-31 10:26:27"),
+            (micros(2024, 3, 10, 2, 30, 0, 1), None, "2024-03-10 02:30:00.000001"),  # NTZ: no shift
+            (micros(1, 1, 1) - 366 * 86_400 * second + 500_000, None, "0000-01-01 00:00:00.5"),
+            (micros(9999, 12, 31) + 86_400 * second, None, "+10000-01-01 00:00:00"),
+        ]:
+            self.assertEqual(format_timestamp(value, zone), text, (value, zone))
+
+        ltz = {"timestamp_us": micros(2024, 1, 1, 8), "zone": la}
+        self.assertEqual(hive(ltz, "timestamp"), "2024-01-01 00:00:00")
+        self.assertEqual(hive(dict(ltz, zone="UTC"), "timestamp"), "2024-01-01 08:00:00")
+        self.assertEqual(hive({"timestamp_ntz_us": micros(2024, 1, 1, 8)}, "timestamp_ntz"), "2024-01-01 08:00:00")
+        self.assertEqual(hive([{"date_days": year_zero - 365}, None], "array<date>"), "[-0001-01-01,null]")
+        for bad, typ in [("2024-01-01", "date"), ({"date_days": 2**31}, "date"), ({"date_days": 1.0}, "date"),
+                         ({"timestamp_us": 0}, "timestamp"), ({"timestamp_ntz_us": 0}, "timestamp"),
+                         ({"timestamp_us": 0, "zone": la}, "timestamp_ntz"), ({"timestamp_ntz_us": 2**63}, "timestamp_ntz"),
+                         ({"timestamp_us": 0, "zone": "No/Such_Zone"}, "timestamp")]:
+            with self.assertRaises((ValueError, KeyError), msg=(bad, typ)):  # ZoneInfoNotFoundError is a KeyError.
+                hive(bad, typ)
+
+        # Nested temporal values against Hive text.
+        typ = "struct<a:array<date>,t:struct<v:timestamp>,m:map<timestamp_ntz,date>>"
+        fields = [["a", "array<date>", True], ["t", "struct<v:timestamp>", True],
+                  ["m", "map<timestamp_ntz,date>", True]]
+        row = [[{"date_days": days(9999, 12, 31) + 1}],
+               [{"timestamp_us": micros(2024, 3, 10, 10, 30), "zone": la}],
+               {"map": [[{"timestamp_ntz_us": micros(2024, 1, 1)}, {"date_days": days(2024, 1, 1)}]]}]
+        actual = {"schema": typ, "fields": fields, "rows": [row]}
+        case = {"query": "SELECT a, t, m", "schema": typ,
+                "expected": {"rows": ['[+10000-01-01]\t{"v":2024-03-10 03:30:00}\t{2024-01-01 00:00:00:2024-01-01}']}}
+        self.assertEqual(compare_rows(case, actual), "equal")
+        # An observation from another session zone never compares, even if its text matches.
+        row[1][0]["zone"] = "UTC"
+        with self.assertRaisesRegex(ValueError, "session zone"):
+            compare_rows(case, actual)
+        case["conf"] = {TIME_ZONE: "UTC"}
+        case["expected"]["rows"] = [case["expected"]["rows"][0].replace("03:30:00", "10:30:00")]
+        self.assertEqual(compare_rows(case, actual), "equal")
+        # g_cast_67: the UTC-midnight instant observed with zone UTC is not the LA answer.
+        case = {"query": "SELECT CAST('2022-01-01' AS timestamp)", "conf": {ANSI: "true"},
+                "schema": "struct<x:timestamp>", "expected": {"rows": ["2022-01-01 00:00:00"]}}
+        fields = [["x", "timestamp", True]]
+        for value in ({"timestamp_us": 1640995200000000, "zone": "UTC"}, {"timestamp_us": 1641024000000000, "zone": "UTC"}):
+            with self.assertRaisesRegex(ValueError, "session zone"):
+                compare_rows(case, {"schema": "struct<x:timestamp>", "fields": fields, "rows": [[value]]})
+        self.assertEqual(compare_rows(case, {"schema": "struct<x:timestamp>", "fields": fields, "rows": [
+            [{"timestamp_us": 1641024000000000, "zone": la}]]}), "equal")
+
+        # Map keys with raw types need typed pairs: legacy text keys lose the instant.
+        for typ, key, text in [("map<timestamp,int>", {"timestamp_us": micros(2024, 11, 3, 8, 30), "zone": la},
+                                "2024-11-03 01:30:00"),
+                               ("map<date,int>", {"date_days": days(2024, 1, 1)}, "2024-01-01")]:
+            fields = [["m", typ, True]]
+            case = {"query": "SELECT m", "schema": f"struct<m:{typ}>", "expected": {"rows": [f"{{{text}:1}}"]}}
+            obs = {"schema": case["schema"], "fields": fields, "rows": [[{"map": [[key, 1]]}]]}
+            self.assertEqual(compare_rows(case, obs), "equal")
+            with self.assertRaisesRegex(ValueError, "expected map object"):
+                compare_rows(case, dict(obs, rows=[[{text: 1}]]))
+            with self.assertRaisesRegex(ValueError, "expected map object"):
+                exact({text: 1}, typ)
+
+        # Typed witnesses compare epoch values, not zone-dependent text: both sides of the
+        # fall-back overlap render as 2024-11-03 01:30:00 in Los Angeles.
+        query = "SELECT make_timestamp(2024, 11, 3, 1, 30, 0)"
+        case = {"query": query, "conf": {ANSI: "true"}, "expected": {
+            "exception": "org.apache.spark.SparkDateTimeException", "errorClass": "X", "sqlState": "22023"}}
+        pdt, pst = ({"timestamp_us": micros(2024, 11, 3, h, 30), "zone": la} for h in (8, 9))
+        self.assertEqual(hive(pdt, "timestamp"), hive(pst, "timestamp"))
+        self.assertNotEqual(exact(pdt, "timestamp"), exact(pst, "timestamp"))
+        self.assertEqual(exact([{"date_days": -1}], "array<date>"), (-1,))
+        fields = [["x", "timestamp", True]]
+        witness = {"query": query, "conf": {ANSI: "true"}, "schema": "struct<x:timestamp>", "fields": fields,
+                   "rows": [[pdt]]}
+        for value, kind in [(pdt, "B-verified"), (pst, "mismatch")]:
+            actual = {"schema": "struct<x:timestamp>", "fields": fields, "rows": [[value]]}
+            self.assertEqual(classify(case, actual, {}, witness)[0], kind)
+        # A witness recorded in another session zone cannot verify the case.
+        utc = dict(witness, rows=[[dict(pdt, zone="UTC")]])
+        with self.assertRaisesRegex(ValueError, "session zone"):
+            classify(case, {"schema": "struct<x:timestamp>", "fields": fields, "rows": [[pdt]]}, {}, utc)
+        # Even when every cell is NULL and no value carries a zone.
+        null_ts = {"schema": "struct<x:timestamp>", "fields": fields, "rows": [[None]]}
+        utc_null = dict(witness, conf={ANSI: "true", TIME_ZONE: "UTC"}, rows=[[None]])
+        with self.assertRaisesRegex(ValueError, "session zone"):
+            classify(case, null_ts, {}, utc_null)
+        self.assertEqual(classify(case, null_ts, {}, dict(utc_null, conf={ANSI: "true"}))[0], "B-verified")
+
+    def test_zone_info_matches_spark_get_zone_id(self):
+        def offset(name, at=0):
+            return format_timestamp(at, name)
+
+        la_summer = 1_719_835_200_000_000  # 2024-07-01T12:00Z
+        for name, text in [("Z", "1970-01-01 00:00:00"), ("UTC", "1970-01-01 00:00:00"),
+                           ("UT", "1970-01-01 00:00:00"), ("GMT+08:00", "1970-01-01 08:00:00"),
+                           ("UTC-8", "1969-12-31 16:00:00"), ("UT+01:30", "1970-01-01 01:30:00"),
+                           ("+8:3", "1970-01-01 08:03:00"), ("+08:3", "1970-01-01 08:03:00"),
+                           ("+8", "1970-01-01 08:00:00"), ("+0100", "1970-01-01 01:00:00"),
+                           ("-123456", "1969-12-31 11:25:04"), ("+18:00", "1970-01-01 18:00:00")]:
+            self.assertEqual(offset(name), text, name)
+        self.assertEqual(offset("PST", la_summer), "2024-07-01 05:00:00")  # PDT via America/Los_Angeles
+        self.assertEqual(offset("JST", la_summer), "2024-07-01 21:00:00")
+        # Java keeps EST/MST/HST fixed; tzdata's Panama/Phoenix/Honolulu have LMT in 1880.
+        old = -2_840_140_800_000_000  # 1880-01-01T00:00Z
+        for name, text in [("EST", "1879-12-31 19:00:00"), ("MST", "1879-12-31 17:00:00"),
+                           ("HST", "1879-12-31 14:00:00")]:
+            self.assertEqual(offset(name, old), text, name)
+        for bad in ("+19:00", "+01:60", "+12:34:60", "+18:00:01", "+1:2:3", "+12:345", "+1234:56",
+                    "UTC+", "z", "america/los_angeles", "PST8",
+                    "+\uff10\uff18:\uff13\uff10", "+\u0660\u0668:\u0660\u0660", "+\uff18:30", "UTC+\u0668"):
+            with self.assertRaises(ValueError, msg=bad):
+                zone_info(bad)
+
+    def test_runner_datetime_arrow_and_session_zone(self):
+        import pyarrow as pa
+
+        def spark_type(kind, **attrs):
+            return type(kind, (), attrs)()
+
+        field = lambda name, dt: spark_type("StructField", name=name, dataType=dt, nullable=True)
+        schema = spark_type("StructType", fields=[
+            field("d", spark_type("DateType")),
+            field("t", spark_type("TimestampType")),
+            field("n", spark_type("TimestampNTZType")),
+            field("a", spark_type("ArrayType", elementType=spark_type("DateType"))),
+            field("m", spark_type("MapType", keyType=spark_type("TimestampNTZType"),
+                                  valueType=spark_type("TimestampType"))),
+        ])
+        self.assertTrue(runner._has_temporal_arrow_type(schema))
+        ltz = pa.timestamp("us", tz=SESSION_ZONE)
+        # Years outside 1..9999 would fail in Python datetime.
+        low, high = -2**31, 2**63 - 1
+        table = pa.table({
+            "d": pa.array([low, None], pa.int32()).view(pa.date32()),
+            "t": pa.array([high, None], pa.int64()).view(ltz),
+            "n": pa.array([-2**63, None], pa.int64()).view(pa.timestamp("us")),
+            "a": pa.array([[low, None], None], pa.list_(pa.int32())).cast(pa.list_(pa.date32())),
+            "m": pa.array([[(0, 1)], None], pa.map_(pa.int64(), pa.int64())).cast(pa.map_(pa.timestamp("us"), ltz)),
+        })
+        rows = runner.extract_arrow_table(table, schema, SESSION_ZONE)
+        self.assertEqual(rows, [
+            [{"date_days": low}, {"timestamp_us": high, "zone": SESSION_ZONE}, {"timestamp_ntz_us": -2**63},
+             [{"date_days": low}, None], {"map": [[{"timestamp_ntz_us": 0}, {"timestamp_us": 1, "zone": SESSION_ZONE}]]}],
+            [None] * 5,
+        ])
+        self.assertEqual(hive(rows[0][0], "date"), "-5877641-06-23")
+        self.assertEqual(runner.extract_arrow_table(table, schema), rows)
+        with self.assertRaisesRegex(ValueError, "session zone"):
+            runner.extract_arrow_table(table, schema, "UTC")
+        for name, arrow in [("t", pa.timestamp("us")), ("n", ltz), ("t", pa.timestamp("ms", tz="UTC")), ("d", pa.int32())]:
+            with self.assertRaisesRegex(ValueError, "expected Arrow"):
+                runner.extract_arrow_table(table.set_column(table.schema.get_field_index(name), name,
+                                                            table[name].cast(arrow, safe=False)), schema)
+
+        # Every session runs in Los Angeles unless the case itself configures the zone.
+        sessions = []
+
+        class Session:
+            def __init__(self):
+                self.conf, self.settings = Mock(), {}
+                self.conf.set.side_effect = self.settings.__setitem__
+                sessions.append(self)
+
+            def sql(self, query):
+                schema = MagicMock(fields=[])  # Not temporal: rows come from collect().
+                schema.simpleString.return_value = "struct<>"
+                return Mock(schema=schema, collect=lambda: [])
+
+            def stop(self):
+                pass
+
+        builder = Mock()
+        builder.remote.return_value.create.side_effect = Session
+        fake = Mock(SparkSession=Mock(builder=builder), PySparkException=type("PySparkException", (Exception,), {}))
+        modules = dict.fromkeys(["pyspark", "pyspark.errors", "pyspark.sql", "pyspark.sql.connect",
+                                 "pyspark.sql.connect.session"], fake)
+        with patch.dict(sys.modules, modules):
+            runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "true"}})
+            runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "false", TIME_ZONE: "UTC"}})
+        self.assertEqual([s.settings for s in sessions],
+                         [{TIME_ZONE: SESSION_ZONE, ANSI: "true"}, {TIME_ZONE: "UTC", ANSI: "false"}])
 
 
 if __name__ == "__main__":
