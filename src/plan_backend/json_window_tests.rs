@@ -1253,7 +1253,7 @@ fn json_fail_closed_boundaries() {
             "U-json-option",
         ),
         (r#"SELECT from_json('{"x":-0.0}', 'x FLOAT')"#, "U-signed-zero"),
-        (r#"SELECT from_json('{"a":1}', 'a TIMESTAMP(6)')"#, "U-type"),
+        (r#"SELECT from_json('{"a":1}', 'a TIMESTAMP(9)')"#, "U-type"),
         (r#"SELECT from_json('{"a":1}', 'a INT', map('allowComments', 'bogus'))"#, "U-json-option"),
         (r#"SELECT from_json('{"a":1}', 'a INT', map('mode', 'FAILFAST'))"#, "U-json-option"),
         (r#"SELECT from_json('{"a":1}', 'a: INT b')"#, "U-json-schema"),

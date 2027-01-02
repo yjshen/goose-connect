@@ -40,6 +40,8 @@ mod tests;
 #[cfg(test)]
 mod timestamp_make_tests;
 #[cfg(test)]
+mod timestamp_nanos_tests;
+#[cfg(test)]
 mod tpch22_tests;
 #[cfg(test)]
 mod wave1_tests;

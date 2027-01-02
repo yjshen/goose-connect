@@ -29,6 +29,8 @@ mod regexp;
 mod string;
 mod time;
 mod timestamp;
+mod timestamp_nanos;
+pub use timestamp_nanos::{NANOS_CARRIER_PRECISION, TsNanosCastPayload, TsNanosEnd};
 mod url;
 pub(crate) mod vec_util;
 mod vector;
@@ -131,6 +133,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     string::register(builder)?;
     time::register(builder)?;
     timestamp::register(builder)?;
+    timestamp_nanos::register(builder)?;
     url::register(builder)?;
     vector::register(builder)?;
     agg::register(builder)?;

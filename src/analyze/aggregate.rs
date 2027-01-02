@@ -264,6 +264,13 @@ impl AggCall {
         if arg.as_ref().is_some_and(|x| types::contains_calendar_interval(&x.ty)) {
             return Err(unsupported("type", "INTERVAL in an aggregate"));
         }
+        // Only counting is audited over the nanosecond timestamp carrier.
+        if let Some(x) = &arg
+            && types::contains_timestamp_nanos(&x.ty)
+            && !matches!(func, AggFunc::Count)
+        {
+            return Err(unsupported("type", "nanosecond timestamp aggregate argument"));
+        }
         let (ty, nullable) = func
             .signature(arg.as_ref())
             .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;
@@ -1157,15 +1164,13 @@ impl Binder<'_> {
                 self.forbid_subquery = true;
                 for k in sort_order {
                     let id = if let E::Literal(L::Int(n)) = k.expr {
-                        g.output
-                            .get((i64::from(n) - 1) as usize)
-                            .ok_or_else(|| {
-                                analysis(
-                                    "ORDER_BY_POS_OUT_OF_RANGE",
-                                    [n.to_string(), g.output.len().to_string()],
-                                )
-                            })?
-                            .id
+                        let a = g.output.get((i64::from(n) - 1) as usize).ok_or_else(|| {
+                            analysis("ORDER_BY_POS_OUT_OF_RANGE", [n.to_string(), g.output.len().to_string()])
+                        })?;
+                        if types::contains_timestamp_nanos(&a.ty) {
+                            return Err(unsupported("type", "nanosecond timestamp sort key"));
+                        }
+                        a.id
                     } else {
                         let res = self.scoped_expr(&k.expr, Some(&mut g));
                         let (_, x) = match res {
@@ -1175,6 +1180,11 @@ impl Binder<'_> {
                                 return Err(err);
                             }
                         };
+                        // Sorting would order the DECIMAL carrier; ordering is not audited.
+                        if types::contains_timestamp_nanos(&x.ty) {
+                            self.forbid_subquery = prev_forbid;
+                            return Err(unsupported("type", "nanosecond timestamp sort key"));
+                        }
                         if let Some(id) = x.id() {
                             id
                         } else {

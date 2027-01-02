@@ -498,6 +498,7 @@ fn rewrite(
                     insert_map_sort_in_distinct_aggregates: true,
                     legacy_negative_index_in_array_insert: false,
                     time_type_enabled: true,
+                    timestamp_nanos_enabled: false,
                 };
                 return F::If.bind(
                     vec![exists, Expr::null(T::Boolean), Expr::lit(L::Boolean(negated))?],

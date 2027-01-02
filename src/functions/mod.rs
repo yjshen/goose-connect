@@ -2336,6 +2336,11 @@ fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Exp
         };
         return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, fallible);
     }
+    if (types::contains_timestamp_nanos(&x.ty) || types::contains_timestamp_nanos(t))
+        && (types::is_complex(t) || (x.ty != *t && x.ty != T::Null))
+    {
+        return bind_nanos_cast(x, t, params, mode, ctx);
+    }
     if matches!(t, T::Array(..) | T::Struct(_) | T::Map(..)) {
         if x.ty == *t {
             let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
@@ -3211,6 +3216,19 @@ impl FuncDef {
         {
             return Err(Status::internal("invalid scalar parameters"));
         }
+        // Only CAST and the NULL tests are audited for the nanosecond timestamp types: every
+        // other function would read the DECIMAL(22, 0) carrier as a number. This runs before
+        // the implicit input casts, which are not audited either. A COALESCE of TIME and nanos
+        // binds first so Spark's `DATA_DIFF_TYPES` (no common type) still surfaces.
+        if !matches!(self.id, Func::Cast | Func::IsNull | Func::IsNotNull)
+            && (a.iter().any(|x| types::contains_timestamp_nanos(&x.ty))
+                || params.target.as_ref().is_some_and(types::contains_timestamp_nanos))
+        {
+            if self.id == Func::Coalesce && a.iter().all(|x| matches!(x.ty, T::Time(_) | T::TimestampNanos { .. })) {
+                (self.bind)(self, a, params, ctx)?;
+            }
+            return Err(unsupported("type", "nanosecond timestamp function argument"));
+        }
         let a = match self.input {
             InputSpec::Custom => a,
             spec => a
@@ -3249,6 +3267,9 @@ impl FuncDef {
         let unproven = check_complex_temporal(self, &a, &params.literals, None);
         let mut x = (self.bind)(self, a, params, ctx)?;
         unproven?;
+        if self.id != Func::Cast && types::contains_timestamp_nanos(&x.ty) {
+            return Err(unsupported("type", "nanosecond timestamp function result"));
+        }
         // After binding, so analysis errors keep Spark's precedence. Placement repeats this
         // check for producers that reach the call through a column reference. A binder that
         // folded to a NULL literal is exact: `TryEval` of anything null-folded is NULL.
@@ -4876,6 +4897,48 @@ fn bind_subtract_times(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         ctx,
         Fn("spark_subtract_times", vec![Arg(0), Arg(1)]),
         false,
+    )
+}
+
+/// Spark 4.3.0 `Cast` with a `TIMESTAMP_NTZ(p)` / `TIMESTAMP_LTZ(p)` side (`p` in 7..=9):
+/// STRING, DATE, TIME and every timestamp type are castable (`Cast.canCast` / `canAnsiCast` /
+/// `canTryCast`); any other atomic type is `CAST_WITHOUT_SUGGESTION` in every mode.
+fn bind_nanos_cast(x: Expr, t: &T, params: Params, mode: Mode, ctx: &Ctx) -> Result<Expr> {
+    let endpoint = |ty: &T| {
+        matches!(ty, T::String | T::Date | T::Time(_) | T::Timestamp | T::TimestampNtz | T::TimestampNanos { .. })
+    };
+    if types::is_complex(&x.ty) || types::is_complex(t) {
+        return Err(unsupported("type", "nanosecond timestamp inside complex types"));
+    }
+    if !(endpoint(&x.ty) && endpoint(t)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+            [cast_sql(&x, t, mode), sql_type(&x.ty), sql_type(t)],
+        ));
+    }
+    if !ctx.time_type_enabled && (types::contains_time(&x.ty) || types::contains_time(t)) {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    let wall = |ty: &T| !matches!(ty, T::Timestamp | T::TimestampNanos { ntz: false, .. });
+    let from_string = x.ty == T::String;
+    // Mirrors `spark.ts_nanos_cast` restore: a STRING parse, a zone shift and DATE -> NTZ
+    // (`Math.multiplyExact`) can raise. TIME -> LTZ cannot: lowering proves CURRENT_DATE converts.
+    let zoned = wall(&x.ty) != wall(t)
+        && !matches!(crate::spark_kernels::resolve_spark_zone(&ctx.tz), Some(crate::spark_kernels::SparkZone::Fixed(0)));
+    let fallible = from_string || (zoned && !matches!(x.ty, T::Time(_))) || x.ty == T::Date;
+    // `Cast.nullable`: `forceNullable` is true only for a STRING source here; TRY_CAST is
+    // nullable unless the pair is an up-cast. An overflow under TRY is NULL, so a fallible
+    // up-cast stays nullable too (as for the microsecond TIMESTAMP <-> TIMESTAMP_NTZ).
+    let nullable = x.nullable
+        || if mode == Mode::Try { fallible || !types::can_upcast(&x.ty, t) } else { from_string };
+    Func::Cast.definition().finish(
+        vec![x],
+        params,
+        t.clone(),
+        nullable,
+        ctx,
+        Fn("spark_ts_nanos_cast", vec![Arg(0)]),
+        fallible,
     )
 }
 
@@ -7238,7 +7301,9 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
             Literal::Null(_)
             | Literal::Float(_)
             | Literal::Double(_)
-            | Literal::CalendarInterval { .. } => return false,
+            | Literal::CalendarInterval { .. }
+            | Literal::TimestampNanos { .. }
+            | Literal::LocalTimestampNanos { .. } => return false,
         };
         if keys.contains(&key) {
             return false;
@@ -9158,6 +9223,7 @@ mod tests {
             insert_map_sort_in_distinct_aggregates: true,
             legacy_negative_index_in_array_insert: false,
             time_type_enabled: true,
+            timestamp_nanos_enabled: false,
         }
     }
     #[test]

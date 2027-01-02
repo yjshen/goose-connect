@@ -85,6 +85,9 @@ pub enum DataType {
     Time(u8),
     /// Spark `CalendarIntervalType` (bare `INTERVAL`): months, days and microseconds.
     CalendarInterval,
+    /// Spark `TimestampNTZNanosType(p)` (`ntz`) or `TimestampLTZNanosType(p)`; invariant:
+    /// `7 <= precision <= 9`. Precision 6 is `Timestamp` / `TimestampNtz`.
+    TimestampNanos { precision: u8, ntz: bool },
     /// Element type, contains_null.
     Array(Box<DataType>, bool),
     /// Key type, value type, value_contains_null.
@@ -148,6 +151,18 @@ pub enum Literal {
         days: i32,
         micros: i64,
     },
+    /// Nanoseconds since the epoch: a UTC instant (LTZ) or a wall clock (`ntz`), already
+    /// floored to `precision` (`7..=9`).
+    TimestampNanos {
+        nanos: i128,
+        precision: u8,
+        ntz: bool,
+    },
+    /// SQL LTZ wall time in nanoseconds before binding the session zone.
+    LocalTimestampNanos {
+        nanos: i128,
+        precision: u8,
+    },
 }
 
 // Plan identity is reflexive for NaNs and distinguishes signed zero.
@@ -180,6 +195,13 @@ impl PartialEq for Literal {
                 CalendarInterval { months: m1, days: d1, micros: u1 },
                 CalendarInterval { months: m2, days: d2, micros: u2 },
             ) => (m1, d1, u1) == (m2, d2, u2),
+            (
+                TimestampNanos { nanos: n1, precision: p1, ntz: z1 },
+                TimestampNanos { nanos: n2, precision: p2, ntz: z2 },
+            ) => (n1, p1, z1) == (n2, p2, z2),
+            (LocalTimestampNanos { nanos: n1, precision: p1 }, LocalTimestampNanos { nanos: n2, precision: p2 }) => {
+                (n1, p1) == (n2, p2)
+            }
             (Double(a), Double(b)) => a.to_bits() == b.to_bits(),
             (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
             (String(a), String(b)) => a == b,
@@ -663,7 +685,8 @@ enum Tok {
     Word(String),
     Quoted(String),
     Str(String),
-    Num(i64, bool),
+    /// Value, a leading `-`, and the text as written.
+    Num(i64, bool, String),
     P(char),
 }
 
@@ -697,7 +720,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, Status> {
                 v.push(d);
                 it.next();
             }
-            out.push(Tok::Num(v.parse().map_err(|_| ddl_err(s))?, neg));
+            out.push(Tok::Num(v.parse().map_err(|_| ddl_err(s))?, neg, v));
         } else if ch.is_alphanumeric() || ch == '_' {
             let mut v = String::new();
             while let Some(&c) = it.peek().filter(|c| c.is_alphanumeric() || **c == '_') {
@@ -760,7 +783,7 @@ impl DdlParser<'_> {
 
     fn num(&mut self) -> Result<i64, Status> {
         match self.peek() {
-            Some(Tok::Num(n, _)) => {
+            Some(Tok::Num(n, _, _)) => {
                 let n = *n;
                 self.i += 1;
                 Ok(n)
@@ -771,13 +794,18 @@ impl DdlParser<'_> {
 
     /// Spark grammar `INTEGER_VALUE : DIGIT+` (rejects leading `-`, including `-0`).
     fn unsigned_num(&mut self) -> Result<i64, Status> {
+        self.unsigned_num_text().map(|(n, _)| n)
+    }
+
+    /// `unsigned_num` and its text as written (Spark reports `010`, not `10`).
+    fn unsigned_num_text(&mut self) -> Result<(i64, String), Status> {
         match self.peek() {
-            Some(Tok::Num(n, false)) => {
-                let n = *n;
+            Some(Tok::Num(n, false, text)) => {
+                let out = (*n, text.clone());
                 self.i += 1;
-                Ok(n)
+                Ok(out)
             }
-            Some(Tok::Num(_, true)) => Err(self.spark_syntax_err("-")),
+            Some(Tok::Num(_, true, _)) => Err(self.spark_syntax_err("-")),
             _ => Err(self.err()),
         }
     }
@@ -992,11 +1020,32 @@ impl DdlParser<'_> {
             "geography" | "geometry" | "variant" => {
                 return Err(crate::unsupported("type", word));
             }
-            "timestamp" | "timestamp_ltz" | "timestamp_ntz" if self.eat_p('(') => {
-                return Err(crate::unsupported("type", "timestamp precision"));
+            "timestamp" | "timestamp_ltz" | "timestamp_ntz" => {
+                // DataTypeAstBuilder.scala:354-389: `TIMESTAMP` takes an optional
+                // `WITH LOCAL TIME ZONE` / `WITHOUT TIME ZONE`, else `spark.sql.timestampType`
+                // (always TIMESTAMP_LTZ here).
+                let precision = if self.eat_p('(') {
+                    let p = self.unsigned_num_text()?;
+                    self.expect_p(')')?;
+                    Some(p)
+                } else {
+                    None
+                };
+                let mut ntz = word == "timestamp_ntz";
+                if word == "timestamp" {
+                    if self.eat_word("WITHOUT") {
+                        if !self.eat_word("TIME") || !self.eat_word("ZONE") {
+                            return Err(self.err());
+                        }
+                        ntz = true;
+                    } else if self.eat_word("WITH") {
+                        if !self.eat_word("LOCAL") || !self.eat_word("TIME") || !self.eat_word("ZONE") {
+                            return Err(self.err());
+                        }
+                    }
+                }
+                timestamp_type(precision.as_ref().map(|(p, text)| (*p, text.as_str())), ntz)?
             }
-            "timestamp" | "timestamp_ltz" => T::Timestamp,
-            "timestamp_ntz" => T::TimestampNtz,
             "void" => T::Null,
             "array" => {
                 self.expect_p('<')?;
@@ -1029,6 +1078,63 @@ impl DdlParser<'_> {
     }
 }
 
+thread_local! {
+    static TIMESTAMP_NANOS_FLAG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `spark.sql.timestampNanosTypes.enabled` known to the type parser, as Spark's
+/// `DataTypeAstBuilder` knows it: with the flag off, the first nanosecond type parsed raises
+/// `FEATURE_NOT_ENABLED` after its own precision check and before any later parse or analysis
+/// error. Outside `f` (and for plans built without SQL text) the analyzer raises it instead.
+pub fn with_timestamp_nanos_flag<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    // Restores the outer value when `f` is done, including on unwind.
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TIMESTAMP_NANOS_FLAG.set(self.0);
+        }
+    }
+    let _reset = Reset(TIMESTAMP_NANOS_FLAG.replace(Some(enabled)));
+    f()
+}
+
+/// `DataTypeErrors.timestampNanosTypesNotEnabledError`.
+pub(crate) fn timestamp_nanos_not_enabled() -> Status {
+    crate::errors::frontend(
+        crate::errors::SparkExceptionKind::SparkException,
+        "FEATURE_NOT_ENABLED",
+        [
+            "Nanosecond-precision timestamp types".to_string(),
+            "spark.sql.timestampNanosTypes.enabled".to_string(),
+            "true".to_string(),
+        ],
+    )
+}
+
+/// `DataTypeAstBuilder.parseTimestamp{Ltz,Ntz}NanosPrecision`, given the precision and its text
+/// as written: 6 is the microsecond type, anything outside `7..=9` is
+/// `INVALID_TIMESTAMP_PRECISION` whatever the preview flag says, and then the flag is checked
+/// when it is known (see `with_timestamp_nanos_flag`).
+pub(crate) fn timestamp_type(precision: Option<(i64, &str)>, ntz: bool) -> Result<DataType, Status> {
+    Ok(match precision {
+        None | Some((6, _)) if ntz => DataType::TimestampNtz,
+        None | Some((6, _)) => DataType::Timestamp,
+        Some((p @ 7..=9, _)) => {
+            if TIMESTAMP_NANOS_FLAG.get() == Some(false) {
+                return Err(timestamp_nanos_not_enabled());
+            }
+            DataType::TimestampNanos { precision: p as u8, ntz }
+        }
+        Some((_, text)) => {
+            return Err(crate::errors::frontend(
+                crate::errors::SparkExceptionKind::SparkException,
+                "INVALID_TIMESTAMP_PRECISION",
+                [text.to_string(), if ntz { "TIMESTAMP_NTZ" } else { "TIMESTAMP_LTZ" }.into()],
+            ));
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DataType as T, *};
@@ -1043,7 +1149,6 @@ mod tests {
             "geography(4326)",
             "geometry",
             "variant",
-            "timestamp_ntz(9)",
             "array<variant>",
         ] {
             let status = parse_ddl(ddl).unwrap_err();
@@ -1124,8 +1229,10 @@ mod tests {
             ("k int, d variant", "U-type"),
             ("k int, d time(10)", "UNSUPPORTED_TIME_PRECISION"),
             ("time with time zone", "PARSE_SYNTAX_ERROR"),
-            ("timestamp without time zone", "PARSE_SYNTAX_ERROR"),
-            ("timestamp with local time zone", "PARSE_SYNTAX_ERROR"),
+            ("timestamp with time zone", "PARSE_SYNTAX_ERROR"),
+            ("a timestamp(-1)", "PARSE_SYNTAX_ERROR"),
+            ("a timestamp(10)", "INVALID_TIMESTAMP_PRECISION"),
+            ("a timestamp_ltz(5)", "INVALID_TIMESTAMP_PRECISION"),
             ("string collate UTF8_BINARY", "PARSE_SYNTAX_ERROR"),
         ] {
             let err = parse_ddl_type(ddl).unwrap_err();
@@ -1142,6 +1249,22 @@ mod tests {
             assert_eq!(parse_ddl(ddl).unwrap_err().code(), tonic::Code::InvalidArgument);
         }
         assert_eq!(parse_ddl("int").unwrap(), T::Int);
+        // Spark 4.3.0 `DataType.fromDDL`; precision 6 is the microsecond type.
+        for (ddl, ty) in [
+            ("timestamp with local time zone", T::Timestamp),
+            ("timestamp without time zone", T::TimestampNtz),
+            ("timestamp(6)", T::Timestamp),
+            ("timestamp_ntz(6)", T::TimestampNtz),
+            ("timestamp(9) with local time zone", T::TimestampNanos { precision: 9, ntz: false }),
+            ("timestamp(8) without time zone", T::TimestampNanos { precision: 8, ntz: true }),
+            ("timestamp_ltz(7)", T::TimestampNanos { precision: 7, ntz: false }),
+        ] {
+            assert_eq!(parse_ddl(ddl).unwrap(), ty, "{ddl}");
+        }
+        assert_eq!(
+            parse_ddl("a timestamp_ntz(9)").unwrap(),
+            T::Struct(vec![f("a", T::TimestampNanos { precision: 9, ntz: true }, true)])
+        );
         assert_eq!(parse_ddl(" DECIMAL(12, 2) ").unwrap(), T::Decimal(12, 2));
         assert_eq!(parse_ddl("decimal").unwrap(), T::Decimal(10, 0));
         assert_eq!(

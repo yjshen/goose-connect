@@ -98,6 +98,7 @@ REJECTIONS = {
     "U-strict-math": "SELECT ln(3e0)",
     "U-subquery": "SELECT (SELECT rand())",
     "U-to-date-input": "SELECT to_date(1, 'yyyy')",
+    "U-timestamp-precision": "SELECT TIMESTAMP '2000-01-01 00:00:00.1234567891'",
     "U-try-eval": "SELECT try_add(true, 1)",
 }
 REJECTIONS.update({

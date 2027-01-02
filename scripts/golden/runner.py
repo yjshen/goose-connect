@@ -13,6 +13,8 @@ time.tzset()
 from extract import CASES
 from golden import SESSION_ZONE, TIME_ZONE, encode
 
+NANOS_FLAG = "spark.sql.timestampNanosTypes.enabled"
+
 
 def wire_info(rpc):
     from google.rpc.error_details_pb2 import ErrorInfo
@@ -243,7 +245,8 @@ def run(target, case):
 
     session = SparkSession.builder.remote(target).create()
     # SQLQueryTestSuite runs with the JVM default zone America/Los_Angeles.
-    conf = {TIME_ZONE: SESSION_ZONE, **case["conf"]}
+    # The goldens were generated with nanosecond timestamp types enabled (Spark test default).
+    conf = {TIME_ZONE: SESSION_ZONE, NANOS_FLAG: "true", **case["conf"]}
     try:
         for key, value in conf.items():
             session.conf.set(key, value)

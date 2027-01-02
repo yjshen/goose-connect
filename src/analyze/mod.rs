@@ -38,7 +38,8 @@ impl Rules {
                 | "spark.sql.mapKeyDedupPolicy"
                 | "spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled"
                 | "spark.sql.legacy.negativeIndexInArrayInsert"
-                | "spark.sql.timeType.enabled" => {}
+                | "spark.sql.timeType.enabled"
+                | "spark.sql.timestampNanosTypes.enabled" => {}
                 "spark.sql.legacy.interval.enabled" if v.eq_ignore_ascii_case("false") => {}
                 "spark.sql.legacy.interval.enabled" => {
                     return Err(unsupported("configuration", "spark.sql.legacy.interval.enabled"));
@@ -89,6 +90,7 @@ impl Rules {
                     false,
                 )?,
                 time_type_enabled: flag("spark.sql.timeType.enabled", true)?,
+                timestamp_nanos_enabled: flag("spark.sql.timestampNanosTypes.enabled", false)?,
             },
         })
     }
@@ -302,6 +304,11 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
     calendar_interval::check_arrow_output(&analyzed.stage)?;
     if b.hof_pending {
         return Err(unsupported("hof-eval", "higher-order function evaluation"));
+    }
+    // The nanosecond carrier is an internal DECIMAL(22, 0); no result encoding (Arrow or
+    // Connect schema) is proven yet, so a nanos result column is refused, never leaked.
+    if analyzed.stage.output.iter().any(|a| types::contains_timestamp_nanos(&a.ty)) {
+        return Err(unsupported("type", "nanosecond timestamp result column"));
     }
     Ok(Read { plan: analyzed.stage, imports: b.imports, rules: b.rules, budget: b.budget })
 }
@@ -3786,6 +3793,10 @@ impl Binder<'_> {
             if types::contains_calendar_interval(&key_ty) {
                 return Err(unsupported("type", "INTERVAL in ORDER BY"));
             }
+            // Sorting would order the DECIMAL carrier; ordering is not audited.
+            if types::contains_timestamp_nanos(&key_ty) {
+                return Err(unsupported("type", "nanosecond timestamp sort key"));
+            }
             if types::contains_map(&key_ty) {
                 let dir = if k.desc { "DESC" } else { "ASC" };
                 let nulls = if k.nulls_first.unwrap_or(!k.desc) { "NULLS FIRST" } else { "NULLS LAST" };
@@ -4363,6 +4374,62 @@ impl Binder<'_> {
         Ok((format!("extract({} FROM {src_name})", field.to_ascii_uppercase()), out))
     }
 
+    /// Bind a typed literal with 7-9 fractional digits. With the feature off Spark floors it
+    /// to the microsecond type; with it on an LTZ literal resolves through the session zone.
+    fn bind_timestamp_nanos_literal(&mut self, l: &L, group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
+        use crate::spark_kernels::{SparkZone, ZoneConvError, days_from_civil, resolve_spark_zone};
+        let (nanos, precision) = match l {
+            L::TimestampNanos { nanos, precision, .. } | L::LocalTimestampNanos { nanos, precision } => {
+                (*nanos, *precision)
+            }
+            _ => return Err(Status::internal("not a nanosecond timestamp literal")),
+        };
+        let micros = i64::try_from(nanos.div_euclid(1000))
+            .map_err(|_| Status::internal("nanosecond timestamp literal outside the micros range"))?;
+        let sub = nanos.rem_euclid(1000);
+        if !self.rules.ctx.timestamp_nanos_enabled {
+            let micro = match l {
+                L::TimestampNanos { ntz: true, .. } => L::TimestampNtz(micros),
+                L::TimestampNanos { .. } => L::Timestamp(micros),
+                _ => L::LocalTimestamp(micros),
+            };
+            return self.bind_expr(&E::Literal(micro), group);
+        }
+        let zone = resolve_spark_zone(&self.rules.ctx.tz)
+            .ok_or_else(|| unsupported("literal-zone", "unknown session zone for timestamp literal"))?;
+        let zone_err = |e: ZoneConvError| {
+            unsupported(
+                "literal-zone",
+                match e {
+                    ZoneConvError::UnsupportedIanaRange => "timestamp outside the zone transition horizon",
+                    ZoneConvError::Overflow => "timestamp outside timezone range",
+                },
+            )
+        };
+        let (instant, wall, ntz) = match l {
+            L::TimestampNanos { ntz: true, .. } => (nanos, nanos, true),
+            L::TimestampNanos { .. } => {
+                let (y, m, d, h, min, sec, micro) = zone.utc_micros_to_local_checked(micros).map_err(zone_err)?;
+                // The local wall clock of an extreme instant may not fit i64 micros.
+                let wall_us = i128::from(days_from_civil(y, m, d)) * 86_400_000_000
+                    + i128::from((h * 60 + min) * 60 + sec) * 1_000_000
+                    + i128::from(micro);
+                (nanos, wall_us * 1000 + sub, false)
+            }
+            _ => {
+                let (y, m, d, h, min, sec, micro) = SparkZone::Fixed(0).utc_micros_to_local(micros);
+                let instant = zone.local_to_utc_micros_checked(y, m, d, h, min, sec, micro).map_err(zone_err)?;
+                if zone.utc_micros_to_local_checked(instant).ok() != Some((y, m, d, h, min, sec, micro)) {
+                    return Err(unsupported("literal-zone", "timestamp in a daylight saving gap"));
+                }
+                (instant as i128 * 1000 + sub, nanos, false)
+            }
+        };
+        let family = if ntz { "NTZ" } else { "LTZ" };
+        let label = format!("TIMESTAMP_{family} '{}'", types::civil_ts_nanos(wall, precision));
+        Ok((label, Expr::lit(L::TimestampNanos { nanos: instant, precision, ntz })?))
+    }
+
     /// The error of a column `name` that is in none of `scope`, the input of its operator.
     /// A query with a higher-order call is refused unless the suggestions are Spark's
     /// (`proven` is whether `scope` is known to be all Spark searches).
@@ -4562,6 +4629,9 @@ impl Binder<'_> {
                 let label = wall.trim_end_matches('0').trim_end_matches('.');
                 Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant))?))
             }
+            E::Literal(l @ (L::TimestampNanos { .. } | L::LocalTimestampNanos { .. })) => {
+                self.bind_timestamp_nanos_literal(l, group)
+            }
             E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
             }
@@ -4595,6 +4665,9 @@ impl Binder<'_> {
             E::Cast { expr, to, mode, .. } => {
                 if !self.rules.ctx.time_type_enabled && types::contains_time(to) {
                     return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+                }
+                if !self.rules.ctx.timestamp_nanos_enabled && types::contains_timestamp_nanos(to) {
+                    return Err(ir::timestamp_nanos_not_enabled());
                 }
                 let (label, x) = self.scoped_expr(expr, group)?;
                 let ctx = &self.rules.ctx;
@@ -5230,6 +5303,10 @@ fn membership(key: &Expr, mut list: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
 }
 
 fn select_string(index: Expr, values: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+    // The STRING coercion below is not audited for the nanosecond timestamp types.
+    if values.iter().chain([&index]).any(|x| types::contains_timestamp_nanos(&x.ty)) {
+        return Err(unsupported("type", "nanosecond timestamp function argument"));
+    }
     let count = Expr::lit(L::Int(values.len() as i32))?;
     let mut branches = vec![];
     for (i, value) in values.into_iter().enumerate() {

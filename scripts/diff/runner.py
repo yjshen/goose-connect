@@ -75,6 +75,9 @@ def error(exc):
     return record
 
 
+NANOS_FLAG = "spark.sql.timestampNanosTypes.enabled"
+
+
 def run(target, name, case):
     from pyspark.sql.connect.session import SparkSession
 
@@ -83,6 +86,8 @@ def run(target, name, case):
         def connect():
             s = SparkSession.builder.remote(target).create()
             stack.callback(s.stop)
+            # The reference servers run with SPARK_TESTING=1, which enables this preview.
+            s.conf.set(NANOS_FLAG, "true")
             client = s.client
             client._stub.ExecutePlan = checked(client._stub.ExecutePlan)
             return s

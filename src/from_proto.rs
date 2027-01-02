@@ -1158,6 +1158,10 @@ fn schema_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Sta
 
 fn ddl_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
     let (ty, has_annotations) = crate::ir::parse_ddl_type(s)?;
+    // No source or local relation decodes nanosecond timestamps into the DECIMAL carrier.
+    if crate::types::contains_timestamp_nanos(&ty) {
+        return Err(crate::unsupported("type", "nanosecond timestamp in a schema"));
+    }
     if has_annotations
         && let Some(error) = provider.and_then(|p| p.schema_error("CHAR, VARCHAR or field metadata"))
     {

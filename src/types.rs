@@ -70,6 +70,10 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         (T::YearMonthInterval(..), T::YearMonthInterval(..))
         | (T::DayTimeInterval(..), T::DayTimeInterval(..)) => true,
         (T::Time(p1), T::Time(p2)) => p1 == p2,
+        // UpCastRule.scala:39-51: DATE and the timestamp family widen to a timestamp whose
+        // fractional precision is at least the source's, across LTZ and NTZ.
+        (T::Date, T::TimestampNanos { .. }) => true,
+        (f, t) if timestamp_precision(f).zip(timestamp_precision(t)).is_some_and(|(a, b)| a <= b) => true,
         (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), T::String) => true,
         // `UpCastRule`: a calendar interval up-casts only to itself and to STRING.
         (T::CalendarInterval, T::CalendarInterval | T::String) => true,
@@ -89,6 +93,15 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         }
         (T::Decimal(..), _) => false,
         _ => from == to || is_numeric(from) && common_type(from, to, false).as_ref() == Some(to),
+    }
+}
+
+/// Fractional-second precision of a timestamp type (`TimestampFamily.fractionalPrecision`).
+pub(crate) fn timestamp_precision(t: &T) -> Option<u8> {
+    match t {
+        T::Timestamp | T::TimestampNtz => Some(6),
+        T::TimestampNanos { precision, .. } => Some(*precision),
+        _ => None,
     }
 }
 
@@ -149,7 +162,20 @@ pub fn contains_time(t: &T) -> bool {
     }
 }
 
-/// Converts a Spark logical `DataType` into a compact `JsonTypeNode` for JSON UDF payloads.
+/// Whether `t` is or holds a nanosecond timestamp. Only the audited casts, `typeof` and
+/// same-type plumbing accept one; everything else fails closed with `U-type`.
+pub fn contains_timestamp_nanos(t: &T) -> bool {
+    match t {
+        T::TimestampNanos { .. } => true,
+        T::Array(e, _) => contains_timestamp_nanos(e),
+        T::Map(k, v, _) => contains_timestamp_nanos(k) || contains_timestamp_nanos(v),
+        T::Struct(fields) => fields.iter().any(|f| contains_timestamp_nanos(&f.ty)),
+        _ => false,
+    }
+}
+
+/// Converts a Spark logical `DataType` into a compact `JsonTypeNode` for JSON UDF payloads. A
+/// nanosecond timestamp has no JSON encoding yet and is refused.
 pub fn to_json_type_node(ty: &T) -> Result<crate::spark_kernels::JsonTypeNode, Status> {
     use crate::spark_kernels::JsonTypeNode as J;
     Ok(match ty {
@@ -168,6 +194,7 @@ pub fn to_json_type_node(ty: &T) -> Result<crate::spark_kernels::JsonTypeNode, S
         T::Timestamp => J::Timestamp,
         T::TimestampNtz => J::TimestampNtz,
         T::Time(precision) => J::Time { precision: *precision },
+        T::TimestampNanos { .. } => return Err(crate::unsupported("type", "nanosecond timestamp in JSON")),
         T::YearMonthInterval(start, end) => {
             J::YearMonthInterval { start: *start as u8, end: *end as u8 }
         }
@@ -533,6 +560,7 @@ pub fn goose_type(t: &T) -> Result<String, Status> {
         T::DayTimeInterval(..) | T::Time(..) => "BIGINT".into(),
         // The 16-byte carrier of `spark_kernels::CalendarInterval`.
         T::CalendarInterval => "BLOB".into(),
+        T::TimestampNanos { .. } => "DECIMAL(22, 0)".into(),
         T::Array(..) | T::Map(..) | T::Struct(_) => "VARIANT".into(),
     })
 }
@@ -570,6 +598,9 @@ pub fn spark_simple_type(t: &T) -> String {
         }
         T::Time(p) => format!("time({p})"),
         T::CalendarInterval => "interval".into(),
+        T::TimestampNanos { precision, ntz } => {
+            format!("timestamp_{}({precision})", if *ntz { "ntz" } else { "ltz" })
+        }
         T::Array(e, _) => format!("array<{}>", spark_simple_type(e)),
         T::Map(k, v, _) => format!("map<{},{}>", spark_simple_type(k), spark_simple_type(v)),
         T::Struct(fields) => format!(
@@ -624,6 +655,9 @@ pub fn spark_sql_type(t: &T) -> String {
         }
         T::Time(p) => format!("TIME({p})"),
         T::CalendarInterval => "INTERVAL".into(),
+        T::TimestampNanos { precision, ntz } => {
+            format!("TIMESTAMP_{}({precision})", if *ntz { "NTZ" } else { "LTZ" })
+        }
         T::Array(e, _) => format!("ARRAY<{}>", spark_sql_type(e)),
         T::Map(k, v, _) => format!("MAP<{}, {}>", spark_sql_type(k), spark_sql_type(v)),
         T::Struct(fields) => format!(
@@ -981,6 +1015,10 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
         T::Time(_) => A::Time64(ATU::Nanosecond),
         // Spark `ArrowUtils.toArrowType(CalendarIntervalType)`.
         T::CalendarInterval => A::Interval(IntervalUnit::MonthDayNano),
+        // Spark's Arrow `Timestamp(NANOSECOND)` output is not implemented yet.
+        T::TimestampNanos { .. } => {
+            return Err(crate::unsupported("type", "nanosecond timestamp result column"));
+        }
         T::Array(e, null) => A::List(std::sync::Arc::new(to_arrow_field_inner(
             "element",
             e,
@@ -1110,6 +1148,14 @@ pub(crate) fn literal(l: &Literal) -> Result<RExpr, Status> {
                 crate::spark_kernels::CalendarInterval { months: *months, days: *days, micros: *micros };
             typed(T::CalendarInterval, format!("INTERVAL '{value}'"))
         }
+        L::TimestampNanos { nanos, precision, ntz } => typed(
+            T::TimestampNanos { precision: *precision, ntz: *ntz },
+            format!("TIMESTAMP_{} '{}'", if *ntz { "NTZ" } else { "LTZ" }, civil_ts_nanos(*nanos, *precision)),
+        ),
+        L::LocalTimestampNanos { nanos, precision } => typed(
+            T::TimestampNanos { precision: *precision, ntz: false },
+            format!("TIMESTAMP_LTZ '{}'", civil_ts_nanos(*nanos, *precision)),
+        ),
     }
 }
 
@@ -1248,6 +1294,26 @@ pub(crate) fn civil_ts(us: i64) -> String {
     let frac = us.rem_euclid(1_000_000);
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     format!("{} {:02}:{:02}:{:02}.{frac:06}", civil_date(days), sod / 3600, sod / 60 % 60, sod % 60)
+}
+
+/// Nanoseconds since the epoch -> `YYYY-MM-DD hh:mm:ss` and exactly `precision` floored
+/// fractional digits, as Spark's `Literal.sql` pads a nanosecond timestamp
+/// (`padToNanosPrecision`, literals.scala:639-650).
+pub(crate) fn civil_ts_nanos(nanos: i128, precision: u8) -> String {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    // |nanos| is about 2^63 * 1000 at most (an i64-micros instant plus a zone offset), so
+    // whole seconds fit an i64.
+    let secs = nanos.div_euclid(NANOS_PER_SECOND) as i64;
+    let frac = format!("{:09}", nanos.rem_euclid(NANOS_PER_SECOND));
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    format!(
+        "{} {:02}:{:02}:{:02}.{}",
+        civil_date(days),
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60,
+        &frac[..usize::from(precision.min(9))]
+    )
 }
 
 pub(crate) fn case_name(names: &[&str]) -> String {

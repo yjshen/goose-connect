@@ -48,6 +48,8 @@ pub struct Ctx {
     pub legacy_negative_index_in_array_insert: bool,
     // spark.sql.timeType.enabled (default: true, matching Spark testing mode / Golden).
     pub time_type_enabled: bool,
+    // spark.sql.timestampNanosTypes.enabled (default: false, Spark's production default).
+    pub timestamp_nanos_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

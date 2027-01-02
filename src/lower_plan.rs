@@ -61,6 +61,8 @@ pub(crate) const MAX_IMPORT_BYTES: usize = 64 << 20;
 
 /// Row and encoded-byte bounds below which safe primitive remote `LocalRelation` imports
 /// are inlined as `ScanBinding::InlineArrow` instead of staged via `/api/v1/uploads`.
+use crate::spark_kernels::NANOS_CARRIER_PRECISION;
+
 const REMOTE_INLINE_MAX_ROWS: usize = 32;
 const REMOTE_INLINE_MAX_BYTES: usize = 8192;
 
@@ -145,6 +147,7 @@ fn phys_type_tag(ty: &T) -> PhysTypeTag {
         T::Short => PhysTypeTag::Int16,
         T::Int | T::YearMonthInterval(..) => PhysTypeTag::Int32,
         T::Long | T::DayTimeInterval(..) | T::Time(..) => PhysTypeTag::Int64,
+        T::TimestampNanos { .. } => PhysTypeTag::Decimal(NANOS_CARRIER_PRECISION, 0),
         T::Float => PhysTypeTag::Float32,
         T::Double => PhysTypeTag::Float64,
         T::Decimal(p, s) => PhysTypeTag::Decimal(*p, *s),
@@ -164,6 +167,7 @@ pub fn physical(ty: &T) -> Phys {
         T::Byte => Phys::Int8,
         T::Short => Phys::Int16,
         T::Long | T::DayTimeInterval(..) | T::Time(..) => Phys::Int64,
+        T::TimestampNanos { .. } => Phys::Decimal(NANOS_CARRIER_PRECISION, 0),
         T::Float => Phys::Float32,
         T::Double => Phys::Float64,
         T::Decimal(p, s) => Phys::Decimal(*p, *s),
@@ -4478,6 +4482,63 @@ impl PlanBuilder<'_> {
                             .map_err(Status::internal)?;
                             ("cast_time_to_ts", p)
                         }
+                        "spark_ts_nanos_cast" => {
+                            use crate::spark_kernels::{TsNanosCastPayload, TsNanosEnd};
+                            let end = |t: &T| match t {
+                                T::String => Ok(TsNanosEnd::String),
+                                T::Date => Ok(TsNanosEnd::Date),
+                                T::Time(precision) => Ok(TsNanosEnd::Time { precision: *precision }),
+                                T::Timestamp => Ok(TsNanosEnd::Timestamp { precision: 6, ntz: false }),
+                                T::TimestampNtz => Ok(TsNanosEnd::Timestamp { precision: 6, ntz: true }),
+                                T::TimestampNanos { precision, ntz } => {
+                                    Ok(TsNanosEnd::Timestamp { precision: *precision, ntz: *ntz })
+                                }
+                                other => Err(Status::internal(format!("ts_nanos_cast endpoint {other:?}"))),
+                            };
+                            let (from, to) = (end(&args[0].ty)?, end(ret_ty)?);
+                            let zone = resolve_spark_zone(&bound.ctx.tz).ok_or_else(|| {
+                                crate::unsupported(
+                                    "literal-zone",
+                                    format!("unsupported session timezone {}", bound.ctx.tz),
+                                )
+                            })?;
+                            let current_date_days = match from {
+                                TsNanosEnd::Time { .. } => {
+                                    let (y, mo, d, _, _, _, _) =
+                                        zone.utc_micros_to_local_checked(bound.ctx.now).map_err(|_| {
+                                            crate::unsupported(
+                                                "literal-zone",
+                                                format!("session date outside IANA horizon for {}", bound.ctx.tz),
+                                            )
+                                        })?;
+                                    if matches!(to, TsNanosEnd::Timestamp { ntz: false, .. }) {
+                                        zone.local_to_utc_micros_checked(y, mo, d, 0, 0, 0, 0)
+                                            .and_then(|_| zone.local_to_utc_micros_checked(y, mo, d, 23, 59, 59, 999_999))
+                                            .map_err(|_| {
+                                                crate::unsupported(
+                                                    "literal-zone",
+                                                    format!("session date outside safe range for {}", bound.ctx.tz),
+                                                )
+                                            })?;
+                                    }
+                                    Some(crate::spark_kernels::days_from_civil(y, mo, d) as i32)
+                                }
+                                _ => None,
+                            };
+                            let to_ltz = matches!(to, TsNanosEnd::Timestamp { ntz: false, .. });
+                            let p = TsNanosCastPayload {
+                                from,
+                                to,
+                                tz: bound.ctx.tz.to_string(),
+                                ansi: ansi && from == TsNanosEnd::String,
+                                try_mode: mode == Mode::Try,
+                                current_date_days,
+                                now_micros: (from == TsNanosEnd::String && to_ltz).then_some(bound.ctx.now),
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("ts_nanos_cast", p)
+                        }
                         _ => ("", Vec::new()),
                     };
         Ok(out)
@@ -7773,6 +7834,11 @@ fn lower_type(ty: &T) -> Result<PlanType, Status> {
         T::Timestamp | T::TimestampNtz => PlanType::TimestampMicros,
         T::YearMonthInterval(..) => PlanType::Int32,
         T::DayTimeInterval(..) | T::Time(..) => PlanType::Int64,
+        // Epoch nanoseconds as an exact i128; only the audited nanosecond casts read it.
+        T::TimestampNanos { .. } => PlanType::Decimal { precision: NANOS_CARRIER_PRECISION, scale: 0 },
+        T::Array(..) | T::Map(..) | T::Struct(_) if crate::types::contains_timestamp_nanos(ty) => {
+            return Err(crate::unsupported("type", "nanosecond timestamp inside complex types"));
+        }
         T::Array(..) | T::Map(..) | T::Struct(_) => PlanType::Variant,
     })
 }
@@ -7799,6 +7865,8 @@ fn literal_spark_type(lit: &L) -> T {
         L::DayTimeInterval { start, end, .. } => T::DayTimeInterval(*start, *end),
         L::Time { precision, .. } => T::Time(*precision),
         L::CalendarInterval { .. } => T::CalendarInterval,
+        L::TimestampNanos { precision, ntz, .. } => T::TimestampNanos { precision: *precision, ntz: *ntz },
+        L::LocalTimestampNanos { precision, .. } => T::TimestampNanos { precision: *precision, ntz: false },
     }
 }
 
@@ -7838,6 +7906,14 @@ fn lower_literal(lit: &L, expected_ty: &T) -> Result<PlanLiteral, Status> {
                 .encode()
                 .to_vec(),
         ),
+        L::TimestampNanos { nanos, .. } => PlanLiteral::Decimal128 {
+            value: nanos.to_string(),
+            precision: NANOS_CARRIER_PRECISION,
+            scale: 0,
+        },
+        L::LocalTimestampNanos { .. } => {
+            return Err(Status::internal("unbound local nanosecond timestamp literal"));
+        }
     })
 }
 

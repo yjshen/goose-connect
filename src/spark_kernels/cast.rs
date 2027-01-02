@@ -1028,6 +1028,8 @@ pub struct ParsedTs {
     pub min: u32,
     pub sec: u32,
     pub micro: u32,
+    /// Fractional digits 7 to 9 as `0..=999` (`segments(9)`); later digits are dropped.
+    pub nanos_within_micro: u32,
     pub zone: Option<SparkZone>,
     pub just_time: bool,
 }
@@ -1068,6 +1070,7 @@ pub fn parse_spark_ts_unresolved(s: &str) -> Option<(ParsedTs, Option<&str>)> {
     let mut cur_val = 0i64;
     let mut cur_digits = 0usize;
     let mut digits_milli = 0usize;
+    let mut nanos_within_micro = 0u32;
     let mut just_time = false;
     let mut year_sign: Option<i64> = None;
     let mut j = start;
@@ -1168,6 +1171,8 @@ pub fn parse_spark_ts_unresolved(s: &str) -> Option<(ParsedTs, Option<&str>)> {
             }
             if i != 6 || cur_digits < 6 {
                 cur_val = cur_val.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+            } else if cur_digits < 9 {
+                nanos_within_micro = nanos_within_micro * 10 + u32::from(b - b'0');
             }
             cur_digits += 1;
         }
@@ -1179,6 +1184,10 @@ pub fn parse_spark_ts_unresolved(s: &str) -> Option<(ParsedTs, Option<&str>)> {
     }
     if i < segments.len() {
         segments[i] = cur_val;
+    }
+    // SparkDateTimeUtils.scala:866-874: right-pad the captured sub-microsecond digits.
+    for _ in digits_milli.clamp(6, 9)..9 {
+        nanos_within_micro *= 10;
     }
     while digits_milli < 6 {
         segments[6] *= 10;
@@ -1193,6 +1202,7 @@ pub fn parse_spark_ts_unresolved(s: &str) -> Option<(ParsedTs, Option<&str>)> {
         min: u32::try_from(segments[4]).ok()?,
         sec: u32::try_from(segments[5]).ok()?,
         micro: u32::try_from(segments[6]).ok()?,
+        nanos_within_micro,
         zone: None,
         just_time,
     };
@@ -1498,7 +1508,7 @@ pub fn parse_spark_decimal_str(
 // Structured Spark cast errors
 // ---------------------------------------------------------------------------
 
-fn cast_invalid_input_error(
+pub(super) fn cast_invalid_input_error(
     input_value: &str,
     source_type: &str,
     target_type: &str,

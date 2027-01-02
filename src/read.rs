@@ -6,6 +6,21 @@ use crate::logical::{Input, Leaf, Read};
 use pb::execute_plan_response::{ArrowBatch, ResponseType, SqlCommandResult};
 use tokio_stream::wrappers::ReceiverStream;
 
+/// Runs `f`, a SQL parse or a Connect plan decode, with the session's nanosecond timestamp flag
+/// known to the type parser, as Spark's parser knows it. The analyzer rejects a malformed value.
+fn with_nanos_flag<R>(settings: &HashMap<String, String>, f: impl FnOnce() -> R) -> R {
+    match settings.get("spark.sql.timestampNanosTypes.enabled").map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("true") => ir::with_timestamp_nanos_flag(true, f),
+        None | Some("false") => ir::with_timestamp_nanos_flag(false, f),
+        Some(_) => f(),
+    }
+}
+
+fn decode_plan(rel: &pb::Relation, settings: &HashMap<String, String>) -> Result<ir::Plan, Status> {
+    let format = settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
+    with_nanos_flag(settings, || from_proto::plan_with_default(rel, format))
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Status> + Send + 'static,
 ) -> Result<T, Status> {
@@ -98,6 +113,11 @@ pub fn metadata(_sess: &Sess, request: areq::Analyze) -> Result<aresp::Result, S
     Ok(match request {
         areq::Analyze::DdlParse(d) => {
             let t = ir::parse_ddl(&d.ddl_string)?;
+            // The answer depends on the session's nanosecond feature flag, and no client is
+            // proven to read the nanosecond Connect types yet.
+            if crate::types::contains_timestamp_nanos(&t) {
+                return Err(crate::unsupported("type", "nanosecond timestamp DDL type"));
+            }
             aresp::Result::DdlParse(aresp::DdlParse { parsed: Some(spark_type_from_ir(&t)) })
         }
         areq::Analyze::SparkVersion(_) => {
@@ -118,7 +138,6 @@ async fn analyze<T: Send + 'static>(
     let conf = op.conf.clone();
     let views = op.views.clone();
     let (plan, show, requests) = blocking(move || {
-        let format = conf.settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
         let (input, show) = match rel.rel_type {
             Some(pb::relation::RelType::ShowString(mut s)) => {
                 let input =
@@ -127,7 +146,7 @@ async fn analyze<T: Send + 'static>(
             }
             _ => (rel, None),
         };
-        let plan = from_proto::plan_with_default(&input, format)?;
+        let plan = decode_plan(&input, &conf.settings)?;
         let plan = resolve_views(plan, &views)?;
         let requests = sources::collect(&plan, &conf.settings);
         Ok((plan, show, requests))
@@ -757,9 +776,7 @@ async fn execute_command<F: Future<Output = Result<(), Status>>>(
             let conf = op.conf.clone();
             let views = op.views.clone();
             let resolved = blocking(move || {
-                let format =
-                    conf.settings.get("spark.sql.sources.default").map_or("parquet", String::as_str);
-                let plan = from_proto::plan_with_default(&input, format)?;
+                let plan = decode_plan(&input, &conf.settings)?;
                 resolve_views(plan, &views)
             })
             .await?;
@@ -798,7 +815,8 @@ async fn execute_command<F: Future<Output = Result<(), Status>>>(
                 return Err(unsupported("command", "SQL command input"));
             };
             let query_text = sql.query.clone();
-            let stmt = blocking(move || from_sql::parse_statement(&query_text)).await?;
+            let settings = Operation::snapshot(&sess)?.conf.settings.clone();
+            let stmt = blocking(move || with_nanos_flag(&settings, || from_sql::parse_statement(&query_text))).await?;
             match stmt {
                 ir::Statement::Query(_) => {
                     send(ResponseType::SqlCommandResult(SqlCommandResult { relation: Some(input) }))
@@ -1728,7 +1746,7 @@ pub(crate) mod tests {
         let q = "SELECT CASE WHEN offset+1=1 THEN 2 END FROM (SELECT 0 AS offset) LIMIT 1";
         assert!(numbered(run(q, &[]).unwrap_err()).message().contains("U-sql-syntax"));
         assert!(run("SET spark.sql.ansi.enabled", &[]).unwrap_err().message().contains("U-command"));
-        let ts = "SELECT TIMESTAMP '2000-01-01 00:00:00.1234567'";
+        let ts = "SELECT TIMESTAMP '2000-01-01 00:00:00.1234567891'";
         assert!(run(ts, &[]).unwrap_err().message().contains("U-timestamp-precision"));
     }
 

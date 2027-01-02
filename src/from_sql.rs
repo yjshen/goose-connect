@@ -288,6 +288,21 @@ fn check_tokens(p: &Parser) -> Result<bool, Status> {
         if is_null_seq == 3 && matches!(b.token, Token::DoubleColon) {
             return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", ["'::'".into(), String::new()]));
         }
+        // Spark's `TIMESTAMP[(p)] WITH LOCAL TIME ZONE` type; the SQL parser has no such form.
+        if let (Some(Token::Word(with)), Token::Word(local)) = (previous.map(|t| &t.token), &b.token)
+            && with.quote_style.is_none()
+            && with.keyword == K::WITH
+            && local.quote_style.is_none()
+            && local.value.eq_ignore_ascii_case("LOCAL")
+        {
+            let mut words = (i + 1..).map(|j| p.token_at(j)).filter(|t| !matches!(t.token, Token::Whitespace(_)));
+            let mut next_is = |kw: &str| {
+                matches!(words.next().map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
+            };
+            if next_is("TIME") && next_is("ZONE") {
+                return Err(crate::unsupported("sql-syntax", "TIMESTAMP WITH LOCAL TIME ZONE type"));
+            }
+        }
         is_null_seq = match &b.token {
             Token::Word(w) if w.quote_style.is_none() => match (is_null_seq, w.keyword) {
                 (_, K::IS) => 1,
@@ -1592,6 +1607,9 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
     for table in &s.from {
         input = Some(Box::new(table_with_joins(table, input)?));
     }
+    // AstBuilder visits the select list after FROM but before LATERAL VIEW and WHERE,
+    // so parse errors surface in that order.
+    let exprs = s.projection.iter().map(|item| select_item(item, &windows)).collect::<Result<Vec<_>, _>>()?;
     // WHERE or HAVING without FROM still has one input row.
     let one_row = || Plan::boxed(Node::Empty { one_row: true });
     for view in &s.lateral_views {
@@ -1610,7 +1628,6 @@ fn select(s: &sql::Select) -> Result<Plan, Status> {
         }));
     }
 
-    let exprs = s.projection.iter().map(|item| select_item(item, &windows)).collect::<Result<Vec<_>, _>>()?;
     let (group_by, group_by_all) = match &s.group_by {
         sql::GroupByExpr::All(_) => (Vec::new(), true),
         sql::GroupByExpr::Expressions(keys, mods) => {
@@ -2174,9 +2191,12 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                         data_type,
                         format: None,
                     } = node
-                        && let Some(neg_inner) = negate_numeric_or_colon_cast(inner, depth + 1)?
                     {
+                        // visitCastByColon checks the target type before the operand.
                         let to = cast_target_type(data_type)?;
+                        let Some(neg_inner) = negate_numeric_or_colon_cast(inner, depth + 1)? else {
+                            return Ok(None);
+                        };
                         return Ok(Some(Expr::Cast {
                             expr: Box::new(neg_inner),
                             to,
@@ -3302,6 +3322,19 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
         T::Time(_, _) => {
             return Err(syntax("TIME typed literal does not accept precision or time zone"));
         }
+        // SqlBaseParser `literalType` takes no precision: Spark reads the type as a function
+        // name and stops at the string.
+        T::Timestamp(Some(_), _) | T::TimestampNtz(Some(_)) => {
+            let token = match &s.value.value {
+                sql::Value::SingleQuotedString(v) => format!("'{v}'"),
+                _ => format!("\"{text}\""),
+            };
+            // An escape makes the written token differ from the value, and it is not kept.
+            if text.contains(['\'', '"', '\\']) {
+                return Err(crate::unsupported("sql-syntax", "typed timestamp literal with a precision"));
+            }
+            return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", [format!("'{token}'"), format!(": extra input '{token}'")]));
+        }
         _ => {}
     }
     let invalid = || {
@@ -3334,12 +3367,16 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
         _ => return Err(unsup(&format!("{} literal", s.data_type))),
     };
     let trimmed = crate::spark_kernels::java_trim(text);
-    if trimmed
-        .split_once('.')
-        .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 6)
-    {
-        return Err(crate::unsupported("timestamp-precision", "timestamp requires nanosecond precision"));
+    // AstBuilder.scala:4536-4555: 7 to 9 fractional digits make a nanosecond literal of that
+    // precision, which the analyzer turns back into the microsecond one when
+    // `spark.sql.timestampNanosTypes.enabled` is off. More digits raise
+    // `INVALID_TIMESTAMP_LITERAL_PRECISION` with the preview on and truncate with it off; the
+    // parser cannot tell which.
+    let digits = crate::spark_kernels::fractional_seconds_digits(text);
+    if digits > 9 {
+        return Err(crate::unsupported("timestamp-precision", "timestamp literal with more than 9 fractional digits"));
     }
+    let nanos_precision = (digits > 6).then_some(digits as u8);
     if trimmed.split_whitespace().count() > 2 {
         return Err(crate::unsupported("literal-zone", "named zone in timestamp literal"));
     }
@@ -3347,13 +3384,13 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
     if crate::spark_kernels::names_unverified_zone(text) {
         return Err(crate::unsupported("literal-zone", "timestamp literal zone ID unverified against the JDK"));
     }
-    typed_timestamp_literal(text, ntz).and_then(|l| l.ok_or_else(invalid))
+    typed_timestamp_literal(text, ntz, nanos_precision).and_then(|l| l.ok_or_else(invalid))
 }
 
 /// `stringToTimestamp` (`ntz = false`) or `stringToTimestampWithoutTimeZone` for a typed
 /// literal. `None` is an invalid literal. A literal without a zone stays a wall-clock time for
 /// the analyzer, which knows the session zone.
-fn typed_timestamp_literal(text: &str, ntz: bool) -> Result<Option<Literal>, Status> {
+fn typed_timestamp_literal(text: &str, ntz: bool, nanos_precision: Option<u8>) -> Result<Option<Literal>, Status> {
     use crate::spark_kernels::{SparkZone, ZoneConvError, days_from_civil, days_in_month_civil};
     const MICROS_PER_DAY: i128 = 86_400_000_000;
     const MAX_OFFSET_MICROS: i128 = 18 * 3_600_000_000;
@@ -3380,10 +3417,17 @@ fn typed_timestamp_literal(text: &str, ntz: bool) -> Result<Option<Literal>, Sta
         + i128::from(p.min) * 60_000_000
         + i128::from(p.sec) * 1_000_000
         + i128::from(p.micro);
+    // Nanoseconds within the micro; the digit count is the precision, so nothing is dropped.
+    let nanos = |us: i64| i128::from(us) * 1000 + i128::from(p.nanos_within_micro);
     let zone = if ntz { None } else { p.zone };
     match zone {
         None => match i64::try_from(wall) {
-            Ok(us) => Ok(Some(if ntz { Literal::TimestampNtz(us) } else { Literal::LocalTimestamp(us) })),
+            Ok(us) => Ok(Some(match (nanos_precision, ntz) {
+                (None, true) => Literal::TimestampNtz(us),
+                (None, false) => Literal::LocalTimestamp(us),
+                (Some(precision), true) => Literal::TimestampNanos { nanos: nanos(us), precision, ntz: true },
+                (Some(precision), false) => Literal::LocalTimestampNanos { nanos: nanos(us), precision },
+            })),
             Err(_) if ntz => Ok(None),
             // Beyond the range by more than any offset: no session zone brings it back.
             Err(_) if wall - MAX_OFFSET_MICROS > i128::from(i64::MAX) || wall + MAX_OFFSET_MICROS < i128::from(i64::MIN) => {
@@ -3394,7 +3438,10 @@ fn typed_timestamp_literal(text: &str, ntz: bool) -> Result<Option<Literal>, Sta
         Some(SparkZone::Iana(_)) => Err(crate::unsupported("literal-zone", "named zone in timestamp literal")),
         Some(z @ SparkZone::Fixed(_)) => {
             match z.local_to_utc_micros_checked(p.year, p.month, p.day, p.hour, p.min, p.sec, p.micro) {
-                Ok(us) => Ok(Some(Literal::Timestamp(us))),
+                Ok(us) => Ok(Some(match nanos_precision {
+                    None => Literal::Timestamp(us),
+                    Some(precision) => Literal::TimestampNanos { nanos: nanos(us), precision, ntz: false },
+                })),
                 Err(ZoneConvError::Overflow | ZoneConvError::UnsupportedIanaRange) => Ok(None),
             }
         }

@@ -1005,8 +1005,9 @@ class GoldenTest(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "true"}})
             runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "false", TIME_ZONE: "UTC"}})
+        nanos = {runner.NANOS_FLAG: "true"}
         self.assertEqual([s.settings for s in sessions],
-                         [{TIME_ZONE: SESSION_ZONE, ANSI: "true"}, {TIME_ZONE: "UTC", ANSI: "false"}])
+                         [{TIME_ZONE: SESSION_ZONE, ANSI: "true", **nanos}, {TIME_ZONE: "UTC", ANSI: "false", **nanos}])
 
 
 if __name__ == "__main__":

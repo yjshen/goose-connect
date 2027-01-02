@@ -305,6 +305,8 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "UNSUPPORTED_DATATYPE" => (Some("0A000"), "Unsupported data type <typeName>.", &["typeName"]),
         "UNSUPPORTED_TIME_PRECISION" => (Some("0A001"), "The seconds precision <precision> of the TIME data type is out of the supported range [0, 9].", &["precision"]),
         "UNSUPPORTED_TIME_TYPE" => (Some("0A000"), "The data type TIME is not supported.", &[]),
+        "INVALID_TIMESTAMP_PRECISION" => (Some("22023"), "The seconds precision <precision> of <type> is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless <type> for the standard microsecond type.", &["precision", "type"]),
+        "FEATURE_NOT_ENABLED" => (Some("56038"), "The feature <featureName> is not enabled. Consider setting the config <configKey> to <configValue> to enable this capability.", &["featureName", "configKey", "configValue"]),
         "INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION" => (Some("22006"), "Cannot support (interval '<input>' <from> to <to>) expression.", &["input", "from", "to"]),
         "INVALID_INTERVAL_FORMAT.ARITHMETIC_EXCEPTION" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Uncaught arithmetic exception while parsing '<input>'.", &["input"]),
         "INVALID_INTERVAL_FORMAT.INPUT_IS_EMPTY" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string cannot be empty.", &["input"]),

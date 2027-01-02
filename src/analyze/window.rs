@@ -669,6 +669,9 @@ impl Binder<'_> {
                     return Err(unsupported("window-call", format!("{canon} takes 1 to 4 arguments")));
                 }
                 let (val_lbl, val_expr) = self.scoped_expr(&args[0], group.as_deref_mut())?;
+                if types::contains_timestamp_nanos(&val_expr.ty) {
+                    return Err(unsupported("type", "nanosecond timestamp window function argument"));
+                }
                 if !aggregate::key_type(&val_expr.ty) && !matches!(val_expr.ty, T::Null | T::Binary) {
                     return Err(unsupported("window-call", format!("unsupported {canon} value type")));
                 }
@@ -762,6 +765,11 @@ impl Binder<'_> {
                 //   nullable = default == null || default.nullable || input.nullable
                 let ctx = &self.rules.ctx;
                 if let Some(dx) = def_expr.take() {
+                    // Refuse before the default coercion check: its rules do not model the
+                    // nanosecond types (Spark casts such a default to a STRING value, say).
+                    if types::contains_timestamp_nanos(&dx.ty) {
+                        return Err(unsupported("type", "nanosecond timestamp window function argument"));
+                    }
                     let dx = if dx.ty == val_expr.ty {
                         dx
                     } else if dx.ty == T::Null {
@@ -1028,6 +1036,10 @@ impl Binder<'_> {
                 resolved_frame = Some(frame);
             }
             _ => return Err(scalar::FuncKind::Window.reject(name)),
+        }
+        // No window function is audited over the nanosecond timestamp carrier.
+        if resolved_args.iter().any(|x| types::contains_timestamp_nanos(&x.ty)) {
+            return Err(unsupported("type", "nanosecond timestamp window function argument"));
         }
 
         if let Some((flbl, _)) = &bound_filter {

@@ -24,7 +24,8 @@ scripts/golden/compare tmp/golden.jsonl --strict --min-pass 557 --ratchet script
 
 The wrapper uses `tmp/compat/venv-4.3.0` and creates a session per query. Like
 SQLQueryTestSuite, each session sets `spark.sql.session.timeZone` to
-`America/Los_Angeles`. DATE and TIMESTAMP results are recorded as epoch days and
+`America/Los_Angeles` and enables `spark.sql.timestampNanosTypes.enabled`,
+which Spark's tests turn on by default. DATE and TIMESTAMP results are recorded as epoch days and
 microseconds and rendered in that zone. The comparator rejects timestamps observed
 in any other zone. Zone offsets come from Python's `zoneinfo` tzdb, not the JDK's,
 so far-future or rarely changed rules can differ. Valid region IDs are those in

@@ -117,6 +117,8 @@ fn default_conf() -> HashMap<String, String> {
         // so TIME queries (including Golden time.sql.out) work out of the box, while
         // explicitly setting it to "false" enforces Spark's UNSUPPORTED_TIME_TYPE gate.
         ("spark.sql.timeType.enabled", "true"),
+        // SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED: Utils.isTesting, so false in production.
+        ("spark.sql.timestampNanosTypes.enabled", "false"),
         ("spark.sql.optimizer.insertMapSortInDistinctAggregates.enabled", "true"),
         ("spark.sql.legacy.negativeIndexInArrayInsert", "false"),
         ("spark.sql.execution.pandas.structHandlingMode", "legacy"),
@@ -366,6 +368,16 @@ pub(crate) fn spark_type_from_ir(t: &ir::DataType) -> pb::DataType {
             type_variation_reference: 0,
         }),
         T::CalendarInterval => K::CalendarInterval(Default::default()),
+        // types.proto:82-83. Not reached today: the analyzer refuses a nanosecond result
+        // column and DdlParse a nanosecond type. Kept so the match stays total without a panic.
+        T::TimestampNanos { precision, ntz: true } => K::TimestampNtzNanos(dt::TimestampNtzNanos {
+            precision: Some(i32::from(*precision)),
+            type_variation_reference: 0,
+        }),
+        T::TimestampNanos { precision, ntz: false } => K::TimestampLtzNanos(dt::TimestampLtzNanos {
+            precision: Some(i32::from(*precision)),
+            type_variation_reference: 0,
+        }),
         T::Array(e, contains_null) => K::Array(Box::new(dt::Array {
             element_type: Some(Box::new(spark_type_from_ir(e))),
             contains_null: *contains_null,
@@ -662,9 +674,13 @@ mod tests {
                 ..Default::default()
             })
         };
+        // A new session reads Spark's production default of the nanosecond preview flag.
+        let nanos = || request(OpType::Get(Get { keys: vec!["spark.sql.timestampNanosTypes.enabled".into()] }));
+        assert_eq!(server.config(nanos()).await.unwrap().into_inner().pairs[0].value.as_deref(), Some("false"));
         let defaults = vec![
             "spark.sql.parquet.datetimeRebaseModeInRead".to_string(),
             "spark.sql.parquet.int96RebaseModeInRead".to_string(),
+            "spark.sql.timestampNanosTypes.enabled".to_string(),
         ];
         let mut keys = defaults.clone();
         keys.push("custom.key".into());
@@ -678,6 +694,7 @@ mod tests {
         let pairs = response.into_inner().pairs;
         assert_eq!(pairs[0].value.as_deref(), Some("CORRECTED"));
         assert_eq!(pairs[1].value.as_deref(), Some("CORRECTED"));
+        assert_eq!(pairs[2].value.as_deref(), Some("false"));
         let custom = request(OpType::Get(Get { keys: vec!["custom.key".into()] }));
         assert_eq!(server.config(custom).await.unwrap_err().code(), tonic::Code::NotFound);
     }

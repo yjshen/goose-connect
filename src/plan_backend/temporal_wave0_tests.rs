@@ -733,22 +733,37 @@ async fn wave0_proto_schema_normalization_time_cast_and_sql_aliases() {
             "DdlParse({bad_ddl}): expected {expected_err}, got {err}"
         );
     }
-    // Unsupported DDL syntax outside verified Spark grammar stays UNIMPLEMENTED [U-sql-syntax].
-    let ts_ddl_err = server
+    // Spark 4.3.0 `DataType.fromDDL("timestamp without time zone")` is TIMESTAMP_NTZ.
+    let ts_ddl = server
         .analyze_plan(Request::new(pb::AnalyzePlanRequest {
-            session_id: "wave0".into(),
+            session_id: "ddl_parse".into(),
             analyze: Some(areq::Analyze::DdlParse(areq::DdlParse {
                 ddl_string: "timestamp without time zone".into(),
             })),
             ..Default::default()
         }))
         .await
-        .unwrap_err();
-    assert_eq!(ts_ddl_err.code(), tonic::Code::Unimplemented);
+        .unwrap()
+        .into_inner();
     assert!(
-        ts_ddl_err.message().contains("[U-sql-syntax]"),
-        "DdlParse(timestamp without time zone): {ts_ddl_err}"
+        matches!(
+            ts_ddl.result,
+            Some(aresp::Result::DdlParse(aresp::DdlParse {
+                parsed: Some(pb::DataType { kind: Some(pb::data_type::Kind::TimestampNtz(_)) })
+            }))
+        ),
+        "DdlParse(timestamp without time zone): {ts_ddl:?}"
     );
+    // A nanosecond type depends on the session flag and no client reads it yet.
+    let nanos_ddl_err = server
+        .analyze_plan(Request::new(pb::AnalyzePlanRequest {
+            session_id: "ddl_parse".into(),
+            analyze: Some(areq::Analyze::DdlParse(areq::DdlParse { ddl_string: "timestamp_ntz(9)".into() })),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert!(nanos_ddl_err.message().contains("[U-type]"), "DdlParse(timestamp_ntz(9)): {nanos_ddl_err}");
 
     // 6. P2-10: TempView created while TIME enabled cannot output TIME after timeType.enabled=false
     let create_view = pb::ExecutePlanRequest {
