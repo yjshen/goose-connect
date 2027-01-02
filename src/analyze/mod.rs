@@ -988,6 +988,14 @@ fn set_column_type(
         }
         return Ok(ty);
     }
+    if (types::is_temporal_foundation(&l.ty) || types::is_temporal_foundation(&r.ty))
+        && types::common_type(&l.ty, &r.ty, ansi).is_none()
+    {
+        if matches!((&l.ty, &r.ty), (T::String, _) | (_, T::String)) {
+            return Err(unsupported("type", "temporal vs string set operation"));
+        }
+        return Err(incompatible_set_col(op, i, &l.ty, &r.ty));
+    }
     if !set_scalar(&l.ty) || !set_scalar(&r.ty) {
         return Err(unproved());
     }
@@ -3438,7 +3446,7 @@ impl Binder<'_> {
             ));
         }
         let (n0, x0) = self.scoped_expr(&args[0], group.as_deref_mut())?;
-        if matches!(x0.ty, T::Date | T::Timestamp | T::TimestampNtz) {
+        if matches!(x0.ty, T::Date | T::Timestamp | T::TimestampNtz | T::Time(..)) {
             let (n1, x1) = self.scoped_expr(&args[1], group.as_deref_mut())?;
             let (fa, fp) = Func::DateFormat.definition().extract(vec![x0, x1])?;
             let expr = Func::DateFormat.definition().bind_with(fa, fp, &self.rules.ctx)?;
@@ -3701,6 +3709,44 @@ impl Binder<'_> {
         Ok((label, expr))
     }
 
+    #[inline(never)]
+    fn bind_time_extract(
+        &mut self,
+        args: &[E],
+        group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        let E::Literal(L::String(field)) = &args[0] else {
+            return Err(unsupported("sql-expr", "extract field"));
+        };
+        let (src_name, src_expr) = self.scoped_expr(&args[1], group)?;
+        if !matches!(src_expr.ty, T::Time(..)) {
+            return Err(unsupported("sql-expr", "extract on non-TIME expression"));
+        }
+        if !self.rules.ctx.time_type_enabled {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
+        let canonical = match field.to_ascii_uppercase().as_str() {
+            "HOUR" | "H" | "HOURS" | "HR" | "HRS" => "HOUR",
+            "MINUTE" | "M" | "MIN" | "MINS" | "MINUTES" => "MINUTE",
+            "SECOND" | "S" | "SEC" | "SECONDS" | "SECS" => "SECOND",
+            _ => {
+                return Err(analysis(
+                    "INVALID_EXTRACT_FIELD",
+                    [format!("`{field}`"), format!("\"{src_name}\"")],
+                ));
+            }
+        };
+        let out = Func::TimeExtract.definition().bind_with(
+            vec![src_expr],
+            Params {
+                options: vec![("field".into(), canonical.into())],
+                ..Params::default()
+            },
+            &self.rules.ctx,
+        )?;
+        Ok((format!("extract({} FROM {src_name})", field.to_ascii_uppercase()), out))
+    }
+
     fn bind_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
@@ -3855,9 +3901,6 @@ impl Binder<'_> {
                 let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
                 let label = wall.trim_end_matches('0').trim_end_matches('.');
                 Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant.timestamp_micros()))?))
-            }
-            E::Literal(L::Time { .. }) if !self.rules.ctx.time_type_enabled => {
-                return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
             }
             E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
@@ -4068,6 +4111,9 @@ impl Binder<'_> {
                 } else {
                     args
                 };
+                if name == "$extract" && args.len() == 2 {
+                    return self.bind_time_extract(args, group);
+                }
                 if name == "$dot" && args.len() == 2 {
                     let (base_label, base_expr) = self.scoped_expr(&args[0], group.as_deref_mut())?;
                     let E::Literal(L::String(field_name)) = &args[1] else {
@@ -4198,12 +4244,24 @@ impl Binder<'_> {
                     ("+", [l, r]) => match (&args[0].ty, &args[1].ty) {
                         (T::Date, T::Byte | T::Short | T::Int) => format!("date_add({l}, {r})"),
                         (T::Byte | T::Short | T::Int, T::Date) => format!("date_add({r}, {l})"),
-                        (T::Date, T::Null) => format!("{l} + {r}"),
-                        (T::Null, T::Date) => format!("{r} + {l}"),
+                        (T::Date, T::Null) | (T::Time(..), T::Null) => format!("{l} + {r}"),
+                        (T::Null, T::Date) | (T::Null, T::Time(..)) => format!("{r} + {l}"),
                         _ => format!("({l} + {r})"),
                     },
                     ("-", [l, r]) if matches!((&args[0].ty, &args[1].ty), (T::Date, T::Byte | T::Short | T::Int)) => {
                         format!("date_sub({l}, {r})")
+                    }
+                    ("-", [l, r])
+                        if matches!(
+                            (&args[0].ty, &args[1].ty),
+                            (T::Time(..), T::Time(..))
+                                | (T::Time(..), T::Null)
+                                | (T::Null, T::Time(..))
+                                | (T::Time(..), T::String)
+                                | (T::String, T::Time(..))
+                        ) =>
+                    {
+                        format!("{l} - {r}")
                     }
                     ("-" | "*" | "/" | "%" | ">" | ">=" | "<" | "<=" | "<=>" | "<<" | ">>" | ">>>" | "&" | "|" | "^", [l, r]) => {
                         format!("({l} {name} {r})")
@@ -4254,9 +4312,10 @@ impl Binder<'_> {
                     ("assert_true", [c]) => format!("assert_true({c}, '{c}' is not true!)"),
                     (
                         "boolean" | "tinyint" | "smallint" | "int" | "bigint" | "float" | "double"
-                        | "decimal" | "string" | "date" | "timestamp" | "binary",
+                        | "decimal" | "string" | "date" | "timestamp" | "time" | "binary",
                         [a],
                     ) => a.clone(),
+                    ("try_to_time", _) => format!("try_to_time(to_time({}))", names.join(", ")),
                     ("log", [x]) => format!("LOG(E(), {x})"),
                     ("log", [b, x]) => format!("LOG({b}, {x})"),
                     ("round", [x]) => format!("round({x}, 0)"),
@@ -4546,6 +4605,7 @@ fn type_ctor_target(name: &str) -> Option<T> {
         "string" => T::String,
         "date" => T::Date,
         "timestamp" => T::Timestamp,
+        "time" => T::Time(6),
         "binary" => T::Binary,
         _ => return None,
     })
@@ -4827,6 +4887,9 @@ fn expand(
         return func.definition().bind_with(a, params, ctx);
     }
     if let Some(target) = type_ctor_target(name) {
+        if !ctx.time_type_enabled && types::contains_time(&target) {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
         if a.len() != 1 {
             return Err(plain_analysis(
                 "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -5171,9 +5234,9 @@ fn expand(
         params.options.push(("key_label".into(), key_lbl.clone()));
     }
     if canonical != name {
-        let supported = args
-            .iter()
-            .all(|x| types::is_numeric(&x.ty) || matches!(x.ty, T::String | T::Date | T::Null));
+        let supported = args.iter().all(|x| {
+            types::is_numeric(&x.ty) || matches!(x.ty, T::String | T::Date | T::Time(..) | T::Null)
+        });
         if !supported {
             return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
         }

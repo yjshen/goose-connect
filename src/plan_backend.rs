@@ -20,6 +20,8 @@ mod interval_d1_tests;
 #[cfg(test)]
 mod temporal_wave0_tests;
 #[cfg(test)]
+mod time_e1_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tpch22_tests;

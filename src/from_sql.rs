@@ -2069,8 +2069,12 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             let to = match data_type {
                 sql::DataType::DoublePrecision => DataType::Double,
                 sql::DataType::Bool => DataType::Boolean,
-                sql::DataType::Timestamp(_, sql::TimezoneInfo::WithoutTimeZone) => DataType::TimestampNtz,
-                sql::DataType::Timestamp(_, sql::TimezoneInfo::WithTimeZone) => DataType::Timestamp,
+                sql::DataType::Timestamp(None, sql::TimezoneInfo::WithoutTimeZone) => {
+                    DataType::TimestampNtz
+                }
+                sql::DataType::Timestamp(None, sql::TimezoneInfo::WithTimeZone) => {
+                    DataType::Timestamp
+                }
                 _ => ir::parse_ddl(&data_type.to_string())?,
             };
             Expr::Cast {
@@ -2147,6 +2151,9 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::GroupingSets(_) => return Err(unsup("GROUPING SETS")),
         E::Cube(_) => return Err(unsup("CUBE")),
         E::Rollup(_) => return Err(unsup("ROLLUP")),
+        E::Extract { field, expr: x, syntax: sql::ExtractSyntax::From } => {
+            call("$extract", vec![Expr::Literal(Literal::String(field.to_string())), expr(x)?])
+        }
         E::Interval(iv) => Expr::Interval(parse_interval_lit(iv)?),
         _ => return Err(crate::unsupported("sql-expr", "sql expression")),
     })
@@ -2983,6 +2990,34 @@ fn typed_literal(s: &sql::TypedString) -> Result<Literal, Status> {
         sql::Value::SingleQuotedString(v) | sql::Value::DoubleQuotedString(v) => v.as_str(),
         _ => return Err(syntax("expected a string literal")),
     };
+    match &s.data_type {
+        T::Time(None, sql::TimezoneInfo::None) => {
+            let frac_digits = crate::spark_kernels::fractional_seconds_digits(text);
+            if frac_digits > 9 {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_TIME_LITERAL_PRECISION",
+                    [crate::spark_kernels::spark_sql_string_param(text)],
+                ));
+            }
+            let Some(nanos) = crate::spark_kernels::parse_spark_time_str(text) else {
+                return Err(frontend(
+                    Parse,
+                    "INVALID_TYPED_LITERAL",
+                    [
+                        "\"TIME\"".into(),
+                        crate::spark_kernels::spark_sql_string_param(text),
+                    ],
+                ));
+            };
+            let precision = if frac_digits > 6 { frac_digits as u8 } else { 6 };
+            return Ok(Literal::Time { nanos, precision });
+        }
+        T::Time(_, _) => {
+            return Err(syntax("TIME typed literal does not accept precision or time zone"));
+        }
+        _ => {}
+    }
     let ty = match s.data_type {
         T::Date => A::Date32,
         T::Timestamp(..) | T::TimestampNtz(_) => A::Timestamp(TimeUnit::Microsecond, None),

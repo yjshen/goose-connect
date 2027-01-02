@@ -25,6 +25,7 @@ mod raise_error;
 mod random;
 mod regexp;
 mod string;
+mod time;
 mod timestamp;
 mod url;
 pub(crate) mod vec_util;
@@ -34,8 +35,9 @@ pub use agg::{SparkAggMode, SparkAggPayload, SparkFirstLastPayload};
 pub use bitwise::BitGetPayload;
 pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
-    SparkZone, parse_spark_date_str, parse_spark_decimal_str, parse_spark_int_str,
-    parse_spark_timestamp_ntz_str, parse_spark_timestamp_str, resolve_spark_zone,
+    SparkZone, ZoneConvError, is_safe_date_to_ts_day, parse_spark_date_str,
+    parse_spark_decimal_str, parse_spark_int_str, parse_spark_timestamp_ntz_str,
+    parse_spark_timestamp_str, resolve_spark_zone, safe_date_literal_to_fixed_ts_micros,
 };
 pub use complex::{
     ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload, ArrayStructExtractPayload,
@@ -43,13 +45,17 @@ pub use complex::{
     MapExtractPayload, MapSortNode, MapSortPayload, PhysTypeTag, SortArrayPayload,
     StructExtractPayload,
 };
-pub use datetime::{AnsiPayload, DatePartField, DatePartPayload, date_add_months, extract_date_part};
+pub use datetime::{
+    AnsiPayload, DatePartField, DatePartPayload, civil_from_days, date_add_months,
+    days_from_civil, extract_date_part,
+};
 #[doc(hidden)]
 pub use decimal::{
     decimal_add_sub, decimal_cast, decimal_div, decimal_int_div, decimal_mod_fold, decimal_mul,
 };
 pub use dt_format::{
     DateFormatPayload, ParseDtPatternPayload, ParseDtReturnKind, PatternError, compile_dt_pattern,
+    has_unsupported_dt_field,
 };
 pub use interval::{
     CalendarInterval, CastStrIntervalPayload, DayTimeField as KernelDtField, IntervalEndPayload,
@@ -66,6 +72,14 @@ pub use string::{
     ILikePayload, LikePayload, MaskPayload, StrLenMode, StrLenPayload, ToBinaryPayload,
     ToCharNumPayload, TrimMode, TrimPayload, spark_sql_string_param, validate_like_pattern,
     validate_number_format,
+};
+pub use time::{
+    CastStrTimePayload, CastTimeDecimalPayload, CastTimeIntPayload, CastTimeTsPayload,
+    CastTsTimePayload, MakeTimePayload, MakeTimestampDateTimePayload, TimeFormatPayload,
+    TimeFromUnit, TimeFromUnitsPayload, TimePartField, TimePartPayload, TimeToUnit,
+    TimeToUnitsPayload, ToTimePayload, format_time_nanos, format_time_sql_literal,
+    fractional_seconds_digits, parse_spark_time_str, parse_time_with_pattern,
+    time_pattern_supported, truncate_time_to_precision,
 };
 pub use timestamp::{
     MakeTimestampPayload, TimestampUnitPayload, UnixEpochPayload, UnixEpochUnit,
@@ -93,6 +107,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     random::register(builder)?;
     regexp::register(builder)?;
     string::register(builder)?;
+    time::register(builder)?;
     timestamp::register(builder)?;
     url::register(builder)?;
     vector::register(builder)?;

@@ -173,7 +173,141 @@ pub fn resolve_spark_zone(name: &str) -> Option<SparkZone> {
     Tz::from_str(mapped).ok().map(SparkZone::Iana)
 }
 
+/// Earliest year at which `chrono-tz 0.10.4` stops generating recurring DST transitions
+/// (America/Santiago ends in Sep 2099; US/Europe zones end in Nov 2099). Every year `< 2099`
+/// has complete tzdb transitions; years `>= 2099` fail closed with `U-literal-zone`.
+const IANA_TRANSITION_HORIZON_YEAR: i64 = 2099;
+
+/// Earliest year at which any IANA timezone has a transition is 1844-12-31. All years `< 1800`
+/// (including `chrono::NaiveDate::MIN` = -262143) use the exact initial LMT offset (`timespans().first`)
+/// via `i128` arithmetic, avoiding `chrono::NaiveDateTime` underflow panics.
+const IANA_PRE_TRANSITION_YEAR: i64 = 1800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneConvError {
+    Overflow,
+    UnsupportedIanaRange,
+}
+
+fn iana_lmt_offset_secs(tz: chrono_tz::Tz) -> i32 {
+    // Earliest transition across the entire IANA tzdb (chrono-tz 0.10.4) is 1844-12-31.
+    // Querying 1800-01-01 00:00:00 UTC returns the exact initial LMT offset (`timespans().first`).
+    let ref_dt = NaiveDate::from_ymd_opt(1800, 1, 1)
+        .expect("1800-01-01 valid")
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 valid");
+    tz.from_utc_datetime(&ref_dt).offset().fix().local_minus_utc()
+}
+
 impl SparkZone {
+    /// Checked local date-time to UTC epoch microseconds conversion that never silently falls back
+    /// to UTC offset 0 or a frozen post-transition DST offset for IANA zones.
+    pub fn local_to_utc_micros_checked(
+        self,
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+        micro: u32,
+    ) -> Result<i64, ZoneConvError> {
+        if !(1..=12).contains(&month)
+            || day < 1
+            || day > days_in_month_civil(year, month)
+            || hour > 23
+            || min > 59
+            || sec > 59
+            || micro > 999_999
+        {
+            return Err(ZoneConvError::Overflow);
+        }
+        let time_us = i128::from(hour) * 3_600_000_000
+            + i128::from(min) * 60_000_000
+            + i128::from(sec) * 1_000_000
+            + i128::from(micro);
+        match self {
+            SparkZone::Fixed(offset_secs) => {
+                let days = days_from_civil(year, month, day);
+                let total_us = i128::from(days) * i128::from(MICROS_PER_DAY)
+                    + time_us
+                    - i128::from(offset_secs) * i128::from(MICROS_PER_SEC);
+                i64::try_from(total_us).map_err(|_| ZoneConvError::Overflow)
+            }
+            SparkZone::Iana(tz) => {
+                if year >= IANA_TRANSITION_HORIZON_YEAR {
+                    return Err(ZoneConvError::UnsupportedIanaRange);
+                }
+                if year < IANA_PRE_TRANSITION_YEAR {
+                    // Before earliest IANA transition (1844-12-31): exact initial LMT offset
+                    // (`timespans().first`) via `i128`, safely handling NaiveDate::MIN (-262143)
+                    // and far-past years without ever risking chrono underflow panics.
+                    let lmt_offset = iana_lmt_offset_secs(tz);
+                    let days = days_from_civil(year, month, day);
+                    let total_us = i128::from(days) * i128::from(MICROS_PER_DAY)
+                        + time_us
+                        - i128::from(lmt_offset) * i128::from(MICROS_PER_SEC);
+                    return i64::try_from(total_us).map_err(|_| ZoneConvError::Overflow);
+                }
+                if let Ok(y32) = i32::try_from(year)
+                    && let Some(nd) = NaiveDate::from_ymd_opt(y32, month, day)
+                    && let Some(ndt) = nd.and_hms_micro_opt(hour, min, sec, micro)
+                {
+                    let dt = match tz.from_local_datetime(&ndt) {
+                        chrono::offset::LocalResult::Single(dt) => dt,
+                        chrono::offset::LocalResult::Ambiguous(early, _late) => early,
+                        chrono::offset::LocalResult::None => {
+                            let mut off_before = None;
+                            let mut off_after = None;
+                            for hrs in [2i64, 24, 36, 48] {
+                                if off_before.is_none()
+                                    && let Some(before) =
+                                        ndt.checked_sub_signed(chrono::Duration::hours(hrs))
+                                    && let chrono::offset::LocalResult::Single(d)
+                                    | chrono::offset::LocalResult::Ambiguous(d, _) =
+                                        tz.from_local_datetime(&before)
+                                {
+                                    off_before = Some(d.offset().fix().local_minus_utc());
+                                }
+                                if off_after.is_none()
+                                    && let Some(after) =
+                                        ndt.checked_add_signed(chrono::Duration::hours(hrs))
+                                    && let chrono::offset::LocalResult::Single(d)
+                                    | chrono::offset::LocalResult::Ambiguous(d, _) =
+                                        tz.from_local_datetime(&after)
+                                {
+                                    off_after = Some(d.offset().fix().local_minus_utc());
+                                }
+                                if off_before.is_some() && off_after.is_some() {
+                                    break;
+                                }
+                            }
+                            let (Some(ob), Some(oa)) = (off_before, off_after) else {
+                                return Err(ZoneConvError::Overflow);
+                            };
+                            let gap = i64::from(oa - ob).max(0);
+                            let Some(shifted) = ndt.checked_add_signed(chrono::Duration::seconds(gap)) else {
+                                return Err(ZoneConvError::Overflow);
+                            };
+                            match tz.from_local_datetime(&shifted) {
+                                chrono::offset::LocalResult::Single(d)
+                                | chrono::offset::LocalResult::Ambiguous(d, _) => d,
+                                chrono::offset::LocalResult::None => {
+                                    return Err(ZoneConvError::Overflow);
+                                }
+                            }
+                        }
+                    };
+                    let total_us = i128::from(dt.timestamp()) * i128::from(MICROS_PER_SEC)
+                        + i128::from(dt.timestamp_subsec_micros());
+                    i64::try_from(total_us).map_err(|_| ZoneConvError::Overflow)
+                } else {
+                    Err(ZoneConvError::UnsupportedIanaRange)
+                }
+            }
+        }
+    }
+
     /// Converts a proleptic Gregorian local date-time in `self` to UTC epoch microseconds.
     pub fn local_to_utc_micros(
         self,
@@ -202,11 +336,20 @@ impl SparkZone {
         match self {
             SparkZone::Fixed(offset_secs) => {
                 let days = days_from_civil(year, month, day);
-                let day_us = days.checked_mul(MICROS_PER_DAY)?;
-                let local_us = day_us.checked_add(time_us)?;
-                local_us.checked_sub(i64::from(offset_secs) * MICROS_PER_SEC)
+                let total_us = i128::from(days) * i128::from(MICROS_PER_DAY)
+                    + i128::from(time_us)
+                    - i128::from(offset_secs) * i128::from(MICROS_PER_SEC);
+                i64::try_from(total_us).ok()
             }
             SparkZone::Iana(tz) => {
+                if year < IANA_PRE_TRANSITION_YEAR {
+                    let lmt_offset = iana_lmt_offset_secs(tz);
+                    let days = days_from_civil(year, month, day);
+                    let total_us = i128::from(days) * i128::from(MICROS_PER_DAY)
+                        + i128::from(time_us)
+                        - i128::from(lmt_offset) * i128::from(MICROS_PER_SEC);
+                    return i64::try_from(total_us).ok();
+                }
                 let y32 = i32::try_from(year).ok()?;
                 if let Some(nd) = NaiveDate::from_ymd_opt(y32, month, day)
                     && let Some(ndt) = nd.and_hms_micro_opt(hour, min, sec, micro)
@@ -220,23 +363,23 @@ impl SparkZone {
                             let mut off_before = None;
                             let mut off_after = None;
                             for hrs in [2i64, 24, 36, 48] {
-                                if off_before.is_none() {
-                                    let before = ndt - chrono::Duration::hours(hrs);
-                                    if let chrono::offset::LocalResult::Single(d)
+                                if off_before.is_none()
+                                    && let Some(before) =
+                                        ndt.checked_sub_signed(chrono::Duration::hours(hrs))
+                                    && let chrono::offset::LocalResult::Single(d)
                                     | chrono::offset::LocalResult::Ambiguous(d, _) =
                                         tz.from_local_datetime(&before)
-                                    {
-                                        off_before = Some(d.offset().fix().local_minus_utc());
-                                    }
+                                {
+                                    off_before = Some(d.offset().fix().local_minus_utc());
                                 }
-                                if off_after.is_none() {
-                                    let after = ndt + chrono::Duration::hours(hrs);
-                                    if let chrono::offset::LocalResult::Single(d)
+                                if off_after.is_none()
+                                    && let Some(after) =
+                                        ndt.checked_add_signed(chrono::Duration::hours(hrs))
+                                    && let chrono::offset::LocalResult::Single(d)
                                     | chrono::offset::LocalResult::Ambiguous(d, _) =
                                         tz.from_local_datetime(&after)
-                                    {
-                                        off_after = Some(d.offset().fix().local_minus_utc());
-                                    }
+                                {
+                                    off_after = Some(d.offset().fix().local_minus_utc());
                                 }
                                 if off_before.is_some() && off_after.is_some() {
                                     break;
@@ -246,7 +389,7 @@ impl SparkZone {
                                 return None;
                             };
                             let gap = i64::from(oa - ob).max(0);
-                            let shifted = ndt + chrono::Duration::seconds(gap);
+                            let shifted = ndt.checked_add_signed(chrono::Duration::seconds(gap))?;
                             match tz.from_local_datetime(&shifted) {
                                 chrono::offset::LocalResult::Single(d)
                                 | chrono::offset::LocalResult::Ambiguous(d, _) => d,
@@ -254,14 +397,72 @@ impl SparkZone {
                             }
                         }
                     };
-                    let secs = dt.timestamp();
-                    let sub_us = i64::from(dt.timestamp_subsec_micros());
-                    secs.checked_mul(MICROS_PER_SEC)?.checked_add(sub_us)
+                    let total_us = i128::from(dt.timestamp()) * i128::from(MICROS_PER_SEC)
+                        + i128::from(dt.timestamp_subsec_micros());
+                    i64::try_from(total_us).ok()
                 } else {
-                    // Extended year outside chrono::NaiveDate range: treat as UTC offset 0.
+                    // Extended future year outside chrono::NaiveDate range.
                     let days = days_from_civil(year, month, day);
-                    let day_us = days.checked_mul(MICROS_PER_DAY)?;
-                    day_us.checked_add(time_us)
+                    let total_us = i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time_us);
+                    i64::try_from(total_us).ok()
+                }
+            }
+        }
+    }
+
+    /// Checked UTC epoch microseconds to local `(year, month, day, hour, min, sec, micro)` that
+    /// uses `i128` for fixed offsets and rejects IANA dates beyond `chrono-tz`'s DST horizon.
+    pub fn utc_micros_to_local_checked(
+        self,
+        micros: i64,
+    ) -> Result<(i64, u32, u32, u32, u32, u32, u32), ZoneConvError> {
+        match self {
+            SparkZone::Fixed(offset_secs) => {
+                let shifted =
+                    i128::from(micros) + i128::from(offset_secs) * i128::from(MICROS_PER_SEC);
+                let secs = shifted.div_euclid(i128::from(MICROS_PER_SEC));
+                let micro = shifted.rem_euclid(i128::from(MICROS_PER_SEC)) as u32;
+                let days = secs.div_euclid(86_400) as i64;
+                let sod = secs.rem_euclid(86_400) as u32;
+                let (y, m, d) = civil_from_days(days);
+                Ok((y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, micro))
+            }
+            SparkZone::Iana(tz) => {
+                let secs = micros.div_euclid(MICROS_PER_SEC);
+                let micro = micros.rem_euclid(MICROS_PER_SEC) as u32;
+                let utc_days = secs.div_euclid(86_400);
+                let (utc_y, _, _) = civil_from_days(utc_days);
+                if utc_y > IANA_TRANSITION_HORIZON_YEAR {
+                    return Err(ZoneConvError::UnsupportedIanaRange);
+                }
+                if utc_y < IANA_PRE_TRANSITION_YEAR {
+                    let lmt_offset = iana_lmt_offset_secs(tz);
+                    let shifted =
+                        i128::from(micros) + i128::from(lmt_offset) * i128::from(MICROS_PER_SEC);
+                    let lsecs = shifted.div_euclid(i128::from(MICROS_PER_SEC));
+                    let lmicro = shifted.rem_euclid(i128::from(MICROS_PER_SEC)) as u32;
+                    let days = lsecs.div_euclid(86_400) as i64;
+                    let sod = lsecs.rem_euclid(86_400) as u32;
+                    let (y, m, d) = civil_from_days(days);
+                    return Ok((y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, lmicro));
+                }
+                if let Some(utc) = chrono::DateTime::from_timestamp(secs, micro * 1000) {
+                    let local = utc.with_timezone(&tz);
+                    let ly = i64::from(local.year());
+                    if ly >= IANA_TRANSITION_HORIZON_YEAR {
+                        return Err(ZoneConvError::UnsupportedIanaRange);
+                    }
+                    Ok((
+                        ly,
+                        local.month(),
+                        local.day(),
+                        local.hour(),
+                        local.minute(),
+                        local.second(),
+                        micro,
+                    ))
+                } else {
+                    Err(ZoneConvError::UnsupportedIanaRange)
                 }
             }
         }
@@ -271,10 +472,11 @@ impl SparkZone {
     pub fn utc_micros_to_local(self, micros: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
         match self {
             SparkZone::Fixed(offset_secs) => {
-                let shifted = micros.saturating_add(i64::from(offset_secs) * MICROS_PER_SEC);
-                let secs = shifted.div_euclid(MICROS_PER_SEC);
-                let micro = shifted.rem_euclid(MICROS_PER_SEC) as u32;
-                let days = secs.div_euclid(86_400);
+                let shifted =
+                    i128::from(micros) + i128::from(offset_secs) * i128::from(MICROS_PER_SEC);
+                let secs = shifted.div_euclid(i128::from(MICROS_PER_SEC));
+                let micro = shifted.rem_euclid(i128::from(MICROS_PER_SEC)) as u32;
+                let days = secs.div_euclid(86_400) as i64;
                 let sod = secs.rem_euclid(86_400) as u32;
                 let (y, m, d) = civil_from_days(days);
                 (y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, micro)
@@ -294,11 +496,17 @@ impl SparkZone {
                         micro,
                     )
                 } else {
-                    // Extended timestamp outside chrono::DateTime range: treat as UTC offset 0.
                     let days = secs.div_euclid(86_400);
-                    let sod = secs.rem_euclid(86_400) as u32;
-                    let (y, m, d) = civil_from_days(days);
-                    (y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, micro)
+                    let (utc_y, _, _) = civil_from_days(days);
+                    let offset = if utc_y < -262_143 { iana_lmt_offset_secs(tz) } else { 0 };
+                    let shifted =
+                        i128::from(micros) + i128::from(offset) * i128::from(MICROS_PER_SEC);
+                    let lsecs = shifted.div_euclid(i128::from(MICROS_PER_SEC));
+                    let lmicro = shifted.rem_euclid(i128::from(MICROS_PER_SEC)) as u32;
+                    let ldays = lsecs.div_euclid(86_400) as i64;
+                    let sod = lsecs.rem_euclid(86_400) as u32;
+                    let (y, m, d) = civil_from_days(ldays);
+                    (y, m, d, sod / 3600, (sod / 60) % 60, sod % 60, lmicro)
                 }
             }
         }
@@ -317,6 +525,32 @@ impl SparkZone {
     pub fn utc_micros_to_days(self, micros: i64) -> i32 {
         let (y, m, d, _, _, _, _) = self.utc_micros_to_local(micros);
         days_from_civil(y, m, d) as i32
+    }
+
+    /// Checked conversion of TIMESTAMP_NTZ wall-clock micros <-> TIMESTAMP_LTZ UTC micros,
+    /// using `i128` for fixed offsets and rejecting IANA dates past `chrono-tz`'s DST horizon.
+    pub fn convert_ntz_ltz_checked(self, micros: i64, to_ntz: bool) -> Result<i64, ZoneConvError> {
+        match self {
+            SparkZone::Fixed(0) => Ok(micros),
+            SparkZone::Fixed(off) => {
+                let delta = i128::from(off) * i128::from(MICROS_PER_SEC);
+                let out = if to_ntz {
+                    i128::from(micros) + delta
+                } else {
+                    i128::from(micros) - delta
+                };
+                i64::try_from(out).map_err(|_| ZoneConvError::Overflow)
+            }
+            SparkZone::Iana(_) => {
+                if to_ntz {
+                    let (y, m, d, h, min, s, us) = self.utc_micros_to_local_checked(micros)?;
+                    SparkZone::Fixed(0).local_to_utc_micros_checked(y, m, d, h, min, s, us)
+                } else {
+                    let (y, m, d, h, min, s, us) = SparkZone::Fixed(0).utc_micros_to_local(micros);
+                    self.local_to_utc_micros_checked(y, m, d, h, min, s, us)
+                }
+            }
+        }
     }
 
     /// Converts TIMESTAMP_NTZ wall-clock micros <-> TIMESTAMP_LTZ UTC micros.
@@ -1737,10 +1971,57 @@ impl UdfState for SparkCastBoolToStrState {
 // 7. spark.cast_date_to_timestamp@1
 // ---------------------------------------------------------------------------
 
+/// Inclusive day range `[-106_751_990, 106_751_990]` where `days * 86_400_000_000 ± 18h` cannot
+/// overflow `i64` microseconds under any valid fixed or IANA timezone offset.
+pub const SAFE_DATE_TO_TS_MIN_DAY: i32 = -106_751_990;
+pub const SAFE_DATE_TO_TS_MAX_DAY: i32 = 106_751_990;
+
+/// Returns `true` when `days` is guaranteed not to overflow `i64` microseconds under any valid
+/// timezone offset when converted from `DATE` to `TIMESTAMP` or `TIMESTAMP_NTZ`.
+#[inline]
+pub fn is_safe_date_to_ts_day(days: i32) -> bool {
+    (SAFE_DATE_TO_TS_MIN_DAY..=SAFE_DATE_TO_TS_MAX_DAY).contains(&days)
+}
+
+/// Evaluates an in-range `DATE` literal to `TIMESTAMP` / `TIMESTAMP_NTZ` microseconds when the
+/// target uses a fixed offset (or NTZ), returning `None` for out-of-range days or IANA zones.
+pub fn safe_date_literal_to_fixed_ts_micros(days: i32, tz: &str, ntz: bool) -> Option<i64> {
+    if !is_safe_date_to_ts_day(days) {
+        return None;
+    }
+    let zone = if ntz {
+        SparkZone::Fixed(0)
+    } else {
+        match resolve_spark_zone(tz)? {
+            z @ SparkZone::Fixed(_) => z,
+            SparkZone::Iana(_) => return None,
+        }
+    };
+    let (y, mo, d) = civil_from_days(i64::from(days));
+    zone.local_to_utc_micros_checked(y, mo, d, 0, 0, 0, 0).ok()
+}
+
+fn iana_horizon_udf_error() -> UdfError {
+    UdfValueError::Structured {
+        code: ErrorCode::UserError,
+        message: "UNIMPLEMENTED [U-literal-zone]: IANA timezone date outside supported transition horizon"
+            .into(),
+        detail: UserErrorDetail {
+            error_class: "U-literal-zone".into(),
+            sqlstate: None,
+            exception_kind: None,
+            parameters: Vec::new(),
+        },
+    }
+    .into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CastDateTsPayload {
     pub tz: String,
     pub ntz: bool,
+    #[serde(default)]
+    pub try_mode: bool,
 }
 
 impl CastDateTsPayload {
@@ -1787,26 +2068,32 @@ impl ScalarUdf for SparkCastDateToTimestampUdf {
         let facts = UdfFacts {
             return_type: DataType::TimestampMicros,
             volatility: Volatility::Immutable,
-            fallibility: Fallibility::Infallible,
-            nullable: false,
+            fallibility: if cfg.try_mode && matches!(zone, SparkZone::Fixed(_)) {
+                Fallibility::Infallible
+            } else {
+                Fallibility::Fallible
+            },
+            nullable: cfg.try_mode,
             null_handling: NullHandling::Strict,
         };
-        Ok((facts, Arc::new(SparkCastDateToTimestampBound { zone })))
+        Ok((facts, Arc::new(SparkCastDateToTimestampBound { zone, try_mode: cfg.try_mode })))
     }
 }
 
 struct SparkCastDateToTimestampBound {
     zone: SparkZone,
+    try_mode: bool,
 }
 
 impl BoundUdf for SparkCastDateToTimestampBound {
     fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
-        Ok(Box::new(SparkCastDateToTimestampState { zone: self.zone }))
+        Ok(Box::new(SparkCastDateToTimestampState { zone: self.zone, try_mode: self.try_mode }))
     }
 }
 
 struct SparkCastDateToTimestampState {
     zone: SparkZone,
+    try_mode: bool,
 }
 
 impl UdfState for SparkCastDateToTimestampState {
@@ -1823,9 +2110,15 @@ impl UdfState for SparkCastDateToTimestampState {
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
             }
-            match self.zone.days_to_utc_micros(values[i]) {
-                Some(us) => out.push(us),
-                None => {
+            let (y, mo, d) = civil_from_days(i64::from(values[i]));
+            match self.zone.local_to_utc_micros_checked(y, mo, d, 0, 0, 0, 0) {
+                Ok(us) => out.push(us),
+                Err(ZoneConvError::UnsupportedIanaRange) => return Err(iana_horizon_udf_error()),
+                Err(ZoneConvError::Overflow) if self.try_mode => {
+                    out.push(0);
+                    nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                }
+                Err(ZoneConvError::Overflow) => {
                     let spark = SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::DateTime)
                         .error(vec!["cast date to timestamp".into()]);
                     return Err(UdfValueError::Structured {
@@ -1861,6 +2154,8 @@ impl UdfState for SparkCastDateToTimestampState {
 pub struct CastTsTzPayload {
     pub tz: String,
     pub to_ntz: bool,
+    #[serde(default)]
+    pub try_mode: bool,
 }
 
 impl CastTsTzPayload {
@@ -1900,20 +2195,33 @@ impl ScalarUdf for SparkCastTsTzConvertUdf {
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
             UdfError::Fatal(UdfFatalError::InvalidPayload(format!("unknown zone {}", cfg.tz)))
         })?;
+        let is_utc = matches!(zone, SparkZone::Fixed(0));
         let facts = UdfFacts {
             return_type: DataType::TimestampMicros,
             volatility: Volatility::Immutable,
-            fallibility: Fallibility::Fallible,
-            nullable: false,
+            fallibility: if is_utc || (cfg.try_mode && matches!(zone, SparkZone::Fixed(_))) {
+                Fallibility::Infallible
+            } else {
+                Fallibility::Fallible
+            },
+            nullable: cfg.try_mode && !is_utc,
             null_handling: NullHandling::Strict,
         };
-        Ok((facts, Arc::new(SparkCastTsTzConvertBound { zone, to_ntz: cfg.to_ntz })))
+        Ok((
+            facts,
+            Arc::new(SparkCastTsTzConvertBound {
+                zone,
+                to_ntz: cfg.to_ntz,
+                try_mode: cfg.try_mode && !is_utc,
+            }),
+        ))
     }
 }
 
 struct SparkCastTsTzConvertBound {
     zone: SparkZone,
     to_ntz: bool,
+    try_mode: bool,
 }
 
 impl BoundUdf for SparkCastTsTzConvertBound {
@@ -1921,6 +2229,7 @@ impl BoundUdf for SparkCastTsTzConvertBound {
         Ok(Box::new(SparkCastTsTzConvertState {
             zone: self.zone,
             to_ntz: self.to_ntz,
+            try_mode: self.try_mode,
         }))
     }
 }
@@ -1928,6 +2237,7 @@ impl BoundUdf for SparkCastTsTzConvertBound {
 struct SparkCastTsTzConvertState {
     zone: SparkZone,
     to_ntz: bool,
+    try_mode: bool,
 }
 
 impl UdfState for SparkCastTsTzConvertState {
@@ -1948,26 +2258,33 @@ impl UdfState for SparkCastTsTzConvertState {
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
             }
-            let Some(us) = self.zone.convert_ntz_ltz(values[i], self.to_ntz) else {
-                let spark = SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::DateTime)
-                    .error(vec!["convert timestamp timezone".into()]);
-                return Err(UdfValueError::Structured {
-                    code: ErrorCode::Overflow,
-                    message: spark.to_string(),
-                    detail: UserErrorDetail {
-                        error_class: "DATETIME_OVERFLOW".into(),
-                        sqlstate: Some("22008".into()),
-                        exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
-                        parameters: spark
-                            .params
-                            .into_iter()
-                            .map(|(k, v)| (k.into_owned(), v))
-                            .collect(),
-                    },
+            match self.zone.convert_ntz_ltz_checked(values[i], self.to_ntz) {
+                Ok(us) => out.push(us),
+                Err(ZoneConvError::UnsupportedIanaRange) => return Err(iana_horizon_udf_error()),
+                Err(ZoneConvError::Overflow) if self.try_mode => {
+                    out.push(0);
+                    nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 }
-                .into());
-            };
-            out.push(us);
+                Err(ZoneConvError::Overflow) => {
+                    let spark = SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::DateTime)
+                        .error(vec!["convert timestamp timezone".into()]);
+                    return Err(UdfValueError::Structured {
+                        code: ErrorCode::Overflow,
+                        message: spark.to_string(),
+                        detail: UserErrorDetail {
+                            error_class: "DATETIME_OVERFLOW".into(),
+                            sqlstate: Some("22008".into()),
+                            exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
+                            parameters: spark
+                                .params
+                                .into_iter()
+                                .map(|(k, v)| (k.into_owned(), v))
+                                .collect(),
+                        },
+                    }
+                    .into());
+                }
+            }
         }
         Ok(Vector::Flat(FlatVector::TimestampMicros {
             values: out.freeze(),

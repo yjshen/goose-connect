@@ -24,8 +24,8 @@ use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
 const DOCROOT: &str = "https://spark.apache.org/docs/latest";
 const LEGACY_POLICY_CONF: &str = "\"spark.sql.legacy.timeParserPolicy\"";
-const MAX_PATTERN_DEPTH: usize = 32;
-const MAX_PATTERN_LEN: usize = 4096;
+pub(super) const MAX_PATTERN_DEPTH: usize = 32;
+pub(super) const MAX_PATTERN_LEN: usize = 4096;
 
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
     builder.register_scalar(Arc::new(SparkParseDtPatternUdf))?;
@@ -122,25 +122,23 @@ impl PatternError {
     }
 }
 
-/// Checks whether Java's legacy `SimpleDateFormat` would accept `pattern`.
+/// Checks whether Java's legacy `SimpleDateFormat` would accept `pattern` in O(N) time and O(1) space.
 fn accepted_by_simple_date_format(pattern: &str) -> bool {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
+    let mut it = pattern.chars().peekable();
     let mut in_quote = false;
-    while i < chars.len() {
-        let ch = chars[i];
+    while let Some(ch) = it.next() {
         if ch == '\'' {
-            if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                i += 2;
+            if it.peek() == Some(&'\'') {
+                it.next();
                 continue;
             }
             in_quote = !in_quote;
-            i += 1;
             continue;
         }
         if !in_quote && ch.is_ascii_alphabetic() {
-            let mut run = 1;
-            while i + run < chars.len() && chars[i + run] == ch {
+            let mut run = 1usize;
+            while it.peek() == Some(&ch) {
+                it.next();
                 run += 1;
             }
             let ok = match ch {
@@ -152,9 +150,6 @@ fn accepted_by_simple_date_format(pattern: &str) -> bool {
             if !ok {
                 return false;
             }
-            i += run;
-        } else {
-            i += 1;
         }
     }
     !in_quote
@@ -398,6 +393,7 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
                     'M' | 'L' => run <= 4,
                     'd' => run <= 2,
                     'D' => run <= 3,
+                    'g' => run <= 19,
                     'E' => run <= 4,
                     'F' => run == 1,
                     'q' | 'Q' => run <= 4,
@@ -408,6 +404,11 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
                         *has_zone = true;
                         *has_zone_name = true;
                         run <= 4
+                    }
+                    'v' => {
+                        *has_zone = true;
+                        *has_zone_name = true;
+                        run == 1 || run == 4
                     }
                     'Z' => {
                         *has_zone = true;
@@ -463,6 +464,20 @@ pub fn compile_dt_pattern(pattern: &str, is_parsing: bool) -> Result<CompiledPat
         &mut has_zone_name,
     )?;
     Ok(CompiledPattern { elems, has_zone, has_zone_name })
+}
+
+/// Returns true if `compiled` contains valid JDK 17 pattern fields (`'g'` Modified Julian Day or
+/// `'v'` generic non-location time zone) that are recognized by Java `DateTimeFormatter` but not
+/// yet implemented by our datetime parser/formatter, so callers fail closed with `U-datetime-pattern`.
+pub fn has_unsupported_dt_field(compiled: &CompiledPattern) -> bool {
+    fn walk(elems: &[PatternElem]) -> bool {
+        elems.iter().any(|e| match e {
+            PatternElem::Field('g' | 'v', _) => true,
+            PatternElem::Optional(inner) => walk(inner),
+            _ => false,
+        })
+    }
+    walk(&compiled.elems)
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +785,7 @@ fn parse_zone_token(ch: char, len: usize, bytes: &[u8], pos: &mut usize) -> Opti
 /// Decodes a single UTF-8 scalar value starting at `bytes[cur]` in O(1) time without scanning
 /// the rest of the slice.
 #[inline]
-fn next_utf8_char(bytes: &[u8], cur: usize) -> Option<(char, usize)> {
+pub(super) fn next_utf8_char(bytes: &[u8], cur: usize) -> Option<(char, usize)> {
     let first = *bytes.get(cur)?;
     if first < 0x80 {
         return Some((first as char, 1));
@@ -842,7 +857,7 @@ fn java_char_to_lower(c: char) -> char {
 /// `Character.toLowerCase`, matching `'K'` == `'K'` while rejecting multi-char ligature collisions
 /// such as U+FB05 `'ﬅ'` vs U+FB06 `'ﬆ'`).
 #[inline]
-fn char_eq_java_ci(a: char, b: char) -> bool {
+pub(super) fn char_eq_java_ci(a: char, b: char) -> bool {
     a == b
         || java_char_to_upper(a) == java_char_to_upper(b)
         || java_char_to_lower(a) == java_char_to_lower(b)
@@ -1448,6 +1463,11 @@ impl ScalarUdf for SparkParseDtPatternUdf {
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
         let compiled = compile_dt_pattern(&cfg.pattern, true)
             .map_err(|_| UdfError::Fatal(UdfFatalError::InvalidPayload("invalid pattern".into())))?;
+        if has_unsupported_dt_field(&compiled) {
+            return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
+                "unsupported datetime pattern field".into(),
+            )));
+        }
         let zone = resolve_spark_zone(&cfg.tz).ok_or_else(|| {
             UdfError::Fatal(UdfFatalError::InvalidPayload(format!("unknown zone {}", cfg.tz)))
         })?;
@@ -1524,7 +1544,7 @@ fn cannot_parse_ts_error(msg: String, func: &str) -> UdfValueError {
     }
 }
 
-fn plain_arith_overflow_error() -> UdfValueError {
+pub(super) fn plain_arith_overflow_error() -> UdfValueError {
     UdfValueError::Structured {
         code: ErrorCode::Overflow,
         message: "long overflow".into(),
@@ -1684,9 +1704,9 @@ impl ScalarUdf for SparkDateFormatUdf {
             Err(err)
         } else {
             let c = compile_dt_pattern(&cfg.pattern, false);
-            if c.as_ref().is_ok_and(|pat| pat.has_zone) {
+            if c.as_ref().is_ok_and(|pat| pat.has_zone || has_unsupported_dt_field(pat)) {
                 return Err(UdfError::Fatal(UdfFatalError::InvalidPayload(
-                    "date_format does not support timezone pattern specifiers".into(),
+                    "date_format does not support timezone or unsupported pattern specifiers".into(),
                 )));
             }
             c

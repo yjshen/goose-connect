@@ -169,6 +169,21 @@ pub enum Func {
     MakeDtInterval,
     Greatest,
     Least,
+    MakeTime,
+    TimeTrunc,
+    TimeDiff,
+    TimeFromSeconds,
+    TimeFromMillis,
+    TimeFromMicros,
+    TimeToSeconds,
+    TimeToMillis,
+    TimeToMicros,
+    ToTime,
+    TryToTime,
+    Minute,
+    Second,
+    TimeExtract,
+    SubtractTimes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,6 +415,7 @@ const fn scalar(
             Func::UnixTimestamp | Func::MakeYmInterval => (0, 2),
             Func::MakeDtInterval => (0, 4),
             Func::MakeTimestamp | Func::TryMakeTimestamp => (1, 7),
+            Func::ToTime | Func::TryToTime => (0, usize::MAX),
             _ => (arity, arity),
         },
         aliases: match id {
@@ -592,6 +608,21 @@ const fn scalar(
                 | Func::TryToTimestamp
                 | Func::ToUnixTimestamp
                 | Func::DateFormat
+                | Func::MakeTime
+                | Func::TimeTrunc
+                | Func::TimeDiff
+                | Func::TimeFromSeconds
+                | Func::TimeFromMillis
+                | Func::TimeFromMicros
+                | Func::TimeToSeconds
+                | Func::TimeToMillis
+                | Func::TimeToMicros
+                | Func::ToTime
+                | Func::TryToTime
+                | Func::Minute
+                | Func::Second
+                | Func::TimeExtract
+                | Func::SubtractTimes
                 | Func::RegexpExtract
                 | Func::RegexpReplace
                 | Func::RegexpLike
@@ -729,6 +760,84 @@ const TABLE: &[FuncDef] = {
         scalar(bind_concat_ws, F::ConcatWs, "concat_ws", 1, false, Always, Never, &[]),
         scalar(bind_to_date, F::ToDate, "to_date", 1, true, Always, Bound, &[("CANNOT_PARSE_TIMESTAMP", Ex::DateTime)]),
         scalar(bind_hour, F::Hour, "hour", 1, true, Always, Never, &[]),
+        scalar(bind_time_part_fn, F::Minute, "minute", 1, true, Always, Never, &[]),
+        scalar(bind_time_part_fn, F::Second, "second", 1, true, Always, Never, &[]),
+        scalar(bind_time_extract, F::TimeExtract, "$time_extract", 1, true, Always, Never, &[]),
+        scalar(bind_subtract_times, F::SubtractTimes, "$subtract_times", 2, true, StrictRight, Never, &[]),
+        scalar(
+            bind_make_time,
+            F::MakeTime,
+            "make_time",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime)],
+        ),
+        scalar(
+            bind_time_trunc,
+            F::TimeTrunc,
+            "time_trunc",
+            2,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.TIME_UNIT", Ex::SparkIllegalArgument)],
+        ),
+        scalar(
+            bind_time_diff,
+            F::TimeDiff,
+            "time_diff",
+            3,
+            true,
+            StrictRight,
+            Bound,
+            &[("INVALID_PARAMETER_VALUE.TIME_UNIT", Ex::SparkIllegalArgument)],
+        ),
+        scalar(
+            bind_time_from_units,
+            F::TimeFromSeconds,
+            "time_from_seconds",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime)],
+        ),
+        scalar(
+            bind_time_from_units,
+            F::TimeFromMillis,
+            "time_from_millis",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime)],
+        ),
+        scalar(
+            bind_time_from_units,
+            F::TimeFromMicros,
+            "time_from_micros",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION", Ex::DateTime)],
+        ),
+        scalar(bind_time_to_units, F::TimeToSeconds, "time_to_seconds", 1, true, Always, Never, &[]),
+        scalar(bind_time_to_units, F::TimeToMillis, "time_to_millis", 1, true, Always, Never, &[]),
+        scalar(bind_time_to_units, F::TimeToMicros, "time_to_micros", 1, true, Always, Never, &[]),
+        scalar(
+            bind_to_time,
+            F::ToTime,
+            "to_time",
+            1,
+            true,
+            StrictRight,
+            Bound,
+            &[("CANNOT_PARSE_TIME", Ex::DateTime)],
+        ),
+        scalar(bind_to_time, F::TryToTime, "try_to_time", 1, true, StrictRight, Bound, &[]),
         scalar(bind_date_add, F::DateAdd, "date_add", 2, true, StrictRight, Never, &[]),
         scalar(bind_date_add, F::DateSub, "date_sub", 2, true, StrictRight, Never, &[]),
         scalar(
@@ -998,7 +1107,7 @@ const TABLE: &[FuncDef] = {
                 ("INVALID_FRACTION_OF_SECOND", Ex::DateTime),
             ],
         ),
-        scalar(bind_make_timestamp, F::TryMakeTimestamp, "try_make_timestamp", 1, true, StrictRight, Never, &[]),
+        scalar(bind_make_timestamp, F::TryMakeTimestamp, "try_make_timestamp", 1, true, StrictRight, Bound, &[]),
         scalar(
             bind_make_ym_interval,
             F::MakeYmInterval,
@@ -1975,9 +2084,11 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
     }
     if types::is_temporal_foundation(&x.ty) || types::is_temporal_foundation(t) {
-        if matches!((&x.ty, t), (T::Time(_), T::Time(_))) {
-            let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
-            return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
+        if !ctx.time_type_enabled && types::contains_time(t) {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
+        if matches!(&x.ty, T::Time(_)) || matches!(t, T::Time(_)) {
+            return bind_time_cast(x, t, params, mode, ctx);
         }
         // ANSI INTERVAL casts: same-family qualifier cast (with endField truncation),
         // interval -> string (ANSI style), string -> interval (Spark Cast.scala:1097-1135).
@@ -2209,6 +2320,19 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
             if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
                 return Ok(Expr::null(t.clone()));
             }
+            let safe_date_lit = matches!(
+                x.kind,
+                Kind::Lit(Literal::Date(d)) if crate::spark_kernels::is_safe_date_to_ts_day(d)
+            );
+            let can_overflow = !safe_date_lit;
+            let iana_horizon = *t == T::Timestamp
+                && matches!(
+                    crate::spark_kernels::resolve_spark_zone(&ctx.tz),
+                    Some(crate::spark_kernels::SparkZone::Iana(_))
+                );
+            let nullable = x.nullable || (mode == Mode::Try && can_overflow);
+            let can_fail_overflow = can_overflow && mode != Mode::Try;
+            let fallible = can_fail_overflow || iana_horizon;
             return Func::Cast.definition().finish(
                 vec![x],
                 params,
@@ -2216,13 +2340,22 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 nullable,
                 ctx,
                 Fn("spark_cast_date_to_timestamp", vec![Arg(0)]),
-                false,
+                fallible,
             );
         }
         (T::Timestamp, T::TimestampNtz) | (T::TimestampNtz, T::Timestamp) => {
             if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
                 return Ok(Expr::null(t.clone()));
             }
+            let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz);
+            let is_utc = matches!(zone, Some(crate::spark_kernels::SparkZone::Fixed(0)));
+            let try_mode = mode == Mode::Try && !is_utc;
+            let nullable = x.nullable || try_mode;
+            let fallible = if is_utc {
+                false
+            } else {
+                !try_mode || matches!(zone, Some(crate::spark_kernels::SparkZone::Iana(_)))
+            };
             return Func::Cast.definition().finish(
                 vec![x],
                 params,
@@ -2230,7 +2363,7 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 nullable,
                 ctx,
                 Fn("spark_cast_ts_tz_convert", vec![Arg(0)]),
-                false,
+                fallible,
             );
         }
         (T::String, T::Date) => {
@@ -2397,6 +2530,8 @@ pub fn lookup(name: &str) -> Result<FuncDef> {
                     | Func::DateAddMonths
                     | Func::StructExtract
                     | Func::ArrayStructExtract
+                    | Func::SubtractTimes
+                    | Func::TimeExtract
             )
     }) {
         return Ok(*def);
@@ -2610,6 +2745,9 @@ impl FuncDef {
                         | Func::ToCharNum
                         | Func::SortArray
                         | Func::ArraysZip
+                        | Func::ToTime
+                        | Func::TryToTime
+                        | Func::TimeExtract
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -2935,6 +3073,134 @@ fn bind_compare(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
 fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     let (n, ansi) = (d.name, ctx.mode == Mode::Ansi);
     if types::is_temporal_foundation(&a[0].ty) || types::is_temporal_foundation(&a[1].ty) {
+        if !ctx.time_type_enabled
+            && (types::contains_time(&a[0].ty) || types::contains_time(&a[1].ty))
+        {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
+        let mode = params.mode(ctx);
+        match (n, &a[0].ty, &a[1].ty) {
+            ("-", T::Time(..), T::Time(..)) => {
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                return Func::SubtractTimes.definition().bind(a, ctx);
+            }
+            ("-", T::Time(p), T::String) | ("-", T::String, T::Time(p)) => {
+                if !ansi {
+                    // Spark StringPromotionTypeCoercion promotes STRING -> DOUBLE in Legacy mode,
+                    // which then fails Subtract type-check with BINARY_OP_DIFF_TYPES.
+                    let fmt_side = |e: &Expr| -> String {
+                        match &e.kind {
+                            Kind::Lit(Literal::Time { nanos, precision }) => format!(
+                                "TIME '{}'",
+                                crate::spark_kernels::format_time_sql_literal(*nanos, *precision)
+                            ),
+                            Kind::Lit(Literal::String(s)) => s.clone(),
+                            _ => types::spark_sql_type(&e.ty),
+                        }
+                    };
+                    let sql_expr = format!("\"({} - {})\"", fmt_side(&a[0]), fmt_side(&a[1]));
+                    let (lt, rt) = if matches!(a[0].ty, T::Time(_)) {
+                        (sql_type(&a[0].ty), "\"DOUBLE\"".into())
+                    } else {
+                        ("\"DOUBLE\"".into(), sql_type(&a[1].ty))
+                    };
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+                        [sql_expr, lt, rt],
+                    ));
+                }
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                // Spark AnsiStringPromotionTypeCoercion promotes STRING -> exact Time(p) of the other side.
+                let target_time = T::Time(*p);
+                let cast_mode = (mode == Mode::Try).then_some(Mode::Try);
+                if a[0].ty == T::String {
+                    a[0] = Func::Cast.definition().bind_with(
+                        vec![take(&mut a[0])],
+                        Params { target: Some(target_time), eval_mode: cast_mode, ..Params::default() },
+                        ctx,
+                    )?;
+                } else {
+                    a[1] = Func::Cast.definition().bind_with(
+                        vec![take(&mut a[1])],
+                        Params { target: Some(target_time), eval_mode: cast_mode, ..Params::default() },
+                        ctx,
+                    )?;
+                }
+                return Func::SubtractTimes.definition().bind(a, ctx);
+            }
+            ("-", T::Time(..), T::Null) | ("-", T::Null, T::Time(..)) => {
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                if !a[0].fallible() && !a[1].fallible() {
+                    return Ok(Expr::null(T::DayTimeInterval(
+                        crate::ir::DayTimeField::Hour,
+                        crate::ir::DayTimeField::Second,
+                    )));
+                }
+                for x in &mut a {
+                    if x.ty == T::Null {
+                        *x = cast(take(x), &T::Time(6), ctx)?;
+                    }
+                }
+                return Func::SubtractTimes.definition().bind(a, ctx);
+            }
+            ("+", T::Time(p), T::Null) | ("+", T::Null, T::Time(p)) => {
+                if mode == Mode::Try && a.iter().any(|x| x.fallible()) {
+                    return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+                }
+                let prec = (*p).max(6);
+                if !a[0].fallible() && !a[1].fallible() {
+                    return Ok(Expr::null(T::Time(prec)));
+                }
+                return Err(unsupported("type", "fallible time + null"));
+            }
+            ("-", T::Time(..), T::Timestamp | T::TimestampNtz) => {
+                let lhs_sql = match &a[0].kind {
+                    Kind::Lit(Literal::Time { nanos, precision }) => {
+                        format!("TIME '{}'", crate::spark_kernels::format_time_sql_literal(*nanos, *precision))
+                    }
+                    _ => types::spark_sql_type(&a[0].ty),
+                };
+                let fmt_ts = |tag: &str, y: i64, m: u32, d: u32, h: u32, min: u32, s: u32, us: u32| {
+                    if us == 0 {
+                        format!("{tag} '{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}'")
+                    } else {
+                        let f = format!("{us:06}");
+                        format!("{tag} '{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{}'", f.trim_end_matches('0'))
+                    }
+                };
+                let rhs_sql = match &a[1].kind {
+                    Kind::Lit(Literal::Timestamp(us)) => {
+                        let zone = crate::spark_kernels::resolve_spark_zone(&ctx.tz)
+                            .unwrap_or(crate::spark_kernels::SparkZone::Fixed(0));
+                        let (y, m, d, h, min, s, frac) = zone.utc_micros_to_local(*us);
+                        fmt_ts("TIMESTAMP", y, m, d, h, min, s, frac)
+                    }
+                    Kind::Lit(Literal::TimestampNtz(us)) => {
+                        let (y, m, d, h, min, s, frac) =
+                            crate::spark_kernels::SparkZone::Fixed(0).utc_micros_to_local(*us);
+                        fmt_ts("TIMESTAMP_NTZ", y, m, d, h, min, s, frac)
+                    }
+                    _ => types::spark_sql_type(&a[1].ty),
+                };
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                    [
+                        format!("\"({lhs_sql} - {rhs_sql})\""),
+                        "first".into(),
+                        "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")".into(),
+                        format!("\"{lhs_sql}\""),
+                        sql_type(&a[0].ty),
+                    ],
+                ));
+            }
+            _ => {}
+        }
         let is_interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
         let is_dt_or_ts = |t: &T| matches!(t, T::Date | T::Timestamp | T::TimestampNtz);
         let is_num_or_str = |t: &T| is_numeric(t) || *t == T::String;
@@ -3508,6 +3774,12 @@ fn local_timestamp(ctx: &Ctx) -> Tpl {
 }
 
 fn bind_hour(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if matches!(a[0].ty, T::Time(..)) {
+        if !ctx.time_type_enabled {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
+        return d.finish(a, params, T::Int, true, ctx, Fn("spark_time_part", vec![Arg(0)]), false);
+    }
     // Only bind instant inputs. Other temporal coercions need their own rules.
     if a[0].ty != T::Timestamp {
         return Err(unsupported("cast-pair", "hour requires a timestamp"));
@@ -3515,6 +3787,457 @@ fn bind_hour(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr
     let nullable = a[0].nullable;
     let body = Fn("date_part", vec![text("hour"), local_timestamp(ctx)]).cast(&T::Int);
     d.finish(a, params, T::Int, nullable, ctx, body, false)
+}
+
+fn bind_time_part_fn(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if matches!(a[0].ty, T::Time(..)) {
+        if !ctx.time_type_enabled {
+            return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+        }
+        return d.finish(a, params, T::Int, true, ctx, Fn("spark_time_part", vec![Arg(0)]), false);
+    }
+    Err(unsupported("function-name", d.name))
+}
+
+fn bind_time_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    let T::Time(p) = a[0].ty else {
+        return Err(Status::internal("time_extract expected TIME"));
+    };
+    let field = params
+        .options
+        .iter()
+        .find_map(|(k, v)| (k == "field").then_some(v.as_str()))
+        .ok_or_else(|| Status::internal("missing time_extract field"))?;
+    let ret = match field {
+        "HOUR" | "MINUTE" => T::Int,
+        "SECOND" => T::Decimal(2 + p, p as i8),
+        _ => return Err(Status::internal("invalid time_extract field")),
+    };
+    d.finish(a, params, ret, true, ctx, Fn("spark_time_part", vec![Arg(0)]), false)
+}
+
+fn bind_subtract_times(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    if a.len() != 2 || !matches!(a[0].ty, T::Time(..)) || !matches!(a[1].ty, T::Time(..)) {
+        return Err(Status::internal("subtract_times expected two TIME operands"));
+    }
+    d.finish(
+        a,
+        params,
+        T::DayTimeInterval(crate::ir::DayTimeField::Hour, crate::ir::DayTimeField::Second),
+        true,
+        ctx,
+        Fn("spark_subtract_times", vec![Arg(0), Arg(1)]),
+        false,
+    )
+}
+
+#[inline(never)]
+fn bind_time_cast(x: Expr, t: &T, params: Params, mode: Mode, ctx: &Ctx) -> Result<Expr> {
+    let ansi = mode == Mode::Ansi;
+    match (&x.ty, t) {
+        (T::Time(_), T::Time(_)) => {
+            // Spark Cast.scala:773-782 + UpCastRule.scala: TIME(p1) -> TIME(p2) with
+            // p1 != p2 is not an upcast in Cast.canUpCast, so TRY_CAST is nullable.
+            let nullable = x.nullable || mode == Mode::Try;
+            Func::Cast
+                .definition()
+                .finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false)
+        }
+        (T::String, T::Time(p)) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            if let Kind::Lit(Literal::String(s)) = &x.kind
+                && let Some(nanos) = crate::spark_kernels::parse_spark_time_str(s)
+            {
+                let truncated = crate::spark_kernels::truncate_time_to_precision(nanos, *p);
+                return Ok(Expr {
+                    kind: Kind::Lit(Literal::Time { nanos: truncated, precision: *p }),
+                    ty: T::Time(*p),
+                    nullable: true,
+                });
+            }
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_str_to_time", vec![Arg(0)]),
+                ansi,
+            )
+        }
+        (T::Time(_), T::String) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            let nullable = x.nullable;
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_time_to_str", vec![Arg(0)]),
+                false,
+            )
+        }
+        (T::Time(_), T::Byte | T::Short | T::Int | T::Long) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            let can_overflow = matches!(t, T::Byte | T::Short);
+            let nullable = x.nullable || can_overflow || mode == Mode::Try;
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_time_to_int", vec![Arg(0)]),
+                ansi && can_overflow,
+            )
+        }
+        (T::Time(_), T::Decimal(..)) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                true,
+                ctx,
+                Fn("spark_cast_time_to_decimal", vec![Arg(0)]),
+                ansi,
+            )
+        }
+        (T::Time(_), T::Timestamp | T::TimestampNtz) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            let nullable = x.nullable || mode == Mode::Try;
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_time_to_ts", vec![Arg(0)]),
+                false,
+            )
+        }
+        (T::Timestamp | T::TimestampNtz, T::Time(_)) => {
+            if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+                return Ok(Expr::null(t.clone()));
+            }
+            let nullable = x.nullable || mode == Mode::Try;
+            let fallible = x.ty == T::Timestamp
+                && matches!(
+                    crate::spark_kernels::resolve_spark_zone(&ctx.tz),
+                    Some(crate::spark_kernels::SparkZone::Iana(_))
+                );
+            Func::Cast.definition().finish(
+                vec![x],
+                params,
+                t.clone(),
+                nullable,
+                ctx,
+                Fn("spark_cast_ts_to_time", vec![Arg(0)]),
+                fallible,
+            )
+        }
+        _ => {
+            let src_sql = match &x.kind {
+                Kind::Lit(Literal::Time { nanos, precision }) => format!(
+                    "TIME '{}'",
+                    crate::spark_kernels::format_time_sql_literal(*nanos, *precision)
+                ),
+                Kind::Lit(Literal::Date(days)) => {
+                    let (y, m, d) = crate::spark_kernels::civil_from_days(i64::from(*days));
+                    format!("DATE '{y:04}-{m:02}-{d:02}'")
+                }
+                Kind::Lit(Literal::Boolean(v)) => v.to_string(),
+                Kind::Lit(Literal::Byte(v)) => v.to_string(),
+                Kind::Lit(Literal::Short(v)) => v.to_string(),
+                Kind::Lit(Literal::Int(v)) => v.to_string(),
+                Kind::Lit(Literal::Long(v)) => v.to_string(),
+                Kind::Lit(Literal::Float(v)) => crate::spark_kernels::float32_name(*v),
+                Kind::Lit(Literal::Double(v)) => {
+                    crate::spark_kernels::float_name(*v, format!("{v:?}"), format!("{v:e}"))
+                }
+                _ => types::spark_sql_type(&x.ty),
+            };
+            let op = if mode == Mode::Try { "TRY_CAST" } else { "CAST" };
+            let cast_sql = format!("\"{op}({src_sql} AS {})\"", types::spark_sql_type(t));
+            Err(analysis(
+                "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                [cast_sql, sql_type(&x.ty), sql_type(t)],
+            ))
+        }
+    }
+}
+
+fn bind_make_time(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    // Spark MakeTime extends ImplicitCastInputTypes(Int, Int, Decimal(16, 6)).
+    for i in 0..2 {
+        if !(a[i].ty == T::Null || is_numeric(&a[i].ty) || a[i].ty == T::String) {
+            return Err(mismatch(d.name, &a[i], i, "INT"));
+        }
+    }
+    if !(a[2].ty == T::Null || is_numeric(&a[2].ty) || a[2].ty == T::String) {
+        return Err(mismatch(d.name, &a[2], 2, "DECIMAL(16,6)"));
+    }
+    if a.iter().any(|x| x.ty == T::Null) && a.iter().all(|x| !x.fallible()) {
+        return Ok(Expr::null(T::Time(6)));
+    }
+    for i in 0..2 {
+        if a[i].ty != T::Int {
+            a[i] = cast(take(&mut a[i]), &T::Int, ctx)?;
+        }
+    }
+    if is_fractional(&a[2].ty) {
+        if a[2].ty != T::Double {
+            a[2] = cast(take(&mut a[2]), &T::Double, ctx)?;
+        }
+    } else if a[2].ty != T::Decimal(16, 6) {
+        a[2] = cast(take(&mut a[2]), &T::Decimal(16, 6), ctx)?;
+    }
+    d.finish(
+        a,
+        params,
+        T::Time(6),
+        true,
+        ctx,
+        Fn("spark_make_time", vec![Arg(0), Arg(1), Arg(2)]),
+        true,
+    )
+}
+
+fn bind_time_trunc(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    if a[0].ty != T::Null && a[0].ty != T::String {
+        if !can_implicit_cast_to_string(&a[0].ty) {
+            return Err(mismatch(d.name, &a[0], 0, "STRING"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let ret = match a[1].ty {
+        T::Time(p) => T::Time(p),
+        T::String => {
+            a[1] = cast(take(&mut a[1]), &T::Time(6), ctx)?;
+            T::Time(6)
+        }
+        T::Timestamp | T::TimestampNtz | T::Date if ctx.mode == Mode::Ansi => {
+            a[1] = cast(take(&mut a[1]), &T::Time(6), ctx)?;
+            T::Time(6)
+        }
+        T::Null => T::Time(6),
+        _ => return Err(mismatch(d.name, &a[1], 1, "TIME")),
+    };
+    if (a[0].ty == T::Null || a[1].ty == T::Null) && a.iter().all(|x| !x.fallible()) {
+        return Ok(Expr::null(ret));
+    }
+    if a[0].ty == T::Null {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    if a[1].ty == T::Null {
+        a[1] = cast(take(&mut a[1]), &T::Time(6), ctx)?;
+    }
+    d.finish(a, params, ret, true, ctx, Fn("spark_time_trunc", vec![Arg(0), Arg(1)]), true)
+}
+
+fn bind_time_diff(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    if a[0].ty != T::Null && a[0].ty != T::String {
+        if !can_implicit_cast_to_string(&a[0].ty) {
+            return Err(mismatch(d.name, &a[0], 0, "STRING"));
+        }
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    for i in 1..=2 {
+        match a[i].ty {
+            T::Time(_) | T::Null => {}
+            T::String => {
+                a[i] = cast(take(&mut a[i]), &T::Time(6), ctx)?;
+            }
+            T::Timestamp | T::TimestampNtz | T::Date if ctx.mode == Mode::Ansi => {
+                a[i] = cast(take(&mut a[i]), &T::Time(6), ctx)?;
+            }
+            _ => return Err(mismatch(d.name, &a[i], i, "TIME")),
+        }
+    }
+    if a.iter().any(|x| x.ty == T::Null) && a.iter().all(|x| !x.fallible()) {
+        return Ok(Expr::null(T::Long));
+    }
+    if a[0].ty == T::Null {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    for i in 1..=2 {
+        if a[i].ty == T::Null {
+            a[i] = cast(take(&mut a[i]), &T::Time(6), ctx)?;
+        }
+    }
+    d.finish(
+        a,
+        params,
+        T::Long,
+        true,
+        ctx,
+        Fn("spark_time_diff", vec![Arg(0), Arg(1), Arg(2)]),
+        true,
+    )
+}
+
+fn bind_time_from_units(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    let is_seconds = d.id == Func::TimeFromSeconds;
+    // Spark TimeFromBase extends ExpectsInputTypes (not ImplicitCastInputTypes):
+    // TypeCoercionHelper.scala:654-663 replaces bare NullType (even raise_error) with typed NULL.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::Time(6)));
+    } else if is_seconds {
+        if is_integral(&a[0].ty) {
+            if a[0].ty != T::Long {
+                a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+            }
+        } else if is_fractional(&a[0].ty) {
+            if a[0].ty != T::Double {
+                a[0] = cast(take(&mut a[0]), &T::Double, ctx)?;
+            }
+        } else if !matches!(a[0].ty, T::Decimal(..)) {
+            return Err(mismatch(d.name, &a[0], 0, "NUMERIC"));
+        }
+    } else if is_integral(&a[0].ty) {
+        if a[0].ty != T::Long {
+            a[0] = cast(take(&mut a[0]), &T::Long, ctx)?;
+        }
+    } else {
+        return Err(mismatch(d.name, &a[0], 0, "INTEGRAL"));
+    }
+    d.finish(a, params, T::Time(6), true, ctx, Fn("spark_time_from_units", vec![Arg(0)]), true)
+}
+
+fn bind_time_to_units(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    let ret = if d.id == Func::TimeToSeconds { T::Decimal(14, 6) } else { T::Long };
+    // Spark TimeToBase extends ExpectsInputTypes (not ImplicitCastInputTypes):
+    // bare NullType is replaced with typed NULL before evaluation.
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(ret));
+    } else if !matches!(a[0].ty, T::Time(..)) {
+        return Err(mismatch(d.name, &a[0], 0, "TIME"));
+    }
+    let tpl = if d.id == Func::TimeToSeconds {
+        Fn("spark_time_to_seconds", vec![Arg(0)])
+    } else {
+        Fn("spark_time_to_units", vec![Arg(0)])
+    };
+    d.finish(a, params, ret, true, ctx, tpl, false)
+}
+
+fn bind_to_time(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !ctx.time_type_enabled {
+        return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    if !(1..=2).contains(&a.len()) {
+        return Err(plain_analysis(
+            "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+            [
+                format!("`{}`", d.name),
+                "[1, 2]".into(),
+                a.len().to_string(),
+                "https://spark.apache.org/docs/latest".into(),
+            ],
+        ));
+    }
+    let is_try = d.id == Func::TryToTime;
+    if !matches!(a[0].ty, T::String | T::Null) {
+        return Err(mismatch("to_time", &a[0], 0, "STRING"));
+    }
+    if a.len() == 2 && !matches!(a[1].ty, T::String | T::Null) {
+        return Err(mismatch("to_time", &a[1], 1, "STRING"));
+    }
+    // Spark ToTime extends ExpectsInputTypes (not ImplicitCastInputTypes):
+    // bare NullType in either child is replaced by typed NULL before evaluation / TryEval.
+    if a[0].ty == T::Null || (a.len() == 2 && a[1].ty == T::Null) {
+        return Ok(Expr::null(T::Time(6)));
+    }
+    // Spark TryToTime wraps ToTime in TryEval(ToTime(...)), covering fallible child expressions.
+    if is_try && a.iter().any(|x| x.fallible()) {
+        return Err(unsupported("try-eval", "subtree TRY requires recoverable engine errors"));
+    }
+    if a.len() == 2 {
+        if let Kind::Lit(Literal::String(fmt)) = &a[1].kind {
+            let fmt = fmt.clone();
+            match crate::spark_kernels::compile_dt_pattern(&fmt, true) {
+                Ok(compiled) => {
+                    if !crate::spark_kernels::time_pattern_supported(&compiled) {
+                        return Err(unsupported(
+                            "datetime-pattern",
+                            format!("unsupported to_time pattern {fmt:?}"),
+                        ));
+                    }
+                }
+                Err(crate::spark_kernels::PatternError::UnsupportedLength) => {
+                    return Err(crate::spark_kernels::PatternError::UnsupportedLength.into_status());
+                }
+                // Defer Spark invalid-pattern errors to evaluation time so branch short-circuiting
+                // (e.g., `IF(false, to_time(..., 'bad_fmt'), ...)`) matches Spark 4.3.0.
+                Err(_) => {}
+            }
+            let encoded = crate::spark_kernels::ToTimePayload {
+                pattern: Some(fmt.clone()),
+                is_try,
+            }
+            .encode()
+            .map_err(Status::internal)?;
+            if encoded.len() > 4096 {
+                return Err(unsupported(
+                    "datetime-pattern",
+                    "to_time serialized payload exceeds 4096 bytes",
+                ));
+            }
+            a.pop();
+            params.options.push(("pattern".into(), fmt));
+            return d.finish(
+                a,
+                params,
+                T::Time(6),
+                true,
+                ctx,
+                Fn("spark_to_time", vec![Arg(0)]),
+                !is_try,
+            );
+        }
+        return d.finish(
+            a,
+            params,
+            T::Time(6),
+            true,
+            ctx,
+            Fn("spark_to_time", vec![Arg(0), Arg(1)]),
+            true,
+        );
+    }
+    d.finish(a, params, T::Time(6), true, ctx, Fn("spark_to_time", vec![Arg(0)]), !is_try)
 }
 
 fn check_parse_dt_payload_size(
@@ -3561,8 +4284,8 @@ fn bind_to_date(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resu
     }
     // Validate Spark DateTimeFormatter pattern rules first (including SparkUpgradeException).
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
-    if compiled.has_zone {
-        return Err(unsupported("datetime-pattern", "to_date pattern with timezone specifier"));
+    if compiled.has_zone || crate::spark_kernels::has_unsupported_dt_field(&compiled) {
+        return Err(unsupported("datetime-pattern", "unsupported to_date pattern field"));
     }
     let ansi = ctx.mode == Mode::Ansi;
     check_parse_dt_payload_size(
@@ -3608,6 +4331,9 @@ fn bind_to_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         Some(_) => return Err(unsupported("datetime-pattern", "non-string pattern")),
     };
     let compiled = crate::spark_kernels::compile_dt_pattern(&fmt, true).map_err(|e| e.into_status())?;
+    if crate::spark_kernels::has_unsupported_dt_field(&compiled) {
+        return Err(unsupported("datetime-pattern", "unsupported to_timestamp pattern field"));
+    }
     if a[0].ty == T::Null {
         return Ok(Expr::null(T::Timestamp));
     }
@@ -3682,6 +4408,9 @@ fn bind_unix_timestamp(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &C
     if compiled.has_zone {
         return Err(unsupported("literal-zone", "unix_timestamp with timezone specifier"));
     }
+    if crate::spark_kernels::has_unsupported_dt_field(&compiled) {
+        return Err(unsupported("datetime-pattern", "unsupported unix_timestamp pattern field"));
+    }
     let ansi = ctx.mode == Mode::Ansi;
     check_parse_dt_payload_size(
         &fmt,
@@ -3706,10 +4435,42 @@ fn bind_date_format(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> 
         return Err(crate::spark_kernels::PatternError::UnsupportedLength.into_status());
     }
     if a[0].ty == T::Null {
-        return Ok(Expr::null(T::String));
+        if !a[0].fallible() {
+            return Ok(Expr::null(T::String));
+        }
+        // Cast fallible NullType via String -> Timestamp so physical Int32 -> Utf8 ->
+        // spark_cast_str_to_timestamp evaluates the child without hitting Int32 -> TimestampMicros.
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    if matches!(a[0].ty, T::Time(..)) {
+        if let Ok(ref c) = compiled
+            && !crate::spark_kernels::time_pattern_supported(c)
+        {
+            return Err(unsupported("datetime-pattern", "unsupported time date_format pattern"));
+        }
+        if compiled.is_ok() {
+            let encoded = crate::spark_kernels::TimeFormatPayload {
+                pattern: fmt.clone(),
+                err: None,
+            }
+            .encode()
+            .map_err(Status::internal)?;
+            if encoded.len() > 4096 {
+                return Err(unsupported(
+                    "datetime-pattern",
+                    "time_format serialized payload exceeds 4096 bytes",
+                ));
+            }
+        }
+        let nullable = a[0].nullable;
+        let fallible = compiled.is_err();
+        return d.finish(a, params, T::String, nullable, ctx, Fn("spark_time_format", vec![Arg(0)]), fallible);
     }
     if compiled.as_ref().is_ok_and(|c| c.has_zone) {
         return Err(unsupported("literal-zone", "date_format with timezone specifier"));
+    }
+    if compiled.as_ref().is_ok_and(crate::spark_kernels::has_unsupported_dt_field) {
+        return Err(unsupported("datetime-pattern", "unsupported date_format pattern field"));
     }
     if a[0].ty == T::String {
         a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
@@ -6727,21 +7488,54 @@ fn bind_make_timestamp(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) 
             if a[0].ty != T::Date {
                 return Err(mismatch(d.name, &a[0], 0, "DATE"));
             }
-            cast(a.remove(0), &T::Timestamp, ctx)
+            // Spark MakeTimestampFromDateTime(date) keeps a 1-arg logical signature (valid even
+            // when `spark.sql.timeType.enabled=false`) and injects midnight TIME(0) only during
+            // replacement/lowering, throwing `long overflow` on out-of-range dates for both
+            // `make_timestamp` and `try_make_timestamp`.
+            let nullable = a[0].nullable;
+            d.finish(
+                a,
+                params,
+                T::Timestamp,
+                nullable,
+                ctx,
+                Fn("spark_make_timestamp_date_time", vec![Arg(0)]),
+                true,
+            )
         }
         2 | 3 => {
-            // make_timestamp(date, time[, tz]): TIME type is not yet supported, so accept only
-            // NULL in slot 1 (returning typed NULL) and diagnose non-NULL incompatible types.
             if !matches!(a[0].ty, T::Date | T::Null) {
                 return Err(mismatch(d.name, &a[0], 0, "DATE"));
             }
-            if a[1].ty != T::Null {
+            if !matches!(a[1].ty, T::Time(..) | T::Null) {
                 return Err(mismatch(d.name, &a[1], 1, "TIME"));
             }
             if a.len() == 3 && !matches!(a[2].ty, T::String | T::Null) {
                 return Err(mismatch(d.name, &a[2], 2, "STRING"));
             }
-            Ok(Expr::null(T::Timestamp))
+            // Spark MakeTimestampFromDateTime does not extend TimeExpression and returns
+            // TIMESTAMP, so `make_timestamp(date, TIME '...')` is allowed even when
+            // `spark.sql.timeType.enabled=false`. It extends ExpectsInputTypes (not
+            // ImplicitCastInputTypes), so bare NullType is replaced with typed NULL.
+            if a.iter().any(|x| x.ty == T::Null) {
+                return Ok(Expr::null(T::Timestamp));
+            }
+            if a.len() == 3 {
+                return Err(unsupported("literal-zone", "make_timestamp explicit timezone"));
+            }
+            // Both `make_timestamp(date, time)` and `try_make_timestamp(date, time)` delegate to
+            // `MakeTimestampFromDateTime` in Spark 4.3.0, throwing `long overflow` on out-of-range
+            // dates and never producing NULL from non-null inputs.
+            let nullable = a.iter().any(|x| x.nullable);
+            d.finish(
+                a,
+                params,
+                T::Timestamp,
+                nullable,
+                ctx,
+                Fn("spark_make_timestamp_date_time", vec![Arg(0), Arg(1)]),
+                true,
+            )
         }
         6 | 7 => {
             if a.iter().any(|x| x.ty == T::Null) {

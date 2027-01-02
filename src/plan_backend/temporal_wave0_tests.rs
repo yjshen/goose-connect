@@ -685,7 +685,7 @@ async fn wave0_proto_schema_normalization_time_cast_and_sql_aliases() {
     };
     assert!(!tc_fields[2].nullable, "ANSI CAST(TIME(9) AS TIME(3)) on non-null input is non-nullable");
     assert!(tc_fields[3].nullable, "TRY_CAST(TIME(9) AS TIME(3)) on non-null input must be nullable (Cast.scala:773-782)");
-    assert!(!tc_fields[4].nullable, "TRY_CAST(TIME(3) AS TIME(6)) upcast on non-null input is non-nullable");
+    assert!(tc_fields[4].nullable, "TRY_CAST(TIME(3) AS TIME(6)) on non-null input is nullable (Cast.scala:773-782, UpCastRule)");
     let tcb = &tc_batches[0];
     assert_eq!(tcb.column(0).as_primitive::<Time64NanosecondType>().value(0), 123_456_000);
     assert_eq!(tcb.column(1).as_primitive::<Time64NanosecondType>().value(0), 123_456_789);
@@ -1270,8 +1270,8 @@ fn wave0_type_isolation_and_fail_closed_guards() {
             "[U-type]",
         ),
         (
-            "TIME - TIME (deferred to E2)",
-            pb_project(None, vec![pb_fn("-", vec![tm.clone(), tm.clone()])]),
+            "TIME + DT (deferred to E2)",
+            pb_project(None, vec![pb_fn("+", vec![tm.clone(), dt.clone()])]),
             "[U-type]",
         ),
         (

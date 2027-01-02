@@ -44,6 +44,7 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
         (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
         (T::Time(p1), T::Time(p2)) => p1 <= p2,
+        (T::Time(..), T::String) => true,
         (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), _) => false,
         (T::Array(a, n), T::Array(b, m)) => (!n || *m) && can_upcast(a, b),
         (T::Map(k, a, n), T::Map(l, b, m)) => (!n || *m) && can_upcast(k, l) && can_upcast(a, b),
