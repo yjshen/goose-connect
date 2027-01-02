@@ -1098,7 +1098,7 @@ fn wave0_type_isolation_and_fail_closed_guards() {
     // 1. Strict Spark DATATYPE_MISMATCH (NEVER leak into integer ops!)
     for (label, expr, expected_sub) in [
         ("interval + 1", pb_fn("+", vec![ym.clone(), pb_int(1)]), "BINARY_OP_DIFF_TYPES"),
-        ("dt + 1", pb_fn("+", vec![dt.clone(), pb_int(1)]), "BINARY_OP_DIFF_TYPES"),
+        ("dt + 1", pb_fn("+", vec![dt.clone(), pb_int(1)]), "UNEXPECTED_INPUT_TYPE"),
         ("YM = DT", pb_fn("==", vec![ym.clone(), dt.clone()]), "BINARY_OP_DIFF_TYPES"),
         ("TIME = 1", pb_fn("==", vec![tm.clone(), pb_int(1)]), "BINARY_OP_DIFF_TYPES"),
         ("TIME + 1", pb_fn("+", vec![tm.clone(), pb_int(1)]), "BINARY_OP_DIFF_TYPES"),

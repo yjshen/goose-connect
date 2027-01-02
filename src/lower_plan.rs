@@ -38,9 +38,10 @@ use crate::sources::{NativeFunction, RemoteTarget, Scan, ScanInput};
 use crate::spark_kernels::{
     AnsiPayload, ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload,
     ArrayStructExtractPayload, BRoundPayload, BarrierPayload, BitGetPayload, CaseConvertPayload,
-    CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, CeilFloorPayload,
-    CollectionSizePayload, ComplexWidenPayload, ConvPayload, CreateMapPayload, DateFormatPayload,
-    DatePartField, DatePartPayload, ILikePayload, KERNEL_VERSION, LegacyNarrowPayload, LikePayload,
+    CastDateTsPayload, CastStrDecPayload, CastStrIntervalPayload, CastStrTsPayload,
+    CastTsTzPayload, CeilFloorPayload, CollectionSizePayload, ComplexWidenPayload, ConvPayload,
+    CreateMapPayload, DateFormatPayload, DatePartField, DatePartPayload, ILikePayload,
+    IntervalEndPayload, IntervalRangePayload, KERNEL_VERSION, LegacyNarrowPayload, LikePayload,
     MakeTimestampPayload, MapExtractPayload, MapSortPayload, MaskPayload, ParseDtPatternPayload,
     ParseDtReturnKind, PhysTypeTag, RaiseErrorPayload, SPARK_NAMESPACE, SeedPayload,
     SortArrayPayload, SparkAggMode, SparkAggPayload, SparkFirstLastPayload, StrLenMode,
@@ -4106,6 +4107,74 @@ impl PlanBuilder<'_> {
                                 .map_err(Status::internal)?;
                             ("cast_legacy_narrow", p)
                         }
+                        "spark_cast_ym_to_ym" => {
+                            let T::YearMonthInterval(_, end) = *ret_ty else {
+                                return Err(Status::internal("cast_ym_to_ym non-YM ret_ty"));
+                            };
+                            let p = IntervalEndPayload { end: end as u8 }
+                                .encode()
+                                .map_err(Status::internal)?;
+                            ("cast_ym_to_ym", p)
+                        }
+                        "spark_cast_dt_to_dt" => {
+                            let T::DayTimeInterval(_, end) = *ret_ty else {
+                                return Err(Status::internal("cast_dt_to_dt non-DT ret_ty"));
+                            };
+                            let p = IntervalEndPayload { end: end as u8 }
+                                .encode()
+                                .map_err(Status::internal)?;
+                            ("cast_dt_to_dt", p)
+                        }
+                        "spark_cast_ym_to_str" => {
+                            let T::YearMonthInterval(start, end) = args[0].ty else {
+                                return Err(Status::internal("cast_ym_to_str non-YM input"));
+                            };
+                            let p = IntervalRangePayload {
+                                start: start as u8,
+                                end: end as u8,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_ym_to_str", p)
+                        }
+                        "spark_cast_dt_to_str" => {
+                            let T::DayTimeInterval(start, end) = args[0].ty else {
+                                return Err(Status::internal("cast_dt_to_str non-DT input"));
+                            };
+                            let p = IntervalRangePayload {
+                                start: start as u8,
+                                end: end as u8,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_dt_to_str", p)
+                        }
+                        "spark_cast_str_to_ym" => {
+                            let T::YearMonthInterval(start, end) = *ret_ty else {
+                                return Err(Status::internal("cast_str_to_ym non-YM ret_ty"));
+                            };
+                            let p = CastStrIntervalPayload {
+                                start: start as u8,
+                                end: end as u8,
+                                try_mode: mode == Mode::Try,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_str_to_ym", p)
+                        }
+                        "spark_cast_str_to_dt" => {
+                            let T::DayTimeInterval(start, end) = *ret_ty else {
+                                return Err(Status::internal("cast_str_to_dt non-DT ret_ty"));
+                            };
+                            let p = CastStrIntervalPayload {
+                                start: start as u8,
+                                end: end as u8,
+                                try_mode: mode == Mode::Try,
+                            }
+                            .encode()
+                            .map_err(Status::internal)?;
+                            ("cast_str_to_dt", p)
+                        }
                         _ => ("", Vec::new()),
                     };
                     if !kernel.is_empty() {
@@ -4217,6 +4286,23 @@ impl PlanBuilder<'_> {
             }
             Func::Positive => self.lower_expr(&args[0], env),
             Func::Negative => {
+                if matches!(ret_ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
+                    let child = self.lower_expr(&args[0], env)?;
+                    let kname = if matches!(ret_ty, T::YearMonthInterval(..)) {
+                        "negate_ym_interval"
+                    } else {
+                        "negate_dt_interval"
+                    };
+                    return self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: kname.into(),
+                            version: KERNEL_VERSION,
+                            payload: Vec::new(),
+                        },
+                        args: vec![child],
+                    });
+                }
                 if mode == Mode::Ansi && matches!(ret_ty, T::Byte | T::Short | T::Int | T::Long) {
                     let child = self.lower_expr(&args[0], env)?;
                     return self.push_expr(ExprNode::ExternalScalar {
@@ -5605,6 +5691,35 @@ impl PlanBuilder<'_> {
                         payload,
                     },
                     args: vec![a0, a1],
+                })
+            }
+            Func::MakeYmInterval | Func::MakeDtInterval => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let kname = if bound.def.id == Func::MakeYmInterval {
+                    "make_ym_interval"
+                } else {
+                    "make_dt_interval"
+                };
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: kname.into(),
+                        version: KERNEL_VERSION,
+                        payload: Vec::new(),
+                    },
+                    args: lowered,
+                })
+            }
+            Func::Greatest | Func::Least => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let fname = if bound.def.id == Func::Greatest { "greatest" } else { "least" };
+                self.push_expr(ExprNode::ScalarFunction {
+                    name: fname.into(),
+                    args: lowered,
                 })
             }
             Func::Coalesce => {

@@ -170,6 +170,22 @@ pub fn zero_range_step() -> Status {
     )
 }
 
+pub fn plain_arithmetic_status(msg: impl Into<String>) -> Status {
+    let classes = SparkExceptionKind::PlainArithmetic.classes();
+    status(
+        Code::Internal,
+        msg.into(),
+        ErrorInfo {
+            reason: classes[0].into(),
+            domain: "org.apache.spark".into(),
+            metadata: HashMap::from([(
+                "classes".into(),
+                serde_json::to_string(&classes).expect("class names"),
+            )]),
+        },
+    )
+}
+
 // Spark tag v4.3.0, common/utils/src/main/resources/error/error-conditions.json.
 // SQLSTATE is the subclass override or the parent's state. Cast exceptions also carry
 // ansiConfig in ExecutionErrors.scala even though the template omits it.
@@ -281,6 +297,28 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "UNSUPPORTED_TIME_PRECISION" => (Some("0A001"), "The seconds precision <precision> of the TIME data type is out of the supported range [0, 9].", &["precision"]),
         "UNSUPPORTED_TIME_TYPE" => (Some("0A000"), "The data type TIME is not supported.", &[]),
         "INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION" => (Some("22006"), "Cannot support (interval '<input>' <from> to <to>) expression.", &["input", "from", "to"]),
+        "INVALID_INTERVAL_FORMAT.ARITHMETIC_EXCEPTION" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Uncaught arithmetic exception while parsing '<input>'.", &["input"]),
+        "INVALID_INTERVAL_FORMAT.INPUT_IS_EMPTY" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string cannot be empty.", &["input"]),
+        "INVALID_INTERVAL_FORMAT.INPUT_IS_NULL" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string cannot be null.", &["input"]),
+        "INVALID_INTERVAL_FORMAT.INTERVAL_PARSING" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Error parsing interval <interval> string.", &["input", "interval"]),
+        "INVALID_INTERVAL_FORMAT.INVALID_FRACTION" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. <unit> cannot have fractional part.", &["input", "unit"]),
+        "INVALID_INTERVAL_FORMAT.INVALID_PRECISION" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval can only support nanosecond precision, <value> is out of range.", &["input", "value"]),
+        "INVALID_INTERVAL_FORMAT.INVALID_PREFIX" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Invalid interval prefix <prefix>.", &["input", "prefix"]),
+        "INVALID_INTERVAL_FORMAT.INVALID_UNIT" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Invalid unit <unit>.", &["input", "unit"]),
+        "INVALID_INTERVAL_FORMAT.INVALID_VALUE" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Invalid value <value>.", &["input", "value"]),
+        "INVALID_INTERVAL_FORMAT.MISSING_NUMBER" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Expect a number after <word> but hit EOL.", &["input", "word"]),
+        "INVALID_INTERVAL_FORMAT.MISSING_UNIT" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Expect a unit name after <word> but hit EOL.", &["input", "word"]),
+        "INVALID_INTERVAL_FORMAT.SECOND_NANO_FORMAT" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string does not match second-nano format of ss.nnnnnnnnn.", &["input"]),
+        "INVALID_INTERVAL_FORMAT.UNKNOWN_PARSING_ERROR" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Unknown error when parsing <word>.", &["input", "word"]),
+        "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string does not match <intervalStr> format of <supportedFormat> when cast to <typeName>: <input>.", &["input", "intervalStr", "supportedFormat", "typeName"]),
+        "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Interval string does not match <intervalStr> format of <supportedFormat> when cast to <typeName>: <input>. Set \"spark.sql.legacy.fromDayTimeString.enabled\" to \"true\" to restore the behavior before Spark 3.0.", &["input", "intervalStr", "supportedFormat", "typeName"]),
+        "INVALID_INTERVAL_FORMAT.UNRECOGNIZED_NUMBER" => (Some("22006"), "Error parsing '<input>' to interval. Please ensure that the value provided is in a valid format for defining an interval. You can reference the documentation for the correct format. Unrecognized number <number>.", &["input", "number"]),
+        "_LEGACY_ERROR_TEMP_0024" => (None, "Can only have a single from-to unit in the interval literal syntax.", &[]),
+        "_LEGACY_ERROR_TEMP_0026" => (None, "Can only use numbers in the interval value part for multiple unit value pairs interval form, but got invalid value: <value>.", &["value"]),
+        "_LEGACY_ERROR_TEMP_0027" => (None, "The value of from-to unit must be a string.", &[]),
+        "_LEGACY_ERROR_TEMP_0029" => (None, "Cannot mix year-month and day-time fields: <literal>.", &["literal"]),
+        "_LEGACY_ERROR_TEMP_0062" => (None, "<msg>.", &["msg"]),
+        "_LEGACY_ERROR_TEMP_0063" => (None, "<msg>.", &["msg"]),
         "DUPLICATED_CTE_NAMES" => (Some("42602"), "CTE definition can't have duplicate names: <duplicateNames>.", &["duplicateNames"]),
         "INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be integer type, but got <dataType>.", &["expr", "name", "dataType"]),
         "DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Window frame upper bound <upper> does not follow the lower bound <lower>.", &["sqlExpr", "upper", "lower"]),

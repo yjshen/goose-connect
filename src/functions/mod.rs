@@ -165,6 +165,10 @@ pub enum Func {
     ArrayInsert,
     ArraysZip,
     MapSort,
+    MakeYmInterval,
+    MakeDtInterval,
+    Greatest,
+    Least,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +358,8 @@ const fn scalar(
         arity: match id {
             Func::CaseWhen
             | Func::Coalesce
+            | Func::Greatest
+            | Func::Least
             | Func::ConcatWs
             | Func::Concat
             | Func::Array
@@ -391,7 +397,8 @@ const fn scalar(
             | Func::Locate
             | Func::SortArray => (arity, arity + 1),
             Func::Rand | Func::Randn => (0, 1),
-            Func::UnixTimestamp => (0, 2),
+            Func::UnixTimestamp | Func::MakeYmInterval => (0, 2),
+            Func::MakeDtInterval => (0, 4),
             Func::MakeTimestamp | Func::TryMakeTimestamp => (1, 7),
             _ => (arity, arity),
         },
@@ -483,6 +490,8 @@ const fn scalar(
                 | Func::IsNotNull
                 | Func::If
                 | Func::Coalesce
+                | Func::Greatest
+                | Func::Least
                 | Func::Cast
                 | Func::Abs
                 | Func::Round
@@ -575,6 +584,8 @@ const fn scalar(
                 | Func::Weekday
                 | Func::MakeTimestamp
                 | Func::TryMakeTimestamp
+                | Func::MakeYmInterval
+                | Func::MakeDtInterval
                 | Func::TimestampAdd
                 | Func::TimestampDiff
                 | Func::ToTimestamp
@@ -704,6 +715,8 @@ const TABLE: &[FuncDef] = {
         scalar(bind_test, F::IsNotNull, "isnotnull", 1, false, Always, Never, &[]),
         scalar(bind_branches, F::If, "if", 3, false, Branches, Never, &[]),
         scalar(bind_branches, F::Coalesce, "coalesce", 1, false, Coalesce, Never, &[]),
+        scalar(bind_greatest_least, F::Greatest, "greatest", 2, false, Always, Never, &[]),
+        scalar(bind_greatest_least, F::Least, "least", 2, false, Always, Never, &[]),
         scalar(bind_branches, F::CaseWhen, "when", 2, false, Branches, Never, &[]),
         scalar(bind_unary, F::Positive, "unary_plus", 1, true, Always, Never, &[]),
         scalar(bind_rand, F::Rand, "rand", 0, false, Always, Never, &[]),
@@ -986,6 +999,26 @@ const TABLE: &[FuncDef] = {
             ],
         ),
         scalar(bind_make_timestamp, F::TryMakeTimestamp, "try_make_timestamp", 1, true, StrictRight, Never, &[]),
+        scalar(
+            bind_make_ym_interval,
+            F::MakeYmInterval,
+            "make_ym_interval",
+            0,
+            true,
+            StrictRight,
+            Bound,
+            &[("INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", Ex::Arithmetic)],
+        ),
+        scalar(
+            bind_make_dt_interval,
+            F::MakeDtInterval,
+            "make_dt_interval",
+            0,
+            true,
+            StrictRight,
+            Bound,
+            &[("INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", Ex::Arithmetic)],
+        ),
         scalar(
             bind_timestamp_add,
             F::TimestampAdd,
@@ -1617,13 +1650,16 @@ impl FuncDef {
         let fallible = match self.failure {
             Fallibility::Never => false,
             Fallibility::AnsiIntegral => {
-                mode == Mode::Ansi
-                    && (is_integral(&ty)
-                        || (matches!(self.id, Func::Add | Func::Sub | Func::Mul)
-                            && matches!(ty, T::Decimal(38, _))
-                            && !(self.id == Func::Mul
-                                && args.len() == 2
-                                && matches!(ty, T::Decimal(38, s) if proven_decimal_mul(&args[0], &args[1], 38, s)))))
+                (self.id == Func::Negative
+                    && matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                    && checked_cast)
+                    || (mode == Mode::Ansi
+                        && (is_integral(&ty)
+                            || (matches!(self.id, Func::Add | Func::Sub | Func::Mul)
+                                && matches!(ty, T::Decimal(38, _))
+                                && !(self.id == Func::Mul
+                                    && args.len() == 2
+                                    && matches!(ty, T::Decimal(38, s) if proven_decimal_mul(&args[0], &args[1], 38, s))))))
             }
             Fallibility::AnsiDivision => {
                 // Spark Decimal.% (`Decimal.scala:557-565`) uses `BigDecimal.remainder(MathContext(39))`,
@@ -1939,15 +1975,101 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
     }
     if types::is_temporal_foundation(&x.ty) || types::is_temporal_foundation(t) {
-        if matches!((&x.ty, t), (T::Time(_), T::Time(_)))
-            || (types::is_temporal_foundation(&x.ty)
-                && types::is_temporal_foundation(t)
-                && types::can_upcast(&x.ty, t))
-        {
+        if matches!((&x.ty, t), (T::Time(_), T::Time(_))) {
             let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
             return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
         }
-        return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
+        // ANSI INTERVAL casts: same-family qualifier cast (with endField truncation),
+        // interval -> string (ANSI style), string -> interval (Spark Cast.scala:1097-1135).
+        match (&x.ty, t) {
+            (T::YearMonthInterval(_, e1), T::YearMonthInterval(_, e2)) => {
+                let body = if e2 < e1 {
+                    Fn("spark_cast_ym_to_ym", vec![Arg(0)])
+                } else {
+                    Arg(0)
+                };
+                let nullable = x.nullable;
+                return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, false);
+            }
+            (T::DayTimeInterval(_, e1), T::DayTimeInterval(_, e2)) => {
+                let body = if e2 < e1 {
+                    Fn("spark_cast_dt_to_dt", vec![Arg(0)])
+                } else {
+                    Arg(0)
+                };
+                let nullable = x.nullable;
+                return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, false);
+            }
+            (T::YearMonthInterval(..), T::String) => {
+                let nullable = x.nullable;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    nullable,
+                    ctx,
+                    Fn("spark_cast_ym_to_str", vec![Arg(0)]),
+                    false,
+                );
+            }
+            (T::DayTimeInterval(..), T::String) => {
+                let nullable = x.nullable;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    nullable,
+                    ctx,
+                    Fn("spark_cast_dt_to_str", vec![Arg(0)]),
+                    false,
+                );
+            }
+            (T::String, T::YearMonthInterval(..)) => {
+                let fallible = mode != Mode::Try;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    true,
+                    ctx,
+                    Fn("spark_cast_str_to_ym", vec![Arg(0)]),
+                    fallible,
+                );
+            }
+            (T::String, T::DayTimeInterval(..)) => {
+                let fallible = mode != Mode::Try;
+                return Func::Cast.definition().finish(
+                    vec![x],
+                    params,
+                    t.clone(),
+                    true,
+                    ctx,
+                    Fn("spark_cast_str_to_dt", vec![Arg(0)]),
+                    fallible,
+                );
+            }
+            // Integral/Decimal <-> ANSI interval casts are valid in Spark (deferred to Batch D2).
+            (T::YearMonthInterval(..) | T::DayTimeInterval(..), dst)
+                if is_integral(dst) || matches!(dst, T::Decimal(..)) =>
+            {
+                return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
+            }
+            (src, T::YearMonthInterval(..) | T::DayTimeInterval(..))
+                if is_integral(src) || matches!(src, T::Decimal(..)) =>
+            {
+                return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty)));
+            }
+            // All other casts involving ANSI intervals (e.g. YM <-> DT, interval <-> Boolean/Date/Timestamp/Float/Double/Binary)
+            // are disallowed in Spark in both ANSI and Legacy modes.
+            (T::YearMonthInterval(..) | T::DayTimeInterval(..), _)
+            | (_, T::YearMonthInterval(..) | T::DayTimeInterval(..)) => {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                    ["CAST".into(), sql_type(&x.ty), sql_type(t)],
+                ));
+            }
+            _ => return Err(unsupported("type", format!("cast {:?} to {t:?}", x.ty))),
+        }
     }
     // A canonical ISO date literal has no time zone or parsing ambiguity.
     // Spark's string-to-date cast remains nullable even on a valid literal.
@@ -2310,6 +2432,33 @@ impl FuncDef {
                     ],
                 ));
             }
+            if matches!(self.id, Func::Greatest | Func::Least) {
+                return Err(crate::errors::plain_analysis(
+                    "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                    [
+                        format!("`{}`", self.name),
+                        "> 1".into(),
+                        args.len().to_string(),
+                        "https://spark.apache.org/docs/latest".into(),
+                    ],
+                ));
+            }
+            if matches!(self.id, Func::MakeYmInterval | Func::MakeDtInterval) {
+                let expected = if self.id == Func::MakeYmInterval {
+                    "[0, 1, 2]"
+                } else {
+                    "[0, 1, 2, 3, 4]"
+                };
+                return Err(crate::errors::plain_analysis(
+                    "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+                    [
+                        format!("`{}`", self.name),
+                        expected.into(),
+                        args.len().to_string(),
+                        "https://spark.apache.org/docs/latest".into(),
+                    ],
+                ));
+            }
             if matches!(
                 self.id,
                 Func::RaiseError
@@ -2530,25 +2679,88 @@ fn bind_branches(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
         return Err(unsupported("expansion", "conditional guard budget"));
     }
     let coalesce = d.id == Func::Coalesce;
-    if d.id == Func::CaseWhen && a.len() % 2 == 0 {
+    let is_if = d.id == Func::If;
+    let implicit_else = d.id == Func::CaseWhen && a.len() % 2 == 0;
+    if implicit_else {
         a.push(Expr::null(T::Null));
     }
     let last = a.len() - 1;
     let predicate = |i: usize| !coalesce && i < last && i % 2 == 0;
+    let ansi = ctx.mode == Mode::Ansi;
+
+    // Spark `If.checkInputDataTypes` (`conditionalExpressions.scala:76-88`) checks the
+    // predicate BEFORE branch result types, whereas `CaseWhen.checkInputDataTypes`
+    // (`conditionalExpressions.scala:191-195,211-235`) checks all branch result types BEFORE
+    // checking `WHEN` predicates.
+    if is_if && !matches!(a[0].ty, T::Boolean | T::Null) {
+        return Err(unsupported("case-predicate", "IF predicate"));
+    }
+
+    let result_types: Vec<&T> = a
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !predicate(*idx) && !(implicit_else && *idx == last))
+        .map(|(_, e)| &e.ty)
+        .collect();
+
     let mut ty = T::Null;
+    let mut pending_unimpl: Option<Status> = None;
     for (i, x) in a.iter().enumerate() {
         if predicate(i) {
-            if d.id == Func::CaseWhen && x.ty != T::Boolean {
-                return Err(mismatch("CASE condition", x, i, "BOOLEAN"));
-            }
-            // IfTypeCoercion casts a NullType predicate to Boolean below.
-            if !matches!(x.ty, T::Boolean | T::Null) {
-                return Err(unsupported("case-predicate", "IF predicate"));
-            }
-        } else {
-            ty = common_type(&ty, &x.ty, ctx.mode == Mode::Ansi)
-                .ok_or_else(|| unsupported("branch-types", "branch types"))?;
+            continue;
         }
+        match common_type(&ty, &x.ty, ansi) {
+            Some(t) => ty = t,
+            None => match types::spark_multi_type_compat(&result_types, ansi) {
+                types::SparkMultiTypeCompat::Incompatible => {
+                    // For `IF(NULL, incompat1, incompat2)`, Spark's `IfTypeCoercion` does not cast
+                    // the `VOID` predicate to `BOOLEAN` when branch types fail to merge, so
+                    // `If.checkInputDataTypes` reports `UNEXPECTED_INPUT_TYPE` on `first` (`VOID`).
+                    if is_if && a[0].ty == T::Null {
+                        return Err(mismatch("if", &a[0], 0, "BOOLEAN"));
+                    }
+                    let fn_name = if d.id == Func::CaseWhen { "casewhen" } else { d.name };
+                    let items: Vec<String> = result_types.iter().map(|t| sql_type(t)).collect();
+                    let data_type = if d.id == Func::Coalesce {
+                        format!("({})", items.join(" or "))
+                    } else {
+                        format!("[{}]", items.join(", "))
+                    };
+                    return Err(analysis(
+                        "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                        [format!("\"{fn_name}\""), format!("`{fn_name}`"), data_type],
+                    ));
+                }
+                types::SparkMultiTypeCompat::Compatible => {
+                    // Spark provably merges these result types (e.g. string promotion). Defer
+                    // `UNIMPLEMENTED` until after `CASE WHEN` predicate checks so invalid
+                    // predicates (e.g. `CASE WHEN 1 THEN 1 ELSE '1' END`) still report
+                    // `UNEXPECTED_INPUT_TYPE`.
+                    pending_unimpl = Some(unsupported("branch-types", "branch types"));
+                    break;
+                }
+                types::SparkMultiTypeCompat::Unknown => {
+                    // Compatibility is not proven: fail closed immediately so Pass 2 never masks
+                    // a possible Spark `DATA_DIFF_TYPES` with a predicate error.
+                    return Err(unsupported("branch-types", "branch types"));
+                }
+            },
+        }
+    }
+
+    // Pass 2: Validate `CASE WHEN` predicates using 0-based branch index (`i / 2`).
+    if d.id == Func::CaseWhen {
+        for (i, x) in a.iter().enumerate() {
+            if !predicate(i) {
+                continue;
+            }
+            if x.ty != T::Boolean {
+                return Err(mismatch("CASE condition", x, i / 2, "BOOLEAN"));
+            }
+        }
+    }
+    if let Some(err) = pending_unimpl {
+        return Err(err);
     }
     for (i, x) in a.iter_mut().enumerate() {
         let target = if predicate(i) { &T::Boolean } else { &ty };
@@ -2573,7 +2785,21 @@ fn bind_branches(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
 
 fn bind_unary(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     if matches!(a[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
-        return Err(unsupported("type", "interval unary arithmetic"));
+        let (ty, nullable) = (a[0].ty.clone(), a[0].nullable);
+        if d.id == Func::Positive {
+            return d.finish(a, params, ty, nullable, ctx, Arg(0), false);
+        }
+        let proven_safe = match &a[0].kind {
+            Kind::Lit(Literal::YearMonthInterval { months, .. }) => months.checked_neg().is_some(),
+            Kind::Lit(Literal::DayTimeInterval { micros, .. }) => micros.checked_neg().is_some(),
+            _ => false,
+        };
+        let kname = if matches!(ty, T::YearMonthInterval(..)) {
+            "spark_negate_ym_interval"
+        } else {
+            "spark_negate_dt_interval"
+        };
+        return d.finish(a, params, ty, nullable, ctx, Fn(kname, vec![Arg(0)]), !proven_safe);
     }
     if d.id == Func::Positive {
         if matches!(a[0].ty, T::String | T::Null) {
@@ -2711,6 +2937,7 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
     if types::is_temporal_foundation(&a[0].ty) || types::is_temporal_foundation(&a[1].ty) {
         let is_interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
         let is_dt_or_ts = |t: &T| matches!(t, T::Date | T::Timestamp | T::TimestampNtz);
+        let is_num_or_str = |t: &T| is_numeric(t) || *t == T::String;
         let valid_in_spark = match (n, &a[0].ty, &a[1].ty) {
             ("+" | "-" | "div", T::YearMonthInterval(..), T::YearMonthInterval(..))
             | ("+" | "-" | "div", T::DayTimeInterval(..), T::DayTimeInterval(..))
@@ -2719,8 +2946,11 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             | ("+", T::DayTimeInterval(..), T::Time(..)) => true,
             ("+" | "-", l, r) if is_dt_or_ts(l) && is_interval(r) => true,
             ("+", l, r) if is_interval(l) && is_dt_or_ts(r) => true,
-            ("*", l, r) if (is_interval(l) && is_numeric(r)) || (is_numeric(l) && is_interval(r)) => true,
-            ("/", l, r) if is_interval(l) && is_numeric(r) => true,
+            // Spark DateTimeOperations coerces STRING +/- DayTimeInterval via TimestampAddInterval.
+            ("+" | "-", T::String, T::DayTimeInterval(..))
+            | ("+", T::DayTimeInterval(..), T::String) => true,
+            ("*", l, r) if (is_interval(l) && is_num_or_str(r)) || (is_num_or_str(l) && is_interval(r)) => true,
+            ("/", l, r) if is_interval(l) && is_num_or_str(r) => true,
             ("+" | "-" | "*" | "/" | "div", l, T::Null) if is_interval(l) => true,
             ("+" | "-" | "*" | "div", T::Null, r) if is_interval(r) => true,
             ("-" | "+", T::Time(..), T::Null) | ("-" | "+", T::Null, T::Time(..)) => true,
@@ -2728,6 +2958,75 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         };
         if valid_in_spark {
             return Err(unsupported("type", format!("temporal arithmetic ({n})")));
+        }
+        // Spark BinaryArithmeticWithDatetimeResolver.scala:143-153 rewrites
+        // `(interval - date)` to `SubtractDates(interval, date)` and
+        // `(interval - timestamp[_ntz])` to `SubtractTimestamps(interval, timestamp[_ntz])`,
+        // failing with UNEXPECTED_INPUT_TYPE on `first`.
+        if n == "-" && is_interval(&a[0].ty) && is_dt_or_ts(&a[1].ty) {
+            let required = if a[1].ty == T::Date {
+                "\"DATE\""
+            } else {
+                "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")"
+            };
+            return Err(analysis(
+                "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                [
+                    format!("\"({n})\""),
+                    "first".into(),
+                    required.into(),
+                    format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+                    sql_type(&a[0].ty),
+                ],
+            ));
+        }
+        // Spark DateTimeOperations rewrites `(interval * x)`, `(x * interval)`, and
+        // `(interval / x)` to `MultiplyInterval` / `DivideInterval`, which require `NUMERIC`
+        // for the second parameter (`UNEXPECTED_INPUT_TYPE`). For `*`, Spark prioritizes
+        // `YearMonthInterval` before `DayTimeInterval` (`BinaryArithmeticWithDatetimeResolver.scala:161-164`),
+        // so `INTERVAL 1 DAY * INTERVAL 1 YEAR` checks `INTERVAL 1 DAY` as the invalid second parameter.
+        if matches!(n, "*") && (is_interval(&a[0].ty) || is_interval(&a[1].ty))
+            || matches!(n, "/") && is_interval(&a[0].ty)
+        {
+            let bad = if matches!(n, "/") {
+                &a[1]
+            } else if matches!(a[0].ty, T::YearMonthInterval(..)) {
+                &a[1]
+            } else if matches!(a[1].ty, T::YearMonthInterval(..)) {
+                &a[0]
+            } else if matches!(a[0].ty, T::DayTimeInterval(..)) {
+                &a[1]
+            } else {
+                &a[0]
+            };
+            return Err(analysis(
+                "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                [
+                    format!("\"({n})\""),
+                    "second".into(),
+                    "\"NUMERIC\"".into(),
+                    format!("\"{}\"", types::spark_sql_type(&bad.ty)),
+                    sql_type(&bad.ty),
+                ],
+            ));
+        }
+        // Spark DateTimeOperations rewrites `(x + dt)`, `(dt + x)`, `(x - dt)` to
+        // `TimestampAddInterval(x, dt)` which fails with UNEXPECTED_INPUT_TYPE on `first`.
+        if matches!(
+            (n, &a[0].ty, &a[1].ty),
+            ("+" | "-", _, T::DayTimeInterval(..)) | ("+", T::DayTimeInterval(..), _)
+        ) {
+            let bad = if matches!(a[0].ty, T::DayTimeInterval(..)) { &a[1] } else { &a[0] };
+            return Err(analysis(
+                "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                [
+                    format!("\"({n})\""),
+                    "first".into(),
+                    "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")".into(),
+                    format!("\"{}\"", types::spark_sql_type(&bad.ty)),
+                    sql_type(&bad.ty),
+                ],
+            ));
         }
         if a[0].ty != a[1].ty {
             return Err(analysis(
@@ -2974,7 +3273,7 @@ fn mismatch(what: &str, x: &Expr, index: usize, required: &str) -> Status {
         0 => "first".into(),
         1 => "second".into(),
         2 => "third".into(),
-        _ => format!("#{}", index + 1),
+        _ => format!("{}th", index + 1),
     };
     analysis(
         "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
@@ -4234,6 +4533,140 @@ fn is_null_lit(e: &Expr) -> bool {
     matches!(e.kind, Kind::Lit(Literal::Null(_)))
 }
 
+fn bind_greatest_least(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let ansi = ctx.mode == Mode::Ansi;
+    let mut ty = T::Null;
+    let any_interval = a
+        .iter()
+        .any(|e| matches!(e.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)));
+    for x in &a {
+        ty = match common_type(&ty, &x.ty, ansi) {
+            Some(t) => t,
+            None if any_interval || !types::spark_would_coerce_with_string(&ty, &x.ty, ansi) => {
+                let list = a.iter().map(|e| sql_type(&e.ty)).collect::<Vec<_>>().join(", ");
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                    [format!("\"{}\"", d.name), format!("`{}`", d.name), format!("[{list}]")],
+                ));
+            }
+            None => return Err(unsupported("branch-types", "greatest/least types")),
+        };
+    }
+    if types::contains_map(&ty) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+            [format!("\"{}\"", d.name), format!("`{}`", d.name), sql_type(&ty)],
+        ));
+    }
+    // Only lower orderable types whose GooseDB ordering matches Spark's (exclude NaN-sensitive
+    // floats and complex types here to keep float NaN/complex semantics untouched).
+    if !matches!(
+        ty,
+        T::Null
+            | T::Boolean
+            | T::Byte
+            | T::Short
+            | T::Int
+            | T::Long
+            | T::Decimal(..)
+            | T::String
+            | T::Binary
+            | T::Date
+            | T::Timestamp
+            | T::TimestampNtz
+            | T::YearMonthInterval(..)
+            | T::DayTimeInterval(..)
+            | T::Time(..)
+    ) {
+        return Err(unsupported("type", format!("{} on {ty:?}", d.name)));
+    }
+    for x in &mut a {
+        *x = cast(take(x), &ty, ctx)?;
+    }
+    let nullable = a.iter().all(|x| x.nullable);
+    let body = Fn(d.name, (0..a.len()).map(Arg).collect());
+    d.finish(a, params, ty, nullable, ctx, body, false)
+}
+
+fn bind_make_ym_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    use crate::ir::YearMonthField as YM;
+    while a.len() < 2 {
+        a.push(Expr::lit(Literal::Int(0))?);
+    }
+    for (idx, x) in a.iter_mut().enumerate() {
+        if x.ty != T::Int {
+            if !matches!(x.ty, T::Byte | T::Short | T::Long | T::Float | T::Double | T::Decimal(..) | T::String | T::Null) {
+                return Err(mismatch(d.name, x, idx, "INT"));
+            }
+            *x = cast(take(x), &T::Int, ctx)?;
+        }
+    }
+    let proven_safe = matches!(
+        (&a[0].kind, &a[1].kind),
+        (Kind::Lit(Literal::Int(y)), Kind::Lit(Literal::Int(m)))
+            if crate::spark_kernels::make_ym_interval_checked(*y, *m).is_some()
+    );
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(
+        a,
+        params,
+        T::YearMonthInterval(YM::Year, YM::Month),
+        nullable,
+        ctx,
+        Fn("spark_make_ym_interval", vec![Arg(0), Arg(1)]),
+        !proven_safe,
+    )
+}
+
+fn bind_make_dt_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    use crate::ir::DayTimeField as DT;
+    while a.len() < 3 {
+        a.push(Expr::lit(Literal::Int(0))?);
+    }
+    if a.len() < 4 {
+        a.push(Expr::lit(Literal::Decimal { value: 0, precision: 18, scale: 6 })?);
+    }
+    for (idx, x) in a[..3].iter_mut().enumerate() {
+        if x.ty != T::Int {
+            if !matches!(x.ty, T::Byte | T::Short | T::Long | T::Float | T::Double | T::Decimal(..) | T::String | T::Null) {
+                return Err(mismatch(d.name, x, idx, "INT"));
+            }
+            *x = cast(take(x), &T::Int, ctx)?;
+        }
+    }
+    let sec_ty = T::Decimal(18, 6);
+    if a[3].ty != sec_ty {
+        if !matches!(a[3].ty, T::Byte | T::Short | T::Int | T::Long | T::Float | T::Double | T::Decimal(..) | T::String | T::Null) {
+            return Err(mismatch(d.name, &a[3], 3, "DECIMAL(18,6)"));
+        }
+        a[3] = cast(take(&mut a[3]), &sec_ty, ctx)?;
+    }
+    let proven_safe = matches!(
+        (&a[0].kind, &a[1].kind, &a[2].kind, &a[3].kind),
+        (
+            Kind::Lit(Literal::Int(days)),
+            Kind::Lit(Literal::Int(hours)),
+            Kind::Lit(Literal::Int(mins)),
+            Kind::Lit(Literal::Decimal { value: secs, scale: 6, .. }),
+        ) if i64::try_from(*secs)
+            .ok()
+            .and_then(|s| s.checked_add(i64::from(*days).checked_mul(86_400_000_000)?))
+            .and_then(|s| s.checked_add(i64::from(*hours).checked_mul(3_600_000_000)?))
+            .and_then(|s| s.checked_add(i64::from(*mins).checked_mul(60_000_000)?))
+            .is_some()
+    );
+    let nullable = a.iter().any(|x| x.nullable);
+    d.finish(
+        a,
+        params,
+        T::DayTimeInterval(DT::Day, DT::Second),
+        nullable,
+        ctx,
+        Fn("spark_make_dt_interval", vec![Arg(0), Arg(1), Arg(2), Arg(3)]),
+        !proven_safe,
+    )
+}
+
 fn bind_date_add_months(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     if a[0].ty != T::Date {
         if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
@@ -4241,7 +4674,7 @@ fn bind_date_add_months(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx)
         }
         a[0] = cast(take(&mut a[0]), &T::Date, ctx)?;
     }
-    if a[1].ty != T::Int {
+    if a[1].ty != T::Int && !matches!(a[1].ty, T::YearMonthInterval(..)) {
         if matches!(a[1].ty, T::Short | T::Byte | T::Null) {
             a[1] = cast(take(&mut a[1]), &T::Int, ctx)?;
         } else {
@@ -4633,9 +5066,6 @@ fn may_carry_signed_zero(e: &Expr) -> bool {
 }
 
 fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
-        return Err(unsupported("type", "interval/time inside ARRAY"));
-    }
     if a.is_empty() {
         let ty = T::Array(Box::new(T::Null), false);
         return d.finish(a, params, ty, false, ctx, Fn("make_array", vec![]), false);
@@ -4653,6 +5083,11 @@ fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Re
             ["\"array\"".into(), "`array`".into(), format!("[{list}]")],
         )
     })?;
+    if types::contains_temporal_foundation(&elem_ty)
+        || a.iter().any(|x| types::contains_temporal_foundation(&x.ty))
+    {
+        return Err(unsupported("type", "interval/time inside ARRAY"));
+    }
     for x in &mut a {
         if x.ty != elem_ty {
             *x = cast(take(x), &elem_ty, ctx)?;
@@ -6137,6 +6572,12 @@ fn bind_conv(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
 }
 
 fn bind_width_bucket(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[..3]
+        .iter()
+        .any(|x| matches!(x.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)))
+    {
+        return Err(unsupported("type", "width_bucket on interval"));
+    }
     for idx in 0..3 {
         if a[idx].ty != T::Double {
             a[idx] = cast(take(&mut a[idx]), &T::Double, ctx)?;

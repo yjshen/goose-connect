@@ -2237,7 +2237,7 @@ async fn tpch22_temp_views_intervals_like_and_date_parts_edge_cases() {
     )
     .await
     .unwrap_err();
-    assert!(min_iv.message().contains("[U-interval]"), "{min_iv}");
+    assert!(min_iv.message().contains("INVALID_INTERVAL_FORMAT.ARITHMETIC_EXCEPTION"), "{min_iv}");
 
     for ansi_val in ["true", "false"] {
         set_session_conf(&server, sid, "spark.sql.ansi.enabled", ansi_val).await;
@@ -2320,11 +2320,15 @@ async fn tpch22_temp_views_intervals_like_and_date_parts_edge_cases() {
         ]]
     );
 
-    // Standalone interval still fails closed with [U-interval].
-    let iv_err = exec_sql_query(&server, sid, "SELECT INTERVAL '1' DAY")
+    // Batch D1: standalone ANSI interval is now supported; CalendarInterval (`make_interval`) stays rejected.
+    let (_, iv_rows) = exec_sql_query(&server, sid, "SELECT CAST(INTERVAL '1' DAY AS STRING)")
+        .await
+        .unwrap();
+    assert_eq!(iv_rows, vec![vec![TypedVal::Utf8("INTERVAL '1' DAY".into())]]);
+    let cal_err = exec_sql_query(&server, sid, "SELECT make_interval(1)")
         .await
         .unwrap_err();
-    assert!(iv_err.message().contains("[U-interval]"), "{iv_err}");
+    assert!(cal_err.message().contains("[U-function-name]"), "{cal_err}");
 
     // LIKE / NOT LIKE: case sensitivity, DOTALL newline matching, ESCAPE, NULLs.
     let (_, rows) = exec_sql_query(

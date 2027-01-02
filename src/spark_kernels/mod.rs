@@ -18,6 +18,7 @@ pub use complex::{float32_name, float_name, is_valid_decimal_precision};
 mod datetime;
 mod decimal;
 mod dt_format;
+mod interval;
 mod json;
 mod math;
 mod raise_error;
@@ -50,6 +51,13 @@ pub use decimal::{
 pub use dt_format::{
     DateFormatPayload, ParseDtPatternPayload, ParseDtReturnKind, PatternError, compile_dt_pattern,
 };
+pub use interval::{
+    CalendarInterval, CastStrIntervalPayload, DayTimeField as KernelDtField, IntervalEndPayload,
+    IntervalParseErr, IntervalRangePayload, YearMonthField as KernelYmField,
+    cast_string_to_dt_interval, cast_string_to_ym_interval, get_duration_micros,
+    make_ym_interval_checked, string_to_interval, string_to_interval_with_units, truncate_dt,
+    truncate_ym, try_cast_string_to_dt_interval, try_cast_string_to_ym_interval,
+};
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
 pub use random::{BarrierPayload, SeedPayload};
@@ -79,6 +87,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     complex::register(builder)?;
     datetime::register(builder)?;
     dt_format::register(builder)?;
+    interval::register(builder)?;
     json::register(builder)?;
     math::register(builder)?;
     random::register(builder)?;

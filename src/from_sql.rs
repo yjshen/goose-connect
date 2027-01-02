@@ -10,8 +10,8 @@ use sqlparser::tokenizer::{Token, Whitespace};
 use tonic::Status;
 
 use crate::errors::{
-    SparkExceptionKind::{Analysis, Arithmetic, Parse},
-    frontend,
+    SparkExceptionKind::{Analysis, Arithmetic, Parse, PlainAnalysis, SparkIllegalArgument},
+    frontend, plain_arithmetic_status,
 };
 use crate::ir::{self, DataType, Expr, JoinKind, Literal, Node, Plan, SetOpKind, SortOrder, Statement};
 use crate::ir::{FrameBound, WindowFrame, WindowSpec};
@@ -111,6 +111,10 @@ impl Dialect for Spark {
     }
 
     fn supports_cross_join_constraint(&self) -> bool {
+        true
+    }
+
+    fn supports_interval_options(&self) -> bool {
         true
     }
 
@@ -487,7 +491,698 @@ impl Drop for LitPrefixGuard {
     }
 }
 
-fn spark_parser(normalized: &str) -> Result<Parser<'static>, Status> {
+fn is_interval_multi_unit(tok: &Token) -> Option<&str> {
+    let Token::Word(w) = tok else { return None };
+    if w.quote_style.is_some() {
+        return None;
+    }
+    let s = w.value.as_str();
+    match s.to_ascii_lowercase().as_str() {
+        "nanosecond" | "nanoseconds" | "microsecond" | "microseconds" | "millisecond"
+        | "milliseconds" | "second" | "seconds" | "minute" | "minutes" | "hour" | "hours"
+        | "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years" => Some(s),
+        _ => None,
+    }
+}
+
+fn is_interval_from_to_unit(tok: &Token) -> Option<&str> {
+    let Token::Word(w) = tok else { return None };
+    if w.quote_style.is_some() {
+        return None;
+    }
+    let s = w.value.as_str();
+    match s.to_ascii_lowercase().as_str() {
+        "second" | "minute" | "hour" | "day" | "month" | "year" => Some(s),
+        _ => None,
+    }
+}
+
+fn is_kw_to(tok: &Token) -> bool {
+    matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.keyword == K::TO)
+}
+
+#[derive(Clone, Debug)]
+enum RawIntervalVal {
+    Str { neg: bool, raw: String, had_sign: bool, coalesced: bool },
+    Num { raw: String, had_sign: bool, has_exp: bool },
+}
+
+fn span_text(
+    src: &str,
+    start: sqlparser::tokenizer::Location,
+    end: sqlparser::tokenizer::Location,
+) -> Option<&str> {
+    let loc_to_byte = |loc: sqlparser::tokenizer::Location| -> Option<usize> {
+        if loc.line == 0 || loc.column == 0 {
+            return None;
+        }
+        let mut line = 1u64;
+        let mut col = 1u64;
+        for (byte_idx, ch) in src.char_indices() {
+            if line == loc.line && col == loc.column {
+                return Some(byte_idx);
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        if line == loc.line && col == loc.column {
+            Some(src.len())
+        } else {
+            None
+        }
+    };
+    let s = loc_to_byte(start)?;
+    let e = loc_to_byte(end)?;
+    src.get(s..e)
+}
+
+fn parse_raw_interval_value(
+    tokens: &[sqlparser::tokenizer::TokenWithSpan],
+    non_ws: &[usize],
+    pos: usize,
+) -> Option<(RawIntervalVal, usize)> {
+    let tok0 = &tokens[*non_ws.get(pos)?].token;
+    match tok0 {
+        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
+            let mut raw = s.clone();
+            let mut next = pos + 1;
+            let mut coalesced = false;
+            while let Some(&ti) = non_ws.get(next) {
+                match &tokens[ti].token {
+                    Token::SingleQuotedString(s2) | Token::DoubleQuotedString(s2) => {
+                        raw.push_str(s2);
+                        next += 1;
+                        coalesced = true;
+                    }
+                    _ => break,
+                }
+            }
+            Some((
+                RawIntervalVal::Str { neg: false, raw, had_sign: false, coalesced },
+                next,
+            ))
+        }
+        Token::Number(n, false) => Some((
+            RawIntervalVal::Num {
+                has_exp: n.contains(['e', 'E']),
+                raw: n.clone(),
+                had_sign: false,
+            },
+            pos + 1,
+        )),
+        Token::Plus | Token::Minus => {
+            let is_neg = matches!(tok0, Token::Minus);
+            let tok1 = &tokens[*non_ws.get(pos + 1)?].token;
+            match tok1 {
+                Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
+                    let mut raw = s.clone();
+                    let mut next = pos + 2;
+                    let mut coalesced = false;
+                    while let Some(&ti) = non_ws.get(next) {
+                        match &tokens[ti].token {
+                            Token::SingleQuotedString(s2) | Token::DoubleQuotedString(s2) => {
+                                raw.push_str(s2);
+                                next += 1;
+                                coalesced = true;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Some((
+                        RawIntervalVal::Str { neg: is_neg, raw, had_sign: true, coalesced },
+                        next,
+                    ))
+                }
+                Token::Number(n, false) => {
+                    // Spark's `intervalValue` grammar only accepts INTEGER_VALUE | DECIMAL_VALUE
+                    // (no scientific notation). Rejecting signed exponents here lets legal binary
+                    // expressions like `SELECT interval + 1E1 SECOND FROM t(interval)` and
+                    // `SELECT INTERVAL 1 DAY + 1E1 SECOND` parse normally as addition.
+                    if n.contains(['e', 'E']) {
+                        return None;
+                    }
+                    let raw = if is_neg { format!("-{n}") } else { format!("+{n}") };
+                    Some((
+                        RawIntervalVal::Num {
+                            has_exp: false,
+                            raw,
+                            had_sign: true,
+                        },
+                        pos + 2,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn interval_err_unit_to_unit(err: crate::spark_kernels::IntervalParseErr) -> Status {
+    use crate::spark_kernels::IntervalParseErr as E;
+    match err {
+        E::SparkIllegalArgument { condition, params } => frontend(Parse, condition, params),
+        E::IllegalArgument(msg) => frontend(Parse, "_LEGACY_ERROR_TEMP_0063", [msg]),
+        E::Overflow => {
+            frontend(Arithmetic, "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", [])
+        }
+        E::PlainArithmetic(msg) => plain_arithmetic_status(msg),
+    }
+}
+
+fn interval_err_multi_unit(err: crate::spark_kernels::IntervalParseErr) -> Status {
+    use crate::spark_kernels::IntervalParseErr as E;
+    match err {
+        E::SparkIllegalArgument { condition, params } => {
+            frontend(SparkIllegalArgument, condition, params)
+        }
+        E::IllegalArgument(msg) => frontend(Parse, "_LEGACY_ERROR_TEMP_0062", [msg]),
+        E::Overflow => {
+            frontend(Arithmetic, "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", [])
+        }
+        E::PlainArithmetic(msg) => plain_arithmetic_status(msg),
+    }
+}
+
+fn construct_multi_units_literal(
+    cal: crate::spark_kernels::CalendarInterval,
+    units: &[&str],
+    raw_source: impl FnOnce() -> String,
+) -> Result<Literal, Status> {
+    use ir::{DayTimeField as DT, YearMonthField as YM};
+    let mut ym_min: Option<YM> = None;
+    let mut ym_max: Option<YM> = None;
+    let mut dt_min: Option<DT> = None;
+    let mut dt_max: Option<DT> = None;
+    for &unit in units {
+        match unit {
+            "year" => {
+                ym_min = Some(ym_min.map_or(YM::Year, |v| v.min(YM::Year)));
+                ym_max = Some(ym_max.map_or(YM::Year, |v| v.max(YM::Year)));
+            }
+            "month" => {
+                ym_min = Some(ym_min.map_or(YM::Month, |v| v.min(YM::Month)));
+                ym_max = Some(ym_max.map_or(YM::Month, |v| v.max(YM::Month)));
+            }
+            "week" | "day" => {
+                dt_min = Some(dt_min.map_or(DT::Day, |v| v.min(DT::Day)));
+                dt_max = Some(dt_max.map_or(DT::Day, |v| v.max(DT::Day)));
+            }
+            "hour" => {
+                dt_min = Some(dt_min.map_or(DT::Hour, |v| v.min(DT::Hour)));
+                dt_max = Some(dt_max.map_or(DT::Hour, |v| v.max(DT::Hour)));
+            }
+            "minute" => {
+                dt_min = Some(dt_min.map_or(DT::Minute, |v| v.min(DT::Minute)));
+                dt_max = Some(dt_max.map_or(DT::Minute, |v| v.max(DT::Minute)));
+            }
+            "second" | "millisecond" | "microsecond" => {
+                dt_min = Some(dt_min.map_or(DT::Second, |v| v.min(DT::Second)));
+                dt_max = Some(dt_max.map_or(DT::Second, |v| v.max(DT::Second)));
+            }
+            _ => {}
+        }
+    }
+    if let (Some(ys), Some(ye)) = (ym_min, ym_max) {
+        if dt_min.is_some() || cal.days != 0 || cal.micros != 0 {
+            return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0029", [raw_source()]));
+        }
+        Ok(Literal::YearMonthInterval { months: cal.months, start: ys, end: ye })
+    } else if let (Some(ds), Some(de)) = (dt_min, dt_max) {
+        if cal.months != 0 {
+            return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0029", [raw_source()]));
+        }
+        let micros = crate::spark_kernels::get_duration_micros(cal)
+            .map_err(interval_err_multi_unit)?;
+        Ok(Literal::DayTimeInterval { micros, start: ds, end: de })
+    } else {
+        Err(frontend(Parse, "INVALID_TYPED_LITERAL", ["\"INTERVAL\"".into(), raw_source()]))
+    }
+}
+
+struct ColonToFollow {
+    word: String,
+    span: sqlparser::tokenizer::Span,
+    at_end: bool,
+}
+
+fn rewrite_interval_tokens(
+    normalized: &str,
+    tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
+    lit_prefix: &str,
+) -> Result<(Vec<sqlparser::tokenizer::TokenWithSpan>, Vec<ColonToFollow>), Status> {
+    use sqlparser::tokenizer::{TokenWithSpan, Word};
+
+    let non_ws: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (!matches!(t.token, Token::Whitespace(_))).then_some(i))
+        .collect();
+
+    // Quick path when no unquoted INTERVAL keyword appears.
+    if !non_ws.iter().any(|&idx| {
+        matches!(
+            &tokens[idx].token,
+            Token::Word(w) if w.quote_style.is_none() && w.keyword == K::INTERVAL
+        )
+    }) {
+        return Ok((tokens, Vec::new()));
+    }
+
+    let mut replacements: Vec<(usize, usize, Literal)> = Vec::new();
+    let mut quote_interval_calls: Vec<usize> = Vec::new();
+    let mut colon_to_follows: Vec<ColonToFollow> = Vec::new();
+    let mut pos = 0usize;
+    while pos < non_ws.len() {
+        let idx = non_ws[pos];
+        let is_interval = matches!(
+            &tokens[idx].token,
+            Token::Word(w) if w.quote_style.is_none() && w.keyword == K::INTERVAL
+        );
+        if !is_interval {
+            pos += 1;
+            continue;
+        }
+        // Skip data-type or field-access positions (`AS INTERVAL`, `:: INTERVAL`, `t.interval`).
+        let is_field_access = pos > 0 && matches!(tokens[non_ws[pos - 1]].token, Token::Period);
+        let is_as_cast = pos > 0
+            && matches!(
+                &tokens[non_ws[pos - 1]].token,
+                Token::Word(w) if w.quote_style.is_none() && w.keyword == K::AS
+            );
+        let is_colon_cast = pos > 0 && matches!(tokens[non_ws[pos - 1]].token, Token::DoubleColon);
+        if is_as_cast || is_colon_cast {
+            // Spark SqlBaseParser.g4:1609-1611 & DataTypeAstBuilder.scala:456-479:
+            // `fromYearMonth=(YEAR|MONTH) TO to=MONTH` and
+            // `fromDayTime=(DAY|HOUR|MINUTE|SECOND) TO to=(HOUR|MINUTE|SECOND)`
+            // parse in grammar and reject `end <= start` with UNSUPPORTED_FROM_TO_EXPRESSION.
+            // Other `<from> TO ...` forms are grammar-invalid (`PARSE_SYNTAX_ERROR`, 42601),
+            // except postfix `'1'::INTERVAL DAY TO` where `TO` is a column alias.
+            if let Some(from_tok) = non_ws
+                .get(pos + 1)
+                .and_then(|&ti| is_interval_from_to_unit(&tokens[ti].token))
+                && let Some(&to_kw_idx) = non_ws.get(pos + 2)
+                && is_kw_to(&tokens[to_kw_idx].token)
+            {
+                let to_kw_raw = match &tokens[to_kw_idx].token {
+                    Token::Word(w) => w.value.as_str(),
+                    _ => "TO",
+                };
+                if let Some(to_tok) = non_ws
+                    .get(pos + 3)
+                    .and_then(|&ti| is_interval_from_to_unit(&tokens[ti].token))
+                {
+                    let from_low = from_tok.to_ascii_lowercase();
+                    let to_low = to_tok.to_ascii_lowercase();
+                    let valid_from_to = matches!(
+                        (from_low.as_str(), to_low.as_str()),
+                        ("year", "month")
+                            | ("day", "hour" | "minute" | "second")
+                            | ("hour", "minute" | "second")
+                            | ("minute", "second")
+                    );
+                    let unsupported_from_to = matches!(
+                        (from_low.as_str(), to_low.as_str()),
+                        ("month", "month")
+                            | ("hour", "hour")
+                            | ("minute", "hour" | "minute")
+                            | ("second", "hour" | "minute" | "second")
+                    );
+                    if unsupported_from_to {
+                        return Err(frontend(
+                            Parse,
+                            "INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION",
+                            [String::new(), from_low, to_low],
+                        ));
+                    }
+                    if !valid_from_to {
+                        if is_colon_cast {
+                            let at_end = pos + 4 == non_ws.len();
+                            let hint = if at_end {
+                                format!(": extra input '{to_tok}'")
+                            } else {
+                                String::new()
+                            };
+                            return Err(frontend(
+                                Parse,
+                                "PARSE_SYNTAX_ERROR",
+                                [format!("'{to_tok}'"), hint],
+                            ));
+                        }
+                        return Err(frontend(
+                            Parse,
+                            "PARSE_SYNTAX_ERROR",
+                            [format!("'{to_kw_raw}'"), ": missing ')'".into()],
+                        ));
+                    }
+                } else if is_as_cast {
+                    // `CAST('1' AS INTERVAL DAY TO)` -> error="'TO'", hint=": extra input 'TO'"
+                    // `CAST('1' AS INTERVAL DAY TO WEEK)` -> error="'TO'", hint=": missing ')'"
+                    let next_is_rparen = non_ws
+                        .get(pos + 3)
+                        .is_some_and(|&ti| matches!(tokens[ti].token, Token::RParen));
+                    let hint = if next_is_rparen {
+                        format!(": extra input '{to_kw_raw}'")
+                    } else {
+                        ": missing ')'".into()
+                    };
+                    return Err(frontend(
+                        Parse,
+                        "PARSE_SYNTAX_ERROR",
+                        [format!("'{to_kw_raw}'"), hint],
+                    ));
+                } else {
+                    // Postfix `::INTERVAL <from> TO` where `TO` is NOT followed by one of the
+                    // 6 standard interval unit words: `TO` is a non-reserved column alias
+                    // (e.g. `SELECT '1'::INTERVAL DAY TO`, `SELECT '1'::INTERVAL MONTH TO WINDOW ...`,
+                    // `SELECT '1'::INTERVAL SECOND TO MINUS SELECT ...`). Quote `TO` so sqlparser's
+                    // `parse_data_type` stops after `<from>` and parses `TO` as the column alias.
+                    // Record any unquoted following word so that ONLY if sqlparser later fails on
+                    // that exact token (e.g. `'1'::INTERVAL DAY TO WEEK`), we emit Spark's
+                    // structured `PARSE_SYNTAX_ERROR` (`42601`) without any keyword whitelist.
+                    quote_interval_calls.push(to_kw_idx);
+                    if let Some(&next_idx) = non_ws.get(pos + 3)
+                        && let Token::Word(w) = &tokens[next_idx].token
+                        && w.quote_style.is_none()
+                    {
+                        colon_to_follows.push(ColonToFollow {
+                            word: w.value.clone(),
+                            span: tokens[next_idx].span,
+                            at_end: pos + 4 == non_ws.len(),
+                        });
+                    }
+                }
+            }
+            pos += 1;
+            continue;
+        }
+        if is_field_access {
+            pos += 1;
+            continue;
+        }
+        // Spark parses `INTERVAL (...)` as a routine call (`UNRESOLVED_ROUTINE`), not an interval literal.
+        if non_ws
+            .get(pos + 1)
+            .is_some_and(|&ti| matches!(tokens[ti].token, Token::LParen))
+        {
+            quote_interval_calls.push(idx);
+            pos += 1;
+            continue;
+        }
+
+        let Some((val0, q)) = parse_raw_interval_value(&tokens, &non_ws, pos + 1) else {
+            // If `INTERVAL` is followed by a binary operator (e.g. `interval + 1E1 SECOND`
+            // where `interval` is a column reference), quote it so sqlparser does not
+            // greedily enter `parse_interval()`.
+            if non_ws.get(pos + 1).is_some_and(|&ti| {
+                matches!(tokens[ti].token, Token::Plus | Token::Minus)
+            }) {
+                quote_interval_calls.push(idx);
+            }
+            pos += 1;
+            continue;
+        };
+
+        let is_from_to_at = |p: usize| -> Option<(&str, &str)> {
+            let from = is_interval_from_to_unit(&tokens[*non_ws.get(p)?].token)?;
+            if !is_kw_to(&tokens[*non_ws.get(p + 1)?].token) {
+                return None;
+            }
+            let to = is_interval_from_to_unit(&tokens[*non_ws.get(p + 2)?].token)?;
+            Some((from, to))
+        };
+
+        // Case 1: Unit-to-unit (`INTERVAL <val> <from> TO <to>`).
+        if let Some((from_raw, to_raw)) = is_from_to_at(q) {
+            let end_pos = q + 3;
+            // Check Spark `errorCapturingUnitToUnitInterval`: trailing unitToUnit or multiUnits.
+            if let Some((_, next_q)) = parse_raw_interval_value(&tokens, &non_ws, end_pos)
+                && (is_from_to_at(next_q).is_some()
+                    || non_ws
+                        .get(next_q)
+                        .and_then(|&ti| is_interval_multi_unit(&tokens[ti].token))
+                        .is_some())
+            {
+                return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0024", []));
+            }
+            if let RawIntervalVal::Num { raw, has_exp: true, .. } = &val0 {
+                let tok_str = raw.trim_start_matches(['+', '-']);
+                return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", [format!("'{tok_str}'"), String::new()]));
+            }
+            let RawIntervalVal::Str { neg, raw, .. } = val0 else {
+                return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0027", []));
+            };
+            let effective = if neg {
+                if let Some(rest) = raw.strip_prefix('-') {
+                    rest.to_owned()
+                } else {
+                    format!("-{raw}")
+                }
+            } else {
+                raw
+            };
+            let from_low = from_raw.to_ascii_lowercase();
+            let to_low = to_raw.to_ascii_lowercase();
+            use ir::{DayTimeField as DT, YearMonthField as YM};
+            let lit = match (from_low.as_str(), to_low.as_str()) {
+                ("year", "month") => {
+                    let months = crate::spark_kernels::cast_string_to_ym_interval(
+                        &effective,
+                        crate::spark_kernels::KernelYmField::Year,
+                        crate::spark_kernels::KernelYmField::Month,
+                    )
+                    .map_err(interval_err_unit_to_unit)?;
+                    Literal::YearMonthInterval { months, start: YM::Year, end: YM::Month }
+                }
+                ("day", "hour")
+                | ("day", "minute")
+                | ("day", "second")
+                | ("hour", "minute")
+                | ("hour", "second")
+                | ("minute", "second") => {
+                    use crate::spark_kernels::KernelDtField as KDT;
+                    let (sf, ksf) = match from_low.as_str() {
+                        "day" => (DT::Day, KDT::Day),
+                        "hour" => (DT::Hour, KDT::Hour),
+                        "minute" => (DT::Minute, KDT::Minute),
+                        _ => unreachable!(),
+                    };
+                    let (ef, kef) = match to_low.as_str() {
+                        "hour" => (DT::Hour, KDT::Hour),
+                        "minute" => (DT::Minute, KDT::Minute),
+                        "second" => (DT::Second, KDT::Second),
+                        _ => unreachable!(),
+                    };
+                    let micros =
+                        crate::spark_kernels::cast_string_to_dt_interval(&effective, ksf, kef)
+                            .map_err(interval_err_unit_to_unit)?;
+                    Literal::DayTimeInterval { micros, start: sf, end: ef }
+                }
+                _ => {
+                    return Err(frontend(
+                        Parse,
+                        "INVALID_INTERVAL_FORMAT.UNSUPPORTED_FROM_TO_EXPRESSION",
+                        [effective, from_low, to_low],
+                    ));
+                }
+            };
+            replacements.push((non_ws[pos], non_ws[end_pos - 1], lit));
+            pos = end_pos;
+            continue;
+        }
+
+        // Case 2: Multi-unit (`INTERVAL (<val> <unit>)+`).
+        if let Some(u0) = non_ws
+            .get(q)
+            .and_then(|&ti| is_interval_multi_unit(&tokens[ti].token))
+        {
+            let mut pairs: Vec<(RawIntervalVal, String)> = vec![(val0, u0.to_owned())];
+            let mut cursor = q + 1;
+            while let Some((v, next_q)) = parse_raw_interval_value(&tokens, &non_ws, cursor) {
+                if is_from_to_at(next_q).is_some() {
+                    return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0024", []));
+                }
+                if let Some(u) = non_ws
+                    .get(next_q)
+                    .and_then(|&ti| is_interval_multi_unit(&tokens[ti].token))
+                {
+                    pairs.push((v, u.to_owned()));
+                    cursor = next_q + 1;
+                } else {
+                    break;
+                }
+            }
+            let mut concat = String::new();
+            for (v, u) in &pairs {
+                let val_str = match v {
+                    RawIntervalVal::Str { neg, raw, .. } => {
+                        if raw.chars().any(char::is_alphabetic) {
+                            return Err(frontend(Parse, "_LEGACY_ERROR_TEMP_0026", [raw.clone()]));
+                        }
+                        if *neg {
+                            if let Some(rest) = raw.strip_prefix('-') {
+                                rest.to_owned()
+                            } else {
+                                format!("-{raw}")
+                            }
+                        } else {
+                            raw.clone()
+                        }
+                    }
+                    RawIntervalVal::Num { raw, has_exp, .. } => {
+                        if *has_exp {
+                            let tok_str = raw.trim_start_matches(['+', '-']);
+                            return Err(frontend(
+                                Parse,
+                                "PARSE_SYNTAX_ERROR",
+                                [format!("'{tok_str}'"), String::new()],
+                            ));
+                        }
+                        raw.clone()
+                    }
+                };
+                concat.push(' ');
+                concat.push_str(&val_str);
+                concat.push(' ');
+                concat.push_str(u);
+            }
+            let (cal, parsed_units) = crate::spark_kernels::string_to_interval_with_units(&concat)
+                .map_err(interval_err_multi_unit)?;
+            let start_loc = tokens[non_ws[pos]].span.start;
+            let end_loc = tokens[non_ws[cursor - 1]].span.end;
+            let lit = construct_multi_units_literal(cal, &parsed_units, || {
+                span_text(normalized, start_loc, end_loc)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("interval{concat}"))
+            })?;
+            replacements.push((non_ws[pos], non_ws[cursor - 1], lit));
+            pos = cursor;
+            continue;
+        }
+
+        // Case 3: Typed string constructor (`INTERVAL '<str>'` with no trailing unit).
+        // Spark `SqlBaseParser.g4:1531,1997-2000` uses `singleStringLitWithoutMarker`,
+        // which rejects adjacent string literal concatenation (e.g. `INTERVAL '1' ' day'`).
+        // Both values and unit names come from `string_to_interval_with_units` on the same
+        // `trim_all_ascii` input so trailing control chars (like DEL 0x7F) can never drop a unit.
+        if let RawIntervalVal::Str { neg: false, raw, had_sign: false, coalesced: false } = val0 {
+            let (cal, parsed_units) =
+                crate::spark_kernels::string_to_interval_with_units(&raw).map_err(|_| {
+                    frontend(
+                        Parse,
+                        "INVALID_TYPED_LITERAL",
+                        ["\"INTERVAL\"".into(), format!("'{raw}'")],
+                    )
+                })?;
+            let start_loc = tokens[non_ws[pos]].span.start;
+            let end_loc = tokens[non_ws[q - 1]].span.end;
+            let lit = construct_multi_units_literal(cal, &parsed_units, || {
+                span_text(normalized, start_loc, end_loc)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("interval '{raw}'"))
+            })?;
+            replacements.push((non_ws[pos], non_ws[q - 1], lit));
+            pos = q;
+            continue;
+        }
+
+        // Case 4: Malformed interval syntax (`INTERVAL 1 fake_unit`, `INTERVAL '1' ' day'`).
+        match val0 {
+            RawIntervalVal::Num { raw, had_sign: false, has_exp: true } => {
+                return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", [format!("'{raw}'"), String::new()]));
+            }
+            RawIntervalVal::Num { had_sign: false, .. }
+            | RawIntervalVal::Str { had_sign: false, coalesced: true, .. } => {
+                let near = non_ws
+                    .get(q)
+                    .map(|&ti| format!("'{}'", tokens[ti].token))
+                    .unwrap_or_else(|| "end of input".into());
+                return Err(frontend(Parse, "PARSE_SYNTAX_ERROR", [near, String::new()]));
+            }
+            _ => {
+                // `interval - 1`, `interval + '1'`, `interval - '1'` without a following unit
+                // are column references named `interval` with binary `+`/`-` (Spark SqlBaseParser.g4:1556-1579).
+                quote_interval_calls.push(idx);
+                pos += 1;
+            }
+        }
+    }
+
+    if replacements.is_empty() && quote_interval_calls.is_empty() {
+        return Ok((tokens, colon_to_follows));
+    }
+
+    let mut tokens = tokens;
+    for idx in quote_interval_calls {
+        if let Token::Word(w) = &mut tokens[idx].token {
+            w.quote_style = Some('`');
+            w.keyword = K::NoKeyword;
+        }
+    }
+    if replacements.is_empty() {
+        return Ok((tokens, colon_to_follows));
+    }
+
+    let mut out = Vec::with_capacity(tokens.len() + replacements.len() * 4);
+    let mut rep_idx = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if rep_idx < replacements.len() && i == replacements[rep_idx].0 {
+            let (start_i, end_i, ref lit) = replacements[rep_idx];
+            let span = tokens[start_i].span;
+            let (fn_name, arg_str) = match lit {
+                Literal::YearMonthInterval { months, start, end } => (
+                    format!("{lit_prefix}ym$"),
+                    format!("{months},{},{}", *start as u8, *end as u8),
+                ),
+                Literal::DayTimeInterval { micros, start, end } => (
+                    format!("{lit_prefix}dt$"),
+                    format!("{micros},{},{}", *start as u8, *end as u8),
+                ),
+                _ => unreachable!(),
+            };
+            out.push(TokenWithSpan::new(
+                Token::Word(Word {
+                    value: fn_name,
+                    quote_style: Some('`'),
+                    keyword: K::NoKeyword,
+                }),
+                span,
+            ));
+            out.push(TokenWithSpan::new(Token::LParen, span));
+            out.push(TokenWithSpan::new(Token::SingleQuotedString(arg_str), span));
+            out.push(TokenWithSpan::new(Token::RParen, span));
+            i = end_i + 1;
+            rep_idx += 1;
+        } else {
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+    Ok((out, colon_to_follows))
+}
+
+fn map_colon_to_parse_err(
+    p: &Parser<'_>,
+    follows: &[ColonToFollow],
+    err: sqlparser::parser::ParserError,
+) -> Status {
+    let peek_span = p.peek_token_ref().span;
+    if let Some(m) = follows.iter().find(|m| m.span == peek_span) {
+        let hint = if m.at_end { format!(": extra input '{}'", m.word) } else { String::new() };
+        return frontend(Parse, "PARSE_SYNTAX_ERROR", [format!("'{}'", m.word), hint]);
+    }
+    syntax(err)
+}
+
+fn spark_parser(
+    normalized: &str,
+    lit_prefix: &str,
+) -> Result<(Parser<'static>, Vec<ColonToFollow>), Status> {
     let mut tokens = sqlparser::tokenizer::Tokenizer::new(&Spark, normalized)
         .tokenize_with_location()
         .map_err(syntax)?;
@@ -513,7 +1208,8 @@ fn spark_parser(normalized: &str) -> Result<Parser<'static>, Status> {
             w.keyword = K::NoKeyword;
         }
     }
-    Ok(Parser::new(&Spark).with_tokens_with_locations(tokens))
+    let (tokens, colon_to_follows) = rewrite_interval_tokens(normalized, tokens, lit_prefix)?;
+    Ok((Parser::new(&Spark).with_tokens_with_locations(tokens), colon_to_follows))
 }
 
 pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
@@ -524,9 +1220,9 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
         return Ok(stmt);
     }
     let (normalized, lit_prefix) = spark_strings(sql)?;
+    let (mut p, colon_to_follows) = spark_parser(&normalized, &lit_prefix)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
-    let mut p = spark_parser(&normalized)?;
-    let has_interval = check_tokens(&p)?;
+    let _has_interval = check_tokens(&p)?;
     while p.consume_token(&Token::SemiColon) {}
     // sqlparser consumes GLOBAL but does not retain it on CreateView.
     let prefix = p.peek_tokens_ref::<4>().map(|t| match &t.token {
@@ -541,22 +1237,15 @@ pub fn parse_statement(sql: &str) -> Result<Statement, Status> {
     let global = matches!(prefix, [K::CREATE, K::GLOBAL, ..] | [K::CREATE, K::OR, K::REPLACE, K::GLOBAL]);
     // The Spark dialect doesn't accept TEMPORARY here. The IR has one
     // DropFunction/DropView variant for both forms, so parse the usual tail.
-    let parse_err = |e: sqlparser::parser::ParserError| {
-        if has_interval {
-            crate::unsupported("interval", "sql INTERVAL")
-        } else {
-            syntax(e)
-        }
-    };
     let stmt = if matches!(prefix, [K::DROP, K::TEMPORARY, K::FUNCTION, _]) {
-        p.expect_keywords(&[K::DROP, K::TEMPORARY]).map_err(&parse_err)?;
+        p.expect_keywords(&[K::DROP, K::TEMPORARY]).map_err(syntax)?;
         p.parse_drop()
     } else {
         p.parse_statement()
     };
-    let stmt = stmt.map_err(&parse_err)?;
+    let stmt = stmt.map_err(|e| map_colon_to_parse_err(&p, &colon_to_follows, e))?;
     while p.consume_token(&Token::SemiColon) {}
-    p.expect_token(&Token::EOF).map_err(&parse_err)?;
+    p.expect_token(&Token::EOF).map_err(|e| map_colon_to_parse_err(&p, &colon_to_follows, e))?;
     Ok(match &stmt {
         S::Query(q) => Statement::Query(query(q)?),
         S::CreateTable(t) if t.query.is_some() => {
@@ -611,18 +1300,11 @@ pub fn parse_query(sql: &str) -> Result<Plan, Status> {
 #[allow(dead_code, reason = "Connect expression parsing is not wired up yet")]
 pub fn parse_expr(sql: &str) -> Result<Expr, Status> {
     let (normalized, lit_prefix) = spark_strings(sql)?;
+    let (mut p, colon_to_follows) = spark_parser(&normalized, &lit_prefix)?;
     let _lit_guard = LitPrefixGuard::set(lit_prefix);
-    let mut p = spark_parser(&normalized)?;
-    let has_interval = check_tokens(&p)?;
-    let parse_err = |e: sqlparser::parser::ParserError| {
-        if has_interval {
-            crate::unsupported("interval", "sql INTERVAL")
-        } else {
-            syntax(e)
-        }
-    };
-    let item = p.parse_select_item().map_err(&parse_err)?;
-    p.expect_token(&Token::EOF).map_err(&parse_err)?;
+    let _has_interval = check_tokens(&p)?;
+    let item = p.parse_select_item().map_err(|e| map_colon_to_parse_err(&p, &colon_to_follows, e))?;
+    p.expect_token(&Token::EOF).map_err(|e| map_colon_to_parse_err(&p, &colon_to_follows, e))?;
     select_item(&item, &[])
 }
 
@@ -1121,6 +1803,13 @@ fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, 
         Args::List(_) => return Err(unsup("function argument clause")),
     };
     let name = single_name(&f.name)?.to_ascii_lowercase();
+    if name == "interval" {
+        return Err(frontend(
+            PlainAnalysis,
+            "UNRESOLVED_ROUTINE",
+            ["`interval`".into(), "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]".into()],
+        ));
+    }
     if matches!(
         name.as_str(),
         "unary_plus" | "unary_minus" | "isunknown" | "isnotunknown" | "$isunknown" | "$isnotunknown"
@@ -1396,7 +2085,9 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
             }
         }
         E::Function(f) => {
-            if let Some((tag, raw)) = extract_suffixed_lit(e) {
+            if let Some(lit) = extract_interval_lit(e)? {
+                Expr::Literal(lit)
+            } else if let Some((tag, raw)) = extract_suffixed_lit(e) {
                 Expr::Literal(parse_suffixed_literal(tag, raw)?)
             } else {
                 function(f, depth + 1, windows)?
@@ -1583,7 +2274,7 @@ fn parse_interval_lit(iv: &sql::Interval) -> Result<ir::IntervalKind, Status> {
     use sql::DateTimeField as D;
     use std::borrow::Cow;
 
-    let reject = || crate::unsupported("interval", "sql INTERVAL");
+    let reject = || crate::unsupported("type", "sql INTERVAL");
     if iv.leading_precision.is_some() || iv.fractional_seconds_precision.is_some() {
         return Err(reject());
     }
@@ -1724,6 +2415,64 @@ fn number(s: &str) -> Result<Literal, Status> {
     }
     let value = s.replace('.', "").parse().map_err(syntax)?;
     Ok(Literal::Decimal { value, precision: precision as u8, scale: scale as i8 })
+}
+
+fn extract_interval_lit(e: &sql::Expr) -> Result<Option<Literal>, Status> {
+    let sql::Expr::Function(f) = e else { return Ok(None) };
+    if f.over.is_some()
+        || f.filter.is_some()
+        || f.null_treatment.is_some()
+        || !f.within_group.is_empty()
+    {
+        return Ok(None);
+    }
+    let [ident] = f.name.0.as_slice() else { return Ok(None) };
+    let Some(ident) = ident.as_ident() else { return Ok(None) };
+    if ident.quote_style != Some('`') {
+        return Ok(None);
+    }
+    let kind = LIT_PREFIX.with(|cell| {
+        let prefix = cell.borrow();
+        if prefix.is_empty() {
+            return None;
+        }
+        match ident.value.strip_prefix(prefix.as_str())? {
+            "ym$" => Some(true),
+            "dt$" => Some(false),
+            _ => None,
+        }
+    });
+    let Some(is_ym) = kind else { return Ok(None) };
+    let sql::FunctionArguments::List(list) = &f.args else { return Ok(None) };
+    let [sql::FunctionArg::Unnamed(sql::FunctionArgExpr::Expr(sql::Expr::Value(v)))] =
+        list.args.as_slice()
+    else {
+        return Ok(None);
+    };
+    let sql::Value::SingleQuotedString(raw) = &v.value else { return Ok(None) };
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        return Err(Status::internal("corrupt interval literal sentinel"));
+    }
+    if is_ym {
+        let months: i32 = parts[0].parse().map_err(|_| Status::internal("corrupt ym months"))?;
+        let s: i32 = parts[1].parse().map_err(|_| Status::internal("corrupt ym start"))?;
+        let e: i32 = parts[2].parse().map_err(|_| Status::internal("corrupt ym end"))?;
+        let start = ir::YearMonthField::from_proto(s)
+            .ok_or_else(|| Status::internal("corrupt ym start"))?;
+        let end = ir::YearMonthField::from_proto(e)
+            .ok_or_else(|| Status::internal("corrupt ym end"))?;
+        Ok(Some(Literal::YearMonthInterval { months, start, end }))
+    } else {
+        let micros: i64 = parts[0].parse().map_err(|_| Status::internal("corrupt dt micros"))?;
+        let s: i32 = parts[1].parse().map_err(|_| Status::internal("corrupt dt start"))?;
+        let e: i32 = parts[2].parse().map_err(|_| Status::internal("corrupt dt end"))?;
+        let start = ir::DayTimeField::from_proto(s)
+            .ok_or_else(|| Status::internal("corrupt dt start"))?;
+        let end =
+            ir::DayTimeField::from_proto(e).ok_or_else(|| Status::internal("corrupt dt end"))?;
+        Ok(Some(Literal::DayTimeInterval { micros, start, end }))
+    }
 }
 
 fn extract_suffixed_lit(e: &sql::Expr) -> Option<(&'static str, &str)> {
@@ -2009,6 +2758,7 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
     let mut out = String::with_capacity(sql.len());
     let mut it = sql.chars().peekable();
     let mut pending = None;
+    let mut after_interval = false;
     while let Some(c) = it.next() {
         if c.is_whitespace() {
             if pending.is_none() {
@@ -2051,6 +2801,10 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
         }
         let raw = matches!(c, 'r' | 'R') && matches!(it.peek(), Some('\'' | '"'));
         if raw || matches!(c, '\'' | '"') {
+            if after_interval && pending.is_some() {
+                flush(&mut out, &mut pending);
+                out.push(' ');
+            }
             let delim = if raw { it.next().unwrap() } else { c };
             let mut value = String::new();
             loop {
@@ -2078,6 +2832,7 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
             flush(&mut out, &mut pending);
             out.push(' ');
         }
+        after_interval = false;
         if c == '`' {
             out.push(c);
             loop {
@@ -2117,6 +2872,9 @@ fn spark_strings(sql: &str) -> Result<(String, String), Status> {
                     word = format!("`{word}` AS `{next}`");
                     it = rest;
                 }
+            }
+            if word.eq_ignore_ascii_case("interval") {
+                after_interval = true;
             }
             if matches!(it.peek(), Some('\"' | '\'')) {
                 match word.to_ascii_uppercase().as_str() {
@@ -2841,7 +3599,6 @@ mod tests {
             ("CREATE TABLE x (a INT)", "statement"),
             ("CREATE VIEW v AS SELECT 1", "statement"),
             ("CREATE VIEW v AS SELECT INTERVAL '1' HOUR", "statement"),
-            ("SELECT INTERVAL '1' HOUR", "interval"),
             ("CACHE TABLE t AS SELECT 1", "statement"),
             ("DROP INDEX x", "drop"),
             ("SELECT /*+ REPARTITION(2) */ 1", "sql-hint"),
@@ -2929,8 +3686,6 @@ mod tests {
             assert!(err.message().contains("sql "), "{s}: {err}");
         }
         for s in [
-            "INTERVAL '1' HOUR",
-            "INTERVAL '1 day'",
             "first(a IGNORE NULLS)",
             "x LIKE ANY ('a', 'b')",
             "(a, b) IN (SELECT a, b FROM t)",

@@ -231,6 +231,105 @@ pub fn spark_would_coerce_with_string(a: &T, b: &T, ansi: bool) -> bool {
     }
 }
 
+/// Returns true if Spark Legacy `TypeCoercion.stringPromotion` (`TypeCoercion.scala:112-118`)
+/// can promote `t` to `STRING` when a `STRING` sibling is present (excludes `BOOLEAN`, `BINARY`,
+/// and complex types).
+pub fn spark_can_promote_to_string_legacy(t: &T) -> bool {
+    !is_complex(t) && !matches!(t, T::Boolean | T::Binary)
+}
+
+/// Result of checking Spark's multi-argument `findWiderCommonType(tys)` when our
+/// `common_type` fold returns `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparkMultiTypeCompat {
+    /// Spark provably merges `tys` (e.g. via Legacy string promotion or ANSI string coercion),
+    /// even though our `common_type` does not yet lower it.
+    Compatible,
+    /// Spark provably returns `None` (`DATA_DIFF_TYPES`), independent of argument order.
+    Incompatible,
+    /// Compatibility is not proven here; callers must fail closed with `UNIMPLEMENTED`
+    /// immediately without masking potential type mismatches.
+    Unknown,
+}
+
+/// Given a set of branch/list types `tys` that failed our `common_type` fold, classifies
+/// whether Spark's `findWiderCommonType(tys)` is `Compatible`, `Incompatible`, or `Unknown`,
+/// independent of argument order.
+pub fn spark_multi_type_compat(tys: &[&T], ansi: bool) -> SparkMultiTypeCompat {
+    let non_null = || tys.iter().copied().filter(|t| **t != T::Null);
+    let has_string = non_null().any(|t| *t == T::String);
+    let has_boolean = non_null().any(|t| *t == T::Boolean);
+    let has_interval = non_null().any(|t| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..)));
+    let has_time = non_null().any(|t| matches!(t, T::Time(..)));
+    let has_complex = non_null().any(is_complex);
+
+    // Complex types can never unify with non-matching outer kinds (e.g. Array + Interval/Int/Map/Struct)
+    // in either ANSI or Legacy mode.
+    if has_complex {
+        let same_outer_kind = non_null().all(|t| matches!(t, T::Array(..)))
+            || non_null().all(|t| matches!(t, T::Map(..)))
+            || non_null().all(|t| matches!(t, T::Struct(..)));
+        return if same_outer_kind {
+            SparkMultiTypeCompat::Unknown
+        } else {
+            SparkMultiTypeCompat::Incompatible
+        };
+    }
+
+    if !ansi {
+        if has_string {
+            return if non_null().all(spark_can_promote_to_string_legacy) {
+                SparkMultiTypeCompat::Compatible
+            } else {
+                // Legacy `TypeCoercion.stringPromotion` rejects BOOLEAN and BINARY alongside STRING.
+                SparkMultiTypeCompat::Incompatible
+            };
+        }
+        // Without STRING in Legacy mode, BOOLEAN never widens with any other non-NULL type,
+        // and intervals/TIME never widen across families or with non-matching scalar types.
+        if (has_boolean && non_null().any(|t| *t != T::Boolean)) || has_interval || has_time {
+            return SparkMultiTypeCompat::Incompatible;
+        }
+        return SparkMultiTypeCompat::Unknown;
+    }
+
+    // ANSI mode: intervals never unify with non-interval types (not even STRING), nor YM with DT.
+    if has_interval {
+        return SparkMultiTypeCompat::Incompatible;
+    }
+    // ANSI mode: TIME can only potentially unify with TIME or STRING; any other non-Null
+    // type (e.g. INT in `COALESCE(CAST(NULL AS TIME), 1, '1')`) guarantees DATA_DIFF_TYPES.
+    if has_time {
+        return if non_null().any(|t| !matches!(t, T::Time(..) | T::String)) {
+            SparkMultiTypeCompat::Incompatible
+        } else {
+            SparkMultiTypeCompat::Unknown
+        };
+    }
+    // ANSI mode: BOOLEAN can only widen with BOOLEAN, NULL, or STRING (Spark ANSI coerces
+    // STRING to BOOLEAN, e.g. `COALESCE(TRUE, '1') -> true`). Mixing BOOLEAN with any other
+    // type (e.g. INT in `CASE WHEN 1 THEN 1 ELSE TRUE END`) guarantees DATA_DIFF_TYPES.
+    if has_boolean {
+        return if non_null().any(|t| !matches!(t, T::Boolean | T::String)) {
+            SparkMultiTypeCompat::Incompatible
+        } else {
+            SparkMultiTypeCompat::Compatible
+        };
+    }
+    // ANSI mode: STRING merges with a single mutually-compatible numeric/date/timestamp/binary family.
+    if has_string {
+        let common_other = non_null()
+            .filter(|t| **t != T::String)
+            .try_fold(T::Null, |acc, t| common_type(&acc, t, true));
+        if let Some(c) = common_other
+            && (is_numeric(&c) || matches!(c, T::Date | T::Timestamp | T::TimestampNtz | T::Binary))
+        {
+            return SparkMultiTypeCompat::Compatible;
+        }
+    }
+    SparkMultiTypeCompat::Unknown
+}
+
 /// Structural equality requiring matching struct field names (case-insensitive) while ignoring
 /// container/field nullability flags.
 pub fn same_type_ignore_nullability(a: &T, b: &T) -> bool {

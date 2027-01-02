@@ -3905,7 +3905,7 @@ impl Binder<'_> {
                 };
                 Ok((name, Expr::lit(l.clone())?))
             }
-            E::Interval(_) => Err(unsupported("interval", "standalone interval")),
+            E::Interval(_) => Err(unsupported("type", "standalone interval")),
             E::Cast { expr, to, mode, .. } => {
                 if !self.rules.ctx.time_type_enabled && types::contains_time(to) {
                     return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
@@ -3931,8 +3931,51 @@ impl Binder<'_> {
                 let name = name.to_ascii_lowercase();
                 if matches!(name.as_str(), "+" | "-")
                     && args.len() == 2
-                    && (matches!(args[0], E::Interval(_)) || matches!(args[1], E::Interval(_)))
+                    && (matches!(
+                        args[0],
+                        E::Interval(_)
+                            | E::Literal(L::YearMonthInterval { .. } | L::DayTimeInterval { .. })
+                    ) || matches!(
+                        args[1],
+                        E::Interval(_)
+                            | E::Literal(L::YearMonthInterval { .. } | L::DayTimeInterval { .. })
+                    ))
                 {
+                    let is_iv_lit = |e: &E| {
+                        matches!(
+                            e,
+                            E::Interval(_)
+                                | E::Literal(
+                                    L::YearMonthInterval { .. } | L::DayTimeInterval { .. }
+                                )
+                        )
+                    };
+                    let extract_date_iv = |e: &E| -> Option<ir::IntervalKind> {
+                        match e {
+                            E::Interval(iv) => Some(*iv),
+                            E::Literal(L::YearMonthInterval { months, start, end }) => {
+                                let unit = match (start, end) {
+                                    (ir::YearMonthField::Year, ir::YearMonthField::Year) => {
+                                        ir::YearMonthUnit::Year
+                                    }
+                                    (ir::YearMonthField::Month, ir::YearMonthField::Month) => {
+                                        ir::YearMonthUnit::Month
+                                    }
+                                    _ => ir::YearMonthUnit::YearToMonth,
+                                };
+                                Some(ir::IntervalKind::YearMonth { months: *months, unit })
+                            }
+                            E::Literal(L::DayTimeInterval {
+                                micros,
+                                start: ir::DayTimeField::Day,
+                                end: ir::DayTimeField::Day,
+                            }) => {
+                                let days = *micros / 86_400_000_000;
+                                i32::try_from(days).ok().map(ir::IntervalKind::Days)
+                            }
+                            _ => None,
+                        }
+                    };
                     let fmt_ym = |months: i32, unit: ir::YearMonthUnit| match unit {
                         ir::YearMonthUnit::Year => format!("INTERVAL '{}' YEAR", months / 12),
                         ir::YearMonthUnit::Month => format!("INTERVAL '{months}' MONTH"),
@@ -3942,64 +3985,79 @@ impl Binder<'_> {
                             format!("INTERVAL '{sign}{}-{}' YEAR TO MONTH", abs / 12, abs % 12)
                         }
                     };
-                    let (is_sub, date_ir, iv) = match (name.as_str(), &args[0], &args[1]) {
-                        ("+", date_ir, E::Interval(iv)) | ("+", E::Interval(iv), date_ir)
-                            if !matches!(date_ir, E::Interval(_)) =>
+                    let date_iv_pair = match (name.as_str(), &args[0], &args[1]) {
+                        ("+", date_ir, iv_ir) | ("+", iv_ir, date_ir)
+                            if !is_iv_lit(date_ir) && is_iv_lit(iv_ir) =>
                         {
-                            (false, date_ir, *iv)
+                            Some((false, date_ir, iv_ir))
                         }
-                        ("-", date_ir, E::Interval(iv)) if !matches!(date_ir, E::Interval(_)) => {
-                            (true, date_ir, *iv)
+                        ("-", date_ir, iv_ir) if !is_iv_lit(date_ir) && is_iv_lit(iv_ir) => {
+                            Some((true, date_ir, iv_ir))
                         }
-                        _ => return Err(unsupported("interval", "unsupported interval arithmetic")),
+                        _ => None,
                     };
-                    let (date_name, date_expr) = self.scoped_expr(date_ir, group)?;
-                    if date_expr.ty != T::Date {
-                        return Err(unsupported("interval", "non-DATE interval arithmetic"));
+                    if let Some((is_sub, date_ir, iv_ir)) = date_iv_pair
+                        && let Some(iv) = extract_date_iv(iv_ir)
+                    {
+                        let (date_name, date_expr) = self.scoped_expr(date_ir, group.as_deref_mut())?;
+                        if date_expr.ty == T::Date {
+                            let ctx = &self.rules.ctx;
+                            return match iv {
+                                ir::IntervalKind::Days(d) => {
+                                    let (label, func) = if is_sub {
+                                        (
+                                            format!(
+                                                "date_add({date_name}, (- extractansiintervaldays(INTERVAL '{d}' DAY)))"
+                                            ),
+                                            Func::DateSub,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "date_add({date_name}, extractansiintervaldays(INTERVAL '{d}' DAY))"
+                                            ),
+                                            Func::DateAdd,
+                                        )
+                                    };
+                                    let expr = func.definition().bind_with(
+                                        vec![date_expr, Expr::lit(L::Int(d))?],
+                                        Params::default(),
+                                        ctx,
+                                    )?;
+                                    Ok((label, expr))
+                                }
+                                ir::IntervalKind::YearMonth { months, unit } => {
+                                    let op_ch = if is_sub { "-" } else { "+" };
+                                    let label = format!("{date_name} {op_ch} {}", fmt_ym(months, unit));
+                                    let months_expr = if is_sub {
+                                        if let Some(neg) = months.checked_neg() {
+                                            Expr::lit(L::Int(neg))?
+                                        } else {
+                                            let (start, end) = match unit {
+                                                ir::YearMonthUnit::Year => (ir::YearMonthField::Year, ir::YearMonthField::Year),
+                                                ir::YearMonthUnit::Month => (ir::YearMonthField::Month, ir::YearMonthField::Month),
+                                                ir::YearMonthUnit::YearToMonth => (ir::YearMonthField::Year, ir::YearMonthField::Month),
+                                            };
+                                            let ym_lit = Expr::lit(L::YearMonthInterval { months, start, end })?;
+                                            Func::Negative.definition().bind_with(
+                                                vec![ym_lit],
+                                                Params::default(),
+                                                ctx,
+                                            )?
+                                        }
+                                    } else {
+                                        Expr::lit(L::Int(months))?
+                                    };
+                                    let expr = Func::DateAddMonths.definition().bind_with(
+                                        vec![date_expr, months_expr],
+                                        Params::default(),
+                                        ctx,
+                                    )?;
+                                    Ok((label, expr))
+                                }
+                            };
+                        }
                     }
-                    let ctx = &self.rules.ctx;
-                    return match iv {
-                        ir::IntervalKind::Days(d) => {
-                            let (label, func) = if is_sub {
-                                (
-                                    format!(
-                                        "date_add({date_name}, (- extractansiintervaldays(INTERVAL '{d}' DAY)))"
-                                    ),
-                                    Func::DateSub,
-                                )
-                            } else {
-                                (
-                                    format!(
-                                        "date_add({date_name}, extractansiintervaldays(INTERVAL '{d}' DAY))"
-                                    ),
-                                    Func::DateAdd,
-                                )
-                            };
-                            let expr = func.definition().bind_with(
-                                vec![date_expr, Expr::lit(L::Int(d))?],
-                                Params::default(),
-                                ctx,
-                            )?;
-                            Ok((label, expr))
-                        }
-                        ir::IntervalKind::YearMonth { months, unit } => {
-                            let eff = if is_sub {
-                                months
-                                    .checked_neg()
-                                    .ok_or_else(|| unsupported("interval", "interval negation overflow"))?
-                            } else {
-                                months
-                            };
-                            let op_ch = if is_sub { "-" } else { "+" };
-                            let label = format!("{date_name} {op_ch} {}", fmt_ym(months, unit));
-                            let expr = Func::DateAddMonths.definition().bind_with(
-                                vec![date_expr, Expr::lit(L::Int(eff))?],
-                                Params::default(),
-                                ctx,
-                            )?;
-                            Ok((label, expr))
-                        }
-                    };
                 }
                 // Named function arguments (`param => expr`) rearrange into positional order
                 // before evaluating arguments, matching Spark `NamedParametersSupport`.
@@ -4205,6 +4263,23 @@ impl Binder<'_> {
                     ("substring" | "substr", [s, p]) => format!("{name}({s}, {p}, 2147483647)"),
                     ("unary_minus", [a]) => format!("(- {a})"),
                     ("sort_array", [a]) => format!("sort_array({a}, true)"),
+                    ("make_ym_interval", _) => {
+                        let mut parts = names.clone();
+                        while parts.len() < 2 {
+                            parts.push("0".into());
+                        }
+                        format!("make_ym_interval({})", parts.join(", "))
+                    }
+                    ("make_dt_interval", _) => {
+                        let mut parts = names.clone();
+                        while parts.len() < 3 {
+                            parts.push("0".into());
+                        }
+                        if parts.len() < 4 {
+                            parts.push("0.000000".into());
+                        }
+                        format!("make_dt_interval({})", parts.join(", "))
+                    }
                     ("[]", [base, key]) => format!("{base}[{key}]"),
                     _ => format!("{name}({})", names.join(", ")),
                 };
@@ -4873,8 +4948,11 @@ fn expand(
             // `INVALID_ORDERING_TYPE`). When Spark allows string coercion we don't execute yet
             // (e.g. `array(1) IN (array('1'))`), fail closed as `unsupported`, never a fake error.
             let ansi = ctx.mode == Mode::Ansi;
+            let all_types: Vec<&T> = a.iter().map(|x| &x.ty).collect();
             let any_complex = a.iter().any(|x| types::is_complex(&x.ty));
             let any_temporal = a.iter().any(|x| types::is_temporal_foundation(&x.ty));
+            let full_set_incompatible =
+                types::spark_multi_type_compat(&all_types, ansi) == types::SparkMultiTypeCompat::Incompatible;
             let ty = a.iter().try_fold(T::Null, |t, x| {
                 let common = if types::is_complex(&t) || types::is_complex(&x.ty) {
                     // Spark `InConversion` uses `findWiderTypeWithoutStringPromotion` (which
@@ -4889,24 +4967,33 @@ fn expand(
                 };
                 match common {
                     Some(c) => Ok(c),
-                    None if any_complex && types::spark_would_coerce_with_string(&t, &x.ty, ansi) => {
-                        Err(unsupported("cast-pair", "IN list complex string coercion"))
-                    }
-                    None if any_temporal
-                        && matches!((&t, &x.ty), (T::String, _) | (_, T::String)) =>
-                    {
-                        Err(unsupported("type", "IN list temporal string coercion"))
-                    }
-                    None if any_complex || any_temporal => {
+                    None if full_set_incompatible => {
                         let list = a
                             .iter()
                             .map(|e| format!("\"{}\"", types::spark_sql_type(&e.ty)))
                             .collect::<Vec<_>>()
-                            .join(" or ");
+                            .join(", ");
                         Err(analysis(
                             "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
-                            [format!("\"{call_label}\""), "`in`".into(), format!("({list})")],
+                            [format!("\"{call_label}\""), "`in`".into(), format!("[{list}]")],
                         ))
+                    }
+                    None if any_complex && types::spark_would_coerce_with_string(&t, &x.ty, ansi) => {
+                        Err(unsupported("cast-pair", "IN list complex string coercion"))
+                    }
+                    None if any_complex => {
+                        let list = a
+                            .iter()
+                            .map(|e| format!("\"{}\"", types::spark_sql_type(&e.ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Err(analysis(
+                            "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+                            [format!("\"{call_label}\""), "`in`".into(), format!("[{list}]")],
+                        ))
+                    }
+                    None if any_temporal => {
+                        Err(unsupported("type", "IN list temporal string coercion"))
                     }
                     None => Err(unsupported("comparison", "IN list types")),
                 }
