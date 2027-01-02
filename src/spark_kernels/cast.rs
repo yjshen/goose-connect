@@ -587,6 +587,24 @@ impl SparkZone {
         days_from_civil(y, m, d) as i32
     }
 
+    pub(super) fn utc_micros_offset_secs(self, micros: i64) -> i32 {
+        use chrono::Offset;
+        match self {
+            SparkZone::Fixed(offset_secs) => offset_secs,
+            SparkZone::Iana(tz) => {
+                let secs = micros.div_euclid(MICROS_PER_SEC);
+                let micro = micros.rem_euclid(MICROS_PER_SEC) as u32;
+                if let Some(utc) = chrono::DateTime::from_timestamp(secs, micro * 1000) {
+                    utc.with_timezone(&tz).offset().fix().local_minus_utc()
+                } else {
+                    let days = secs.div_euclid(86_400);
+                    let (utc_y, _, _) = civil_from_days(days);
+                    if utc_y < -262_143 { iana_lmt_offset_secs(tz) } else { 0 }
+                }
+            }
+        }
+    }
+
     /// Checked conversion of TIMESTAMP_NTZ wall-clock micros <-> TIMESTAMP_LTZ UTC micros,
     /// using `i128` for fixed offsets and rejecting IANA dates past `chrono-tz`'s DST horizon.
     pub fn convert_ntz_ltz_checked(self, micros: i64, to_ntz: bool) -> Result<i64, ZoneConvError> {
@@ -1050,6 +1068,14 @@ pub fn parse_spark_timestamp_ntz_str(s: &str) -> Option<i64> {
         parsed.sec,
         parsed.micro,
     )
+}
+
+/// `stringToTimestampWithoutTimeZone(s, allowTimeZone = false)`: zone-bearing input is rejected.
+pub fn parse_spark_timestamp_ntz_str_without_zone(s: &str) -> Option<i64> {
+    if parse_spark_ts_segments(s)?.zone.is_some() {
+        return None;
+    }
+    parse_spark_timestamp_ntz_str(s)
 }
 
 // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@
 //! - `spark.str_len@1` (`bit_length`, `octet_length`, `length`/`char_length`/`character_length`)
 //! - `spark.to_binary@1` (`to_binary`, `try_to_binary`)
 //! - `spark.to_char_num@1` (`to_char`, `to_varchar` on decimal/numeric values)
+//! - `spark.ascii@1` (`ascii`)
 
 use std::sync::Arc;
 
@@ -51,6 +52,7 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkStrLenUdf))?;
     builder.register_scalar(Arc::new(SparkToBinaryUdf))?;
     builder.register_scalar(Arc::new(SparkToCharNumUdf))?;
+    builder.register_scalar(Arc::new(SparkAsciiUdf))?;
     Ok(())
 }
 
@@ -98,9 +100,12 @@ impl ScalarUdf for SparkMaskUdf {
 
     fn restore(
         &self,
-        _arg_types: &[DataType],
+        arg_types: &[DataType],
         payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Utf8] {
+            return Err(UdfFatalError::InvalidPayload("spark.mask expects (Utf8)".into()).into());
+        }
         let cfg = MaskPayload::decode(payload)
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
         let facts = UdfFacts {
@@ -1866,7 +1871,7 @@ fn is_valid_base64_spark(s: &str) -> bool {
 }
 
 /// Decodes a validated Spark base64 string (RFC 4648 standard alphabet, ignoring whitespace).
-fn decode_base64_spark(s: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_base64_spark(s: &str) -> Option<Vec<u8>> {
     if !is_valid_base64_spark(s) {
         return None;
     }
@@ -2701,5 +2706,126 @@ impl UdfState for SparkToCharNumState {
             }
         }
         Ok(Vector::Flat(out.finish()))
+    }
+}
+
+/// Encodes `bytes` as standard RFC 4648 Base64 with `=` padding (matching Jackson `Base64Variants.MIME_NO_LINEFEEDS`).
+pub(super) fn encode_base64_spark(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = (u32::from(bytes[i]) << 16)
+            | (u32::from(bytes[i + 1]) << 8)
+            | u32::from(bytes[i + 2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = u32::from(bytes[i]) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// spark.ascii@1
+// ---------------------------------------------------------------------------
+
+struct SparkAsciiUdf;
+
+impl ScalarUdf for SparkAsciiUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "ascii", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() != 1 {
+            return Err(UdfValueError::InvalidArgument("ascii expects 1 argument".into()).into());
+        }
+        Ok(ResolvedSignature { argument_types: vec![DataType::Utf8] })
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if arg_types != [DataType::Utf8] || !payload.is_empty() {
+            return Err(UdfFatalError::InvalidPayload(
+                "spark.ascii expects (Utf8) and empty payload".into(),
+            )
+            .into());
+        }
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int32,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(SparkAsciiBound),
+        ))
+    }
+}
+
+struct SparkAsciiBound;
+
+impl BoundUdf for SparkAsciiBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkAsciiState))
+    }
+}
+
+struct SparkAsciiState;
+
+impl UdfState for SparkAsciiState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let Vector::Flat(FlatVector::Utf8 { views, buffers, nulls: in_nulls, .. }) =
+            &batch.args()[0]
+        else {
+            return Err(
+                UdfFatalError::ContractViolation("spark.ascii expected flat Utf8".into()).into(),
+            );
+        };
+        let mut out = MutableBuffer::<i32>::with_capacity(n);
+        let mut nulls: Option<MutableBitmap> = None;
+        for i in 0..n {
+            if in_nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                out.push(0);
+                nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
+                continue;
+            }
+            let s = views[i].as_str(buffers);
+            let cp = s.chars().next().map_or(0, |ch| ch as i32);
+            out.push(cp);
+        }
+        Ok(Vector::Flat(FlatVector::Int32 {
+            values: out.freeze(),
+            nulls: nulls.map(MutableBitmap::freeze),
+        }))
     }
 }

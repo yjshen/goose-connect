@@ -213,7 +213,7 @@ fn spark_user_error(
     }
 }
 
-fn refusal_error(id: &'static str, msg: &str) -> UdfValueError {
+pub(super) fn refusal_error(id: &'static str, msg: &str) -> UdfValueError {
     UdfValueError::Structured {
         code: ErrorCode::UserError,
         message: format!("UNIMPLEMENTED [{id}]: {msg}"),

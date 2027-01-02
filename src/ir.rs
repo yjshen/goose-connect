@@ -597,7 +597,7 @@ pub fn parse_ddl(s: &str) -> Result<DataType, Status> {
 /// caller can apply the reader's schema policy after syntax validation.
 pub(crate) fn parse_ddl_type(s: &str) -> Result<(DataType, bool), Status> {
     let toks = tokenize(s)?;
-    let mut p = DdlParser { toks: &toks, i: 0, has_annotations: false };
+    let mut p = DdlParser { toks: &toks, i: 0, has_annotations: false, depth: 0 };
     // A field starts with a name followed by ':' or its type. Once that
     // prefix is present, report errors in the field type at their source.
     let ty = match toks.as_slice() {
@@ -696,6 +696,7 @@ struct DdlParser<'a> {
     toks: &'a [Tok],
     has_annotations: bool,
     i: usize,
+    depth: usize,
 }
 
 impl DdlParser<'_> {
@@ -802,7 +803,19 @@ impl DdlParser<'_> {
         self.fields_until(None)
     }
 
+    /// Parses one type; nesting is bounded so a hostile type string cannot exhaust the stack.
     fn ty(&mut self) -> Result<DataType, Status> {
+        const MAX_TYPE_DEPTH: usize = 128;
+        if self.depth >= MAX_TYPE_DEPTH {
+            return Err(crate::unsupported("type", "type nesting deeper than 128 levels"));
+        }
+        self.depth += 1;
+        let parsed = self.ty_unguarded();
+        self.depth -= 1;
+        parsed
+    }
+
+    fn ty_unguarded(&mut self) -> Result<DataType, Status> {
         use DataType as T;
         let word = match self.peek() {
             Some(Tok::Word(w)) => w.to_ascii_lowercase(),

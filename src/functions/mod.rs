@@ -154,6 +154,10 @@ pub enum Func {
     RegexpExtractAll,
     JsonArrayLength,
     JsonObjectKeys,
+    ToJson,
+    FromJson,
+    SchemaOfJson,
+    Ascii,
     MapContainsKey,
     MapKeys,
     MapValues,
@@ -461,7 +465,7 @@ const fn scalar(
                 ConstSpec::Positions(&[(0, ConstRole::Literal(Need::SparkLiteral))])
             }
             Func::Rand | Func::Randn => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
-            Func::Cast => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
+            Func::Cast | Func::FromJson => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
             _ => ConstSpec::None,
         },
         input: match id {
@@ -541,6 +545,10 @@ const fn scalar(
                 | Func::RegexpExtractAll
                 | Func::JsonArrayLength
                 | Func::JsonObjectKeys
+                | Func::ToJson
+                | Func::FromJson
+                | Func::SchemaOfJson
+                | Func::Ascii
                 | Func::MapContainsKey
                 | Func::MapKeys
                 | Func::MapValues
@@ -656,6 +664,9 @@ const fn scalar(
             | Func::Split
             | Func::ParseUrl => &["U-regexp"],
             Func::VectorNormalize => &["U-signed-zero"],
+            Func::ToJson => &["U-datetime-pattern", "U-json-value"],
+            Func::FromJson => &["U-signed-zero", "U-datetime-pattern", "U-json-value"],
+            Func::SchemaOfJson => &["U-json-schema"],
             _ => &[],
         },
         null_intolerant,
@@ -1362,6 +1373,53 @@ const TABLE: &[FuncDef] = {
             &[],
         ),
         scalar(
+            bind_to_json,
+            F::ToJson,
+            "to_json",
+            1,
+            true,
+            Always,
+            Bound,
+            &[
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION", Ex::SparkUpgrade),
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.LENGTH", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.WITH_SUGGESTION", Ex::Runtime),
+                ("INVALID_TIMEZONE", Ex::DateTime),
+            ],
+        ),
+        scalar(
+            bind_from_json,
+            F::FromJson,
+            "from_json",
+            1,
+            true,
+            Always,
+            Bound,
+            &[
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION", Ex::SparkUpgrade),
+                ("INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.LENGTH", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.ILLEGAL_CHARACTER", Ex::SparkIllegalArgument),
+                ("INVALID_DATETIME_PATTERN.WITH_SUGGESTION", Ex::Runtime),
+                ("INVALID_TIMEZONE", Ex::DateTime),
+                ("PARSE_MODE_UNSUPPORTED", Ex::PlainAnalysis),
+                ("INVALID_CORRUPT_RECORD_TYPE", Ex::PlainAnalysis),
+            ],
+        ),
+        scalar(
+            bind_schema_of_json,
+            F::SchemaOfJson,
+            "schema_of_json",
+            1,
+            true,
+            Always,
+            Bound,
+            &[("NEGATIVE_SCALE_DISALLOWED", Ex::PlainAnalysis)],
+        ),
+        scalar(bind_ascii, F::Ascii, "ascii", 1, true, Always, Never, &[]),
+        scalar(
             bind_parse_url,
             F::ParseUrl,
             "parse_url",
@@ -1494,11 +1552,29 @@ impl Params {
     }
 }
 
+/// How Spark's analyzer sees a call that Goose has already expanded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SparkFold {
+    /// Foldable whenever its children are.
+    Plain,
+    /// Not foldable during analysis (a `RuntimeReplaceable` node, or an expression that never
+    /// overrides `foldable`), although the optimizer folds it later.
+    Deferred,
+    /// `Deferred`, and its replacement is a `With` expression that Spark cannot evaluate
+    /// before optimization.
+    DeferredWith,
+}
+
+// Equality is derived, `spark_fold` included: two calls that Spark's canonicalization would
+// merge (`nvl(a, b)` and `coalesce(a, b)`) compare unequal here, which only makes consumers
+// of `Bound` equality more conservative. GROUP BY matching compares the syntax tree instead.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bound {
     pub null_intolerant: bool,
     pub foldable: bool,
     pub context_independent_foldable: bool,
+    /// See `Expr::spark_foldable`.
+    pub spark_fold: SparkFold,
     pub positional: bool,
     pub occurrence_id: Option<OccurrenceId>,
     pub state: StateKind,
@@ -1843,6 +1919,7 @@ impl FuncDef {
             null_intolerant: self.null_intolerant,
             foldable: self.can_fold && args.iter().all(Expr::foldable),
             context_independent_foldable: context_free(self, &args),
+            spark_fold: SparkFold::Plain,
             positional: self.positional || params.seed.is_some(),
             state: self.state,
             occurrence_id: None,
@@ -2701,6 +2778,7 @@ impl FuncDef {
                     | Func::Uuid
                     | Func::JsonArrayLength
                     | Func::JsonObjectKeys
+                    | Func::Ascii
                     | Func::VectorCosineSimilarity
                     | Func::VectorInnerProduct
                     | Func::VectorL2Distance
@@ -2846,6 +2924,9 @@ impl FuncDef {
                         | Func::ToTime
                         | Func::TryToTime
                         | Func::TimeExtract
+                        | Func::ToJson
+                        | Func::FromJson
+                        | Func::SchemaOfJson
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -5254,7 +5335,7 @@ fn bind_regexp_extract_all(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &C
 /// Evaluates simple statically-foldable string expressions (`Literal`, `concat`, `lower`, `upper`,
 /// `trim`) at bind time so `to_binary` matches Spark's exact `INVALID_ARG_VALUE` vs
 /// `UNEXPECTED_INPUT_TYPE` error priority without guessing.
-fn eval_foldable_str(e: &Expr) -> Option<Option<String>> {
+pub(crate) fn eval_foldable_str(e: &Expr) -> Option<Option<String>> {
     const MAX_FOLD_BYTES: usize = 64 * 1024;
     if e.ty != T::String || e.fallible() {
         return None;
@@ -5566,6 +5647,80 @@ fn bind_json_object_keys(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         return Err(mismatch(d.name, &a[0], 0, "STRING"));
     }
     d.finish(a, params, ret, true, ctx, Fn("spark_json_object_keys", vec![Arg(0)]), false)
+}
+
+fn bind_to_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(T::String));
+    }
+    if !matches!(a[0].ty, T::Struct(_) | T::Array(..) | T::Map(..)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA",
+            [
+                format!("\"to_json({})\"", types::spark_sql_type(&a[0].ty)),
+                format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+            ],
+        ));
+    }
+    if types::contains_temporal_foundation(&a[0].ty) {
+        return Err(unsupported("type", "temporal type inside to_json"));
+    }
+    let Some(node) = types::to_json_type_node(&a[0].ty) else {
+        return Err(unsupported("type", "unsupported type inside to_json"));
+    };
+    if node.contains_unrenderable_map_key() {
+        return Err(unsupported("type", "BINARY or MAP inside a to_json map key"));
+    }
+    node.validate(0, false).map_err(|msg| unsupported("json-schema", msg))?;
+    // Time zone, formatter and value errors all surface at run time.
+    d.finish(a, params, T::String, true, ctx, Fn("spark_to_json", vec![Arg(0)]), true)
+}
+
+fn bind_from_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let Some(target) = params.target.clone() else {
+        return Err(Status::internal("from_json missing target schema"));
+    };
+    if !matches!(target, T::Struct(_) | T::Array(..) | T::Map(..)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA",
+            [
+                "\"from_json\"".into(),
+                format!("\"{}\"", types::spark_sql_type(&target)),
+            ],
+        ));
+    }
+    if types::contains_temporal_foundation(&target) {
+        return Err(unsupported("type", "temporal type inside from_json schema"));
+    }
+    if let Some(node) = types::to_json_type_node(&target) {
+        node.validate(0, true).map_err(|msg| unsupported("json-schema", msg))?;
+    }
+    let out_ty = types::as_nullable(&target);
+    if a[0].ty == T::Null {
+        return Ok(Expr::null(out_ty));
+    }
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    d.finish(a, params, out_ty, true, ctx, Fn("spark_from_json", vec![Arg(0)]), true)
+}
+
+fn bind_schema_of_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::String {
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
+    }
+    d.finish(a, params, T::String, false, ctx, Fn("spark_schema_of_json", vec![Arg(0)]), true)
+}
+
+fn bind_ascii(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty == T::Null && is_null_lit(&a[0]) {
+        return Ok(Expr::null(T::Int));
+    }
+    if a[0].ty != T::String {
+        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::Int, nullable, ctx, Fn("spark_ascii", vec![Arg(0)]), false)
 }
 
 /// Coerces a foldable `regexp_replace` position literal to `Option<i32>` using Spark's
@@ -7565,7 +7720,7 @@ fn bind_arrays_zip(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
     d.finish(a, params, out_ty, nullable, ctx, Fn("spark_arrays_zip", tpl_args), false)
 }
 
-fn bind_mask(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+fn bind_mask(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     // Spark `Mask` extends `ExpectsInputTypes` (not `ImplicitCastInputTypes`):
     // `TypeCoercionHelper.scala:652-662` replaces NullType (including `raise_error`)
     // with `Literal(null, StringType)` during analysis.
@@ -7573,10 +7728,9 @@ fn bind_mask(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
         return Ok(Expr::null(T::String));
     }
     if a[0].ty != T::String {
-        a[0] = cast(take(&mut a[0]), &T::String, ctx)?;
+        return Err(mismatch(d.name, &a[0], 0, "STRING"));
     }
-    let nullable = a[0].nullable;
-    d.finish(a, params, T::String, nullable, ctx, Fn("spark_mask", vec![Arg(0)]), false)
+    d.finish(a, params, T::String, true, ctx, Fn("spark_mask", vec![Arg(0)]), false)
 }
 
 fn bind_unhex(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {

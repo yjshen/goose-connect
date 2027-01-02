@@ -295,6 +295,8 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE" => (Some("42K0E"), "The limit like expression <expr> is invalid. The <name> expression must be equal to or greater than 0, but got <v>.", &["expr", "name", "v"]),
         "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT" => (Some("22003"), "The sum of the LIMIT clause and the OFFSET clause must not be greater than the maximum 32-bit integer value (2,147,483,647) but found limit = <limit>, offset = <offset>.", &["limit", "offset"]),
         "PARSE_SYNTAX_ERROR" => (Some("42601"), "Syntax error at or near <error><hint>.", &["error", "hint"]),
+        "PARSE_EMPTY_STATEMENT" => (Some("42617"), "Syntax error, unexpected empty statement.", &[]),
+        "NEGATIVE_SCALE_DISALLOWED" => (Some("0A000"), "Negative scale is not allowed: '<scale>'. Set the config <sqlConf> to \"true\" to allow it.", &["scale", "sqlConf"]),
         "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION" => (Some("22003"), "Decimal precision <precision> exceeds max precision <maxPrecision>.", &["precision", "maxPrecision"]),
         "UNSUPPORTED_DATATYPE" => (Some("0A000"), "Unsupported data type <typeName>.", &["typeName"]),
         "UNSUPPORTED_TIME_PRECISION" => (Some("0A001"), "The seconds precision <precision> of the TIME data type is out of the supported range [0, 9].", &["precision"]),
@@ -379,6 +381,15 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "REQUIRED_PARAMETER_NOT_FOUND" => (Some("4274K"), "Cannot invoke routine <routineName> because the parameter named <parameterName> is required, but the routine call did not supply a value. Please update the routine call to supply an argument value (either positionally at index <index> or by name) and retry the query again.", &["routineName", "parameterName", "index"]),
         "UNRECOGNIZED_PARAMETER_NAME" => (Some("4274K"), "Cannot invoke routine <routineName> because the routine call included a named argument reference for the argument named <argumentName>, but this routine does not include any signature containing an argument with this name. Did you mean one of the following? [<proposal>].", &["routineName", "argumentName", "proposal"]),
         "NAMED_PARAMETERS_NOT_SUPPORTED" => (Some("4274K"), "Named parameters are not supported for function <functionName>; please retry the query with positional arguments to the function call instead.", &["functionName"]),
+        "INVALID_OPTIONS.NON_MAP_FUNCTION" => (Some("42K06"), "Invalid options: Must use the `map()` function for options.", &[]),
+        "INVALID_OPTIONS.NON_STRING_TYPE" => (Some("42K06"), "Invalid options: A type of keys and values in `map()` must be string, but got <mapType>.", &["mapType"]),
+        "INVALID_SCHEMA.NON_STRING_LITERAL" => (Some("42K07"), "The input schema <inputSchema> is not a valid schema string. The input expression must be string literal and not null.", &["inputSchema"]),
+        "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input schema <schema> must be a struct, an array, a map or a variant.", &["sqlExpr", "schema"]),
+        "DATATYPE_MISMATCH.INVALID_JSON_MAP_KEY_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input schema <schema> can only contain STRING as a key type for a MAP.", &["sqlExpr", "schema"]),
+        "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING" => (Some("0A000"), "The char/varchar type can't be used in the table schema.\nIf you want Spark treat them as string type as same as Spark 3.0 and earlier, please set \"spark.sql.legacy.charVarcharAsString\" to \"true\".", &[]),
+        "PARSE_MODE_UNSUPPORTED" => (Some("42601"), "The function <funcName> doesn't support the <mode> mode. Acceptable modes are PERMISSIVE and FAILFAST.", &["funcName", "mode"]),
+        "INVALID_CORRUPT_RECORD_TYPE" => (Some("42804"), "The column <columnName> for corrupt records must have the nullable STRING type, but got <actualType>.", &["columnName", "actualType"]),
+        "EXPLODE_EMBEDDED_ARRAY_UNSUPPORTED_USAGE" => (Some("0A000"), "The 'explodeEmbeddedArray' option can only be used when reading JSON files. It is not supported in <usage>.", &["usage"]),
         _ => {
             debug_assert!(false, "unregistered Spark condition: {condition}");
             return None;
@@ -598,6 +609,11 @@ impl SparkError {
                 "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
                 "signed-zero" => crate::reject::unsupported("signed-zero", "runtime rejection"),
                 "literal-zone" => crate::reject::unsupported("literal-zone", "runtime rejection"),
+                "datetime-pattern" => {
+                    crate::reject::unsupported("datetime-pattern", "runtime rejection")
+                }
+                "json-schema" => crate::reject::unsupported("json-schema", "runtime rejection"),
+                "json-value" => crate::reject::unsupported("json-value", "runtime rejection"),
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);

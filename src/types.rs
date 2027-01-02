@@ -122,6 +122,41 @@ pub fn contains_time(t: &T) -> bool {
     }
 }
 
+/// Converts a Spark logical `DataType` into a compact `JsonTypeNode` for JSON UDF payloads.
+/// Returns `None` for temporal foundation types (`Time`, `YearMonthInterval`, `DayTimeInterval`).
+pub fn to_json_type_node(ty: &T) -> Option<crate::spark_kernels::JsonTypeNode> {
+    use crate::spark_kernels::JsonTypeNode as J;
+    Some(match ty {
+        T::Null => J::Null,
+        T::Boolean => J::Boolean,
+        T::Byte => J::Byte,
+        T::Short => J::Short,
+        T::Int => J::Int,
+        T::Long => J::Long,
+        T::Float => J::Float,
+        T::Double => J::Double,
+        T::Decimal(p, s) => J::Decimal(*p, *s),
+        T::String => J::String,
+        T::Binary => J::Binary,
+        T::Date => J::Date,
+        T::Timestamp => J::Timestamp,
+        T::TimestampNtz => J::TimestampNtz,
+        T::Array(e, _) => J::Array(Box::new(to_json_type_node(e)?)),
+        T::Map(k, v, _) => J::Map(
+            Box::new(to_json_type_node(k)?),
+            Box::new(to_json_type_node(v)?),
+        ),
+        T::Struct(fields) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for f in fields {
+                out.push((f.name.clone(), to_json_type_node(&f.ty)?));
+            }
+            J::Struct(out)
+        }
+        T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..) => return None,
+    })
+}
+
 /// Decimal precision/scale an integral type converts to (Spark `DecimalType.forType`).
 pub fn integral_decimal(t: &T) -> Option<(u8, i8)> {
     Some(match t {

@@ -74,6 +74,10 @@ pub use interval::{
     truncate_ym, try_cast_string_to_dt_interval, try_cast_string_to_ym_interval,
 };
 pub use math::{BRoundPayload, CeilFloorPayload, ConvPayload};
+pub use json::{
+    FromJsonPayload, JsonInferError, JsonInferOptions, JsonScannerOpts, JsonTypeNode,
+    NEGATIVE_SCALE_CONF, SchemaOfJsonPayload, ToJsonPayload, infer_json_schema, raw_json_copy_probe,
+};
 pub use raise_error::{RaiseErrorPayload, format_raise_param};
 pub use random::{BarrierPayload, SeedPayload};
 pub use regexp::{RegexpTranslateErr, validate_java_regex_pattern};

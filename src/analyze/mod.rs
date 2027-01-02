@@ -5,7 +5,7 @@ pub mod place;
 mod simplify;
 mod window;
 use crate::errors::{analysis, plain_analysis};
-use crate::scalar::{Func, Params, StateKind};
+use crate::scalar::{Func, Params, SparkFold, StateKind};
 use crate::sources::{EvidenceMap, SOURCES, ScanKey};
 use crate::{
     ir::{self, DataType as T, Expr as E, Literal as L, Node},
@@ -224,6 +224,56 @@ fn unresolved_column(name: &[String], scope: &[Attr]) -> Status {
             scope.iter().take(5).map(|a| format!("`{}`", a.name)).collect::<Vec<_>>().join(", ");
         analysis("UNRESOLVED_COLUMN.WITH_SUGGESTION", [object, suggestions])
     }
+}
+
+/// The `proposal` of `UNRESOLVED_COLUMN.WITH_SUGGESTION` for an operator whose input attributes
+/// are `scope`: `AttributeSet.toSeq` order, `StringUtils.orderSuggestedIdentifiersBySimilarity`,
+/// then the five-candidate cut of `QueryCompilationErrors.unresolvedAttributeError`.
+/// `None` when Catalyst's order cannot be reproduced from `scope` alone.
+fn similar_columns(name: &[String], scope: &[Attr]) -> Option<String> {
+    let ascii = |a: &&Attr| a.name.is_ascii() && a.qualifier.as_ref().is_none_or(|q| q.is_ascii());
+    let mut attrs: Vec<&Attr> = scope.iter().collect();
+    // `AttributeSet.toSeq` sorts by (name, exprId); equal names would need Catalyst's ids.
+    attrs.sort_by(|a, b| a.name.cmp(&b.name));
+    if attrs.is_empty()
+        || attrs.windows(2).any(|w| w[0].name == w[1].name)
+        || !attrs.iter().all(ascii)
+        || !name.iter().all(|p| p.is_ascii())
+    {
+        return None;
+    }
+    let quote = |p: &str| format!("`{}`", p.replace('`', "``"));
+    let plain = |p: &str| {
+        p.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    // `UnresolvedAttribute.sql` quotes a part only when it needs it.
+    let base = name.iter().map(|p| if plain(p) { p.clone() } else { quote(p) }).collect::<Vec<_>>().join(".");
+    let distance = |candidate: &str| {
+        let (a, b) = (candidate.as_bytes(), base.as_bytes());
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.iter().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, y) in b.iter().enumerate() {
+                let next = (diagonal + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+                diagonal = std::mem::replace(&mut row[j + 1], next);
+            }
+        }
+        row[b.len()]
+    };
+    // A shared qualifier is dropped for a single-part name.
+    let strip = name.len() == 1 && attrs.windows(2).all(|w| w[0].qualifier == w[1].qualifier);
+    let mut candidates: Vec<(usize, String)> = attrs
+        .iter()
+        .map(|a| {
+            let qualifier = a.qualifier.as_ref().filter(|_| !strip).map(|q| quote(q) + ".");
+            let text = qualifier.unwrap_or_default() + &quote(&a.name);
+            (distance(&text), text)
+        })
+        .collect();
+    candidates.sort_by_key(|(d, _)| *d);
+    Some(candidates.into_iter().take(5).map(|(_, text)| text).collect::<Vec<_>>().join(", "))
 }
 
 fn ambiguous_frame(name: &[String]) -> Status {
@@ -3084,7 +3134,21 @@ impl Binder<'_> {
                 self.ops.push(Op::Limit { count, offset, order: vec![] });
             }
             Unary::Aggregate(group, aggs, keep_group, having, group_by_all) => {
+                let defer_window_agg_sort = !group_by_all
+                    && !group.is_empty()
+                    && aggs.iter().any(window::contains)
+                    && sort.as_ref().is_some_and(|(o, _)| {
+                        o.iter().any(|k| aggregate::contains(&k.expr))
+                            && !o.iter().any(|k| window::contains(&k.expr))
+                    });
+                let post_sort = if defer_window_agg_sort { sort.take() } else { None };
+                // The deferred sort keys also resolve below the SQL SELECT list.
+                let select = (post_sort.is_some() && !keep_group)
+                    .then(|| (self.output.clone(), group.clone(), aggs.clone()));
                 self.aggregate(group, aggs, keep_group, having, group_by_all, sort.take(), id)?;
+                if let Some((order, sql_ordinals)) = post_sort {
+                    self.validate_post_window_order(&order, sql_ordinals, select)?;
+                }
             }
             Unary::Distinct => self.distinct()?,
             Unary::Pass => {}
@@ -3114,6 +3178,302 @@ impl Binder<'_> {
             self.sort(order, sql_ordinals, direct)?;
         }
         Ok(())
+    }
+
+    /// Validates ORDER BY containing aggregate functions on top of an Aggregate+Window query.
+    ///
+    /// In Spark, `ExtractWindowExpressions` runs before `ResolveAggregateFunctions` can push
+    /// ORDER BY aggregates into `Aggregate`, yielding `Sort(Project(Window(Aggregate)))`.
+    /// Consequently:
+    /// 1. An ORDER BY position outside the SELECT list raises `ORDER_BY_POS_OUT_OF_RANGE`.
+    /// 2. Column references in ORDER BY resolve against the SELECT outputs, then the attributes
+    ///    `Window` receives, then grouping attributes of the relation
+    ///    (`ColumnResolutionHelper.resolveExprsAndAddMissingAttrs`); the first column left
+    ///    unresolved raises `UNRESOLVED_COLUMN.WITH_SUGGESTION`.
+    /// 3. If all column references resolve, every aggregate expression across all ORDER BY keys
+    ///    is reported via `UNSUPPORTED_EXPR_FOR_OPERATOR` (`operator = "Sort"`).
+    ///
+    /// `select` is the relation output, GROUP BY list and SELECT list of a SQL aggregate.
+    fn validate_post_window_order(
+        &mut self,
+        order: &[ir::SortOrder],
+        sql_ordinals: bool,
+        select: Option<(Vec<Attr>, Vec<E>, Vec<E>)>,
+    ) -> Result<()> {
+        let unproved = || unsupported("window-call", "aggregate in ORDER BY with window function");
+        if !self.last_had_window {
+            return Err(unproved());
+        }
+        if sql_ordinals {
+            let size = self.output.len();
+            for k in order {
+                if let E::Literal(L::Int(n)) = &k.expr
+                    && !usize::try_from(*n).is_ok_and(|n| (1..=size).contains(&n))
+                {
+                    return Err(plain_analysis("ORDER_BY_POS_OUT_OF_RANGE", [n.to_string(), size.to_string()]));
+                }
+            }
+        }
+        let Some((input, group, items)) = select else { return Err(unproved()) };
+
+        fn collect_columns<'a>(e: &'a E, out: &mut Vec<(&'a [String], Option<i64>)>) {
+            match e {
+                E::Column { name, plan_id } => out.push((name.as_slice(), *plan_id)),
+                E::Alias { expr, .. }
+                | E::MultiAlias { expr, .. }
+                | E::Cast { expr, .. }
+                | E::InSubquery { expr, .. } => collect_columns(expr, out),
+                E::NamedArg { value, .. } => collect_columns(value, out),
+                E::Function { args, filter, .. } => {
+                    for a in args {
+                        collect_columns(a, out);
+                    }
+                    if let Some(f) = filter {
+                        collect_columns(f, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Columns `ExtractWindowExpressions` hands to `Window` as plain attributes: a bare
+        // window argument, partition or order key, and any column outside the window
+        // expressions and aggregate calls of a SELECT item that has a window function.
+        fn exposed<'a>(e: &'a E, out: &mut Vec<&'a [String]>) {
+            match e {
+                E::Column { name, plan_id: None } => out.push(name),
+                E::Alias { expr, .. } | E::Cast { expr, .. } => exposed(expr, out),
+                E::Function { args, .. }
+                    if !aggregate::contains(e) || args.iter().any(aggregate::contains) =>
+                {
+                    args.iter().for_each(|a| exposed(a, out));
+                }
+                E::Window { function, spec, .. } => {
+                    let call = match &**function {
+                        E::Function { args, filter, .. } => Some(args.iter().chain(filter.as_deref())),
+                        _ => None,
+                    };
+                    let spec = spec.partition.iter().chain(spec.order.iter().map(|o| &o.expr));
+                    for a in call.into_iter().flatten().chain(spec) {
+                        if matches!(a, E::Column { .. }) {
+                            exposed(a, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // One candidate by name; several candidates and struct field paths are not modeled.
+        let find = |scope: &[Attr], name: &[String]| -> Result<Option<Attr>> {
+            check_names(name)?;
+            let mut matches = scope.iter().filter(|a| matches_column(a, name));
+            let first = matches.next().cloned();
+            if name.len() > 2
+                || matches.next().is_some()
+                || name.len() == 2 && scope.iter().any(|a| a.name.eq_ignore_ascii_case(&name[0]))
+            {
+                return Err(unproved());
+            }
+            Ok(first)
+        };
+
+        let mut cols = Vec::new();
+        for k in order {
+            collect_columns(&k.expr, &mut cols);
+        }
+        let mut window_inputs = Vec::new();
+        for item in items.iter().filter(|e| window::contains(e)) {
+            exposed(item, &mut window_inputs);
+        }
+        // `None`: a grouping expression that is not an attribute. An ordinal or alias key
+        // would need the SELECT item it names.
+        let grouping: Option<Vec<Option<Id>>> = group
+            .iter()
+            .map(|g| match g {
+                E::Column { name, plan_id: None } => {
+                    find(&input, name).ok().flatten().map(|a| Some(a.id))
+                }
+                E::Column { .. } | E::Literal(_) | E::Alias { .. } => None,
+                _ => Some(None),
+            })
+            .collect();
+
+        // The Sort input: SELECT outputs plus every attribute Spark adds for a sort key.
+        let mut scope = self.output.clone();
+        let mut pending: Vec<(usize, Attr, bool)> = Vec::new();
+        let mut missing = None;
+        for (i, (name, plan_id)) in cols.iter().enumerate() {
+            if plan_id.is_some() {
+                return Err(unproved());
+            }
+            if find(&scope, name)?.is_some() {
+                continue;
+            }
+            let Some(attr) = find(&input, name)? else {
+                missing.get_or_insert(i);
+                continue;
+            };
+            // Catalyst renames a resolved attribute to the written spelling; only identical
+            // spellings are proven.
+            let mut below_window = false;
+            for written in &window_inputs {
+                if find(&input, written)?.is_some_and(|a| a.id == attr.id) {
+                    if written.last() != Some(&attr.name) {
+                        return Err(unproved());
+                    }
+                    below_window = true;
+                }
+            }
+            let exact = name.last() == Some(&attr.name);
+            if !below_window {
+                pending.push((i, attr, exact));
+            } else if exact {
+                scope.push(attr);
+            } else {
+                return Err(unproved());
+            }
+        }
+        // `Aggregate` accepts the columns found only in its child when all of them are
+        // grouping attributes, and none of them otherwise.
+        if let Some((first, ..)) = pending.first() {
+            let keys = grouping.ok_or_else(unproved)?;
+            if !pending.iter().all(|(_, a, _)| keys.contains(&Some(a.id))) {
+                missing = Some(missing.map_or(*first, |i: usize| i.min(*first)));
+            } else if pending.iter().all(|(.., exact)| *exact) {
+                for (_, attr, _) in pending {
+                    if !scope.iter().any(|a| a.id == attr.id) {
+                        scope.push(attr);
+                    }
+                }
+            } else {
+                return Err(unproved());
+            }
+        }
+        if let Some(i) = missing {
+            // `Attr` does not tell an unaliased subquery, whose hidden qualifier takes part in
+            // the ordering, from a relation without any qualifier.
+            if input.iter().any(|a| a.qualifier.as_deref().is_none_or(|q| q == "__auto_generated_subquery_name")) {
+                return Err(unproved());
+            }
+            let name = cols[i].0;
+            let proposal = similar_columns(name, &scope).ok_or_else(unproved)?;
+            return Err(analysis(
+                "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+                [format!("`{}`", name.join("`.`")), proposal],
+            ));
+        }
+
+        let prev_sql_order = self.sql_order;
+        self.sql_order = true;
+
+        let saved_output = std::mem::replace(&mut self.output, scope);
+        let mut proved = Some(vec![]);
+        for k in order {
+            if let Some(list) = &mut proved
+                && self.sort_key_aggregates(&k.expr, false, list).is_none()
+            {
+                proved = None;
+            }
+        }
+        self.output = saved_output;
+        if let Some(list) = proved.filter(|list| !list.is_empty()) {
+            self.sql_order = prev_sql_order;
+            return Err(analysis("UNSUPPORTED_EXPR_FOR_OPERATOR", ["Sort".into(), list.join(", ")]));
+        }
+
+        // Phase 2: collect all aggregate expressions across all sort keys.
+        let agg_keys: Vec<E> = order
+            .iter()
+            .filter(|k| aggregate::contains(&k.expr))
+            .map(|k| k.expr.clone())
+            .collect();
+        if agg_keys.is_empty() {
+            self.sql_order = prev_sql_order;
+            return Err(unsupported(
+                "window-call",
+                "aggregate in ORDER BY with window function",
+            ));
+        }
+        // ponytail: `invalid_aggregate("Sort", ...)` discards the synthetic `and` label and
+        // collects every aggregate call across all operands into `invalidExprSqls`.
+        let folded = agg_keys
+            .into_iter()
+            .reduce(|acc, next| E::Function {
+                name: "and".into(),
+                args: vec![acc, next],
+                distinct: false,
+                filter: None,
+            })
+            .unwrap();
+        let saved_output = self.output.clone();
+        for a in &self.order_input {
+            if !self.output.iter().any(|o| o.id == a.id) {
+                self.output.push(a.clone());
+            }
+        }
+        let diag = self.invalid_aggregate("Sort", &folded);
+        self.output = saved_output;
+        self.sql_order = prev_sql_order;
+        match diag {
+            Ok(status) => Err(status),
+            Err(_) => Err(unsupported(
+                "window-call",
+                "aggregate in ORDER BY with window function",
+            )),
+        }
+    }
+
+    /// Appends `toSQLExpr` of every aggregate call in one sort key, in Catalyst `collect`
+    /// order. `None` unless the key is proven to pass Spark's type checks.
+    fn sort_key_aggregates(&mut self, e: &E, operand: bool, out: &mut Vec<String>) -> Option<()> {
+        match e {
+            E::Function { name, args, distinct, filter }
+                if aggregate::contains(e)
+                    && !args.iter().chain(filter.as_deref()).any(aggregate::contains) =>
+            {
+                let name = name.to_ascii_lowercase();
+                let [arg] = args.as_slice() else { return None };
+                let label = if name == "count"
+                    && !*distinct
+                    && matches!(arg, E::Star { target: None, plan_id: None })
+                {
+                    "1".to_string()
+                } else {
+                    let (label, x) = self.bind_expr(arg, None).ok()?;
+                    let typed = match name.as_str() {
+                        "count" => !*distinct || aggregate::groupable_key_type(&x.ty),
+                        "sum" | "avg" | "min" | "max" => types::is_numeric(&x.ty),
+                        _ => false,
+                    };
+                    if !typed || x.produces_draw() {
+                        return None;
+                    }
+                    label
+                };
+                let mut sql = format!("{name}({}{label})", if *distinct { "DISTINCT " } else { "" });
+                if let Some(pred) = filter {
+                    let (text, x) = self.expr(pred).ok()?;
+                    if window::contains(pred) || x.ty != T::Boolean || x.produces_draw() {
+                        return None;
+                    }
+                    sql.push_str(&format!(" FILTER (WHERE {text})"));
+                }
+                out.push(format!("\"{sql}\""));
+                Some(())
+            }
+            E::Function { name, args, distinct: false, filter: None }
+                if matches!(name.as_str(), "+" | "-" | "*") && args.len() == 2 =>
+            {
+                args.iter().try_for_each(|a| self.sort_key_aggregates(a, true, out))
+            }
+            E::Column { .. } => {
+                let (_, x) = self.bind_expr(e, None).ok()?;
+                let typed =
+                    if operand { types::is_numeric(&x.ty) } else { aggregate::orderable_key_type(&x.ty) };
+                typed.then_some(())
+            }
+            E::Literal(L::Int(_)) => Some(()),
+            _ => None,
+        }
     }
     fn sort(&mut self, order: Vec<ir::SortOrder>, sql_ordinals: bool, direct: bool) -> Result<()> {
         if !direct && sql_ordinals {
@@ -3653,6 +4013,16 @@ impl Binder<'_> {
     }
 
     #[inline(never)]
+    fn bind_arrays_zip_marked(
+        &mut self,
+        args: &[E],
+        group: Option<&mut aggregate::Grouping>,
+    ) -> Result<(String, Expr)> {
+        let (label, x) = self.bind_arrays_zip_call(args, group)?;
+        let fold = spark_fold("arrays_zip", 0, false, &x.ty);
+        Ok((label, apply_spark_fold(x, fold, &self.rules.ctx)?))
+    }
+
     fn bind_arrays_zip_call(
         &mut self,
         args: &[E],
@@ -3744,6 +4114,9 @@ impl Binder<'_> {
             },
             &self.rules.ctx,
         )?;
+        // Spark rewrites the TIME form to the same replaced function as `hour(time)`.
+        let fold = spark_fold(&canonical.to_ascii_lowercase(), 1, true, &out.ty);
+        let out = apply_spark_fold(out, fold, &self.rules.ctx)?;
         Ok((format!("extract({} FROM {src_name})", field.to_ascii_uppercase()), out))
     }
 
@@ -4088,12 +4461,8 @@ impl Binder<'_> {
                                     } else {
                                         Expr::lit(L::Int(months))?
                                     };
-                                    let expr = Func::DateAddMonths.definition().bind_with(
-                                        vec![date_expr, months_expr],
-                                        Params::default(),
-                                        ctx,
-                                    )?;
-                                    Ok((label, expr))
+                                    date_add_months(date_expr, months_expr, is_sub, ctx)
+                                        .map(|expr| (label, expr))
                                 }
                             };
                         }
@@ -4128,7 +4497,7 @@ impl Binder<'_> {
                     return self.bind_named_struct_call(args, group);
                 }
                 if name == "arrays_zip" {
-                    return self.bind_arrays_zip_call(args, group);
+                    return self.bind_arrays_zip_marked(args, group);
                 }
                 if name == "format_string" && args.is_empty() {
                     return Err(plain_analysis(
@@ -4311,13 +4680,8 @@ impl Binder<'_> {
                     ("floor", [a]) => format!("FLOOR({a})"),
                     ("sec" | "csc" | "cot", [a]) => format!("{}({a})", name.to_uppercase()),
                     ("bround", [a]) => format!("bround({a}, 0)"),
-                    ("mask", [a, rest @ ..]) => {
-                        let defs = ["X", "x", "n", "NULL"];
-                        let mut parts = vec![a.clone()];
-                        for i in 0..4 {
-                            parts.push(rest.get(i).cloned().unwrap_or_else(|| defs[i].into()));
-                        }
-                        format!("mask({})", parts.join(", "))
+                    ("mask" | "to_json" | "from_json" | "schema_of_json", [_, ..]) => {
+                        json_mask_label(&name, &names, &args)
                     }
                     ("lpad" | "rpad", [s, len]) => {
                         if args.first().is_some_and(|x| x.ty == T::Binary) {
@@ -4382,9 +4746,11 @@ impl Binder<'_> {
                     _ => format!("{name}({})", names.join(", ")),
                 };
                 let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);
-                let x = expand(&name, args, &names, &label, ctx, &mut self.budget)?;
+                let x = expand_marked(&name, args, &names, &label, ctx, &mut self.budget)?;
                 drop(names_scope);
-                let label = if name == "[]"
+                let label = if name == "from_json" && matches!(x.ty, T::Map(..)) {
+                    "entries".into()
+                } else if name == "[]"
                     && names.len() == 2
                     && matches!(
                         &x.kind,
@@ -4770,6 +5136,43 @@ fn rearrange_named_args(func_name: &str, args: &[E]) -> Result<Vec<E>> {
     Ok(out)
 }
 
+/// The column names Spark gives `mask` and the JSON functions: a NULL literal argument is
+/// spelled `NULL`, `mask` lists its defaults, and the JSON functions name only their input.
+#[inline(never)]
+fn json_mask_label(name: &str, names: &[String], args: &[Expr]) -> String {
+    let spelled = |i: usize| {
+        if args.get(i).is_some_and(|x| x.ty == T::Null) { "NULL" } else { names[i].as_str() }
+    };
+    match name {
+        "mask" => {
+            let defs = ["X", "x", "n", "NULL"];
+            let mut parts = vec![spelled(0)];
+            parts.extend((1..5).map(|i| if i < names.len() { spelled(i) } else { defs[i - 1] }));
+            format!("mask({})", parts.join(", "))
+        }
+        "schema_of_json" => format!("schema_of_json({})", names[0]),
+        _ => format!("{name}({})", spelled(0)),
+    }
+}
+
+/// `expand`, with the mark of what Spark defers on the result. Kept out of `bind_expr`, whose
+/// frame is paid once per nesting level of an expression.
+#[inline(never)]
+fn expand_marked(
+    name: &str,
+    args: Vec<Expr>,
+    arg_names: &[String],
+    call_label: &str,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    let time_arg = matches!(args.first(), Some(Expr { ty: T::Time(..), .. }));
+    let inherited = inherited_spark_fold(name, &args);
+    let x = expand(name, args, arg_names, call_label, ctx, budget)?;
+    let fold = spark_fold(name, arg_names.len(), time_arg, &x.ty).max(inherited);
+    apply_spark_fold(x, fold, ctx)
+}
+
 fn expand(
     name: &str,
     mut a: Vec<Expr>,
@@ -4825,6 +5228,19 @@ fn expand(
         }
         return Ok(x);
     }
+    // `Ascii` casts atomic inputs to STRING implicitly; complex types have no such cast.
+    if name == "ascii" && a.len() == 1 && matches!(a[0].ty, T::Array(..) | T::Map(..) | T::Struct(_)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+            [
+                format!(r#""{call_label}""#),
+                "first".into(),
+                r#""STRING""#.into(),
+                format!(r#""{}""#, arg_names[0]),
+                format!(r#""{}""#, types::spark_sql_type(&a[0].ty)),
+            ],
+        ));
+    }
     if name == "mask" {
         if a.is_empty() || a.len() > 5 {
             return Err(plain_analysis(
@@ -4838,25 +5254,36 @@ fn expand(
             ));
         }
         let param_names = ["upperChar", "lowerChar", "digitChar", "otherChar"];
-        let ordinals = ["second", "third", "fourth", "fifth"];
+        let ordinals = ["first", "second", "third", "fourth", "fifth"];
         let defaults: [Option<char>; 4] = [Some('X'), Some('x'), Some('n'), None];
         let mut chosen = defaults;
-        for i in 1..a.len() {
+        // Pass 1 (Spark ExpectsInputTypes): validate all argument types left-to-right first.
+        for i in 0..a.len() {
             let p = &a[i];
-            let pname = param_names[i - 1];
             if !matches!(p.ty, T::String | T::Null) {
                 return Err(analysis(
                     "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
                     [
                         format!(r#""{call_label}""#),
-                        ordinals[i - 1].into(),
+                        ordinals[i].into(),
                         r#""STRING""#.into(),
                         format!(r#""{}""#, arg_names[i]),
                         format!(r#""{}""#, types::spark_sql_type(&p.ty)),
                     ],
                 ));
             }
-            if !p.foldable() {
+        }
+        // Pass 2: validate foldability and single-codepoint length for replacement chars.
+        for i in 1..a.len() {
+            let p = &a[i];
+            let pname = param_names[i - 1];
+            // Spark ExpectsInputTypes replaces NullType expressions (including raise_error)
+            // with Literal(null, StringType) before foldability and length checks.
+            if p.ty == T::Null {
+                chosen[i - 1] = None;
+                continue;
+            }
+            if !p.spark_foldable() {
                 return Err(analysis(
                     "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
                     [
@@ -4872,9 +5299,15 @@ fn expand(
             } else {
                 simplify::simplify(p.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
             };
-            match &folded.kind {
-                Kind::Lit(L::Null(_)) => chosen[i - 1] = None,
-                Kind::Lit(L::String(s)) => {
+            // Spark evaluates any foldable replacement expression.
+            let value = match &folded.kind {
+                Kind::Lit(L::Null(_)) => Some(None),
+                Kind::Lit(L::String(s)) => Some(Some(s.clone())),
+                _ => crate::scalar::eval_foldable_str(&folded),
+            };
+            match value {
+                Some(None) => chosen[i - 1] = None,
+                Some(Some(s)) => {
                     let mut chars = s.chars();
                     match (chars.next(), chars.next()) {
                         (Some(ch), None) => chosen[i - 1] = Some(ch),
@@ -4886,15 +5319,10 @@ fn expand(
                         }
                     }
                 }
-                _ => {
-                    return Err(analysis(
-                        "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
-                        [
-                            format!(r#""{call_label}""#),
-                            format!("`{pname}`"),
-                            r#""STRING""#.into(),
-                            format!(r#""{}""#, arg_names[i]),
-                        ],
+                None => {
+                    return Err(unsupported(
+                        "sql-expr",
+                        "mask replacement expression is not evaluated at analysis time",
                     ));
                 }
             }
@@ -4907,6 +5335,15 @@ fn expand(
         }
         let input = a.remove(0);
         return Func::Mask.definition().bind_with(vec![input], params, ctx);
+    }
+    if name == "to_json" {
+        return expand_to_json(a, call_label, ctx, budget);
+    }
+    if name == "from_json" {
+        return expand_from_json(a, arg_names, call_label, ctx, budget);
+    }
+    if name == "schema_of_json" {
+        return expand_schema_of_json(a, arg_names, call_label, ctx, budget);
     }
     if (name == "like" || name == "ilike") && a.len() == 3 {
         let esc = a.pop().unwrap();
@@ -5301,6 +5738,839 @@ fn expand(
         Arc::make_mut(b).occurrence_id = Some(budget.occurrence()?);
     }
     Ok(x)
+}
+
+/// The functions Spark 4.3.0 keeps non-foldable while it analyzes a constant-only argument,
+/// by SQL name. The list was measured, not derived: `Expression.foldable` was read off the
+/// analyzed plan of every example in Spark's function documentation, and compared with what
+/// Goose folds. Most entries are `RuntimeReplaceable`; `arrays_zip` simply never overrides
+/// `foldable`.
+fn spark_fold(name: &str, argc: usize, time_arg: bool, ty: &T) -> SparkFold {
+    match name {
+        // Replaced by a `With` expression.
+        "nullif" | "between" => SparkFold::DeferredWith,
+        "nvl" | "ifnull" | "nvl2" | "nullifzero" | "zeroifnull" | "array_size" | "arrays_zip"
+        | "btrim" | "encode" | "ilike" | "left" | "right" | "map_contains_key" | "parse_url"
+        | "regexp_count" | "regexp_substr" | "split_part" | "to_binary" | "try_to_binary"
+        | "to_date" | "to_timestamp" | "try_to_timestamp" | "try_add" | "try_divide"
+        | "try_mod" | "try_multiply" | "try_subtract" | "try_element_at" | "try_url_decode"
+        | "url_decode" | "url_encode" | "vector_norm" | "vector_normalize"
+        | "vector_cosine_similarity" | "vector_inner_product" | "vector_l2_distance"
+        | "try_make_timestamp" | "make_time" | "to_time" | "try_to_time" => SparkFold::Deferred,
+        // Only the BINARY forms are replaced.
+        "lpad" | "rpad" if *ty == T::Binary => SparkFold::Deferred,
+        // Only the `(date, time[, zone])` form is replaced.
+        "make_timestamp" if argc <= 3 => SparkFold::Deferred,
+        "hour" | "minute" | "second" if time_arg => SparkFold::Deferred,
+        _ => SparkFold::Plain,
+    }
+}
+
+/// `DATE ± year-month interval` of the literal fast path. Spark wraps the subtraction in the
+/// replaced `DatetimeSub`.
+#[inline(never)]
+fn date_add_months(date: Expr, months: Expr, is_sub: bool, ctx: &Ctx) -> Result<Expr> {
+    let expr = Func::DateAddMonths.definition().bind_with(vec![date, months], Params::default(), ctx)?;
+    apply_spark_fold(expr, if is_sub { SparkFold::Deferred } else { SparkFold::Plain }, ctx)
+}
+
+/// The strongest mark inside the constant arguments of a call. Such an argument can be folded
+/// away or lifted into the call's parameters while the call is bound; what Spark defers inside
+/// it still makes the whole call non-foldable. Two exceptions: Spark evaluates the schema and
+/// options arguments of the JSON functions while it builds the expression, so they are not
+/// its children; and `typeof` is foldable whatever its argument is, since it only reads the
+/// argument's type.
+// ponytail: walks each constant argument, quadratic in the depth of a constant-only chain;
+// cache the mark on `Bound` if that ever shows up.
+fn inherited_spark_fold(name: &str, args: &[Expr]) -> SparkFold {
+    if matches!(name, "to_json" | "from_json" | "schema_of_json" | "typeof") {
+        return SparkFold::Plain;
+    }
+    let inherited =
+        args.iter().filter(|a| a.foldable()).map(Expr::spark_fold).max().unwrap_or(SparkFold::Plain);
+    if datetime_sub(name, args) { inherited.max(SparkFold::Deferred) } else { inherited }
+}
+
+/// Whether Spark's `BinaryArithmeticWithDatetimeResolver` rewrites this subtraction to the
+/// replaced `DatetimeSub`: an interval taken from anything that is not an interval. The one
+/// exception is a whole-day interval taken from a DATE, which becomes a plain `DateAdd`; a
+/// NULL left operand is first cast to the interval type.
+fn datetime_sub(name: &str, args: &[Expr]) -> bool {
+    use ir::DayTimeField::Day;
+    let [left, right] = args else { return false };
+    let interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
+    name == "-"
+        && interval(&right.ty)
+        && !interval(&left.ty)
+        && left.ty != T::Null
+        && !matches!((&left.ty, &right.ty), (T::Date, T::DayTimeInterval(Day, Day)))
+}
+
+/// Records `fold` on the call an expansion evaluates last. Every path of `bind_expr` that
+/// builds a call Spark defers goes through here.
+fn apply_spark_fold(mut e: Expr, fold: SparkFold, ctx: &Ctx) -> Result<Expr> {
+    fn mark(e: &mut Expr, fold: SparkFold) {
+        match &mut e.kind {
+            Kind::Call(b, _) => Arc::make_mut(b).spark_fold = fold,
+            Kind::With(_, _, body) | Kind::Guard(_, _, body) => mark(body, fold),
+            // A reference has nothing left to fold.
+            _ => {}
+        }
+    }
+    if fold != SparkFold::Plain {
+        // An expansion already folded to a literal keeps a call to carry the mark.
+        if matches!(e.kind, Kind::Lit(_)) {
+            e = Func::Coalesce.bind(vec![e], ctx)?;
+        }
+        mark(&mut e, fold);
+    }
+    Ok(e)
+}
+
+/// Reads a constant `map(...)` of JSON options. Keys come back lower-cased and unique: Spark
+/// looks options up through a `CaseInsensitiveMap`, in which the last spelling of a key wins.
+fn parse_json_options_map(
+    opt_expr: &Expr,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Vec<(String, String)>> {
+    let Kind::Call(bc, map_args) = &opt_expr.kind else {
+        return Err(plain_analysis("INVALID_OPTIONS.NON_MAP_FUNCTION", []));
+    };
+    if bc.def.id != Func::Map {
+        return Err(plain_analysis("INVALID_OPTIONS.NON_MAP_FUNCTION", []));
+    }
+    let T::Map(kty, vty, _) = &opt_expr.ty else {
+        return Err(plain_analysis("INVALID_OPTIONS.NON_MAP_FUNCTION", []));
+    };
+    if !matches!((kty.as_ref(), vty.as_ref()), (T::String, T::String)) {
+        return Err(plain_analysis(
+            "INVALID_OPTIONS.NON_STRING_TYPE",
+            [format!("\"{}\"", types::spark_sql_type(&opt_expr.ty))],
+        ));
+    }
+    // `CreateMap` keeps one slot per exact key, in order of first appearance.
+    let mut slots: Vec<(String, String)> = Vec::with_capacity(map_args.len() / 2);
+    for chunk in map_args.chunks_exact(2) {
+        let (k_expr, v_expr) = (&chunk[0], &chunk[1]);
+        if !k_expr.foldable() || !v_expr.foldable() {
+            return Err(unsupported("json-option", "non-foldable JSON options map"));
+        }
+        // Spark evaluates the options before optimization, where the `With` expression such a
+        // function is replaced by cannot be evaluated: it fails with an internal error.
+        if chunk.iter().any(|e| e.spark_fold() == SparkFold::DeferredWith) {
+            return Err(unsupported("json-option", "nullif or BETWEEN inside a JSON options map"));
+        }
+        let kf = if k_expr.atom() {
+            k_expr.clone()
+        } else {
+            simplify::simplify(k_expr.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+        };
+        let vf = if v_expr.atom() {
+            v_expr.clone()
+        } else {
+            simplify::simplify(v_expr.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+        };
+        let k_str = match &kf.kind {
+            Kind::Lit(L::String(s)) => s.clone(),
+            Kind::Lit(L::Null(_)) => {
+                return Err(crate::errors::SparkErrorSite::new(
+                    "NULL_MAP_KEY",
+                    crate::errors::SparkExceptionKind::Runtime,
+                )
+                .error(vec![])
+                .into_status());
+            }
+            _ => return Err(unsupported("json-option", "non-constant JSON option key")),
+        };
+        // `CreateMap` rejects an exact duplicate key unless the dedup policy is LAST_WIN, which
+        // overwrites the value in the key's existing slot.
+        let slot = slots.iter().position(|(k, _)| k == &k_str);
+        if slot.is_some() && !ctx.map_key_dedup_last_win {
+            return Err(crate::errors::SparkErrorSite::new(
+                "DUPLICATED_MAP_KEY",
+                crate::errors::SparkExceptionKind::Runtime,
+            )
+            .error(vec![
+                k_str,
+                "\"spark.sql.mapKeyDedupPolicy\"".into(),
+            ])
+            .into_status());
+        }
+        let v_str = match &vf.kind {
+            Kind::Lit(L::String(s)) => s.clone(),
+            Kind::Lit(L::Null(_)) => "null".into(),
+            _ => return Err(unsupported("json-option", "non-constant JSON option value")),
+        };
+        match slot {
+            Some(i) => slots[i].1 = v_str,
+            None => slots.push((k_str, v_str)),
+        }
+    }
+    // `CaseInsensitiveMap` then folds the slots in iteration order, a later spelling of the
+    // same option replacing an earlier one.
+    let exact_keys = slots.len();
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(exact_keys);
+    let mut respelled = false;
+    for (k, v) in slots {
+        let key = k.to_ascii_lowercase();
+        if let Some(i) = pairs.iter().position(|(k, _)| k == &key) {
+            respelled = true;
+            pairs.remove(i);
+        }
+        pairs.push((key, v));
+    }
+    // A Scala `Map` of more than four entries iterates in hash order, so which spelling
+    // comes last is not the written order.
+    if respelled && exact_keys > 4 {
+        return Err(unsupported(
+            "json-option",
+            "JSON option spelled in several letter cases among more than four options",
+        ));
+    }
+    Ok(pairs)
+}
+
+fn parse_json_bool_opt(key: &str, val: &str) -> Result<bool> {
+    if val.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if val.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(unsupported(
+            "json-option",
+            format!("invalid boolean value '{val}' for JSON option '{key}'"),
+        ))
+    }
+}
+
+fn ddl_contains_char_varchar(ddl: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let bytes = ddl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            in_quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let w = &ddl[start..i];
+            if w.eq_ignore_ascii_case("char")
+                || w.eq_ignore_ascii_case("varchar")
+                || w.eq_ignore_ascii_case("character")
+            {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn ddl_mentions_unsupported_spark_type(ddl: &str) -> bool {
+    ddl.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| {
+            w.eq_ignore_ascii_case("variant")
+                || w.eq_ignore_ascii_case("interval")
+                || w.eq_ignore_ascii_case("geography")
+                || w.eq_ignore_ascii_case("geometry")
+        })
+}
+
+fn parse_json_ddl_schema(ddl: &str) -> Result<T> {
+    let trimmed = ddl.trim();
+    if trimmed.starts_with('{') {
+        return Err(unsupported(
+            "json-schema",
+            "JSON-formatted DataType schema string in from_json",
+        ));
+    }
+    match ir::parse_ddl_type(ddl) {
+        Ok((ty, has_annotations)) => {
+            if has_annotations && ddl_contains_char_varchar(ddl) {
+                return Err(plain_analysis("UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING", []));
+            }
+            Ok(ty)
+        }
+        Err(e) => {
+            // A deliberate refusal from the type parser already says what is missing.
+            if e.code() == tonic::Code::Unimplemented {
+                return Err(e);
+            }
+            if ddl_mentions_unsupported_spark_type(trimmed) {
+                return Err(unsupported("type", "unsupported Spark type in from_json schema"));
+            }
+            if trimmed.is_empty() {
+                return Err(plain_analysis("PARSE_EMPTY_STATEMENT", []));
+            }
+            // Spark reports the failure of its final attempt, parsing the whole string as one
+            // data type. Only the two shapes whose outcome is certain are mapped; quoting
+            // would need Spark's real lexer.
+            if !trimmed.contains(['`', '\'', '"']) {
+                let is_word = |t: &str| {
+                    !t.as_bytes()[0].is_ascii_digit()
+                        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                };
+                let mut toks = trimmed
+                    .split_whitespace()
+                    .flat_map(|w| w.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+                    .flat_map(|t| {
+                        let cut = t
+                            .char_indices()
+                            .next_back()
+                            .filter(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+                            .map_or(t.len(), |(i, _)| i);
+                        [&t[..cut], &t[cut..]]
+                    })
+                    .filter(|t| !t.is_empty());
+                let (first, second) = (toks.next(), toks.next());
+                match (first, second) {
+                    // `name type ...`: the first word reads as a type name and the second
+                    // word is the unexpected token. ANTLR calls it extra input only when
+                    // dropping it would complete the parse, i.e. when nothing follows.
+                    // An unknown word followed by `<` fails the same way: only ARRAY, MAP
+                    // and STRUCT take type arguments.
+                    (Some(first), Some(second))
+                        if is_word(first)
+                            && (is_word(second)
+                                || (second == "<"
+                                    && !["array", "map", "struct"]
+                                        .iter()
+                                        .any(|k| first.eq_ignore_ascii_case(k)))) =>
+                    {
+                        let hint = match toks.next() {
+                            None => format!(": extra input '{second}'"),
+                            Some(_) => String::new(),
+                        };
+                        return Err(plain_analysis("PARSE_SYNTAX_ERROR", [format!("'{second}'"), hint]));
+                    }
+                    // A single (possibly nested) type with an unknown type name.
+                    (Some(first), second) if is_word(first) && second.is_none_or(|t| t == "<") => {
+                        // ponytail: the type name is read back from the parser's message;
+                        // return it as data from `parse_ddl_type` if a second caller appears.
+                        if let Some(name) = e
+                            .message()
+                            .strip_prefix("[UNSUPPORTED_DATATYPE] Unsupported data type ")
+                            .and_then(|rest| rest.split('"').nth(1))
+                        {
+                            return Err(plain_analysis(
+                                "UNSUPPORTED_DATATYPE",
+                                [format!("\"{name}\"")],
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(unsupported("json-schema", "schema string not recognized in from_json"))
+        }
+    }
+}
+
+fn schema_has_non_string_map_key(ty: &T) -> bool {
+    match ty {
+        T::Map(k, v, _) => {
+            !matches!(k.as_ref(), T::String)
+                || schema_has_non_string_map_key(k)
+                || schema_has_non_string_map_key(v)
+        }
+        T::Array(e, _) => schema_has_non_string_map_key(e),
+        T::Struct(fs) => fs.iter().any(|f| schema_has_non_string_map_key(&f.ty)),
+        _ => false,
+    }
+}
+
+fn eval_schema_of_json_call(
+    bc: &crate::scalar::Bound,
+    args: &[Expr],
+    budget: &mut Budget,
+) -> Result<Option<String>> {
+    let json_expr = &args[0];
+    let folded = if json_expr.atom() {
+        json_expr.clone()
+    } else {
+        simplify::simplify(json_expr.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+    };
+    // Spark evaluates any foldable JSON argument, not only one the simplifier reduces.
+    let evaluated;
+    let s = match &folded.kind {
+        Kind::Lit(L::String(s)) => s,
+        _ => match crate::scalar::eval_foldable_str(&folded) {
+            Some(Some(s)) => {
+                evaluated = s;
+                &evaluated
+            }
+            _ => return Ok(None),
+        },
+    };
+    let flag = |key: &str, def: bool| match bc
+        .params
+        .options
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+    {
+        Some("1") => true,
+        Some("0") => false,
+        _ => def,
+    };
+    let opts = crate::spark_kernels::JsonInferOptions {
+        primitives_as_string: flag("ps", false),
+        prefers_decimal: flag("pd", false),
+        drop_field_if_all_null: flag("df", false),
+        scanner: crate::spark_kernels::JsonScannerOpts {
+            allow_single_quotes: flag("sq", true),
+            allow_unquoted_control_chars: flag("ctrl", false),
+            allow_numeric_leading_zeros: flag("lz", false),
+            allow_non_numeric_numbers: flag("nn", true),
+            allow_comments: flag("cm", false),
+            allow_unquoted_field_names: flag("uf", false),
+            allow_backslash_escaping_any_char: flag("bs", false),
+        },
+    };
+    match crate::spark_kernels::infer_json_schema(s, opts) {
+        Ok(ddl) => Ok(Some(ddl)),
+        Err(crate::spark_kernels::JsonInferError::NegativeScale(scale)) => Err(plain_analysis(
+            "NEGATIVE_SCALE_DISALLOWED",
+            [scale.to_string(), crate::spark_kernels::NEGATIVE_SCALE_CONF.into()],
+        )),
+        Err(e) => Err(unsupported("json-schema", e.message())),
+    }
+}
+
+fn expand_to_json(
+    mut a: Vec<Expr>,
+    call_label: &str,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    if a.is_empty() || a.len() > 2 {
+        return Err(plain_analysis(
+            "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+            [
+                "`to_json`".into(),
+                "[1, 2]".into(),
+                a.len().to_string(),
+                "https://spark.apache.org/docs/latest".into(),
+            ],
+        ));
+    }
+    let mut params = Params::default();
+    let pairs = match a.len() {
+        2 => parse_json_options_map(&a.pop().unwrap(), ctx, budget)?,
+        _ => Vec::new(),
+    };
+    // Spark's type check runs at analysis, before any option value is interpreted.
+    if a[0].ty != T::Null && !matches!(a[0].ty, T::Struct(_) | T::Array(..) | T::Map(..)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA",
+            [
+                format!("\"{call_label}\""),
+                format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+            ],
+        ));
+    }
+    {
+        for (k, v) in pairs {
+            match k.as_str() {
+                "ignorenullfields" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("in".into(), if b { "1" } else { "0" }.into()));
+                }
+                "dateformat" => params.options.push(("df".into(), v)),
+                "timestampformat" => params.options.push(("tf".into(), v)),
+                "timestampntzformat" => params.options.push(("nf".into(), v)),
+                // No TIME value is written, but Spark still builds the formatter.
+                "timeformat" => params.options.push(("mf".into(), v)),
+                // An unknown zone is reported by the kernel on the first non-NULL row.
+                "timezone" => params.options.push(("tz".into(), v)),
+                "pretty" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("p".into(), if b { "1" } else { "0" }.into()));
+                }
+                "writenonasciicharacterascodepoint" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("na".into(), if b { "1" } else { "0" }.into()));
+                }
+                "mode" => {}
+                _ => {
+                    return Err(unsupported(
+                        "json-option",
+                        format!("unsupported to_json option '{k}'"),
+                    ));
+                }
+            }
+        }
+    }
+    // Spark prints a STRUCT or ARRAY map key through `toString` of its physical form, which
+    // is only readable text when the whole input was constant-folded.
+    fn has_nested_map_key(t: &T) -> bool {
+        match t {
+            T::Map(k, v, _) => {
+                matches!(k.as_ref(), T::Struct(_) | T::Array(..) | T::Map(..))
+                    || has_nested_map_key(v)
+            }
+            T::Array(e, _) => has_nested_map_key(e),
+            T::Struct(fs) => fs.iter().any(|f| has_nested_map_key(&f.ty)),
+            _ => false,
+        }
+    }
+    fn reads_input(e: &Expr, bound: &mut Vec<Id>) -> bool {
+        match &e.kind {
+            Kind::Lit(_) => false,
+            Kind::Ref(id) => !bound.contains(id),
+            Kind::Call(_, args) => args.iter().any(|x| reads_input(x, bound)),
+            Kind::With(id, value, body) => {
+                if reads_input(value, bound) {
+                    return true;
+                }
+                bound.push(*id);
+                let reads = reads_input(body, bound);
+                bound.pop();
+                reads
+            }
+            // Guards, subqueries and outer references are never constant-folded here.
+            _ => true,
+        }
+    }
+    let constant = !reads_input(&a[0], &mut Vec::new()) && !a[0].produces_draw();
+    if !constant && has_nested_map_key(&a[0].ty) {
+        return Err(unsupported("type", "non-constant STRUCT or ARRAY map key inside to_json"));
+    }
+    Func::ToJson.definition().bind_with(a, params, ctx)
+}
+
+fn expand_from_json(
+    mut a: Vec<Expr>,
+    arg_names: &[String],
+    call_label: &str,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    if a.len() < 2 || a.len() > 3 {
+        return Err(plain_analysis(
+            "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+            [
+                "`from_json`".into(),
+                "[2, 3]".into(),
+                a.len().to_string(),
+                "https://spark.apache.org/docs/latest".into(),
+            ],
+        ));
+    }
+    let opt_expr = if a.len() == 3 { Some(a.pop().unwrap()) } else { None };
+    let schema_expr = a.pop().unwrap();
+    let schema_label = arg_names.get(1).cloned().unwrap_or_default();
+    let bad_schema = || {
+        plain_analysis(
+            "INVALID_SCHEMA.NON_STRING_LITERAL",
+            [format!("\"{schema_label}\"")],
+        )
+    };
+    if !schema_expr.spark_foldable() || schema_expr.ty != T::String {
+        return Err(bad_schema());
+    }
+    let ddl_str = if let Kind::Call(bc, sargs) = &schema_expr.kind
+        && bc.def.id == Func::SchemaOfJson
+    {
+        eval_schema_of_json_call(bc, sargs, budget)?.ok_or_else(bad_schema)?
+    } else {
+        let folded = if schema_expr.atom() {
+            schema_expr.clone()
+        } else {
+            simplify::simplify(schema_expr, false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+        };
+        match &folded.kind {
+            Kind::Lit(L::String(s)) => s.clone(),
+            Kind::Lit(L::Null(_)) => return Err(bad_schema()),
+            // Spark evaluates any foldable schema expression.
+            _ => match crate::scalar::eval_foldable_str(&folded) {
+                Some(Some(s)) => s,
+                Some(None) => return Err(bad_schema()),
+                None => {
+                    return Err(unsupported(
+                        "json-schema",
+                        "from_json schema expression is not evaluated at analysis time",
+                    ));
+                }
+            },
+        }
+    };
+    let schema_ty = parse_json_ddl_schema(&ddl_str)?;
+    // `JsonToStructs.sql` renders a MAP-typed call as `entries`.
+    let call_label = if matches!(schema_ty, T::Map(..)) { "entries" } else { call_label };
+
+    let mut params = Params::default();
+    let mut corrupt_col = "_corrupt_record".to_owned();
+    let pairs = match opt_expr {
+        Some(opt_expr) => parse_json_options_map(&opt_expr, ctx, budget)?,
+        None => Vec::new(),
+    };
+    // `JsonToStructs.checkInputDataTypes`: the option's presence alone, then the schema, then
+    // the input type. Option values are only interpreted afterwards.
+    if pairs.iter().any(|(k, _)| k == "explodeembeddedarray") {
+        return Err(plain_analysis(
+            "EXPLODE_EMBEDDED_ARRAY_UNSUPPORTED_USAGE",
+            ["the from_json function".into()],
+        ));
+    }
+    if !matches!(schema_ty, T::Struct(_) | T::Array(..) | T::Map(..)) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA",
+            [
+                format!("\"{call_label}\""),
+                format!("\"{}\"", types::spark_sql_type(&schema_ty)),
+            ],
+        ));
+    }
+    if schema_has_non_string_map_key(&schema_ty) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.INVALID_JSON_MAP_KEY_TYPE",
+            [
+                format!("\"{call_label}\""),
+                format!("\"{}\"", types::spark_sql_type(&schema_ty)),
+            ],
+        ));
+    }
+    if a[0].ty != T::Null && a[0].ty != T::String {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+            [
+                format!("\"{call_label}\""),
+                "first".into(),
+                "\"STRING\"".into(),
+                format!("\"{}\"", arg_names[0]),
+                format!("\"{}\"", types::spark_sql_type(&a[0].ty)),
+            ],
+        ));
+    }
+    {
+        for (k, v) in pairs {
+            match k.as_str() {
+                "mode" => {
+                    if v.eq_ignore_ascii_case("dropmalformed") {
+                        // Spark raises `PARSE_MODE_UNSUPPORTED` when it builds the parser on
+                        // the first non-NULL row; the kernel does the same.
+                        params.options.push(("um".into(), "DROPMALFORMED".into()));
+                    } else if v.eq_ignore_ascii_case("failfast") {
+                        return Err(unsupported("json-option", "FAILFAST mode in from_json"));
+                    }
+                    // Spark falls back to PERMISSIVE on unknown mode values.
+                }
+                "dateformat" => params.options.push(("df".into(), v)),
+                "timestampformat" => params.options.push(("tf".into(), v)),
+                "timestampntzformat" => params.options.push(("nf".into(), v)),
+                "timeformat" => {}
+                // An unknown zone is reported by the kernel on the first non-NULL row.
+                "timezone" => params.options.push(("tz".into(), v)),
+                "columnnameofcorruptrecord" => {
+                    corrupt_col = v.clone();
+                    params.options.push(("cc".into(), v));
+                }
+                "allowcomments" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("cm".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowunquotedfieldnames" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("uf".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowsinglequotes" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("sq".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allownumericleadingzeros" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("lz".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allownonnumericnumbers" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("nn".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowbackslashescapinganycharacter" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("bs".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowunquotedcontrolchars" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("ctrl".into(), if b { "1" } else { "0" }.into()));
+                }
+                "primitivesasstring" | "prefersdecimal" => {
+                    let _ = parse_json_bool_opt(&k, &v)?;
+                }
+                _ => {
+                    return Err(unsupported(
+                        "json-option",
+                        format!("unsupported from_json option '{k}'"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Spark wraps an ARRAY or MAP schema in a struct with one field named `value`; a corrupt
+    // record column of that name removes the field and the result is NULL or a cast failure.
+    if !matches!(schema_ty, T::Struct(_)) && corrupt_col == "value" {
+        return Err(unsupported(
+            "json-option",
+            "columnNameOfCorruptRecord 'value' with an ARRAY or MAP schema in from_json",
+        ));
+    }
+    // `StructType.getFieldIndex` resolves a duplicated name to its last field. A non-STRING
+    // corrupt-record column is an error of the lazily built parser, so it is deferred too.
+    if let T::Struct(fields) = &schema_ty
+        && let Some(cf) = fields.iter().rev().find(|f| f.name == corrupt_col)
+        && cf.ty != T::String
+    {
+        params
+            .options
+            .push(("ct".into(), format!("\"{}\"", types::spark_sql_type(&cf.ty))));
+    }
+    if types::contains_temporal_foundation(&schema_ty) {
+        return Err(unsupported("type", "temporal type in from_json schema"));
+    }
+    params.target = Some(schema_ty);
+    Func::FromJson.definition().bind_with(a, params, ctx)
+}
+
+fn expand_schema_of_json(
+    mut a: Vec<Expr>,
+    arg_names: &[String],
+    call_label: &str,
+    ctx: &Ctx,
+    budget: &mut Budget,
+) -> Result<Expr> {
+    if a.is_empty() || a.len() > 2 {
+        return Err(plain_analysis(
+            "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+            [
+                "`schema_of_json`".into(),
+                "[1, 2]".into(),
+                a.len().to_string(),
+                "https://spark.apache.org/docs/latest".into(),
+            ],
+        ));
+    }
+    let mut params = Params::default();
+    if a.len() == 2 {
+        let opt_expr = a.pop().unwrap();
+        let pairs = parse_json_options_map(&opt_expr, ctx, budget)?;
+        for (k, v) in pairs {
+            match k.as_str() {
+                "primitivesasstring" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("ps".into(), if b { "1" } else { "0" }.into()));
+                }
+                "prefersdecimal" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("pd".into(), if b { "1" } else { "0" }.into()));
+                }
+                "dropfieldifallnull" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("df".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowcomments" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("cm".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowunquotedfieldnames" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("uf".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowsinglequotes" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("sq".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allownumericleadingzeros" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("lz".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allownonnumericnumbers" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("nn".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowbackslashescapinganycharacter" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("bs".into(), if b { "1" } else { "0" }.into()));
+                }
+                "allowunquotedcontrolchars" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    params.options.push(("ctrl".into(), if b { "1" } else { "0" }.into()));
+                }
+                "infertimestamp" => {
+                    let b = parse_json_bool_opt(&k, &v)?;
+                    if b {
+                        return Err(unsupported(
+                            "json-option",
+                            "inferTimestamp=true in schema_of_json",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(unsupported(
+                        "json-option",
+                        format!("unsupported schema_of_json option '{k}'"),
+                    ));
+                }
+            }
+        }
+    }
+    let json_arg = &a[0];
+    if !json_arg.spark_foldable() {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+            [
+                format!("\"{call_label}\""),
+                "`json`".into(),
+                format!("\"{}\"", types::spark_sql_type(&json_arg.ty)),
+                format!("\"{}\"", arg_names[0]),
+            ],
+        ));
+    }
+    let folded = if json_arg.atom() {
+        json_arg.clone()
+    } else {
+        simplify::simplify(json_arg.clone(), false, &HashMap::new(), &mut facts::Columns::new(), budget)?
+    };
+    if matches!(folded.kind, Kind::Lit(L::Null(_))) {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+            [format!("\"{call_label}\""), "json".into()],
+        ));
+    }
+    if json_arg.ty != T::String {
+        return Err(analysis(
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+            [
+                format!("\"{call_label}\""),
+                "first".into(),
+                "\"STRING\"".into(),
+                format!("\"{}\"", arg_names[0]),
+                format!("\"{}\"", types::spark_sql_type(&json_arg.ty)),
+            ],
+        ));
+    }
+    Func::SchemaOfJson.definition().bind_with(a, params, ctx)
 }
 
 #[cfg(test)]

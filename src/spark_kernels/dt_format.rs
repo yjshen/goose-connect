@@ -18,7 +18,9 @@ use tonic::Status;
 
 use crate::errors::{SparkErrorSite, SparkExceptionKind};
 
-use super::cast::{SparkZone, days_in_month_civil, is_leap_civil, resolve_spark_zone};
+use super::cast::{
+    SparkZone, ZoneConvError, days_in_month_civil, is_leap_civil, resolve_spark_zone,
+};
 use super::datetime::{civil_from_days, days_from_civil};
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
@@ -488,16 +490,28 @@ pub fn has_unsupported_dt_field(compiled: &CompiledPattern) -> bool {
 struct ParseState {
     era_bc: Option<bool>,
     year: Option<i64>,
-    month: Option<u32>,
-    day: Option<u32>,
-    doy: Option<u32>,
-    hour24: Option<u32>,
-    hour12: Option<u32>,
+    // The numeric fields hold the number as it was read, in or out of range, one slot per
+    // Java field: `H`, `k`, `K` and `h` are four different fields that only meet when the
+    // parsed fields are resolved.
+    month: Option<i64>,
+    day: Option<i64>,
+    doy: Option<i64>,
+    hour_of_day: Option<i64>,
+    clock_hour_of_day: Option<i64>,
+    hour_of_ampm: Option<i64>,
+    clock_hour_of_ampm: Option<i64>,
     is_pm: Option<bool>,
-    min: Option<u32>,
-    sec: Option<u32>,
+    min: Option<i64>,
+    sec: Option<i64>,
     micro: Option<u32>,
     zone: Option<SparkZone>,
+    /// A year Java would read with more than six digits was seen at some point of the
+    /// match. Sticky across optional-section backtracking.
+    wide_year: bool,
+    /// A numeric field matched a number outside its range. See `set_ranged`.
+    out_of_range: bool,
+    /// How many optional sections enclose the element being matched.
+    optional_depth: u32,
 }
 
 fn set_field<T: PartialEq>(slot: &mut Option<T>, val: T) -> bool {
@@ -543,9 +557,45 @@ fn fixed_numeric_width(elem: &PatternElem) -> Option<usize> {
         PatternElem::Field('y', 2) => Some(2),
         PatternElem::Field('M' | 'L' | 'd' | 'H' | 'k' | 'h' | 'K' | 'm' | 's', 2) => Some(2),
         PatternElem::Field('D', 3) => Some(3),
-        // Note: 'S' (fraction-of-second) and 'DD' (2..=3 digits) are NOT fixed-width integer adjacent followers in JDK.
+        // Spark builds `S...S` as a fraction of 1..=n digits: only a single `S` has a fixed
+        // width. 'DD' (2..=3 digits) is not a fixed-width follower either.
+        PatternElem::Field('S', 1) => Some(1),
         _ => None,
     }
+}
+
+/// How many digits a numeric field of `min..=max` digits reads, as Java's
+/// `NumberPrinterParser` decides it: all it can get, less what the fixed-width fields right
+/// after it reserve, but never fewer than its minimum.
+fn numeric_field_width(min: usize, max: usize, sub_fixed: usize, rest: &[u8]) -> usize {
+    if sub_fixed == 0 {
+        return max;
+    }
+    let avail = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    avail.min(max + sub_fixed).saturating_sub(sub_fixed).max(min)
+}
+
+/// The width bounds of the numeric fields that share Java's `appendValue` rules: a one-letter
+/// field reads up to 19 digits, leading zeros included, and a two-letter field exactly two.
+/// The day of year differs: `DD` reads two or three digits and `DDD` exactly three.
+fn numeric_field_bounds(ch: char, len: usize) -> (usize, usize) {
+    match (ch, len) {
+        (_, 1) => (1, 19),
+        ('D', _) => (len, 3),
+        _ => (len, len),
+    }
+}
+
+/// Stores a parsed number. A second, different number for the same field is a match failure
+/// whatever the range. The range itself Java checks only when it resolves the parsed fields,
+/// after matching: a number out of range still matches, so an optional section that read it
+/// is not retried, and the parse fails as a whole.
+fn set_ranged(slot: &mut Option<i64>, out_of_range: &mut bool, in_range: bool, raw: i64) -> bool {
+    if !set_field(slot, raw) {
+        return false;
+    }
+    *out_of_range |= !in_range;
+    true
 }
 
 /// Computes the total fixed digits reserved by contiguous subsequent numeric fields
@@ -863,6 +913,23 @@ pub(super) fn char_eq_java_ci(a: char, b: char) -> bool {
         || java_char_to_lower(a) == java_char_to_lower(b)
 }
 
+/// Java reads a year this engine cannot hold and goes on at `after`. When the rest of the
+/// section matches from there, or meets another such year, Java may produce a result this
+/// parser cannot represent, and the parse is marked to be refused; when it does not, Java
+/// fails at the same place and nothing is lost.
+fn note_wide_year(rest: &[PatternElem], bytes: &[u8], after: usize, st: &mut ParseState) {
+    // Outside every optional section nothing read so far can be taken back: with a number
+    // already out of range, Java fails when it resolves the fields, whatever the year is.
+    if st.out_of_range && st.optional_depth == 0 {
+        return;
+    }
+    let mut pos = after;
+    let mut probe = st.clone();
+    if match_elems(rest, bytes, &mut pos, &mut probe) || probe.wide_year {
+        st.wide_year = true;
+    }
+}
+
 fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut ParseState) -> bool {
     for (idx, elem) in elems.iter().enumerate() {
         match elem {
@@ -896,9 +963,14 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
             PatternElem::Optional(inner) => {
                 let saved_pos = *pos;
                 let saved_st = st.clone();
-                if !match_elems(inner, bytes, pos, st) {
+                st.optional_depth += 1;
+                if match_elems(inner, bytes, pos, st) {
+                    st.optional_depth -= 1;
+                } else {
+                    let wide_year = st.wide_year;
                     *pos = saved_pos;
                     *st = saved_st;
+                    st.wide_year = wide_year;
                 }
             }
             PatternElem::Field(ch, len) => match ch {
@@ -945,13 +1017,23 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                         let digit_start = *pos;
                         let sub_fixed = subsequent_fixed_digits(&elems[idx + 1..]);
                         let min_d = *len;
+                        // Java reads up to 19 year digits where the sign style allows them
+                        // (see below); this engine stops at six.
+                        let java_wide =
+                            if *len < 4 { !explicit_plus } else { explicit_plus || explicit_minus };
                         let max_d = if sub_fixed > 0 {
                             let avail = bytes[*pos..]
                                 .iter()
                                 .take_while(|b| b.is_ascii_digit())
                                 .count();
                             let take = avail.saturating_sub(sub_fixed);
-                            if take < min_d || take > 6 {
+                            if take > 6 {
+                                if java_wide {
+                                    note_wide_year(&elems[idx + 1..], bytes, digit_start + take, st);
+                                }
+                                return false;
+                            }
+                            if take < min_d {
                                 return false;
                             }
                             take
@@ -962,6 +1044,17 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                             return false;
                         };
                         let digits_taken = *pos - digit_start;
+                        // Java's greedy year would also take the next digits, 19 at most.
+                        if sub_fixed == 0 && bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                            if java_wide {
+                                let run = bytes[digit_start..]
+                                    .iter()
+                                    .take_while(|b| b.is_ascii_digit())
+                                    .count();
+                                note_wide_year(&elems[idx + 1..], bytes, digit_start + run.min(19), st);
+                            }
+                            return false;
+                        }
                         // JDK DateTimeFormatter rejects negative zero (`-0000`).
                         if explicit_minus && v == 0 {
                             return false;
@@ -986,99 +1079,37 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
                         }
                     }
                 }
-                'M' | 'L' => {
-                    let m = if *len <= 2 {
-                        let sub_fixed = subsequent_fixed_digits(&elems[idx + 1..]);
-                        let max_d = if *len == 2 {
-                            2
-                        } else if sub_fixed > 0 {
-                            let avail = bytes[*pos..]
-                                .iter()
-                                .take_while(|b| b.is_ascii_digit())
-                                .count();
-                            avail.saturating_sub(sub_fixed).min(2)
-                        } else {
-                            2
-                        };
-                        if max_d < *len {
-                            return false;
-                        }
-                        let Some(v) = parse_uint_range(bytes, pos, *len, max_d) else {
-                            return false;
-                        };
-                        u32::try_from(v).ok()
-                    } else {
-                        let rest = &bytes[*pos..];
-                        let table = if *len == 3 { &SHORT_MONTHS } else { &FULL_MONTHS };
-                        let mut found = None;
-                        for (m_idx, name) in table.iter().enumerate() {
-                            if starts_with_ascii_ci(rest, name.as_bytes()) {
-                                *pos += name.len();
-                                found = Some((m_idx + 1) as u32);
-                                break;
-                            }
-                        }
-                        found
-                    };
-                    let Some(m) = m.filter(|&m| (1..=12).contains(&m)) else {
+                'M' | 'L' if *len > 2 => {
+                    let rest = &bytes[*pos..];
+                    let table = if *len == 3 { &SHORT_MONTHS } else { &FULL_MONTHS };
+                    let Some(m_idx) =
+                        table.iter().position(|name| starts_with_ascii_ci(rest, name.as_bytes()))
+                    else {
                         return false;
                     };
-                    if !set_field(&mut st.month, m) {
+                    *pos += table[m_idx].len();
+                    if !set_field(&mut st.month, (m_idx + 1) as i64) {
                         return false;
                     }
                 }
-                'd' => {
+                'M' | 'L' | 'd' | 'D' | 'H' | 'k' | 'h' | 'K' | 'm' | 's' => {
                     let sub_fixed = subsequent_fixed_digits(&elems[idx + 1..]);
-                    let max_d = if *len == 2 {
-                        2
-                    } else if sub_fixed > 0 {
-                        let avail = bytes[*pos..].iter().take_while(|b| b.is_ascii_digit()).count();
-                        avail.saturating_sub(sub_fixed).min(2)
-                    } else {
-                        2
-                    };
-                    if max_d < *len {
-                        return false;
-                    }
-                    let Some(v) = parse_uint_range(bytes, pos, *len, max_d) else { return false };
-                    let Ok(d) = u32::try_from(v) else { return false };
-                    if !(1..=31).contains(&d) || !set_field(&mut st.day, d) {
-                        return false;
-                    }
-                }
-                'D' => {
-                    let Some(v) = parse_uint_range(bytes, pos, *len, 3) else { return false };
-                    let Ok(doy) = u32::try_from(v) else { return false };
-                    if !(1..=366).contains(&doy) || !set_field(&mut st.doy, doy) {
-                        return false;
-                    }
-                }
-                'H' | 'k' | 'h' | 'K' | 'm' | 's' => {
-                    let sub_fixed = subsequent_fixed_digits(&elems[idx + 1..]);
-                    let max_d = if *len == 2 {
-                        2
-                    } else if sub_fixed > 0 {
-                        let avail = bytes[*pos..].iter().take_while(|b| b.is_ascii_digit()).count();
-                        let take = avail.saturating_sub(sub_fixed);
-                        // JDK single-letter numeric fields allow up to 19 digits (leading zeros).
-                        if !(1..=19).contains(&take) {
-                            return false;
-                        }
-                        take
-                    } else {
-                        19
-                    };
-                    let Some(v) = parse_uint_range(bytes, pos, *len, max_d) else { return false };
-                    let ok = match ch {
-                        'H' => (0..=23).contains(&v) && set_field(&mut st.hour24, v as u32),
-                        'k' => (1..=24).contains(&v) && set_field(&mut st.hour24, (v % 24) as u32),
-                        'h' => (1..=12).contains(&v) && set_field(&mut st.hour12, (v % 12) as u32),
-                        'K' => (0..=11).contains(&v) && set_field(&mut st.hour12, v as u32),
-                        'm' => (0..=59).contains(&v) && set_field(&mut st.min, v as u32),
-                        's' => (0..=59).contains(&v) && set_field(&mut st.sec, v as u32),
+                    let (min_d, max_d) = numeric_field_bounds(*ch, *len);
+                    let take = numeric_field_width(min_d, max_d, sub_fixed, &bytes[*pos..]);
+                    let Some(v) = parse_uint_range(bytes, pos, min_d, take) else { return false };
+                    let (slot, range) = match ch {
+                        'M' | 'L' => (&mut st.month, 1..=12),
+                        'd' => (&mut st.day, 1..=31),
+                        'D' => (&mut st.doy, 1..=366),
+                        'H' => (&mut st.hour_of_day, 0..=23),
+                        'k' => (&mut st.clock_hour_of_day, 1..=24),
+                        'h' => (&mut st.clock_hour_of_ampm, 1..=12),
+                        'K' => (&mut st.hour_of_ampm, 0..=11),
+                        'm' => (&mut st.min, 0..=59),
+                        's' => (&mut st.sec, 0..=59),
                         _ => unreachable!(),
                     };
-                    if !ok {
+                    if !set_ranged(slot, &mut st.out_of_range, range.contains(&v), v) {
                         return false;
                     }
                 }
@@ -1139,29 +1170,96 @@ fn match_elems(elems: &[PatternElem], bytes: &[u8], pos: &mut usize, st: &mut Pa
 }
 
 #[derive(Debug)]
-enum ParseDtErr {
+pub(super) enum ParseDtErr {
     CannotParse(String),
     ArithmeticOverflow,
+    /// Only produced when the caller asks for the time zone horizon check.
+    ZoneHorizon,
+    /// Only produced when the caller asks for the wide year check: Java reads a year of
+    /// more than six digits here, which this engine cannot represent.
+    YearTooWide,
 }
 
-fn parse_with_compiled(
+pub(super) fn parse_with_compiled(
     input: &str,
     compiled: &CompiledPattern,
     session_zone: SparkZone,
 ) -> Result<(i64, i32), ParseDtErr> {
+    let (year, month, day, hour, min, sec, micro, parsed_zone) =
+        parse_local_fields(input, compiled, false)?;
+    let utc_micros = parsed_zone
+        .unwrap_or(session_zone)
+        .local_to_utc_micros(year, month, day, hour, min, sec, micro)
+        .ok_or(ParseDtErr::ArithmeticOverflow)?;
+    let epoch_days = i32::try_from(days_from_civil(year, month, day))
+        .map_err(|_| ParseDtErr::ArithmeticOverflow)?;
+    Ok((utc_micros, epoch_days))
+}
+
+/// Like [`parse_with_compiled`], additionally reporting whether the input carried a zone and
+/// refusing a year wider than six digits with `ParseDtErr::YearTooWide`. With `check_horizon`, a local time for which the effective zone has no transition rules
+/// is `ParseDtErr::ZoneHorizon` instead of a guessed offset.
+pub(super) fn parse_with_compiled_zoned(
+    input: &str,
+    compiled: &CompiledPattern,
+    session_zone: SparkZone,
+    check_horizon: bool,
+) -> Result<(i64, i32, bool), ParseDtErr> {
+    let (year, month, day, hour, min, sec, micro, parsed_zone) =
+        parse_local_fields(input, compiled, true)?;
+    let zone = parsed_zone.unwrap_or(session_zone);
+    if check_horizon
+        && zone.local_to_utc_micros_checked(year, month, day, hour, min, sec, micro)
+            == Err(ZoneConvError::UnsupportedIanaRange)
+    {
+        return Err(ParseDtErr::ZoneHorizon);
+    }
+    let utc_micros = zone
+        .local_to_utc_micros(year, month, day, hour, min, sec, micro)
+        .ok_or(ParseDtErr::ArithmeticOverflow)?;
+    let epoch_days = i32::try_from(days_from_civil(year, month, day))
+        .map_err(|_| ParseDtErr::ArithmeticOverflow)?;
+    Ok((utc_micros, epoch_days, parsed_zone.is_some()))
+}
+
+/// `DateFormatter.parse`: the local date alone, as epoch days. No instant is computed, so a
+/// date whose midnight does not fit in microseconds still parses.
+pub(super) fn parse_date_with_compiled(
+    input: &str,
+    compiled: &CompiledPattern,
+) -> Result<i32, ParseDtErr> {
+    let (year, month, day, ..) = parse_local_fields(input, compiled, true)?;
+    i32::try_from(days_from_civil(year, month, day)).map_err(|_| ParseDtErr::ArithmeticOverflow)
+}
+
+type LocalFields = (i64, u32, u32, u32, u32, u32, u32, Option<SparkZone>);
+
+fn parse_local_fields(
+    input: &str,
+    compiled: &CompiledPattern,
+    check_wide_year: bool,
+) -> Result<LocalFields, ParseDtErr> {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let mut st = ParseState::default();
-    if !match_elems(&compiled.elems, bytes, &mut pos, &mut st) || pos != bytes.len() {
+    let matched = match_elems(&compiled.elems, bytes, &mut pos, &mut st);
+    if check_wide_year && st.wide_year {
+        return Err(ParseDtErr::YearTooWide);
+    }
+    if !matched || pos != bytes.len() || st.out_of_range {
         return Err(ParseDtErr::CannotParse(format!(
             "Text '{input}' could not be parsed at index {pos}"
         )));
     }
+    // Every number is in range from here on.
+    let narrow = |v: Option<i64>| v.map(|v| v as u32);
+    let (in_month, in_day, in_doy) = (narrow(st.month), narrow(st.day), narrow(st.doy));
+    let (in_min, in_sec) = (narrow(st.min), narrow(st.sec));
     let mut year = st.year.unwrap_or(1970);
     if st.era_bc == Some(true) {
         year = 1 - year;
     }
-    let (month, day) = if let Some(doy) = st.doy {
+    let (month, day) = if let Some(doy) = in_doy {
         let max_doy = if is_leap_civil(year) { 366 } else { 365 };
         if doy > max_doy {
             return Err(ParseDtErr::CannotParse(format!(
@@ -1170,14 +1268,14 @@ fn parse_with_compiled(
         }
         let jan1 = days_from_civil(year, 1, 1);
         let (_, cm, cd) = civil_from_days(jan1 + i64::from(doy) - 1);
-        if let Some(m) = st.month
+        if let Some(m) = in_month
             && m != cm
         {
             return Err(ParseDtErr::CannotParse(format!(
                 "Conflict found: Field MonthOfYear {m} differs from {cm}"
             )));
         }
-        if let Some(d) = st.day
+        if let Some(d) = in_day
             && d != cd
         {
             return Err(ParseDtErr::CannotParse(format!(
@@ -1186,8 +1284,8 @@ fn parse_with_compiled(
         }
         (cm, cd)
     } else {
-        let m = st.month.unwrap_or(1);
-        let d = st.day.unwrap_or(1);
+        let m = in_month.unwrap_or(1);
+        let d = in_day.unwrap_or(1);
         let max_d = days_in_month_civil(year, m);
         if d > max_d {
             return Err(ParseDtErr::CannotParse(format!(
@@ -1196,10 +1294,22 @@ fn parse_with_compiled(
         }
         (m, d)
     };
-    let hour = match (st.hour24, st.hour12, st.is_pm) {
+    // `k` and `h` resolve to the hour fields (24 and 12 become 0), where a different number
+    // from `H` or `K` is a conflict.
+    let merge = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) if a != b => Err(ParseDtErr::CannotParse("Conflict in hour fields".into())),
+        _ => Ok(a.or(b)),
+    };
+    let hour24 = merge(narrow(st.hour_of_day), narrow(st.clock_hour_of_day.map(|v| v % 24)))?;
+    let hour12 = merge(narrow(st.hour_of_ampm), narrow(st.clock_hour_of_ampm.map(|v| v % 12)))?;
+    let hour = match (hour24, hour12, st.is_pm) {
         (Some(h24), Some(h12), pm) => {
-            let expected = h12 + if pm == Some(true) { 12 } else { 0 };
-            if h24 != expected {
+            // Without AM/PM Java only checks the hour of the half-day against the time.
+            let consistent = match pm {
+                Some(pm) => h24 == h12 + if pm { 12 } else { 0 },
+                None => h24 % 12 == h12,
+            };
+            if !consistent {
                 return Err(ParseDtErr::CannotParse("Conflict in hour fields".into()));
             }
             h24
@@ -1216,23 +1326,17 @@ fn parse_with_compiled(
         (None, None, Some(true)) => 12,
         (None, None, _) => 0,
     };
-    let min = st.min.unwrap_or(0);
-    let sec = st.sec.unwrap_or(0);
+    let min = in_min.unwrap_or(0);
+    let sec = in_sec.unwrap_or(0);
     let micro = st.micro.unwrap_or(0);
-    let zone = st.zone.unwrap_or(session_zone);
-    let utc_micros = zone
-        .local_to_utc_micros(year, month, day, hour, min, sec, micro)
-        .ok_or(ParseDtErr::ArithmeticOverflow)?;
-    let epoch_days = i32::try_from(days_from_civil(year, month, day))
-        .map_err(|_| ParseDtErr::ArithmeticOverflow)?;
-    Ok((utc_micros, epoch_days))
+    Ok((year, month, day, hour, min, sec, micro, st.zone))
 }
 
 // ---------------------------------------------------------------------------
 // Formatting engine
 // ---------------------------------------------------------------------------
 
-fn pattern_has_era(elems: &[PatternElem]) -> bool {
+pub(super) fn pattern_has_era(elems: &[PatternElem]) -> bool {
     elems.iter().any(|e| match e {
         PatternElem::Field('G', _) => true,
         PatternElem::Optional(inner) => pattern_has_era(inner),
@@ -1241,7 +1345,7 @@ fn pattern_has_era(elems: &[PatternElem]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_elems(
+pub(super) fn format_elems(
     elems: &[PatternElem],
     has_era: bool,
     y: i64,
@@ -1253,13 +1357,40 @@ fn format_elems(
     micro: u32,
     out: &mut String,
 ) {
+    format_elems_with_zone(elems, has_era, y, m, d, h, min, s, micro, None, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_elems_with_zone(
+    elems: &[PatternElem],
+    has_era: bool,
+    y: i64,
+    m: u32,
+    d: u32,
+    h: u32,
+    min: u32,
+    s: u32,
+    micro: u32,
+    offset_secs: Option<i32>,
+    out: &mut String,
+) {
     use std::fmt::Write;
     for elem in elems {
         match elem {
             PatternElem::Literal(lit) => out.push_str(lit),
-            PatternElem::Optional(inner) => {
-                format_elems(inner, has_era, y, m, d, h, min, s, micro, out)
-            }
+            PatternElem::Optional(inner) => format_elems_with_zone(
+                inner,
+                has_era,
+                y,
+                m,
+                d,
+                h,
+                min,
+                s,
+                micro,
+                offset_secs,
+                out,
+            ),
             PatternElem::Field(ch, len) => match ch {
                 'G' => {
                     let s = if y > 0 {
@@ -1280,7 +1411,8 @@ fn format_elems(
                         y
                     };
                     if *len == 2 {
-                        let _ = write!(out, "{:02}", display_y.rem_euclid(100));
+                        // Java's reduced printer prints `abs(year) % 100`.
+                        let _ = write!(out, "{:02}", display_y.unsigned_abs() % 100);
                     } else if *len == 1 {
                         let _ = write!(out, "{display_y}");
                     } else {
@@ -1393,6 +1525,106 @@ fn format_elems(
                 'S' => {
                     let full = format!("{micro:06}000");
                     out.push_str(&full[..(*len).min(9)]);
+                }
+                'X' | 'x' => {
+                    if let Some(off) = offset_secs {
+                        if *ch == 'X' && off == 0 {
+                            out.push('Z');
+                        } else {
+                            let sign = if off < 0 { '-' } else { '+' };
+                            let abs = off.unsigned_abs();
+                            let oh = abs / 3600;
+                            let om = (abs / 60) % 60;
+                            let os = abs % 60;
+                            match *len {
+                                1 => {
+                                    if om == 0 {
+                                        let _ = write!(out, "{sign}{oh:02}");
+                                    } else {
+                                        let _ = write!(out, "{sign}{oh:02}{om:02}");
+                                    }
+                                }
+                                2 => {
+                                    let _ = write!(out, "{sign}{oh:02}{om:02}");
+                                }
+                                3 => {
+                                    let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                                }
+                                4 => {
+                                    if os == 0 {
+                                        let _ = write!(out, "{sign}{oh:02}{om:02}");
+                                    } else {
+                                        let _ = write!(out, "{sign}{oh:02}{om:02}{os:02}");
+                                    }
+                                }
+                                _ => {
+                                    if os == 0 {
+                                        let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                                    } else {
+                                        let _ = write!(out, "{sign}{oh:02}:{om:02}:{os:02}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                'Z' => {
+                    if let Some(off) = offset_secs {
+                        let sign = if off < 0 { '-' } else { '+' };
+                        let abs = off.unsigned_abs();
+                        let oh = abs / 3600;
+                        let om = (abs / 60) % 60;
+                        let os = abs % 60;
+                        match *len {
+                            1..=3 => {
+                                let _ = write!(out, "{sign}{oh:02}{om:02}");
+                            }
+                            4 => {
+                                if off == 0 {
+                                    out.push_str("GMT");
+                                } else if os == 0 {
+                                    let _ = write!(out, "GMT{sign}{oh:02}:{om:02}");
+                                } else {
+                                    let _ = write!(out, "GMT{sign}{oh:02}:{om:02}:{os:02}");
+                                }
+                            }
+                            _ => {
+                                if off == 0 {
+                                    out.push('Z');
+                                } else if os == 0 {
+                                    let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                                } else {
+                                    let _ = write!(out, "{sign}{oh:02}:{om:02}:{os:02}");
+                                }
+                            }
+                        }
+                    }
+                }
+                'O' => {
+                    if let Some(off) = offset_secs {
+                        if off == 0 {
+                            out.push_str("GMT");
+                        } else {
+                            let sign = if off < 0 { '-' } else { '+' };
+                            let abs = off.unsigned_abs();
+                            let oh = abs / 3600;
+                            let om = (abs / 60) % 60;
+                            let os = abs % 60;
+                            if *len == 1 {
+                                if os != 0 {
+                                    let _ = write!(out, "GMT{sign}{oh}:{om:02}:{os:02}");
+                                } else if om != 0 {
+                                    let _ = write!(out, "GMT{sign}{oh}:{om:02}");
+                                } else {
+                                    let _ = write!(out, "GMT{sign}{oh}");
+                                }
+                            } else if os != 0 {
+                                let _ = write!(out, "GMT{sign}{oh:02}:{om:02}:{os:02}");
+                            } else {
+                                let _ = write!(out, "GMT{sign}{oh:02}:{om:02}");
+                            }
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -1727,7 +1959,7 @@ impl ScalarUdf for SparkDateFormatUdf {
     }
 }
 
-fn pattern_error_to_udf(err: &PatternError) -> UdfValueError {
+pub(super) fn pattern_error_to_udf(err: &PatternError) -> UdfValueError {
     if matches!(err, PatternError::UnsupportedLength) {
         return UdfValueError::Structured {
             code: ErrorCode::UserError,

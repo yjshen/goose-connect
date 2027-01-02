@@ -51,6 +51,7 @@ use crate::spark_kernels::{
     SparkFirstLastPayload, SparkIntervalAggPayload, StrLenMode, StrLenPayload,
     StructExtractPayload, TimeFormatPayload, TimeFromUnit, TimeFromUnitsPayload, TimePartField, TimePartPayload, TimeToUnit, TimeToUnitsPayload, TimestampUnitPayload,
     ToBinaryPayload, ToCharNumPayload, ToTimePayload, TrimMode, TrimPayload, TryPayload,
+    FromJsonPayload, JsonInferOptions, JsonScannerOpts, SchemaOfJsonPayload, ToJsonPayload,
     UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
 };
 use crate::types::Phys;
@@ -5745,7 +5746,11 @@ impl PlanBuilder<'_> {
             | Func::VectorInnerProduct
             | Func::VectorL2Distance
             | Func::JsonArrayLength
-            | Func::JsonObjectKeys => self.lower_wave3_scalar(bound, args, env),
+            | Func::JsonObjectKeys
+            | Func::ToJson
+            | Func::FromJson
+            | Func::SchemaOfJson
+            | Func::Ascii => self.lower_wave3_scalar(bound, args, env),
             Func::RegexpReplace => {
                 let mut lowered = (0..3)
                     .map(|i| self.lower_call_arg(bound, args, i, env))
@@ -6466,6 +6471,134 @@ impl PlanBuilder<'_> {
             Func::VectorL2Distance => ("vector_l2_distance", Vec::new()),
             Func::JsonArrayLength => ("json_array_length", Vec::new()),
             Func::JsonObjectKeys => ("json_object_keys", Vec::new()),
+            Func::Ascii => ("ascii", Vec::new()),
+            Func::ToJson => {
+                let Some(ty) = crate::types::to_json_type_node(&args[0].ty) else {
+                    return Err(crate::reject::unsupported(
+                        "type",
+                        "unsupported type in to_json",
+                    ));
+                };
+                let opt = |key: &str| {
+                    bound
+                        .params
+                        .options
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                };
+                let tz = opt("tz").unwrap_or_else(|| bound.ctx.tz.to_string());
+                let payload = ToJsonPayload {
+                    ty,
+                    tz,
+                    ignore_null_fields: opt("in").is_none_or(|v| v != "0"),
+                    date_format: opt("df"),
+                    timestamp_format: opt("tf"),
+                    timestamp_ntz_format: opt("nf"),
+                    time_format: opt("mf"),
+                    pretty: opt("p").is_some_and(|v| v == "1"),
+                    escape_non_ascii: opt("na").is_some_and(|v| v == "1"),
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                if payload.len() > 4096 {
+                    return Err(crate::reject::unsupported(
+                        "json-schema",
+                        "to_json serialized payload exceeds 4096 bytes",
+                    ));
+                }
+                ("to_json", payload)
+            }
+            Func::FromJson => {
+                let target = bound
+                    .params
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| Status::internal("from_json missing target schema"))?;
+                let Some(schema) = crate::types::to_json_type_node(target) else {
+                    return Err(crate::reject::unsupported(
+                        "type",
+                        "unsupported type in from_json schema",
+                    ));
+                };
+                let opt = |key: &str| {
+                    bound
+                        .params
+                        .options
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                };
+                let flag = |key: &str, def: bool| match opt(key).as_deref() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => def,
+                };
+                let tz = opt("tz").unwrap_or_else(|| bound.ctx.tz.to_string());
+                let scanner = JsonScannerOpts {
+                    allow_single_quotes: flag("sq", true),
+                    allow_unquoted_control_chars: flag("ctrl", false),
+                    allow_numeric_leading_zeros: flag("lz", false),
+                    allow_non_numeric_numbers: flag("nn", true),
+                    allow_comments: flag("cm", false),
+                    allow_unquoted_field_names: flag("uf", false),
+                    allow_backslash_escaping_any_char: flag("bs", false),
+                };
+                let payload = FromJsonPayload {
+                    schema,
+                    tz,
+                    date_format: opt("df"),
+                    timestamp_format: opt("tf"),
+                    timestamp_ntz_format: opt("nf"),
+                    corrupt_col: Some(opt("cc").unwrap_or_else(|| "_corrupt_record".into())),
+                    scanner,
+                    now_micros: bound.ctx.now,
+                    unsupported_mode: opt("um"),
+                    corrupt_type_error: opt("ct"),
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                if payload.len() > 4096 {
+                    return Err(crate::reject::unsupported(
+                        "json-schema",
+                        "from_json serialized payload exceeds 4096 bytes",
+                    ));
+                }
+                ("from_json", payload)
+            }
+            Func::SchemaOfJson => {
+                let opt = |key: &str| {
+                    bound
+                        .params
+                        .options
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                };
+                let flag = |key: &str, def: bool| match opt(key).as_deref() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => def,
+                };
+                let opts = JsonInferOptions {
+                    primitives_as_string: flag("ps", false),
+                    prefers_decimal: flag("pd", false),
+                    drop_field_if_all_null: flag("df", false),
+                    scanner: JsonScannerOpts {
+                        allow_single_quotes: flag("sq", true),
+                        allow_unquoted_control_chars: flag("ctrl", false),
+                        allow_numeric_leading_zeros: flag("lz", false),
+                        allow_non_numeric_numbers: flag("nn", true),
+                        allow_comments: flag("cm", false),
+                        allow_unquoted_field_names: flag("uf", false),
+                        allow_backslash_escaping_any_char: flag("bs", false),
+                    },
+                };
+                let payload = SchemaOfJsonPayload { opts }
+                    .encode()
+                    .map_err(Status::internal)?;
+                ("schema_of_json", payload)
+            }
             _ => unreachable!(),
         };
         self.push_expr(ExprNode::ExternalScalar {

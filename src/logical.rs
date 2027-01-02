@@ -170,6 +170,23 @@ impl Expr {
         }
         scoped(self, &mut Vec::new())
     }
+    /// Foldability as Spark's analyzer sees it when it checks a constant-only argument: a
+    /// function it keeps non-foldable until optimization, anywhere inside, makes the
+    /// expression non-foldable there.
+    pub fn spark_foldable(&self) -> bool {
+        self.foldable() && self.spark_fold() == crate::scalar::SparkFold::Plain
+    }
+    /// The strongest deferral mark anywhere inside.
+    pub fn spark_fold(&self) -> crate::scalar::SparkFold {
+        use crate::scalar::SparkFold;
+        if self.any(|b| b.spark_fold == SparkFold::DeferredWith) {
+            SparkFold::DeferredWith
+        } else if self.any(|b| b.spark_fold != SparkFold::Plain) {
+            SparkFold::Deferred
+        } else {
+            SparkFold::Plain
+        }
+    }
     pub fn refs(&self, ids: &mut HashSet<Id>) {
         match &self.kind {
             Kind::Ref(id) => {

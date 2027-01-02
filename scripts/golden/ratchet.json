@@ -2,7 +2,7 @@
   "U-aggregate-call": 6,
   "U-distinct-call": 1,
   "U-field-extract": 1,
-  "U-function-name": 619,
+  "U-function-name": 544,
   "U-generator": 84,
   "U-lateral-alias": 15,
   "U-literal": 8,
@@ -21,7 +21,7 @@
   "U-star": 1,
   "U-statistic": 2,
   "U-subquery": 5,
-  "U-type": 258,
+  "U-type": 282,
   "U-wildcard-modifier": 1,
-  "U-window-call": 17
+  "U-window-call": 4
 }
