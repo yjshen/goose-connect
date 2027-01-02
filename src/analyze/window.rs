@@ -771,6 +771,13 @@ impl Binder<'_> {
                             types::implicit_cast(dx, &val_expr.ty, ctx)?
                         }
                     } else {
+                        // Spark's ANSI coercion casts INTERVAL to STRING here; that implicit
+                        // cast is not bound, and the mismatch below would be a wrong error.
+                        if types::contains_calendar_interval(&dx.ty)
+                            || types::contains_calendar_interval(&val_expr.ty)
+                        {
+                            return Err(unsupported("type", "INTERVAL in a window offset default"));
+                        }
                         if !can_implicit_cast_offset_default(
                             &dx.ty,
                             &val_expr.ty,

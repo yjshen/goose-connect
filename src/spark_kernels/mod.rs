@@ -12,6 +12,7 @@ use goose_function::{FunctionError, UdfRegistry, UdfRegistryBuilder};
 mod agg;
 mod arith;
 mod bitwise;
+mod calendar_interval;
 mod cast;
 mod complex;
 pub use complex::{float32_name, float_name, is_valid_decimal_precision};
@@ -34,6 +35,7 @@ mod vector;
 
 pub use agg::{SparkAggMode, SparkAggPayload, SparkFirstLastPayload};
 pub use bitwise::BitGetPayload;
+pub use calendar_interval::{MakeIntervalPayload, make_interval_checked, safe_string_to_interval};
 pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
     SparkZone, ZoneConvError, is_safe_date_to_ts_day, parse_spark_date_str,
@@ -115,6 +117,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     raise_error::register(builder)?;
     arith::register(builder)?;
     bitwise::register(builder)?;
+    calendar_interval::register(builder)?;
     cast::register(builder)?;
     complex::register(builder)?;
     datetime::register(builder)?;

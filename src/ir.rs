@@ -83,6 +83,8 @@ pub enum DataType {
     DayTimeInterval(DayTimeField, DayTimeField),
     /// Spark `TimeType(precision)`; invariant: `precision <= 9` (default 6).
     Time(u8),
+    /// Spark `CalendarIntervalType` (bare `INTERVAL`): months, days and microseconds.
+    CalendarInterval,
     /// Element type, contains_null.
     Array(Box<DataType>, bool),
     /// Key type, value type, value_contains_null.
@@ -140,6 +142,12 @@ pub enum Literal {
         nanos: i64,
         precision: u8,
     },
+    /// Spark `CalendarInterval`: the three fields are independent and never normalized.
+    CalendarInterval {
+        months: i32,
+        days: i32,
+        micros: i64,
+    },
 }
 
 // Plan identity is reflexive for NaNs and distinguishes signed zero.
@@ -168,6 +176,10 @@ impl PartialEq for Literal {
             (Time { nanos: n1, precision: p1 }, Time { nanos: n2, precision: p2 }) => {
                 (n1, p1) == (n2, p2)
             }
+            (
+                CalendarInterval { months: m1, days: d1, micros: u1 },
+                CalendarInterval { months: m2, days: d2, micros: u2 },
+            ) => (m1, d1, u1) == (m2, d2, u2),
             (Double(a), Double(b)) => a.to_bits() == b.to_bits(),
             (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
             (String(a), String(b)) => a == b,
@@ -973,7 +985,8 @@ impl DdlParser<'_> {
                             T::DayTimeInterval(start, start)
                         }
                     }
-                    _ => return Err(crate::unsupported("type", "interval")),
+                    // No qualifier: Spark `CalendarIntervalType`.
+                    _ => T::CalendarInterval,
                 }
             }
             "geography" | "geometry" | "variant" => {
@@ -1027,7 +1040,6 @@ mod tests {
     #[test]
     fn spark_types_missing_from_the_ir_are_numbered() {
         for ddl in [
-            "interval",
             "geography(4326)",
             "geometry",
             "variant",
@@ -1038,6 +1050,10 @@ mod tests {
             assert!(status.message().contains("[U-type]"), "{ddl}: {status}");
         }
         assert!(parse_ddl("bint").unwrap_err().message().starts_with("[UNSUPPORTED_DATATYPE]"));
+
+        // A bare INTERVAL is Spark's CalendarIntervalType.
+        assert_eq!(parse_ddl("interval").unwrap(), T::CalendarInterval);
+        assert_eq!(parse_ddl("INTERVAL").unwrap(), T::CalendarInterval);
 
         // Wave 0 temporal DDL types
         assert_eq!(parse_ddl("time").unwrap(), T::Time(6));
@@ -1106,7 +1122,6 @@ mod tests {
             ("a decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
             ("`a`: decimal(39,1)", "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"),
             ("k int, d variant", "U-type"),
-            ("k int, d interval", "U-type"),
             ("k int, d time(10)", "UNSUPPORTED_TIME_PRECISION"),
             ("time with time zone", "PARSE_SYNTAX_ERROR"),
             ("timestamp without time zone", "PARSE_SYNTAX_ERROR"),

@@ -390,6 +390,7 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_SCHEMA.NON_STRING_LITERAL" => (Some("42K07"), "The input schema <inputSchema> is not a valid schema string. The input expression must be string literal and not null.", &["inputSchema"]),
         "CONNECT_INVALID_PLAN.LAMBDA_FUNCTION_ARGUMENT_COUNT_INVALID" => (Some("56K00"), "The Spark Connect plan is invalid. LambdaFunction requires 1 ~ 3 arguments, but got <got> ones!", &["got"]),
         "CONNECT_INVALID_PLAN.UNRESOLVED_NAMED_LAMBDA_VARIABLE_REQUIRES_NAME_PART" => (Some("56K00"), "The Spark Connect plan is invalid. UnresolvedNamedLambdaVariable requires at least one name part!", &[]),
+        "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE" => (Some("56K00"), "The Spark Connect plan is invalid. Incompatible data type <dataTypeKindCase> for literal <literalTypeCase>", &["dataTypeKindCase", "literalTypeCase"]),
         "CONNECT_INVALID_PLAN.INVALID_ONE_OF_FIELD_NOT_SET" => (Some("56K00"), "The Spark Connect plan is invalid. This oneOf field in <fullName> is not set: <name>", &["fullName", "name"]),
         "INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION" => (Some("42K0D"), "Invalid lambda function call. A lambda function should only be used in a higher order function. However, its class is <class>, which is not a higher order function.", &["class"]),
         "INVALID_LAMBDA_FUNCTION_CALL.PARAMETER_DOES_NOT_ACCEPT_LAMBDA_FUNCTION" => (Some("42K0D"), "Invalid lambda function call. You passed a lambda function to a parameter that does not accept it. Please check if lambda function argument is in the correct position.", &[]),
@@ -1135,6 +1136,7 @@ pub(crate) mod tests {
                             | "PERCENT_RANK"
                             | "LAST_WIN"
                             | "EXPRTYPE_NOT_SET"
+                            | "KIND_NOT_SET"
                     ) || word.starts_with("GOOSE_CONNECT_")
                     {
                         continue;

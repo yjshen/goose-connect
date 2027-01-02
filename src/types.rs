@@ -22,6 +22,11 @@ pub(crate) fn implicit_cast(
     if x.ty == *target {
         return Ok(x);
     }
+    // `CalendarIntervalType` is not atomic: legacy coercion never casts it, and the one ANSI
+    // implicit cast (to STRING) is not bound, so no caller may convert the carrier silently.
+    if contains_calendar_interval(&x.ty) {
+        return Err(crate::unsupported("type", "implicit cast from INTERVAL"));
+    }
     // Spark never performs implicit casts between ANSI intervals and numeric types
     // (only explicit `CAST` / `TRY_CAST` is permitted).
     let is_iv = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
@@ -66,6 +71,9 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         | (T::DayTimeInterval(..), T::DayTimeInterval(..)) => true,
         (T::Time(p1), T::Time(p2)) => p1 == p2,
         (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), T::String) => true,
+        // `UpCastRule`: a calendar interval up-casts only to itself and to STRING.
+        (T::CalendarInterval, T::CalendarInterval | T::String) => true,
+        (T::CalendarInterval, _) | (_, T::CalendarInterval) => false,
         (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), _) => false,
         (T::Array(a, n), T::Array(b, m)) => (!n || *m) && can_upcast(a, b),
         (T::Map(k, a, n), T::Map(l, b, m)) => (!n || *m) && can_upcast(k, l) && can_upcast(a, b),
@@ -120,6 +128,17 @@ pub fn contains_temporal_foundation(t: &T) -> bool {
     }
 }
 
+/// True when `t` is Spark's `CalendarIntervalType` or holds one at any depth.
+pub fn contains_calendar_interval(t: &T) -> bool {
+    match t {
+        T::CalendarInterval => true,
+        T::Array(e, _) => contains_calendar_interval(e),
+        T::Map(k, v, _) => contains_calendar_interval(k) || contains_calendar_interval(v),
+        T::Struct(fields) => fields.iter().any(|f| contains_calendar_interval(&f.ty)),
+        _ => false,
+    }
+}
+
 pub fn contains_time(t: &T) -> bool {
     match t {
         T::Time(..) => true,
@@ -131,9 +150,9 @@ pub fn contains_time(t: &T) -> bool {
 }
 
 /// Converts a Spark logical `DataType` into a compact `JsonTypeNode` for JSON UDF payloads.
-pub fn to_json_type_node(ty: &T) -> crate::spark_kernels::JsonTypeNode {
+pub fn to_json_type_node(ty: &T) -> Result<crate::spark_kernels::JsonTypeNode, Status> {
     use crate::spark_kernels::JsonTypeNode as J;
-    match ty {
+    Ok(match ty {
         T::Null => J::Null,
         T::Boolean => J::Boolean,
         T::Byte => J::Byte,
@@ -153,14 +172,19 @@ pub fn to_json_type_node(ty: &T) -> crate::spark_kernels::JsonTypeNode {
             J::YearMonthInterval { start: *start as u8, end: *end as u8 }
         }
         T::DayTimeInterval(start, end) => J::DayTimeInterval { start: *start as u8, end: *end as u8 },
-        T::Array(e, _) => J::Array(Box::new(to_json_type_node(e))),
+        // The JSON kernels neither read nor write the calendar interval carrier.
+        T::CalendarInterval => return Err(crate::unsupported("type", "INTERVAL in a JSON schema")),
+        T::Array(e, _) => J::Array(Box::new(to_json_type_node(e)?)),
         T::Map(k, v, _) => {
-            J::Map(Box::new(to_json_type_node(k)), Box::new(to_json_type_node(v)))
+            J::Map(Box::new(to_json_type_node(k)?), Box::new(to_json_type_node(v)?))
         }
         T::Struct(fields) => J::Struct(
-            fields.iter().map(|f| (f.name.clone(), to_json_type_node(&f.ty))).collect(),
+            fields
+                .iter()
+                .map(|f| Ok((f.name.clone(), to_json_type_node(&f.ty)?)))
+                .collect::<Result<_, Status>>()?,
         ),
-    }
+    })
 }
 
 /// Decimal precision/scale an integral type converts to (Spark `DecimalType.forType`).
@@ -287,7 +311,9 @@ pub fn spark_would_coerce_with_string(a: &T, b: &T, ansi: bool) -> bool {
                 is_numeric(other)
                     || matches!(other, T::Date | T::Timestamp | T::TimestampNtz | T::Boolean | T::Time(_))
             } else {
-                !is_complex(other) && !matches!(other, T::Binary)
+                // Legacy string promotion covers atomic types only, which excludes BINARY
+                // here and `CalendarIntervalType` always.
+                !is_complex(other) && !matches!(other, T::Binary | T::CalendarInterval)
             }
         }
         _ => common_type(a, b, ansi).is_some(),
@@ -298,7 +324,7 @@ pub fn spark_would_coerce_with_string(a: &T, b: &T, ansi: bool) -> bool {
 /// can promote `t` to `STRING` when a `STRING` sibling is present (excludes `BOOLEAN`, `BINARY`,
 /// and complex types).
 pub fn spark_can_promote_to_string_legacy(t: &T) -> bool {
-    !is_complex(t) && !matches!(t, T::Boolean | T::Binary)
+    !is_complex(t) && !matches!(t, T::Boolean | T::Binary | T::CalendarInterval)
 }
 
 /// Result of checking Spark's multi-argument `findWiderCommonType(tys)` when our
@@ -333,6 +359,16 @@ pub fn spark_multi_type_compat(tys: &[&T], ansi: bool) -> SparkMultiTypeCompat {
             || non_null().all(|t| matches!(t, T::Map(..)))
             || non_null().all(|t| matches!(t, T::Struct(..)));
         return if same_outer_kind {
+            SparkMultiTypeCompat::Unknown
+        } else {
+            SparkMultiTypeCompat::Incompatible
+        };
+    }
+
+    // `CalendarIntervalType` is not atomic: no coercion rule widens it with another type, in
+    // either mode (`coalesce(make_interval(1), '1 day')` is DATA_DIFF_TYPES with ANSI off too).
+    if non_null().any(|t| *t == T::CalendarInterval) {
+        return if non_null().all(|t| *t == T::CalendarInterval) {
             SparkMultiTypeCompat::Unknown
         } else {
             SparkMultiTypeCompat::Incompatible
@@ -495,6 +531,8 @@ pub fn goose_type(t: &T) -> Result<String, Status> {
         T::TimestampNtz => "TIMESTAMP".into(),
         T::YearMonthInterval(..) => "INTEGER".into(),
         T::DayTimeInterval(..) | T::Time(..) => "BIGINT".into(),
+        // The 16-byte carrier of `spark_kernels::CalendarInterval`.
+        T::CalendarInterval => "BLOB".into(),
         T::Array(..) | T::Map(..) | T::Struct(_) => "VARIANT".into(),
     })
 }
@@ -531,6 +569,7 @@ pub fn spark_simple_type(t: &T) -> String {
             }
         }
         T::Time(p) => format!("time({p})"),
+        T::CalendarInterval => "interval".into(),
         T::Array(e, _) => format!("array<{}>", spark_simple_type(e)),
         T::Map(k, v, _) => format!("map<{},{}>", spark_simple_type(k), spark_simple_type(v)),
         T::Struct(fields) => format!(
@@ -584,6 +623,7 @@ pub fn spark_sql_type(t: &T) -> String {
             }
         }
         T::Time(p) => format!("TIME({p})"),
+        T::CalendarInterval => "INTERVAL".into(),
         T::Array(e, _) => format!("ARRAY<{}>", spark_sql_type(e)),
         T::Map(k, v, _) => format!("MAP<{}, {}>", spark_sql_type(k), spark_sql_type(v)),
         T::Struct(fields) => format!(
@@ -673,7 +713,8 @@ pub fn contains_map(t: &T) -> bool {
 /// containing no `MAP` anywhere inside).
 pub fn is_orderable_type(t: &T) -> bool {
     match t {
-        T::Map(..) => false,
+        // Spark `CalendarIntervalType` extends `DataType` directly and has no ordering.
+        T::Map(..) | T::CalendarInterval => false,
         T::Array(e, _) => is_orderable_type(e),
         T::Struct(fields) => fields.iter().all(|f| is_orderable_type(&f.ty)),
         T::Decimal(p, s) => (1..=38).contains(p) && *s >= 0 && *s <= *p as i8,
@@ -691,6 +732,8 @@ pub fn is_equatable_type(t: &T) -> bool {
 /// orderable types PLUS `MAP` (and `ARRAY`/`STRUCT` containing `MAP`), provided map keys are orderable.
 pub fn is_groupable_type(t: &T) -> bool {
     match t {
+        // Grouping by the binary carrier is not proven against Spark's interval hashing.
+        T::CalendarInterval => false,
         T::Map(k, v, _) => is_orderable_type(k) && is_groupable_type(v),
         T::Array(e, _) => is_groupable_type(e),
         T::Struct(fields) => fields.iter().all(|f| is_groupable_type(&f.ty)),
@@ -936,6 +979,8 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
         T::YearMonthInterval(..) => A::Interval(IntervalUnit::YearMonth),
         T::DayTimeInterval(..) => A::Duration(ATU::Microsecond),
         T::Time(_) => A::Time64(ATU::Nanosecond),
+        // Spark `ArrowUtils.toArrowType(CalendarIntervalType)`.
+        T::CalendarInterval => A::Interval(IntervalUnit::MonthDayNano),
         T::Array(e, null) => A::List(std::sync::Arc::new(to_arrow_field_inner(
             "element",
             e,
@@ -1058,6 +1103,12 @@ pub(crate) fn literal(l: &Literal) -> Result<RExpr, Status> {
         }
         L::Time { nanos, precision } => {
             typed(T::Time(*precision), format!("TIME '{}'", format_time_sql(*nanos, *precision)))
+        }
+        // Spark `Literal.sql`: `INTERVAL '<CalendarInterval.toString>'`.
+        L::CalendarInterval { months, days, micros } => {
+            let value =
+                crate::spark_kernels::CalendarInterval { months: *months, days: *days, micros: *micros };
+            typed(T::CalendarInterval, format!("INTERVAL '{value}'"))
         }
     }
 }

@@ -30,7 +30,8 @@ fn lambda_variable_without_name() -> Status {
     crate::errors::invalid_plan("CONNECT_INVALID_PLAN.UNRESOLVED_NAMED_LAMBDA_VARIABLE_REQUIRES_NAME_PART", [])
 }
 
-fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
+/// The name of a prost oneof variant, without its payload.
+fn variant_name(prefix: String, variant: &impl fmt::Debug) -> String {
     // Prost oneofs are tuple variants. Stop before formatting a child plan or IPC buffer.
     struct Name(String);
     impl fmt::Write for Name {
@@ -43,10 +44,47 @@ fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
             Ok(())
         }
     }
-    let mut name = Name(format!("{what} "));
+    let mut name = Name(prefix);
     // The formatter returns an error intentionally at the opening parenthesis.
     let _ = fmt::write(&mut name, format_args!("{variant:?}"));
-    crate::unsupported("proto-option", name.0)
+    name.0
+}
+
+fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
+    crate::unsupported("proto-option", variant_name(format!("{what} "), variant))
+}
+
+/// Spark `LiteralValueProtoConverter.getProtoDataType`: a calendar interval literal takes no
+/// other explicit `data_type`, and no other non-null literal takes a calendar interval one.
+fn check_calendar_interval_literal(l: &expression::Literal) -> Result<(), Status> {
+    use expression::literal::LiteralType as L;
+    use pb::data_type::Kind as K;
+    let (Some(literal), Some(ty)) = (&l.literal_type, &l.data_type) else {
+        return Ok(());
+    };
+    // An explicit empty `data_type {}` has no kind (`KIND_NOT_SET`), which is not the
+    // calendar interval one either; an omitted `data_type` is inferred from the literal.
+    let kind = ty.kind.as_ref();
+    if matches!(literal, L::Null(_))
+        || matches!(literal, L::CalendarInterval(_)) == matches!(kind, Some(K::CalendarInterval(_)))
+    {
+        return Ok(());
+    }
+    // The protobuf case name of a variant: `CalendarInterval` is `CALENDAR_INTERVAL`.
+    let case = |variant: &dyn fmt::Debug| {
+        let mut out = String::new();
+        for c in variant_name(String::new(), &variant).chars() {
+            if c.is_ascii_uppercase() && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(c.to_ascii_uppercase());
+        }
+        out
+    };
+    Err(crate::errors::invalid_plan(
+        "CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE",
+        [kind.map_or("KIND_NOT_SET".to_string(), |k| case(k)), case(literal)],
+    ))
 }
 
 fn as_nullable(ty: &mut DataType) {
@@ -770,6 +808,7 @@ fn sort_order(o: &expression::SortOrder) -> Result<SortOrder, Status> {
 
 fn literal_expr(l: &expression::Literal, budget: &mut DecodeBudget) -> Result<Expr, Status> {
     use expression::literal::LiteralType as LT;
+    check_calendar_interval_literal(l)?;
     match l.literal_type.as_ref() {
         Some(LT::Array(a)) => {
             let mut args = Vec::with_capacity(a.elements.len().min(1024));
@@ -934,6 +973,11 @@ fn literal(l: &expression::Literal) -> Result<Literal, Status> {
             // Preserve raw nano without truncation on decode (Spark LiteralExpressionProtoConverter).
             Literal::Time { nanos: t.nano, precision }
         }
+        L::CalendarInterval(i) => Literal::CalendarInterval {
+            months: i.months,
+            days: i.days,
+            micros: i.microseconds,
+        },
         other => return Err(unknown_variant("literal", other)),
     })
 }
@@ -1067,6 +1111,7 @@ pub fn data_type(t: &pb::DataType) -> Result<DataType, Status> {
             }
         },
         K::Time(t) => T::Time(validate_time_precision(t.precision.unwrap_or(6))?),
+        K::CalendarInterval(_) => T::CalendarInterval,
         K::Array(a) => {
             let element = required(a.element_type.as_deref(), "array element type")?;
             T::Array(Box::new(data_type(element)?), a.contains_null)
@@ -1541,9 +1586,69 @@ mod tests {
             Code::InvalidArgument
         );
         assert_eq!(
-            data_type(&ty(K::CalendarInterval(Default::default()))).unwrap_err().message(),
-            "UNIMPLEMENTED [U-proto-option]: type CalendarInterval"
+            data_type(&ty(K::CalendarInterval(Default::default()))).unwrap(),
+            T::CalendarInterval
         );
+        let interval = expression::Literal {
+            literal_type: Some(L::CalendarInterval(expression::literal::CalendarInterval {
+                months: -14,
+                days: 3,
+                microseconds: i64::MIN,
+            })),
+            data_type: None,
+        };
+        assert_eq!(
+            literal(&interval).unwrap(),
+            Literal::CalendarInterval { months: -14, days: 3, micros: i64::MIN }
+        );
+        // `LiteralValueProtoConverter.getProtoDataType`: the explicit type must be compatible.
+        let binary_type = ty(K::Binary(Default::default()));
+        let interval_type = ty(K::CalendarInterval(Default::default()));
+        let incompatible = |literal_type, data_type, parameters: &str| {
+            let status = expr(&e(E::Literal(expression::Literal {
+                literal_type: Some(literal_type),
+                data_type: Some(data_type),
+            })))
+            .unwrap_err();
+            assert_eq!(
+                status.message(),
+                format!(
+                    "[CONNECT_INVALID_PLAN.INCOMPATIBLE_LITERAL_DATA_TYPE] The Spark Connect plan is invalid. {parameters}"
+                )
+            );
+        };
+        incompatible(
+            interval.literal_type.clone().unwrap(),
+            binary_type.clone(),
+            "Incompatible data type BINARY for literal CALENDAR_INTERVAL",
+        );
+        // An explicit empty `data_type {}` is not an omitted one.
+        incompatible(
+            interval.literal_type.clone().unwrap(),
+            pb::DataType { kind: None },
+            "Incompatible data type KIND_NOT_SET for literal CALENDAR_INTERVAL",
+        );
+        incompatible(
+            L::Binary(vec![0; 16]),
+            interval_type.clone(),
+            "Incompatible data type CALENDAR_INTERVAL for literal BINARY",
+        );
+        incompatible(
+            L::YearMonthInterval(1),
+            interval_type.clone(),
+            "Incompatible data type CALENDAR_INTERVAL for literal YEAR_MONTH_INTERVAL",
+        );
+        // A matching explicit type and a typed NULL are unaffected.
+        let typed = expression::Literal { data_type: Some(interval_type.clone()), ..interval.clone() };
+        assert_eq!(
+            expr(&e(E::Literal(typed))).unwrap(),
+            Expr::Literal(Literal::CalendarInterval { months: -14, days: 3, micros: i64::MIN })
+        );
+        let typed_null = expression::Literal {
+            literal_type: Some(L::Null(binary_type)),
+            data_type: Some(interval_type),
+        };
+        assert_eq!(expr(&e(E::Literal(typed_null))).unwrap(), Expr::Literal(Literal::Null(T::CalendarInterval)));
         // Raw nano is preserved without truncation on decode
         let raw_time = expression::Literal {
             literal_type: Some(L::Time(expression::literal::Time {

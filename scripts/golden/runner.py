@@ -48,7 +48,7 @@ def _spark_type_kind(dt):
 
 def _has_temporal_arrow_type(dt):
     kind = _spark_type_kind(dt)
-    if kind in ("YearMonthIntervalType", "DayTimeIntervalType", "TimeType",
+    if kind in ("YearMonthIntervalType", "DayTimeIntervalType", "CalendarIntervalType", "TimeType",
                 "DateType", "TimestampType", "TimestampNTZType"):
         return True
     if kind == "ArrayType":
@@ -99,6 +99,13 @@ def _validate_and_physical_field(pa_field, spark_type, zones):
                 f"expected Arrow Duration(Microsecond) for {pa_field.name}, got {pa_field.type}"
             )
         return pa.field(pa_field.name, pa.int64(), nullable=pa_field.nullable)
+
+    if kind == "CalendarIntervalType":
+        if pa_field.type != pa.month_day_nano_interval():
+            raise ValueError(
+                f"expected Arrow Interval(MonthDayNano) for {pa_field.name}, got {pa_field.type}"
+            )
+        return pa_field
 
     if kind == "TimeType":
         if not (pa.types.is_time64(pa_field.type) and pa_field.type.unit == "ns"):
@@ -154,6 +161,8 @@ def _decode_arrow_array(arr, spark_type, zone):
         return [None if v is None else {"ym_interval": v} for v in arr.to_pylist()]
     if kind == "DayTimeIntervalType":
         return [None if v is None else {"dt_interval": v} for v in arr.to_pylist()]
+    if kind == "CalendarIntervalType":
+        return [None if v is None else calendar_interval(*v) for v in arr.to_pylist()]
     if kind == "TimeType":
         return [None if v is None else {"time_ns": v} for v in arr.to_pylist()]
     if kind == "StructType":
@@ -187,6 +196,13 @@ def _decode_arrow_array(arr, spark_type, zone):
             for r in range(len(arr))
         ]
     return [encode(v) for v in arr.to_pylist()]
+
+
+def calendar_interval(months, days, nanos):
+    """An Arrow MonthDayNano triple as Spark's (months, days, microseconds)."""
+    if nanos % 1000:
+        raise ValueError(f"Arrow interval nanoseconds {nanos} are not whole microseconds")
+    return {"calendar_interval": [months, days, nanos // 1000]}
 
 
 def extract_arrow_table(table, schema, zone=None):

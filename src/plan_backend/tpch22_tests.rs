@@ -2320,15 +2320,19 @@ async fn tpch22_temp_views_intervals_like_and_date_parts_edge_cases() {
         ]]
     );
 
-    // Batch D1: standalone ANSI interval is now supported; CalendarInterval (`make_interval`) stays rejected.
+    // Standalone ANSI and calendar intervals are supported; calendar interval arithmetic is not.
     let (_, iv_rows) = exec_sql_query(&server, sid, "SELECT CAST(INTERVAL '1' DAY AS STRING)")
         .await
         .unwrap();
     assert_eq!(iv_rows, vec![vec![TypedVal::Utf8("INTERVAL '1' DAY".into())]]);
-    let cal_err = exec_sql_query(&server, sid, "SELECT make_interval(1)")
+    let (_, cal_rows) = exec_sql_query(&server, sid, "SELECT CAST(make_interval(1) AS STRING)")
+        .await
+        .unwrap();
+    assert_eq!(cal_rows, vec![vec![TypedVal::Utf8("1 years".into())]]);
+    let cal_err = exec_sql_query(&server, sid, "SELECT DATE '2020-01-01' + make_interval(1)")
         .await
         .unwrap_err();
-    assert!(cal_err.message().contains("[U-function-name]"), "{cal_err}");
+    assert!(cal_err.message().contains("[U-type]"), "{cal_err}");
 
     // LIKE / NOT LIKE: case sensitivity, DOTALL newline matching, ESCAPE, NULLs.
     let (_, rows) = exec_sql_query(

@@ -233,6 +233,9 @@ fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> 
                     .reinterpret_cast::<arrow_array::types::Time64NanosecondType>(),
             ));
         }
+        ArrowType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
+            return calendar_interval_column(col, field);
+        }
         ArrowType::List(_) | ArrowType::Struct(_) | ArrowType::Map(..) => {
             if matches!(col.data_type(), ArrowType::Binary | ArrowType::LargeBinary) {
                 return variant_arrow::decode_variant_bin_column(col, field);
@@ -246,6 +249,50 @@ fn spark_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> 
         _ => {}
     }
     arrow_cast::cast(col, field.data_type()).map_err(err)
+}
+
+/// Spark `CalendarIntervalType` travels as the 16-byte carrier of
+/// `spark_kernels::CalendarInterval` and leaves as Arrow `Interval(MonthDayNano)`, like Spark's
+/// `ArrowWriter.IntervalMonthDayNanoWriter`: the microseconds become nanoseconds, and a value
+/// past `Long.MaxValue / 1000` microseconds raises `DATETIME_OVERFLOW` instead of wrapping.
+fn calendar_interval_column(col: &ArrayRef, field: &Arc<Field>) -> Result<ArrayRef, Status> {
+    let payloads: Vec<Option<&[u8]>> = match col.data_type() {
+        ArrowType::Binary => col.as_binary::<i32>().iter().collect(),
+        ArrowType::LargeBinary => col.as_binary::<i64>().iter().collect(),
+        ArrowType::BinaryView => col.as_binary_view().iter().collect(),
+        other => {
+            return Err(Status::internal(format!(
+                "expected Binary physical column for CalendarInterval {}, got {other}",
+                field.name()
+            )));
+        }
+    };
+    let mut out = arrow_array::builder::IntervalMonthDayNanoBuilder::with_capacity(payloads.len());
+    for payload in payloads {
+        let Some(bytes) = payload else {
+            out.append_null();
+            continue;
+        };
+        let interval = spark_kernels::CalendarInterval::decode(bytes).ok_or_else(|| {
+            Status::internal(format!(
+                "CalendarInterval {} payload must be {} bytes, got {}",
+                field.name(),
+                spark_kernels::CalendarInterval::ENCODED_LEN,
+                bytes.len()
+            ))
+        })?;
+        let nanos = interval.arrow_nanos().ok_or_else(|| {
+            errors::SparkErrorSite::new("DATETIME_OVERFLOW", errors::SparkExceptionKind::Arithmetic)
+                .error(vec![interval.arrow_overflow_operation()])
+                .into_status()
+        })?;
+        out.append_value(arrow_array::types::IntervalMonthDayNano::new(
+            interval.months,
+            interval.days,
+            nanos,
+        ));
+    }
+    Ok(Arc::new(out.finish()))
 }
 
 fn spark_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, Status> {
@@ -318,6 +365,7 @@ pub(crate) fn spark_type_from_ir(t: &ir::DataType) -> pb::DataType {
             precision: Some(*p as i32),
             type_variation_reference: 0,
         }),
+        T::CalendarInterval => K::CalendarInterval(Default::default()),
         T::Array(e, contains_null) => K::Array(Box::new(dt::Array {
             element_type: Some(Box::new(spark_type_from_ir(e))),
             contains_null: *contains_null,

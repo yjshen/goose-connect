@@ -149,7 +149,7 @@ fn phys_type_tag(ty: &T) -> PhysTypeTag {
         T::Double => PhysTypeTag::Float64,
         T::Decimal(p, s) => PhysTypeTag::Decimal(*p, *s),
         T::String => PhysTypeTag::Utf8,
-        T::Binary => PhysTypeTag::Binary,
+        T::Binary | T::CalendarInterval => PhysTypeTag::Binary,
         T::Date => PhysTypeTag::Date32,
         T::Timestamp | T::TimestampNtz => PhysTypeTag::TimestampMicros,
         T::Array(..) | T::Map(..) | T::Struct(_) => PhysTypeTag::Variant,
@@ -168,7 +168,7 @@ pub fn physical(ty: &T) -> Phys {
         T::Double => Phys::Float64,
         T::Decimal(p, s) => Phys::Decimal(*p, *s),
         T::String => Phys::Utf8,
-        T::Binary => Phys::Binary,
+        T::Binary | T::CalendarInterval => Phys::Binary,
         T::Date => Phys::Date32,
         T::Timestamp | T::TimestampNtz => Phys::TimestampMicros,
         T::Array(..) | T::Map(..) | T::Struct(_) => Phys::Variant,
@@ -4376,6 +4376,12 @@ impl PlanBuilder<'_> {
                             .map_err(Status::internal)?;
                             ("cast_interval_to_num", p)
                         }
+                        "spark_cast_str_to_calendar_interval" => {
+                            ("cast_str_to_calendar_interval", Vec::new())
+                        }
+                        "spark_cast_calendar_interval_to_str" => {
+                            ("cast_calendar_interval_to_str", Vec::new())
+                        }
                         "spark_cast_str_to_time" => {
                             let T::Time(precision) = *ret_ty else {
                                 return Err(Status::internal("cast_str_to_time non-time ret_ty"));
@@ -6411,6 +6417,26 @@ impl PlanBuilder<'_> {
                     args: lowered,
                 })
             }
+            Func::MakeInterval => {
+                let lowered = (0..args.len())
+                    .map(|i| self.lower_call_arg(bound, args, i, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // `MakeInterval.failOnError` is the ANSI flag of the session that bound it.
+                let payload = crate::spark_kernels::MakeIntervalPayload {
+                    ansi: bound.ctx.mode == Mode::Ansi,
+                }
+                .encode()
+                .map_err(Status::internal)?;
+                self.push_expr(ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: SPARK_NAMESPACE.into(),
+                        name: "make_interval".into(),
+                        version: KERNEL_VERSION,
+                        payload,
+                    },
+                    args: lowered,
+                })
+            }
             Func::Greatest | Func::Least => {
                 let lowered = (0..args.len())
                     .map(|i| self.lower_call_arg(bound, args, i, env))
@@ -6486,7 +6512,7 @@ impl PlanBuilder<'_> {
             Func::JsonObjectKeys => ("json_object_keys", Vec::new()),
             Func::Ascii => ("ascii", Vec::new()),
             Func::ToJson => {
-                let ty = crate::types::to_json_type_node(&args[0].ty);
+                let ty = crate::types::to_json_type_node(&args[0].ty)?;
                 let opt = |key: &str| {
                     bound
                         .params
@@ -6523,7 +6549,7 @@ impl PlanBuilder<'_> {
                     .target
                     .as_ref()
                     .ok_or_else(|| Status::internal("from_json missing target schema"))?;
-                let schema = crate::types::to_json_type_node(target);
+                let schema = crate::types::to_json_type_node(target)?;
                 let opt = |key: &str| {
                     bound
                         .params
@@ -7741,7 +7767,8 @@ fn lower_type(ty: &T) -> Result<PlanType, Status> {
             scale: *scale,
         },
         T::String => PlanType::Utf8,
-        T::Binary => PlanType::Binary,
+        // A calendar interval is its 16-byte little-endian carrier.
+        T::Binary | T::CalendarInterval => PlanType::Binary,
         T::Date => PlanType::Date32,
         T::Timestamp | T::TimestampNtz => PlanType::TimestampMicros,
         T::YearMonthInterval(..) => PlanType::Int32,
@@ -7771,6 +7798,7 @@ fn literal_spark_type(lit: &L) -> T {
         L::YearMonthInterval { start, end, .. } => T::YearMonthInterval(*start, *end),
         L::DayTimeInterval { start, end, .. } => T::DayTimeInterval(*start, *end),
         L::Time { precision, .. } => T::Time(*precision),
+        L::CalendarInterval { .. } => T::CalendarInterval,
     }
 }
 
@@ -7805,6 +7833,11 @@ fn lower_literal(lit: &L, expected_ty: &T) -> Result<PlanLiteral, Status> {
         L::YearMonthInterval { months, .. } => PlanLiteral::Int32(*months),
         L::DayTimeInterval { micros, .. } => PlanLiteral::Int64(*micros),
         L::Time { nanos, .. } => PlanLiteral::Int64(*nanos),
+        L::CalendarInterval { months, days, micros } => PlanLiteral::Binary(
+            crate::spark_kernels::CalendarInterval { months: *months, days: *days, micros: *micros }
+                .encode()
+                .to_vec(),
+        ),
     })
 }
 

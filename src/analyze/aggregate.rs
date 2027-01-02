@@ -260,6 +260,10 @@ impl AggCall {
         {
             return Err(unsupported("type", "interval/time inside complex types in aggregate"));
         }
+        // The 16-byte carrier of a calendar interval is proven in no aggregate.
+        if arg.as_ref().is_some_and(|x| types::contains_calendar_interval(&x.ty)) {
+            return Err(unsupported("type", "INTERVAL in an aggregate"));
+        }
         let (ty, nullable) = func
             .signature(arg.as_ref())
             .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;
@@ -463,6 +467,9 @@ impl Binder<'_> {
                     [format!("`{}`", a.name), format!("\"{}\"", types::spark_sql_type(&a.ty))],
                 ));
             }
+            if types::contains_calendar_interval(&a.ty) {
+                return Err(unsupported("type", "INTERVAL in GROUP BY or DISTINCT"));
+            }
             if !orderable_key_type(&a.ty) {
                 return Err(unsupported("aggregate-call", "DISTINCT key type"));
             }
@@ -644,6 +651,9 @@ impl Binder<'_> {
                             format!("\"{}\"", types::spark_sql_type(&x.ty)),
                         ],
                     ));
+                }
+                if types::contains_calendar_interval(&x.ty) {
+                    return Err(unsupported("type", "INTERVAL in an aggregate"));
                 }
                 if *distinct && !groupable_key_type(&x.ty) && x.ty != T::Null {
                     return Err(unsupported("distinct-call", "unsupported DISTINCT key type"));
@@ -1005,6 +1015,9 @@ impl Binder<'_> {
             if keep && let E::Alias { name: alias, .. } = original {
                 check_names([alias])?;
                 name = alias.clone();
+            }
+            if types::contains_calendar_interval(&x.ty) {
+                return Err(unsupported("type", "INTERVAL in GROUP BY or DISTINCT"));
             }
             if !groupable_key_type(&x.ty) || x.produces_draw() {
                 return Err(unsupported("aggregate-call", "unsupported grouping key"));

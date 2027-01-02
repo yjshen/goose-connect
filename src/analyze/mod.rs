@@ -94,6 +94,167 @@ impl Rules {
     }
 }
 
+/// The plan-level boundary of Spark's `CalendarIntervalType`. Its value is a 16-byte binary
+/// carrier (`spark_kernels::CalendarInterval`), so every operator that would compare, hash,
+/// order or aggregate the bytes is refused here; scalar calls are judged where they bind.
+mod calendar_interval {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn refuse(what: &str) -> Status {
+        unsupported("type", format!("INTERVAL in {what}"))
+    }
+
+    fn holds(ty: &T) -> bool {
+        types::contains_calendar_interval(ty)
+    }
+
+    fn check_expr(e: &Expr) -> Result<()> {
+        match &e.kind {
+            Kind::Call(_, args) => args.iter().try_for_each(check_expr),
+            Kind::With(_, value, body) => {
+                check_expr(value)?;
+                check_expr(body)
+            }
+            Kind::Guard(_, _, body) => check_expr(body),
+            Kind::ScalarSubquery { subquery, .. } | Kind::Exists { subquery, .. } => check_plan(subquery),
+            Kind::InSubquery { expr, subquery, .. } => {
+                if holds(&expr.ty) || subquery.output.iter().any(|a| holds(&a.ty)) {
+                    return Err(refuse("an IN subquery"));
+                }
+                check_expr(expr)?;
+                check_plan(subquery)
+            }
+            Kind::Ref(_) | Kind::OuterRef { .. } | Kind::Lit(_) => Ok(()),
+        }
+    }
+
+    /// Admits a calendar interval only in projections, filters, VALUES rows, limits and the
+    /// pass-through columns of joins, CTEs and subqueries.
+    pub(super) fn check_plan(stage: &Stage) -> Result<()> {
+        // The ids of this stage's columns that hold a calendar interval.
+        let mut ids: HashSet<Id> = HashSet::new();
+        let note = |attrs: &[Attr], ids: &mut HashSet<Id>| {
+            ids.extend(attrs.iter().filter(|a| holds(&a.ty)).map(|a| a.id));
+        };
+        match &stage.input {
+            Input::Leaf(Leaf::Values { columns, rows, .. }) => {
+                for row in rows {
+                    for (id, e) in columns.iter().zip(row) {
+                        check_expr(e)?;
+                        if holds(&e.ty) {
+                            ids.insert(*id);
+                        }
+                    }
+                }
+            }
+            Input::Leaf(Leaf::Empty(columns)) => {
+                ids.extend(columns.iter().filter(|(_, ty)| holds(ty)).map(|(id, _)| *id));
+            }
+            Input::Leaf(Leaf::CteRef { columns, .. }) => note(columns, &mut ids),
+            // No scan or import produces a calendar interval: `types::from_arrow` and the
+            // LocalRelation schema check refuse it.
+            Input::Leaf(Leaf::Range { .. } | Leaf::One | Leaf::Scan(_) | Leaf::Local { .. }) => {}
+            Input::Set { left, right, columns, .. } => {
+                check_plan(left)?;
+                check_plan(right)?;
+                if columns.iter().any(|a| holds(&a.ty)) {
+                    return Err(refuse("a set operation"));
+                }
+            }
+            Input::Join { left, right, on, filter, columns, .. } => {
+                check_plan(left)?;
+                check_plan(right)?;
+                if on.iter().any(|c| holds(&c.ty)) {
+                    return Err(refuse("a join key"));
+                }
+                if let Some(filter) = filter {
+                    check_expr(filter)?;
+                }
+                note(columns, &mut ids);
+            }
+            Input::WithCtes { ctes, body, columns, .. } => {
+                for cte in ctes {
+                    check_plan(&cte.plan)?;
+                }
+                check_plan(body)?;
+                note(columns, &mut ids);
+            }
+        }
+        let sorted = |keys: &[SortKey], ids: &HashSet<Id>| {
+            if keys.iter().any(|k| ids.contains(&k.id)) { Err(refuse("ORDER BY")) } else { Ok(()) }
+        };
+        for op in &stage.ops {
+            op.exprs().into_iter().try_for_each(check_expr)?;
+            match op {
+                Op::Let(Binding::Project(items)) => {
+                    ids.extend(items.iter().filter(|(_, e)| holds(&e.ty)).map(|(id, _)| *id));
+                }
+                Op::Let(Binding::Slot { id, expr, .. }) => {
+                    if holds(&expr.ty) {
+                        ids.insert(*id);
+                    }
+                }
+                Op::Aggregate { keys, calls } => {
+                    if keys.iter().any(|(_, e)| holds(&e.ty)) {
+                        return Err(refuse("GROUP BY or DISTINCT"));
+                    }
+                    if calls.iter().any(|(_, c)| holds(&c.ty) || c.arg.as_ref().is_some_and(|x| holds(&x.ty))) {
+                        return Err(refuse("an aggregate"));
+                    }
+                }
+                Op::Window { partition, order, calls } => {
+                    if partition.iter().chain(order.iter().map(|k| &k.expr)).any(|e| holds(&e.ty))
+                        || calls.iter().any(|(_, c)| holds(&c.ty) || c.args.iter().any(|x| holds(&x.ty)))
+                    {
+                        return Err(refuse("a window"));
+                    }
+                }
+                Op::Filter(_) => {}
+                Op::Sort(keys) => sorted(keys, &ids)?,
+                Op::Limit { order, .. } => sorted(order, &ids)?,
+            }
+        }
+        sorted(&stage.order, &ids)
+    }
+
+    /// Arrow `Interval(MonthDayNano)` holds at most `Long.MaxValue / 1000` microseconds, where
+    /// Spark Connect raises `DATETIME_OVERFLOW` while Spark SQL itself still prints the value.
+    /// A top-level output that is statically known to be past that range is refused at plan
+    /// time; any other value reports Spark's error when its batch is converted.
+    pub(super) fn check_arrow_output(stage: &Stage) -> Result<()> {
+        let outputs: HashSet<Id> =
+            stage.output.iter().filter(|a| a.ty == T::CalendarInterval).map(|a| a.id).collect();
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let mut defined: Vec<(Id, &Expr)> = vec![];
+        if let Input::Leaf(Leaf::Values { columns, rows, .. }) = &stage.input {
+            for row in rows {
+                defined.extend(columns.iter().copied().zip(row));
+            }
+        }
+        for op in &stage.ops {
+            match op {
+                Op::Let(Binding::Project(items)) => defined.extend(items.iter().map(|(id, e)| (*id, e))),
+                Op::Let(Binding::Slot { id, expr, .. }) => defined.push((*id, expr)),
+                _ => {}
+            }
+        }
+        for (id, e) in defined {
+            if outputs.contains(&id)
+                && scalar::static_calendar_interval(e).is_some_and(|v| v.arrow_nanos().is_none())
+            {
+                return Err(unsupported(
+                    "type",
+                    "INTERVAL microseconds beyond the Arrow MonthDayNano range",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<Read> {
     let mut b = Binder {
         conf: Arc::new(conf.settings.clone()),
@@ -137,6 +298,8 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
     {
         return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
     }
+    calendar_interval::check_plan(&analyzed.stage)?;
+    calendar_interval::check_arrow_output(&analyzed.stage)?;
     if b.hof_pending {
         return Err(unsupported("hof-eval", "higher-order function evaluation"));
     }
@@ -1049,6 +1212,9 @@ fn set_column_type(
     mode: Mode,
 ) -> Result<T> {
     let (l, r) = (&left.output[i], &right.output[i]);
+    if types::contains_calendar_interval(&l.ty) || types::contains_calendar_interval(&r.ty) {
+        return Err(unsupported("type", "INTERVAL in a set operation"));
+    }
     let unproved = || unsupported("multi", "unproved set operation column types");
     let ansi = mode == Mode::Ansi;
     if types::is_complex(&l.ty) || types::is_complex(&r.ty) {
@@ -2829,7 +2995,7 @@ impl Binder<'_> {
             if !self.rules.ctx.time_type_enabled && types::contains_time(&f.ty) {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
             }
-            if types::contains_temporal_foundation(&f.ty) {
+            if types::contains_temporal_foundation(&f.ty) || types::contains_calendar_interval(&f.ty) {
                 return Err(unsupported("type", "interval/time in LocalRelation"));
             }
             if !matches!(
@@ -3615,6 +3781,11 @@ impl Binder<'_> {
                 };
                 (id, x_ty, label)
             };
+            // Here rather than only in `check_plan`: an unused CTE or a `typeof` argument is
+            // dropped from the plan before the final walk sees its sort.
+            if types::contains_calendar_interval(&key_ty) {
+                return Err(unsupported("type", "INTERVAL in ORDER BY"));
+            }
             if types::contains_map(&key_ty) {
                 let dir = if k.desc { "DESC" } else { "ASC" };
                 let nulls = if k.nulls_first.unwrap_or(!k.desc) { "NULLS FIRST" } else { "NULLS LAST" };
@@ -4394,6 +4565,11 @@ impl Binder<'_> {
             E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
             }
+            // A Connect typed NULL reaches the output without passing a scalar binder, and
+            // the complex output converter has no calendar interval child.
+            E::Literal(L::Null(ty)) if types::is_complex(ty) && types::contains_calendar_interval(ty) => {
+                return Err(unsupported("type", "INTERVAL inside complex types"));
+            }
             E::Literal(l) => {
                 let name = match l {
                     L::Timestamp(us) => {
@@ -4848,6 +5024,16 @@ impl Binder<'_> {
                         }
                         format!("make_dt_interval({})", parts.join(", "))
                     }
+                    ("make_interval", _) => {
+                        let mut parts = names.clone();
+                        while parts.len() < 6 {
+                            parts.push("0".into());
+                        }
+                        if parts.len() < 7 {
+                            parts.push("0.000000".into());
+                        }
+                        format!("make_interval({})", parts.join(", "))
+                    }
                     ("[]", [base, key]) => format!("{base}[{key}]"),
                     // `TryMakeTimestamp.parameters` omits the zone of the 7-argument form.
                     ("try_make_timestamp", _) if names.len() == 7 => {
@@ -5049,6 +5235,9 @@ fn select_string(index: Expr, values: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
     for (i, value) in values.into_iter().enumerate() {
         let pos = Expr::lit(L::Int(i as i32 + 1))?;
         branches.push(Func::Eq.bind(vec![index.clone(), pos], ctx)?);
+        if types::contains_calendar_interval(&value.ty) {
+            return Err(unsupported("type", "INTERVAL in elt"));
+        }
         branches.push(types::implicit_cast(value, &T::String, ctx)?);
     }
     branches.push(if ctx.mode == Mode::Ansi {

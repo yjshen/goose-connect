@@ -175,6 +175,7 @@ def type_supported(parsed):
         t = parsed[1]
         return (
             t in SCALARS
+            or t == "interval"
             or t in YM_INTERVAL_TYPES
             or t in DT_INTERVAL_TYPES
             or bool(TIME_TYPE_RE.fullmatch(t))
@@ -262,6 +263,32 @@ def format_dt_interval(micros, typ):
     seconds = seconds_with_frac // MICROS_PER_SECOND
     nanos = (seconds_with_frac % MICROS_PER_SECOND) * 1000
     return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{nanos:09d}"
+
+
+def format_calendar_interval(months, days, micros):
+    """Exact Spark 4.3.0 CalendarInterval.toString (CalendarInterval.java:80-107)."""
+    if not (type(months) is int and type(days) is int and type(micros) is int
+            and -(1 << 31) <= months < (1 << 31) and -(1 << 31) <= days < (1 << 31)
+            and -(1 << 63) <= micros < (1 << 63)):
+        raise ValueError(f"invalid calendar_interval: {(months, days, micros)!r}")
+    if not (months or days or micros):
+        return "0 seconds"
+
+    def div(a, b):  # Java division and remainder truncate toward zero.
+        q = abs(a) // b
+        return (-q if a < 0 else q), (-(abs(a) % b) if a < 0 else a % b)
+
+    years, months = div(months, 12)
+    hours, rest = div(micros, MICROS_PER_HOUR)
+    minutes, rest = div(rest, MICROS_PER_MINUTE)
+    parts = [f"{v} {unit}" for v, unit in ((years, "years"), (months, "months"), (days, "days"),
+                                           (hours, "hours"), (minutes, "minutes")) if v]
+    if rest:
+        # BigDecimal.valueOf(rest, 6).stripTrailingZeros().toPlainString().
+        whole, frac = divmod(abs(rest), MICROS_PER_SECOND)
+        text = f"{whole}.{frac:06d}".rstrip("0").rstrip(".") if frac else str(whole)
+        parts.append(f"{'-' if rest < 0 else ''}{text} seconds")
+    return " ".join(parts)
 
 
 def format_time_ns(nanos):
@@ -471,6 +498,11 @@ def hive(value, typ, nested=False, zone=None):
         if not (isinstance(value, dict) and set(value.keys()) == {"dt_interval"}):
             raise ValueError(f"expected dt_interval observation, got {value!r}")
         return format_dt_interval(value["dt_interval"], scalar)
+    if scalar == "interval":
+        if not (isinstance(value, dict) and set(value.keys()) == {"calendar_interval"}
+                and isinstance(value["calendar_interval"], list) and len(value["calendar_interval"]) == 3):
+            raise ValueError(f"expected calendar_interval observation, got {value!r}")
+        return format_calendar_interval(*value["calendar_interval"])
     if TIME_TYPE_RE.fullmatch(scalar):
         if not (isinstance(value, dict) and set(value.keys()) == {"time_ns"}):
             raise ValueError(f"expected time_ns observation, got {value!r}")

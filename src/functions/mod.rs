@@ -172,6 +172,7 @@ pub enum Func {
     MapSort,
     MakeYmInterval,
     MakeDtInterval,
+    MakeInterval,
     Greatest,
     Least,
     MakeTime,
@@ -422,6 +423,7 @@ const fn scalar(
             Func::Rand | Func::Randn => (0, 1),
             Func::UnixTimestamp | Func::MakeYmInterval => (0, 2),
             Func::MakeDtInterval => (0, 4),
+            Func::MakeInterval => (0, 7),
             Func::MakeTimestamp | Func::TryMakeTimestamp => (1, 7),
             Func::ToTime | Func::TryToTime => (0, usize::MAX),
             _ => (arity, arity),
@@ -617,6 +619,7 @@ const fn scalar(
                 | Func::TryMakeTimestamp
                 | Func::MakeYmInterval
                 | Func::MakeDtInterval
+                | Func::MakeInterval
                 | Func::TimestampAdd
                 | Func::TimestampDiff
                 | Func::ToTimestamp
@@ -1159,6 +1162,16 @@ const TABLE: &[FuncDef] = {
             StrictRight,
             Bound,
             &[("INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", Ex::Arithmetic)],
+        ),
+        scalar(
+            bind_make_interval,
+            F::MakeInterval,
+            "make_interval",
+            0,
+            true,
+            StrictRight,
+            Bound,
+            &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)],
         ),
         scalar(
             bind_timestamp_add,
@@ -1816,6 +1829,7 @@ impl FuncDef {
         checked_cast: bool,
     ) -> Result<Expr> {
         check_complex_temporal(self, &args, &params.literals, Some(&ty))?;
+        check_calendar_interval(self, &args, &params.literals, Some(&ty))?;
         let mut counts = vec![0; args.len()];
         body.uses(&mut counts, self)?;
         let mut eval: Vec<_> =
@@ -2020,6 +2034,45 @@ fn check_complex_temporal(
         return Ok(());
     }
     Err(unsupported("type", format!("interval/time inside complex types in {}", d.name)))
+}
+
+// Refuses every scalar call that reads or returns Spark's `CalendarIntervalType` unless this
+// list proves it. The value is a 16-byte binary carrier, so an unlisted function would treat
+// it as plain BINARY. Inside a complex type nothing is proven at all.
+fn check_calendar_interval(
+    d: FuncDef,
+    args: &[Expr],
+    literals: &[(usize, Literal)],
+    ret: Option<&T>,
+) -> Result<()> {
+    let types_seen = || {
+        ret.into_iter().chain(args.iter().map(|a| &a.ty)).chain(literals.iter().filter_map(
+            |(_, l)| match l {
+                Literal::Null(t) => Some(t),
+                _ => None,
+            },
+        ))
+    };
+    if !types_seen().any(types::contains_calendar_interval) {
+        return Ok(());
+    }
+    if types_seen().any(|t| types::is_complex(t) && types::contains_calendar_interval(t)) {
+        return Err(unsupported("type", format!("INTERVAL inside complex types in {}", d.name)));
+    }
+    if matches!(
+        d.id,
+        // `bind_cast` admits only the STRING pairs and the identity.
+        Func::Cast
+            | Func::MakeInterval
+            | Func::IsNull
+            | Func::IsNotNull
+            | Func::Coalesce
+            | Func::If
+            | Func::CaseWhen
+    ) {
+        return Ok(());
+    }
+    Err(unsupported("type", format!("INTERVAL in {}", d.name)))
 }
 
 fn proven_divisor(id: Func, rhs: &Expr) -> bool {
@@ -2261,6 +2314,18 @@ fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Exp
         return Err(unsupported("type", "interval/time inside complex types"));
     }
     let mode = params.mode(ctx);
+    // A calendar interval inside ARRAY / MAP / STRUCT has no proven carrier. An atomic source
+    // can never cast to a complex target, which Spark reports before anything else.
+    let nested_interval = |ty: &T| types::is_complex(ty) && types::contains_calendar_interval(ty);
+    if nested_interval(&x.ty) || nested_interval(t) {
+        if !types::is_complex(&x.ty) && x.ty != T::Null {
+            return Err(analysis(
+                "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                [cast_sql(&x, t, mode), sql_type(&x.ty), sql_type(t)],
+            ));
+        }
+        return Err(unsupported("type", "INTERVAL inside complex types"));
+    }
     if wall_clock_marked(&params.options[usize::from(force_nullable_marked(&params))..])? {
         // Cast.scala:773-782: TIMESTAMP -> DATE is no upcast, so its TRY form is nullable.
         let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&T::Timestamp, t));
@@ -2388,6 +2453,29 @@ fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Exp
             return Ok(Expr::null(t.clone()));
         }
         return Func::Cast.definition().finish(vec![x], params, t.clone(), true, ctx, Arg(0).cast(t), false);
+    }
+    // Spark `Cast.canCast`: a calendar interval casts only from and to STRING (`Cast.scala`
+    // lines 131, 299, 502, 568). `safeStringToInterval` yields NULL for a malformed string in
+    // every mode, so the cast from STRING is always nullable and never raises.
+    if x.ty == T::CalendarInterval || *t == T::CalendarInterval {
+        let (body, nullable) = match (&x.ty, t) {
+            (T::String, T::CalendarInterval) => {
+                (Fn("spark_cast_str_to_calendar_interval", vec![Arg(0)]), true)
+            }
+            (T::CalendarInterval, T::String) => {
+                (Fn("spark_cast_calendar_interval_to_str", vec![Arg(0)]), x.nullable)
+            }
+            _ => {
+                return Err(analysis(
+                    "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+                    [cast_sql(&x, t, mode), sql_type(&x.ty), sql_type(t)],
+                ));
+            }
+        };
+        if matches!(x.kind, Kind::Lit(Literal::Null(_))) {
+            return Ok(Expr::null(t.clone()));
+        }
+        return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, body, false);
     }
     if types::is_temporal_foundation(&x.ty) || types::is_temporal_foundation(t) {
         if !ctx.time_type_enabled && types::contains_time(t) {
@@ -2940,11 +3028,11 @@ impl FuncDef {
                     ],
                 ));
             }
-            if matches!(self.id, Func::MakeYmInterval | Func::MakeDtInterval) {
-                let expected = if self.id == Func::MakeYmInterval {
-                    "[0, 1, 2]"
-                } else {
-                    "[0, 1, 2, 3, 4]"
+            if matches!(self.id, Func::MakeYmInterval | Func::MakeDtInterval | Func::MakeInterval) {
+                let expected = match self.id {
+                    Func::MakeYmInterval => "[0, 1, 2]",
+                    Func::MakeDtInterval => "[0, 1, 2, 3, 4]",
+                    _ => "[0, 1, 2, 3, 4, 5, 6, 7]",
                 };
                 return Err(crate::errors::plain_analysis(
                     "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -3140,6 +3228,10 @@ impl FuncDef {
                         InputSpec::String if matches!(x.ty, T::Array(..)) => {
                             return Err(unsupported("concat-ws-array", "array argument to concat_ws"));
                         }
+                        // Before the cast, which would hide the interval from the check below.
+                        InputSpec::String if types::contains_calendar_interval(&x.ty) => {
+                            return Err(unsupported("type", format!("INTERVAL in {}", self.name)));
+                        }
                         InputSpec::String => T::String,
                         InputSpec::Custom => unreachable!(),
                     };
@@ -3149,6 +3241,9 @@ impl FuncDef {
         };
         let try_eval = spark_try_eval(self.id, &a, &params, ctx);
         let child_fallible = try_eval && a.iter().any(fallible_under_try);
+        // Before the binder: an unlisted binder would type-check the carrier as BINARY and
+        // report a mismatch Spark does not have.
+        check_calendar_interval(self, &a, &params.literals, None)?;
         // Judged on the arguments as written, and raised after the binder so that its own
         // analysis errors keep Spark's precedence.
         let unproven = check_complex_temporal(self, &a, &params.literals, None);
@@ -5909,7 +6004,7 @@ fn bind_to_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
             ],
         ));
     }
-    let node = types::to_json_type_node(&a[0].ty);
+    let node = types::to_json_type_node(&a[0].ty)?;
     if node.contains_unrenderable_map_key() {
         return Err(unsupported("type", "BINARY or MAP inside a to_json map key"));
     }
@@ -5931,7 +6026,7 @@ fn bind_from_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
             ],
         ));
     }
-    types::to_json_type_node(&target)
+    types::to_json_type_node(&target)?
         .validate(0, true)
         .map_err(|msg| unsupported("json-schema", msg))?;
     let out_ty = types::as_nullable(&target);
@@ -6502,6 +6597,95 @@ fn bind_make_dt_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx
     )
 }
 
+/// Spark 4.3.0 `MakeInterval` (`intervalExpressions.scala:352-473`): up to six INT fields and
+/// DECIMAL(18, 6) seconds, each missing one filled with zero.
+fn bind_make_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    while a.len() < 6 {
+        a.push(Expr::lit(Literal::Int(0))?);
+    }
+    if a.len() < 7 {
+        a.push(Expr::lit(Literal::Decimal { value: 0, precision: 18, scale: 6 })?);
+    }
+    // `ImplicitCastInputTypes` reports the first argument no implicit cast reaches.
+    let sec_ty = T::Decimal(18, 6);
+    for idx in 0..7 {
+        let castable = matches!(
+            a[idx].ty,
+            T::Byte | T::Short | T::Int | T::Long | T::Float | T::Double | T::Decimal(..) | T::String | T::Null
+        );
+        if !castable {
+            let required = if idx == 6 { "DECIMAL(18,6)" } else { "INT" };
+            return Err(mismatch_call(d.name, &a, idx, required));
+        }
+    }
+    for (idx, x) in a.iter_mut().enumerate() {
+        let target = if idx == 6 { &sec_ty } else { &T::Int };
+        if let (6, Mode::Legacy, Kind::Lit(Literal::Long(v))) = (idx, ctx.mode, &x.kind) {
+            // Legacy `CAST(bigint AS DECIMAL(18, 6))` is NULL once the value needs 13 integer digits.
+            *x = match v.checked_mul(1_000_000).filter(|u| u.unsigned_abs() < 10u64.pow(18)) {
+                Some(u) => Expr::lit(Literal::Decimal { value: u.into(), precision: 18, scale: 6 })?,
+                None => Expr::null(sec_ty.clone()),
+            };
+        } else if x.ty != *target {
+            *x = cast(take(x), target, ctx)?;
+        }
+    }
+    let ansi = ctx.mode == Mode::Ansi;
+    // `nullable = if (failOnError) children.exists(_.nullable) else true`.
+    let nullable = !ansi || a.iter().any(|x| x.nullable);
+    // An overflow raises only with ANSI on; a literal call that provably fits never does.
+    let fallible = ansi && static_make_interval(&a).is_none();
+    d.finish(
+        a,
+        params,
+        T::CalendarInterval,
+        nullable,
+        ctx,
+        Fn("spark_make_interval", (0..7).map(Arg).collect()),
+        fallible,
+    )
+}
+
+/// The value of a `make_interval` call whose seven bound arguments are all literals, when
+/// Spark's checked arithmetic accepts them.
+fn static_make_interval(a: &[Expr]) -> Option<crate::spark_kernels::CalendarInterval> {
+    let int = |x: &Expr| match x.kind {
+        Kind::Lit(Literal::Int(v)) => Some(v),
+        _ => None,
+    };
+    let secs = match a.get(6)?.kind {
+        Kind::Lit(Literal::Decimal { value, precision: 18, scale: 6 }) => i64::try_from(value).ok()?,
+        _ => return None,
+    };
+    crate::spark_kernels::make_interval_checked(
+        int(&a[0])?,
+        int(&a[1])?,
+        int(&a[2])?,
+        int(&a[3])?,
+        int(&a[4])?,
+        int(&a[5])?,
+        secs,
+    )
+}
+
+/// The calendar interval an expression is statically known to produce: an interval literal,
+/// a literal `make_interval` call, or a cast of a string literal.
+pub(crate) fn static_calendar_interval(e: &Expr) -> Option<crate::spark_kernels::CalendarInterval> {
+    match &e.kind {
+        Kind::Lit(Literal::CalendarInterval { months, days, micros }) => {
+            Some(crate::spark_kernels::CalendarInterval { months: *months, days: *days, micros: *micros })
+        }
+        Kind::Call(b, args) if b.def.id == Func::MakeInterval => static_make_interval(args),
+        Kind::Call(b, args) if b.def.id == Func::Cast => match args.first().map(|x| &x.kind) {
+            Some(Kind::Lit(Literal::String(s))) if e.ty == T::CalendarInterval => {
+                crate::spark_kernels::safe_string_to_interval(s).ok().flatten()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn bind_date_add_months(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     if a[0].ty != T::Date {
         if !matches!(a[0].ty, T::String | T::Null | T::Timestamp | T::TimestampNtz) {
@@ -7051,7 +7235,10 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
             Literal::YearMonthInterval { months, .. } => StaticMapKey::YearMonth(*months),
             Literal::DayTimeInterval { micros, .. } => StaticMapKey::DayTime(*micros),
             Literal::Time { nanos, .. } => StaticMapKey::Time(*nanos),
-            Literal::Null(_) | Literal::Float(_) | Literal::Double(_) => return false,
+            Literal::Null(_)
+            | Literal::Float(_)
+            | Literal::Double(_)
+            | Literal::CalendarInterval { .. } => return false,
         };
         if keys.contains(&key) {
             return false;

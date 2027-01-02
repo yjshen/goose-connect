@@ -525,7 +525,7 @@ class GoldenTest(unittest.TestCase):
     def test_temporal_interval_and_time_hive_formatting_and_classify(self):
         from golden import compare_rows, parse_type, type_supported
 
-        # All 13 ANSI interval types and time(0..9) are supported; bare interval & time(10) are not.
+        # All 13 ANSI interval types, bare interval and time(0..9) are supported; time(10) is not.
         for typ in (
             "interval year",
             "interval month",
@@ -543,7 +543,7 @@ class GoldenTest(unittest.TestCase):
             *(f"time({p})" for p in range(10)),
         ):
             self.assertTrue(type_supported(parse_type(typ)), typ)
-        for bad in ("interval", "time", "time(10)", "time(-1)"):
+        for bad in ("time", "time(10)", "time(-1)", "interval week", "intervals", "array<interval week>"):
             self.assertFalse(type_supported(parse_type(bad)), bad)
 
         # YearMonthInterval HiveResult formatting (truncates by endField like HiveResult.scala:150-154).
@@ -885,6 +885,59 @@ class GoldenTest(unittest.TestCase):
                     "+\uff10\uff18:\uff13\uff10", "+\u0660\u0668:\u0660\u0660", "+\uff18:30", "UTC+\u0668"):
             with self.assertRaises(ValueError, msg=bad):
                 zone_info(bad)
+
+    def test_calendar_interval_arrow_and_hive_text(self):
+        import pyarrow as pa
+        from golden import parse_type, type_supported
+
+        self.assertTrue(type_supported(parse_type("interval")))
+        hour = 3_600_000_000
+        for value, text in [
+            ((0, 0, 0), "0 seconds"),
+            ((14, 0, 0), "1 years 2 months"),
+            ((-14, 0, 0), "-1 years -2 months"),
+            ((11, 0, 0), "11 months"),
+            ((-(1 << 31), 0, 0), "-178956970 years -8 months"),
+            ((0, -3, 0), "-3 days"),
+            ((0, 1, -25 * hour), "1 days -25 hours"),
+            ((1, -2, 3 * hour), "1 months -2 days 3 hours"),
+            ((0, 0, 100 * hour + 61 * 60_000_000 + 61_500_000), "101 hours 2 minutes 1.5 seconds"),
+            ((0, 0, 1), "0.000001 seconds"),
+            ((0, 0, -500_000), "-0.5 seconds"),
+            ((0, 0, -61_000_001), "-1 minutes -1.000001 seconds"),
+            ((0, 0, 7_000_000), "7 seconds"),
+            ((0, 0, (1 << 63) - 1), "2562047788 hours 54.775807 seconds"),
+            ((0, 0, -(1 << 63)), "-2562047788 hours -54.775808 seconds"),
+            ((14, 25, 4 * hour + 5 * 60_000_000 + 6_007_008), "1 years 2 months 25 days 4 hours 5 minutes 6.007008 seconds"),
+        ]:
+            self.assertEqual(hive({"calendar_interval": list(value)}, "interval"), text)
+        for bad in ("1 days", {"calendar_interval": [0, 0]}, {"calendar_interval": [1 << 31, 0, 0]},
+                    {"calendar_interval": [0, 0, 1 << 63]}, {"calendar_interval": [0, 0.0, 0]},
+                    {"dt_interval": 0}, {"calendar_interval": [0, 0, 0], "zone": "UTC"}):
+            with self.assertRaises(ValueError, msg=bad):
+                hive(bad, "interval")
+
+        def spark_type(kind, **attrs):
+            return type(kind, (), attrs)()
+
+        schema = spark_type("StructType", fields=[
+            spark_type("StructField", name="i", dataType=spark_type("CalendarIntervalType"), nullable=True)])
+        self.assertTrue(runner._has_temporal_arrow_type(schema))
+        mdn = pa.month_day_nano_interval()
+        table = pa.table({"i": pa.array([(14, -3, 1_500_000_000), (0, 0, 0), None, (-1, 2, -1000)], mdn)})
+        rows = runner.extract_arrow_table(table, schema)
+        self.assertEqual(rows, [[{"calendar_interval": [14, -3, 1_500_000]}], [{"calendar_interval": [0, 0, 0]}],
+                                [None], [{"calendar_interval": [-1, 2, -1]}]])
+        obs = {"schema": "struct<x:interval>", "fields": [["x", "interval", True]], "rows": rows}
+        texts = ["1 years 2 months -3 days 1.5 seconds", "0 seconds", "NULL", "-1 months 2 days -0.000001 seconds"]
+        self.assertEqual(compare_rows(reference("interval", texts), obs), "equal")
+        self.assertEqual(compare_rows(reference("interval", ["1 years"] + texts[1:]), obs), "mismatch")
+        # Spark only writes whole microseconds, and never another Arrow type.
+        with self.assertRaisesRegex(ValueError, "whole microseconds"):
+            runner.extract_arrow_table(pa.table({"i": pa.array([(0, 0, 1)], mdn)}), schema)
+        for arrow in (pa.array([b"0123456789abcdef"], pa.binary()), pa.array([1], pa.duration("us"))):
+            with self.assertRaisesRegex(ValueError, "expected Arrow Interval"):
+                runner.extract_arrow_table(pa.table({"i": arrow}), schema)
 
     def test_runner_datetime_arrow_and_session_zone(self):
         import pyarrow as pa

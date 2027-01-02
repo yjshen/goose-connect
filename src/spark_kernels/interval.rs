@@ -412,7 +412,10 @@ pub fn string_to_interval_with_units(
         UnitEnd,
     }
 
-    let trimmed = trim_all_ascii(input).to_ascii_lowercase();
+    // `UTF8String.toLowerCase` is Java's Unicode `String.toLowerCase` once the text is not
+    // pure ASCII: KELVIN SIGN (U+212A) becomes `k`, so `1 wee\u{212A}` is a week, while
+    // U+0130 becomes `i` plus a combining dot and matches no unit.
+    let trimmed = trim_all_ascii(input).to_lowercase();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() {
         return Err(IntervalParseErr::SparkIllegalArgument {

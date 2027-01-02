@@ -227,7 +227,9 @@ impl RunningRead {
     }
 
     pub fn conversion_error(&self, status: Status) -> Status {
-        if status.code() == tonic::Code::Internal {
+        // A status with details is already a structured Spark error (the Arrow
+        // `DATETIME_OVERFLOW` of a calendar interval) and passes through unchanged.
+        if status.code() == tonic::Code::Internal && status.details().is_empty() {
             match self.handle {
                 Some(CancelAction::Remote(_)) => {
                     errors::SparkError::internal_error("Coordinator output conversion failed").into_status()

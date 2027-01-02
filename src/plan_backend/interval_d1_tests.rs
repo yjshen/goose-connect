@@ -1579,10 +1579,10 @@ fn d1_sql_literal_grammar_errors_type_isolation_and_calendar_interval_refusals()
         assert_eq!(rows_lazy, vec![vec!["date:0".to_string()]]);
     }
 
-    // 3. CalendarInterval features stay cleanly UNIMPLEMENTED
+    // 3. CalendarInterval features outside the proven surface stay cleanly UNIMPLEMENTED
     for sql in [
-        "SELECT make_interval(1, 2)",
-        "SELECT CAST('1 second' AS INTERVAL)",
+        "SELECT make_interval(1, 2) + make_interval(1)",
+        "SELECT array(CAST('1 second' AS INTERVAL))",
     ] {
         let err = compile_sql_with_views(sql, &views, conf.clone()).expect_err(sql);
         assert_eq!(err.code(), Code::Unimplemented, "{sql}: {err}");
