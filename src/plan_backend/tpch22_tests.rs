@@ -194,10 +194,10 @@ impl DistributedCluster {
     }
 }
 
-type FullSchema = Vec<(String, String, bool)>;
+pub(super) type FullSchema = Vec<(String, String, bool)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum TypedVal {
+pub(super) enum TypedVal {
     Null,
     Bool(bool),
     Int32(i32),
@@ -1405,7 +1405,7 @@ order by
     ),
 ];
 
-fn make_server() -> crate::Server {
+pub(super) fn make_server() -> crate::Server {
     let db = Database::open(
         ":memory:",
         DatabaseOptions::new()
@@ -1554,7 +1554,7 @@ async fn exec_command(
     Ok(out)
 }
 
-async fn exec_sql_command(
+pub(super) async fn exec_sql_command(
     server: &crate::Server,
     session_id: &str,
     sql: &str,
@@ -1574,7 +1574,7 @@ async fn exec_sql_command(
     .await
 }
 
-async fn exec_sql_query(
+pub(super) async fn exec_sql_query(
     server: &crate::Server,
     session_id: &str,
     sql: &str,

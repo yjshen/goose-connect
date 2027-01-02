@@ -19,8 +19,8 @@ Unverified outcomes and mismatches block the comparison.
   `ReorderAssociativeOperator` bypasses intermediate overflow.
 
 The [standalone probes](../scripts/diff/probes.py) use the `c_probe_` prefix.
-The default run checks 49 exact refusals. Seven additional controls check returned
-values. The gate reports all 56 separately from the Spark comparisons.
+The default run checks 53 exact refusals. Seven additional controls check returned
+values. The gate reports all 60 separately from the Spark comparisons.
 The [golden comparator](../scripts/golden/compare) checks cases prefixed
 with `g_`. Listing a mismatch here does not waive it in strict mode.
 
@@ -246,6 +246,7 @@ multisets, including multiplicity at a cut. They have no ledger class.
 | U-hex-float | runtime | String to floating-point with a hexadecimal prefix | Native parsing lacks Java hexadecimal exponent notation. | Implement hexadecimal parsing with correct rounding | c_cr2_cast_java c_cr2_cast_java_ansi c_cr2_p1_09 c_cr2_p2_00 |
 | U-json-value | runtime | JSON value outside the verified conversion rules | Spark leaks a container's children for a VOID field, wraps an epoch-second TIMESTAMP on overflow, rebases legacy day numbers before the Gregorian cutover, reads legacy day numbers written in non-ASCII decimal digits, and prints subnormal doubles through a non-shortest JDK 17 `Double.toString`; non-ASCII unquoted field names, raw JSON nested deeper than 128 levels inside a STRING field, and timestamps past the time zone database horizon, whether written by `to_json` or read by `from_json` under the session zone, the `timeZone` option, or a zone named in the value, are not modeled; neither is a legacy datetime pattern for a DATE or TIMESTAMP in a STRUCT nested in a MAP, where a failure leaves Spark's parser out of step with the input, a year of more than six digits that Java accepts under a `dateFormat`, `timestampFormat` or `timestampNTZFormat`, or an unpaired UTF-16 surrogate escape in a decoded field name or in raw JSON copied into a STRING field. These values fail closed. | Model each conversion exactly or keep the refusal | c_probe_json_value |
 | U-nested-nonfinite | runtime | Arrow list containing nonfinite floats | The first VARIANT encoding would replace NaN or infinity with null. | K10 nested floating fidelity | c_cr2_array_double c_cr2_array_float c_cr2_array_pair c_cr2_p5_local_arr_nan c_cr2_p6_arr_inf_only c_cr2_p6_arr_nan_only |
+| U-overflow | runtime | Interval `width_bucket` whose bucket number passes `Long.MaxValue` | Spark's `(numBucket.toDouble * ratio).toLong + 1` wraps to `Long.MinValue` once binary64 rounding takes the product to 2^63; the row is refused rather than given that negative bucket. | Decide whether to reproduce the wrapped bucket | c_probe_overflow |
 | U-round-double-range | runtime | Large floating input with negative scale | The decimal conversion loses precision outside its exact window. | Implement exact decimal rounding for large doubles | c_probe_round_double_range |
 | U-signed-zero | runtime | Negative zero in a nested value | goose-variant canonicalizes `-0.0` to `+0.0`, so complex inputs containing `-0.0` fail closed. | Preserve signed-zero bits inside Variant | c_pd_local_zero c_pd_zero |
 | M-golden-delimiters | unsupported-type | Embedded tab in a multi-column string row | Hive text leaves cell boundaries ambiguous. | Use a typed Spark reference | g_literals_32 g_nonansi_literals_32 |

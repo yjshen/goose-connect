@@ -608,6 +608,7 @@ impl SparkError {
                 }
                 "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
                 "signed-zero" => crate::reject::unsupported("signed-zero", "runtime rejection"),
+                "overflow" => crate::reject::unsupported("overflow", "runtime rejection"),
                 "literal-zone" => crate::reject::unsupported("literal-zone", "runtime rejection"),
                 "datetime-pattern" => {
                     crate::reject::unsupported("datetime-pattern", "runtime rejection")

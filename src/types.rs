@@ -53,17 +53,19 @@ pub(crate) fn implicit_cast(
     )
 }
 
-// Spark UpCastRule uses numeric precedence, not ANSI comparison coercion.
+/// Spark `UpCastRule.canUpCast`. It uses numeric precedence, not ANSI comparison coercion.
+/// Unlike `Cast.canANSIStoreAssign`, it takes two TIME precisions for an up-cast only when
+/// they are equal, and any two qualifiers of one interval family always.
 pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
     match (from, to) {
         (T::Null, _)
         | (T::Timestamp, T::Long)
         | (T::Long, T::Timestamp)
         | (T::Date | T::Timestamp | T::TimestampNtz, T::Timestamp | T::TimestampNtz) => true,
-        (T::YearMonthInterval(s1, e1), T::YearMonthInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
-        (T::DayTimeInterval(s1, e1), T::DayTimeInterval(s2, e2)) => s2 <= s1 && e1 <= e2,
-        (T::Time(p1), T::Time(p2)) => p1 <= p2,
-        (T::Time(..), T::String) => true,
+        (T::YearMonthInterval(..), T::YearMonthInterval(..))
+        | (T::DayTimeInterval(..), T::DayTimeInterval(..)) => true,
+        (T::Time(p1), T::Time(p2)) => p1 == p2,
+        (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), T::String) => true,
         (T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..), _) => false,
         (T::Array(a, n), T::Array(b, m)) => (!n || *m) && can_upcast(a, b),
         (T::Map(k, a, n), T::Map(l, b, m)) => (!n || *m) && can_upcast(k, l) && can_upcast(a, b),
@@ -80,6 +82,12 @@ pub(crate) fn can_upcast(from: &T, to: &T) -> bool {
         (T::Decimal(..), _) => false,
         _ => from == to || is_numeric(from) && common_type(from, to, false).as_ref() == Some(to),
     }
+}
+
+/// True when the temporal `to` is the tightest common type of itself and `from`, so casting
+/// `from` to it loses nothing. This is not `can_upcast`: TIME(3) widens to TIME(6) here.
+pub(crate) fn temporal_widens_to(from: &T, to: &T) -> bool {
+    is_temporal_foundation(to) && tightest_common_type(from, to, false).as_ref() == Some(to)
 }
 
 pub fn is_string(t: &T) -> bool {
@@ -276,8 +284,10 @@ pub fn spark_would_coerce_with_string(a: &T, b: &T, ansi: bool) -> bool {
         }),
         (T::String, other) | (other, T::String) => {
             if ansi {
+                // `AnsiStringPromotionTypeCoercion.findWiderTypeForString` also casts the string
+                // to TIME, but never to an ANSI interval.
                 is_numeric(other)
-                    || matches!(other, T::Date | T::Timestamp | T::TimestampNtz | T::Boolean)
+                    || matches!(other, T::Date | T::Timestamp | T::TimestampNtz | T::Boolean | T::Time(_))
             } else {
                 !is_complex(other) && !matches!(other, T::Binary)
             }
@@ -723,8 +733,10 @@ pub fn map_sort_node(ty: &T) -> crate::spark_kernels::MapSortNode {
     }
 }
 
-/// Returns `Some(node)` if `from -> to` is a safe, infallible Spark complex upcast
-/// (checking `resolvableNullability` and forbidding lossy key conversions inside `MAP` keys).
+/// Returns `Some(node)` if `from -> to` is a Spark complex cast the widen kernel rewrites
+/// without failing on a valid value: a no-op or widening up-cast, or an explicit cast that
+/// truncates a TIME precision or an interval qualifier. It checks `resolvableNullability` and
+/// forbids lossy or truncating conversions inside `MAP` keys.
 pub fn complex_widen_node(
     from: &T,
     to: &T,
@@ -804,6 +816,25 @@ pub fn complex_widen_node(
             if !in_map_key && (1..=38).contains(p) && *s >= 0 && *s <= *p as i8 =>
         {
             Some(ComplexWidenNode::DecimalToFloat64)
+        }
+        // Spark inserts a `Cast` between temporal precisions and interval qualifiers, and that
+        // cast truncates to the target's last field: an interval may hold a value finer than
+        // its own qualifier (`CAST(80.654321BD AS INTERVAL HOUR TO MINUTE)`), so only a target
+        // ending in the finest field keeps every value. A truncated map key could collide
+        // with another key, so that stays unsupported.
+        (T::Time(_), T::Time(9)) => Some(ComplexWidenNode::Pass),
+        (T::Time(_), T::Time(p)) if !in_map_key && *p < 9 => Some(ComplexWidenNode::TimeTruncate(*p)),
+        (T::YearMonthInterval(..), T::YearMonthInterval(_, YearMonthField::Month)) => {
+            Some(ComplexWidenNode::Pass)
+        }
+        (T::YearMonthInterval(..), T::YearMonthInterval(_, YearMonthField::Year)) if !in_map_key => {
+            Some(ComplexWidenNode::YmTruncateToYear)
+        }
+        (T::DayTimeInterval(..), T::DayTimeInterval(_, DayTimeField::Second)) => {
+            Some(ComplexWidenNode::Pass)
+        }
+        (T::DayTimeInterval(..), T::DayTimeInterval(_, end)) if !in_map_key => {
+            Some(ComplexWidenNode::DtTruncate(*end as u8))
         }
         _ => None,
     }

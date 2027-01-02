@@ -237,6 +237,14 @@ impl AggCall {
         filter: Option<Expr>,
         ansi: bool,
     ) -> Result<Self> {
+        // Only counting is proven for a complex value that holds TIME or an ANSI interval.
+        if let Some(x) = &arg
+            && types::is_complex(&x.ty)
+            && types::contains_temporal_foundation(&x.ty)
+            && !matches!(func, AggFunc::Count)
+        {
+            return Err(unsupported("type", "interval/time inside complex types in aggregate"));
+        }
         let (ty, nullable) = func
             .signature(arg.as_ref())
             .ok_or_else(|| unsupported("aggregate-call", format!("unsupported {func:?} input")))?;

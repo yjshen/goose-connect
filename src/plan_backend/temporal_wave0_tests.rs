@@ -1164,37 +1164,37 @@ fn wave0_type_isolation_and_fail_closed_guards() {
         );
     }
 
-    // 2. Fail-closed UNIMPLEMENTED guards in Wave 0 (including P2-4 complex casts & P2-8 deferred Spark ops)
-    for (label, rel, expected_tag) in [
+    // 2. Complex values that hold TIME or an ANSI interval are accepted with Spark's types.
+    for (label, rel, expected_type) in [
         (
             "array(time)",
             pb_project(None, vec![pb_fn("array", vec![tm.clone()])]),
-            "[U-type]",
+            "array<time(6)>",
         ),
         (
             "struct(ym)",
             pb_project(None, vec![pb_fn("struct", vec![ym.clone()])]),
-            "[U-type]",
+            "struct<col1:interval year to month>",
         ),
         (
             "map(dt, 1)",
             pb_project(None, vec![pb_fn("map", vec![dt.clone(), pb_int(1)])]),
-            "[U-type]",
+            "map<interval day to second,int>",
         ),
         (
             "CAST(NULL AS ARRAY<TIME(6)>)",
             pb_project(None, vec![pb_cast(pb_untyped_null(), pb_array_type(pb_time_type(Some(6))), expression::cast::EvalMode::Ansi)]),
-            "[U-type]",
+            "array<time(6)>",
         ),
         (
             "TRY_CAST(NULL AS ARRAY<INTERVAL DAY>)",
             pb_project(None, vec![pb_cast(pb_untyped_null(), pb_array_type(pb_dt_type(Some(0), Some(0))), expression::cast::EvalMode::Try)]),
-            "[U-type]",
+            "array<interval day>",
         ),
         (
             "CAST(array() AS ARRAY<TIME(6)>)",
             pb_project(None, vec![pb_cast(pb_fn("array", vec![]), pb_array_type(pb_time_type(Some(6))), expression::cast::EvalMode::Ansi)]),
-            "[U-type]",
+            "array<time(6)>",
         ),
         (
             "CAST(map() AS MAP<STRING, INTERVAL YEAR>)",
@@ -1209,13 +1209,25 @@ fn wave0_type_isolation_and_fail_closed_guards() {
                     expression::cast::EvalMode::Ansi,
                 )],
             ),
-            "[U-type]",
+            "map<string,interval year>",
         ),
         (
             "ARRAY<TIME> null literal",
             pb_project(None, vec![pb_null_lit(pb_array_type(pb_time_type(Some(6))))]),
-            "[U-type]",
+            "array<time(6)>",
         ),
+    ] {
+        let compiled = compile_proto(&rel, crate::default_conf())
+            .unwrap_or_else(|e| panic!("{label}: expected acceptance, got {e}"));
+        assert_eq!(
+            crate::types::spark_simple_type(&compiled.output_fields[0].ty),
+            expected_type,
+            "{label}"
+        );
+    }
+
+    // 3. Fail-closed UNIMPLEMENTED guards that remain
+    for (label, rel, expected_tag) in [
         (
             "TIME == STRING (deferred to E2)",
             pb_project(None, vec![pb_fn("==", vec![tm.clone(), pb_str("00:00:01")])]),
@@ -1249,14 +1261,14 @@ fn wave0_type_isolation_and_fail_closed_guards() {
         assert!(err.message().contains(expected_tag), "{label}: expected {expected_tag}, got {err}");
     }
 
-    // 3. spark.sql.legacy.interval.enabled=true is rejected cleanly
+    // 4. spark.sql.legacy.interval.enabled=true is rejected cleanly
     let mut legacy_conf = crate::default_conf();
     legacy_conf.insert("spark.sql.legacy.interval.enabled".into(), "true".into());
     let err = compile_proto(&pb_project(None, vec![pb_int(1)]), legacy_conf).unwrap_err();
     assert_eq!(err.code(), Code::Unimplemented);
     assert!(err.message().contains("[U-configuration]"), "{err}");
 
-    // 4. P2-10: spark.sql.timeType.enabled=false enforces UNSUPPORTED_TIME_TYPE
+    // 5. spark.sql.timeType.enabled=false enforces UNSUPPORTED_TIME_TYPE
     let mut no_time_conf = crate::default_conf();
     no_time_conf.insert("spark.sql.timeType.enabled".into(), "false".into());
     for (label, rel) in [
@@ -1270,7 +1282,7 @@ fn wave0_type_isolation_and_fail_closed_guards() {
         );
     }
 
-    // 5. Existing DATE + INTERVAL SQL paths continue to work with zero regressions
+    // 6. Existing DATE + INTERVAL SQL paths continue to work with zero regressions
     for sql in [
         "SELECT DATE '2024-01-31' + INTERVAL 1 MONTH",
         "SELECT DATE '2024-01-01' + INTERVAL 5 DAY",
@@ -1281,6 +1293,46 @@ fn wave0_type_isolation_and_fail_closed_guards() {
         let read = crate::analyze::analyze(plan, &snap, &Default::default()).expect(sql);
         let compiled = compile_embedded(read, &AtomicBool::new(false)).expect(sql);
         assert_eq!(compiled.output_fields[0].ty, T::Date, "{sql}");
+    }
+}
+
+// A Connect TIME literal may carry digits beyond its declared precision. Spark casts the map
+// key to the common TIME(6), which truncates 123_456_789 to 123_456_000 and finds the entry;
+// comparing the stored key as it is would return NULL instead.
+#[test]
+fn element_at_never_reads_a_time_map_key_without_its_cast() {
+    let raw3 = pb_time_lit(123_456_789, 3);
+    let clean6 = pb_time_lit(123_456_000, 6);
+    let lookup = |key: &pb::Expression, at: &pb::Expression| {
+        let map = pb_fn("map", vec![key.clone(), pb_int(7)]);
+        compile_proto(
+            &pb_project(None, vec![pb_fn("element_at", vec![map, at.clone()])]),
+            crate::default_conf(),
+        )
+    };
+    let err = lookup(&raw3, &clean6).unwrap_err();
+    assert!(err.message().contains("[U-cast-pair]"), "{err}");
+
+    // TIME(9) truncates nothing, so such a key needs no rewrite; and the lookup key always
+    // goes through its cast, which truncates it to the key's precision.
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new().with_udf_registry(spark_udf_registry()),
+    )
+    .expect("open db");
+    for (key, at, expected) in [
+        (&clean6, &raw3, Some(7)),
+        (&pb_time_lit(123_456_789, 9), &clean6, None),
+        (&pb_time_lit(123_456_000, 9), &clean6, Some(7)),
+        // Widening a stored TIME(3) key to TIME(9) truncates nothing either, so the digits
+        // beyond its declared precision stay and only the exact value finds the entry.
+        (&raw3, &pb_time_lit(123_456_789, 9), Some(7)),
+        (&raw3, &pb_time_lit(123_000_000, 9), None),
+    ] {
+        let compiled = lookup(key, at).expect("element_at");
+        let batches = execute_embedded_spark(&db, &compiled);
+        let col = batches[0].column(0).as_primitive::<Int32Type>();
+        assert_eq!(col.is_valid(0).then(|| col.value(0)), expected);
     }
 }
 

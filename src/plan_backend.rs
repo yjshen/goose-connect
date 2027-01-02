@@ -10,6 +10,8 @@ mod complex_1a_tests;
 #[cfg(test)]
 mod complex_1b_tests;
 #[cfg(test)]
+mod complex_temporal_tests;
+#[cfg(test)]
 mod datetime_interval_tests;
 #[cfg(test)]
 mod gate_p1_tests;

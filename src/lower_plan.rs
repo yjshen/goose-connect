@@ -5292,9 +5292,10 @@ impl PlanBuilder<'_> {
                     args: vec![a0, a1, a2, a3],
                 })
             }
-            Func::Sec | Func::Csc | Func::Cot => {
+            Func::Sec | Func::Csc | Func::Cot | Func::Signum => {
                 let child = self.lower_call_arg(bound, args, 0, env)?;
                 let name = match bound.def.id {
+                    Func::Signum => "signum",
                     Func::Sec => "sec",
                     Func::Csc => "csc",
                     Func::Cot => "cot",

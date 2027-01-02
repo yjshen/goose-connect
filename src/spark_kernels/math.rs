@@ -34,6 +34,7 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
     builder.register_scalar(Arc::new(SparkBinUdf))?;
     builder.register_scalar(Arc::new(SparkConvUdf))?;
     builder.register_scalar(Arc::new(SparkWidthBucketUdf))?;
+    builder.register_scalar(Arc::new(SparkSignumUdf))?;
     builder.register_scalar(Arc::new(SparkTrigRecipUdf { kind: TrigRecipKind::Sec }))?;
     builder.register_scalar(Arc::new(SparkTrigRecipUdf { kind: TrigRecipKind::Csc }))?;
     builder.register_scalar(Arc::new(SparkTrigRecipUdf { kind: TrigRecipKind::Cot }))?;
@@ -1359,21 +1360,8 @@ impl ScalarUdf for SparkWidthBucketUdf {
     }
 
     fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
-        if req.argument_types.len() != 4 {
-            return Err(UdfValueError::InvalidArgument(format!(
-                "spark.width_bucket expects 4 arguments, got {}",
-                req.argument_types.len()
-            ))
-            .into());
-        }
-        Ok(ResolvedSignature {
-            argument_types: vec![
-                DataType::Float64,
-                DataType::Float64,
-                DataType::Float64,
-                DataType::Int64,
-            ],
-        })
+        width_bucket_signature(req.argument_types).map_err(UdfValueError::InvalidArgument)?;
+        Ok(ResolvedSignature { argument_types: req.argument_types.to_vec() })
     }
 
     fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
@@ -1382,29 +1370,95 @@ impl ScalarUdf for SparkWidthBucketUdf {
 
     fn restore(
         &self,
-        _arg_types: &[DataType],
-        _payload: &[u8],
+        arg_types: &[DataType],
+        payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let interval =
+            width_bucket_signature(arg_types).map_err(UdfFatalError::InvalidPayload)?;
+        if !payload.is_empty() {
+            return Err(UdfFatalError::InvalidPayload(
+                "spark.width_bucket expects empty payload".into(),
+            )
+            .into());
+        }
         let facts = UdfFacts {
             return_type: DataType::Int64,
             volatility: Volatility::Immutable,
-            fallibility: Fallibility::Infallible,
+            // Only the interval form refuses a row (see `width_bucket`).
+            fallibility: if interval { Fallibility::Fallible } else { Fallibility::Infallible },
             nullable: true,
             null_handling: NullHandling::Strict,
         };
-        Ok((facts, Arc::new(SparkWidthBucketBound)))
+        Ok((facts, Arc::new(SparkWidthBucketBound { interval })))
     }
 }
 
-struct SparkWidthBucketBound;
+/// The one accepted physical signature: the value and both bounds share one type, DOUBLE or an
+/// interval's months (`Int32`) or microseconds (`Int64`), and the bucket count is `Int64`.
+/// Spark reads an interval operand through `Number.doubleValue()`, so the kernel takes the
+/// physical integers as they are. Returns whether the operands are intervals.
+fn width_bucket_signature(arg_types: &[DataType]) -> Result<bool, String> {
+    match arg_types {
+        [v @ (DataType::Float64 | DataType::Int32 | DataType::Int64), min, max, DataType::Int64]
+            if v == min && v == max =>
+        {
+            Ok(*v != DataType::Float64)
+        }
+        _ => Err(format!(
+            "spark.width_bucket expects three DOUBLE or same-family interval operands and a \
+             BIGINT bucket count, got {arg_types:?}"
+        )),
+    }
+}
+
+/// Spark `WidthBucket.computeBucketNumber`. `Ok(None)` is SQL NULL.
+///
+/// `(numBucket.toDouble * ratio).toLong + 1` wraps to `Long.MinValue` once the product
+/// reaches 2^63, which binary64 rounding can produce for an in-range interval. Spark returns
+/// that negative bucket; the DOUBLE form reproduces it, and the interval form refuses the row.
+fn width_bucket(v: f64, min: f64, max: f64, nb: i64, interval: bool) -> Result<Option<i64>, UdfError> {
+    if nb <= 0 || nb == i64::MAX || v.is_nan() || min == max || !min.is_finite() || !max.is_finite() {
+        return Ok(None);
+    }
+    let lower = min.min(max);
+    let upper = min.max(max);
+    let scaled = if min < max {
+        if v < lower {
+            return Ok(Some(0));
+        } else if v >= upper {
+            return Ok(Some(nb.wrapping_add(1)));
+        }
+        ((nb as f64) * (v - lower) / (upper - lower)) as i64
+    } else {
+        if v > upper {
+            return Ok(Some(0));
+        } else if v <= lower {
+            return Ok(Some(nb.wrapping_add(1)));
+        }
+        ((nb as f64) * (upper - v) / (upper - lower)) as i64
+    };
+    if interval {
+        scaled.checked_add(1).map(Some).ok_or_else(|| {
+            super::complex::refusal_error("U-overflow", "width_bucket on interval overflows BIGINT").into()
+        })
+    } else {
+        Ok(Some(scaled.wrapping_add(1)))
+    }
+}
+
+struct SparkWidthBucketBound {
+    interval: bool,
+}
 
 impl BoundUdf for SparkWidthBucketBound {
     fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
-        Ok(Box::new(SparkWidthBucketState))
+        Ok(Box::new(SparkWidthBucketState { interval: self.interval }))
     }
 }
 
-struct SparkWidthBucketState;
+struct SparkWidthBucketState {
+    interval: bool,
+}
 
 impl UdfState for SparkWidthBucketState {
     fn invoke(
@@ -1413,24 +1467,9 @@ impl UdfState for SparkWidthBucketState {
         _ctx: &EvalContext<'_>,
     ) -> Result<Vector, UdfError> {
         let n = batch.len();
-        let Vector::Flat(FlatVector::Float64 { values: vals, .. }) = &batch.args()[0] else {
-            return Err(UdfFatalError::ContractViolation(
-                "spark.width_bucket expected Float64 value".into(),
-            )
-            .into());
-        };
-        let Vector::Flat(FlatVector::Float64 { values: mins, .. }) = &batch.args()[1] else {
-            return Err(UdfFatalError::ContractViolation(
-                "spark.width_bucket expected Float64 min".into(),
-            )
-            .into());
-        };
-        let Vector::Flat(FlatVector::Float64 { values: maxs, .. }) = &batch.args()[2] else {
-            return Err(UdfFatalError::ContractViolation(
-                "spark.width_bucket expected Float64 max".into(),
-            )
-            .into());
-        };
+        let vals = DoubleOperand::new(&batch.args()[0]).ok_or_else(|| DoubleOperand::bad("spark.width_bucket value"))?;
+        let mins = DoubleOperand::new(&batch.args()[1]).ok_or_else(|| DoubleOperand::bad("spark.width_bucket min"))?;
+        let maxs = DoubleOperand::new(&batch.args()[2]).ok_or_else(|| DoubleOperand::bad("spark.width_bucket max"))?;
         let Vector::Flat(FlatVector::Int64 { values: nbuck, .. }) = &batch.args()[3] else {
             return Err(UdfFatalError::ContractViolation(
                 "spark.width_bucket expected Int64 numBucket".into(),
@@ -1441,45 +1480,145 @@ impl UdfState for SparkWidthBucketState {
         let mut out = MutableBuffer::<i64>::with_capacity(n);
         let mut nulls: Option<MutableBitmap> = None;
         for i in 0..n {
-            let v = vals[i];
-            let min = mins[i];
-            let max = maxs[i];
-            let nb = nbuck[i];
-            if nb <= 0
-                || nb == i64::MAX
-                || v.is_nan()
-                || min == max
-                || !min.is_finite()
-                || !max.is_finite()
-            {
-                out.push(0);
-                nulls
-                    .get_or_insert_with(|| MutableBitmap::new_all_set(n))
-                    .unset(i);
-                continue;
-            }
-            let lower = min.min(max);
-            let upper = min.max(max);
-            let b = if min < max {
-                if v < lower {
-                    0
-                } else if v >= upper {
-                    nb.wrapping_add(1)
-                } else {
-                    (((nb as f64) * (v - lower) / (upper - lower)) as i64).wrapping_add(1)
+            match width_bucket(vals.get(i), mins.get(i), maxs.get(i), nbuck[i], self.interval)? {
+                Some(b) => out.push(b),
+                None => {
+                    out.push(0);
+                    nulls
+                        .get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                        .unset(i);
                 }
-            } else if v > upper {
-                0
-            } else if v <= lower {
-                nb.wrapping_add(1)
-            } else {
-                (((nb as f64) * (upper - v) / (upper - lower)) as i64).wrapping_add(1)
-            };
-            out.push(b);
+            }
         }
         Ok(Vector::Flat(FlatVector::Int64 {
             values: out.freeze(),
             nulls: nulls.map(MutableBitmap::freeze),
+        }))
+    }
+}
+
+/// A DOUBLE operand, or an interval's physical months (`Int32`) or microseconds (`Int64`)
+/// read the way Java's `Number.doubleValue()` reads them (round to nearest, ties to even).
+enum DoubleOperand<'a> {
+    F64(&'a [f64]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl<'a> DoubleOperand<'a> {
+    fn new(v: &'a Vector) -> Option<Self> {
+        match v {
+            Vector::Flat(FlatVector::Float64 { values, .. }) => Some(Self::F64(values)),
+            Vector::Flat(FlatVector::Int32 { values, .. }) => Some(Self::I32(values)),
+            Vector::Flat(FlatVector::Int64 { values, .. }) => Some(Self::I64(values)),
+            _ => None,
+        }
+    }
+
+    fn bad(what: &str) -> UdfError {
+        UdfFatalError::ContractViolation(format!("{what} expected flat Float64, Int32 or Int64")).into()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        match self {
+            Self::F64(v) => v[i],
+            Self::I32(v) => f64::from(v[i]),
+            Self::I64(v) => v[i] as f64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spark.signum@1
+// ---------------------------------------------------------------------------
+
+/// Java `Math.signum(double)`: NaN and either zero come back unchanged. Rust's `f64::signum`
+/// differs on zero, where it returns `±1.0`.
+#[inline]
+pub fn java_signum(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        v
+    }
+}
+
+struct SparkSignumUdf;
+
+impl ScalarUdf for SparkSignumUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new(SPARK_NAMESPACE, "signum", KERNEL_VERSION)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        match req.argument_types {
+            [ty @ (DataType::Float64 | DataType::Int32 | DataType::Int64)] => {
+                Ok(ResolvedSignature { argument_types: vec![ty.clone()] })
+            }
+            _ => Err(UdfValueError::InvalidArgument(
+                "spark.signum expects 1 DOUBLE or interval argument".into(),
+            )
+            .into()),
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(Vec::new())
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        if !matches!(arg_types, [DataType::Float64 | DataType::Int32 | DataType::Int64]) {
+            return Err(UdfFatalError::InvalidPayload(format!(
+                "spark.signum expects 1 DOUBLE or interval argument, got {arg_types:?}"
+            ))
+            .into());
+        }
+        if !payload.is_empty() {
+            return Err(UdfFatalError::InvalidPayload("spark.signum expects empty payload".into()).into());
+        }
+        let facts = UdfFacts {
+            return_type: DataType::Float64,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: false,
+            null_handling: NullHandling::Strict,
+        };
+        Ok((facts, Arc::new(SparkSignumBound)))
+    }
+}
+
+struct SparkSignumBound;
+
+impl BoundUdf for SparkSignumBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(SparkSignumState))
+    }
+}
+
+struct SparkSignumState;
+
+impl UdfState for SparkSignumState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let n = batch.len();
+        let input = DoubleOperand::new(&batch.args()[0]).ok_or_else(|| DoubleOperand::bad("spark.signum"))?;
+        let mut out = MutableBuffer::<f64>::with_capacity(n);
+        for i in 0..n {
+            out.push(java_signum(input.get(i)));
+        }
+        Ok(Vector::Flat(FlatVector::Float64 {
+            values: out.freeze(),
+            nulls: None,
         }))
     }
 }
@@ -1534,9 +1673,19 @@ impl ScalarUdf for SparkTrigRecipUdf {
 
     fn restore(
         &self,
-        _arg_types: &[DataType],
-        _payload: &[u8],
+        arg_types: &[DataType],
+        payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        let name = self.kind.name();
+        if arg_types != [DataType::Float64] {
+            return Err(UdfFatalError::InvalidPayload(format!(
+                "spark.{name} expects 1 DOUBLE argument, got {arg_types:?}"
+            ))
+            .into());
+        }
+        if !payload.is_empty() {
+            return Err(UdfFatalError::InvalidPayload(format!("spark.{name} expects empty payload")).into());
+        }
         let facts = UdfFacts {
             return_type: DataType::Float64,
             volatility: Volatility::Immutable,

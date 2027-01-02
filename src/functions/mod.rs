@@ -67,6 +67,7 @@ pub enum Func {
     Bin,
     Conv,
     WidthBucket,
+    Signum,
     Sec,
     Csc,
     Cot,
@@ -444,6 +445,7 @@ const fn scalar(
             Func::Lower => &["lcase"],
             Func::Upper => &["ucase"],
             Func::Size => &["cardinality"],
+            Func::Signum => &["sign"],
             _ => &[],
         },
         constants: match id {
@@ -570,6 +572,7 @@ const fn scalar(
                 | Func::Bin
                 | Func::Conv
                 | Func::WidthBucket
+                | Func::Signum
                 | Func::Sec
                 | Func::Csc
                 | Func::Cot
@@ -664,6 +667,7 @@ const fn scalar(
             | Func::Split
             | Func::ParseUrl => &["U-regexp"],
             Func::VectorNormalize => &["U-signed-zero"],
+            Func::WidthBucket => &["U-overflow"],
             Func::ToJson => &["U-datetime-pattern", "U-json-value"],
             Func::FromJson => &["U-signed-zero", "U-datetime-pattern", "U-json-value"],
             Func::SchemaOfJson => &["U-json-schema"],
@@ -1036,7 +1040,8 @@ const TABLE: &[FuncDef] = {
         ),
         scalar(bind_bin, F::Bin, "bin", 1, true, Always, Never, &[]),
         scalar(bind_conv, F::Conv, "conv", 3, true, StrictRight, Bound, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
-        scalar(bind_width_bucket, F::WidthBucket, "width_bucket", 4, true, StrictRight, Never, &[]),
+        scalar(bind_width_bucket, F::WidthBucket, "width_bucket", 4, true, StrictRight, Bound, &[]),
+        scalar(bind_signum, F::Signum, "signum", 1, true, Always, Never, &[]),
         scalar(bind_trig_recip, F::Sec, "sec", 1, true, Always, Never, &[]),
         scalar(bind_trig_recip, F::Csc, "csc", 1, true, Always, Never, &[]),
         scalar(bind_trig_recip, F::Cot, "cot", 1, true, Always, Never, &[]),
@@ -1792,6 +1797,7 @@ impl FuncDef {
         body: Tpl,
         checked_cast: bool,
     ) -> Result<Expr> {
+        check_complex_temporal(self, &args, &params.literals, Some(&ty))?;
         let mut counts = vec![0; args.len()];
         body.uses(&mut counts, self)?;
         let mut eval: Vec<_> =
@@ -1935,6 +1941,63 @@ impl FuncDef {
         };
         Ok(Expr { kind: Kind::Call(Arc::new(bound), args), ty, nullable })
     }
+}
+
+/// The one gate for ARRAY, STRUCT and MAP values that hold TIME or an ANSI interval. A call
+/// that takes or returns such a value is refused unless it is listed here, and the list names
+/// only what was checked against Spark 4.3.0: the constructors, the element, key and field
+/// accessors, the NULL tests, the conditionals (whose branches widen through `bind_cast`),
+/// comparison, and the two sorts. Anything else, including a function added later, fails
+/// closed.
+///
+/// `bind_checked` applies it to the arguments as they were written, constants included, so a
+/// binder that folds to a typed NULL before looking at its inputs cannot slip past, and
+/// `finish` applies it again to the result type.
+#[inline(never)]
+fn check_complex_temporal(
+    d: FuncDef,
+    args: &[Expr],
+    literals: &[(usize, Literal)],
+    ret: Option<&T>,
+) -> Result<()> {
+    let nested = |t: &T| types::is_complex(t) && types::contains_temporal_foundation(t);
+    // Only a typed NULL can carry a complex type as a literal.
+    if !ret.is_some_and(nested)
+        && !args.iter().any(|a| nested(&a.ty))
+        && !literals.iter().any(|(_, l)| matches!(l, Literal::Null(t) if nested(t)))
+    {
+        return Ok(());
+    }
+    if matches!(
+        d.id,
+        Func::Array
+            | Func::Struct
+            | Func::Map
+            | Func::Subscript
+            | Func::Get
+            | Func::ElementAt
+            | Func::StructExtract
+            | Func::ArrayStructExtract
+            | Func::IsNull
+            | Func::IsNotNull
+            | Func::Coalesce
+            | Func::If
+            | Func::CaseWhen
+            | Func::Eq
+            | Func::Ne
+            | Func::Lt
+            | Func::Le
+            | Func::Gt
+            | Func::Ge
+            | Func::NullSafe
+            | Func::SortArray
+            | Func::MapSort
+            // `bind_cast` admits only the proven complex casts before it gets here.
+            | Func::Cast
+    ) {
+        return Ok(());
+    }
+    Err(unsupported("type", format!("interval/time inside complex types in {}", d.name)))
 }
 
 fn proven_divisor(id: Func, rhs: &Expr) -> bool {
@@ -2097,8 +2160,13 @@ fn parse_number(t: &T, legacy: bool) -> Tpl {
 }
 
 fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // A complex cast that touches TIME or an ANSI interval is proven only as an identity, a
+    // typed NULL, or the recursive widening whose leaves truncate like Spark's own cast.
     if (types::is_complex(&x.ty) || types::is_complex(t))
         && (types::contains_temporal_foundation(&x.ty) || types::contains_temporal_foundation(t))
+        && x.ty != *t
+        && x.ty != T::Null
+        && types::complex_widen_node(&x.ty, t, false).is_none()
     {
         return Err(unsupported("type", "interval/time inside complex types"));
     }
@@ -2116,7 +2184,8 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
         }
         // Check Spark `Cast.canCast` / `resolvableNullability` (`Cast.scala:173-220`) recursively.
         if let Some(widen) = types::complex_widen_node(&x.ty, t, false) {
-            let nullable = x.nullable;
+            // Cast.scala:773-782: TRY_CAST is nullable unless the cast is an up-cast.
+            let nullable = x.nullable || (mode == Mode::Try && !types::can_upcast(&x.ty, t));
             let body = if widen.is_noop() {
                 Arg(0)
             } else {
@@ -2959,7 +3028,11 @@ impl FuncDef {
         };
         let try_eval = spark_try_eval(self.id, &a, &params, ctx);
         let child_fallible = try_eval && a.iter().any(fallible_under_try);
+        // Judged on the arguments as written, and raised after the binder so that its own
+        // analysis errors keep Spark's precedence.
+        let unproven = check_complex_temporal(self, &a, &params.literals, None);
         let mut x = (self.bind)(self, a, params, ctx)?;
+        unproven?;
         // After binding, so analysis errors keep Spark's precedence. Placement repeats this
         // check for producers that reach the call through a column reference. A binder that
         // folded to a NULL literal is exact: `TryEval` of anything null-folded is NULL.
@@ -6492,15 +6565,20 @@ pub fn collection_common_type(a: &T, b: &T, ansi: bool) -> Option<T> {
             (T::String, f) | (f, T::String) if is_fractional(f) || matches!(f, T::Decimal(..)) => {
                 return Some(T::Double);
             }
-            (T::String, other) | (other, T::String) if is_atomic(other) => {
+            // `AnsiTypeCoercion.findWiderTypeForString` casts the string to TIME, but never to
+            // an ANSI interval.
+            (T::String, other) | (other, T::String) if is_atomic(other) || matches!(other, T::Time(_)) => {
                 return Some(other.clone());
             }
             _ => {}
         }
     } else {
         match (a, b) {
+            // `TypeCoercion.stringPromotion` covers every atomic type, TIME and the ANSI
+            // intervals included.
             (T::String, other) | (other, T::String)
-                if is_atomic(other) && !matches!(other, T::Binary | T::Boolean) =>
+                if (is_atomic(other) || types::is_temporal_foundation(other))
+                    && !matches!(other, T::Binary | T::Boolean) =>
             {
                 return Some(T::String);
             }
@@ -6545,7 +6623,7 @@ fn has_string_type(t: &T) -> bool {
 
 /// Spark `findWiderCommonType(Seq[DataType])`: in Legacy mode partitions string-containing types
 /// first so non-associative string promotions match Catalyst.
-fn collection_wider_common_type(types: &[&T], ansi: bool) -> Option<T> {
+pub fn collection_wider_common_type(types: &[&T], ansi: bool) -> Option<T> {
     if !ansi {
         let mut ordered: Vec<&T> = Vec::with_capacity(types.len());
         for t in types {
@@ -6584,6 +6662,17 @@ fn can_implicit_cast_to(from: &T, to: &T, ansi: bool) -> bool {
     if *from == T::Null {
         return true;
     }
+    // `Cast.canANSIStoreAssign` lets TIME widen to a higher precision only, while
+    // `TypeCoercion.implicitCast` also narrows it, as it does any datetime. An ANSI interval
+    // never changes its qualifier. A string casts to either, and either casts to a string in
+    // both modes (`TypeCoercion.implicitCast` takes any atomic type to STRING); `bind_subscript`
+    // refuses the legacy string-keyed lookup before it gets here.
+    match (from, to) {
+        (T::Time(p1), T::Time(p2)) => return !ansi || p1 <= p2,
+        (T::String, t) if types::is_temporal_foundation(t) => return true,
+        (t, T::String) if types::is_temporal_foundation(t) => return true,
+        _ => {}
+    }
     if ansi {
         match (from, to) {
             (T::String, other) if is_atomic(other) => true,
@@ -6600,6 +6689,27 @@ fn can_implicit_cast_to(from: &T, to: &T, ansi: bool) -> bool {
             (a, T::String) if is_atomic(a) => true,
             _ => false,
         }
+    }
+}
+
+/// Whether Spark's implicit cast can take a map key or a lookup key from `from` to `to`, for
+/// the two rules a common type does not already settle: no implicit cast changes an interval
+/// qualifier (`Cast.canANSIStoreAssign` and `TypeCoercion.implicitCast` alike), and outside
+/// ANSI mode none reaches into a STRUCT. Every other pair is left to the caller.
+fn key_implicit_cast(from: &T, to: &T, ansi: bool) -> bool {
+    match (from, to) {
+        _ if types::same_type_ignore_nullability(from, to) => true,
+        (T::YearMonthInterval(..), T::YearMonthInterval(..))
+        | (T::DayTimeInterval(..), T::DayTimeInterval(..)) => false,
+        (T::Array(a, _), T::Array(b, _)) => key_implicit_cast(a, b, ansi),
+        (T::Map(k1, v1, _), T::Map(k2, v2, _)) => {
+            key_implicit_cast(k1, k2, ansi) && key_implicit_cast(v1, v2, ansi)
+        }
+        (T::Struct(f1), T::Struct(f2)) => {
+            ansi && f1.len() == f2.len()
+                && f1.iter().zip(f2).all(|(x, y)| key_implicit_cast(&x.ty, &y.ty, ansi))
+        }
+        _ => true,
     }
 }
 
@@ -6664,11 +6774,6 @@ fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Re
             ["\"array\"".into(), "`array`".into(), format!("[{list}]")],
         )
     })?;
-    if types::contains_temporal_foundation(&elem_ty)
-        || a.iter().any(|x| types::contains_temporal_foundation(&x.ty))
-    {
-        return Err(unsupported("type", "interval/time inside ARRAY"));
-    }
     for x in &mut a {
         if x.ty != elem_ty {
             *x = cast(take(x), &elem_ty, ctx)?;
@@ -6686,9 +6791,6 @@ fn bind_array(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Re
 }
 
 fn bind_struct(d: FuncDef, a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
-        return Err(unsupported("type", "interval/time inside STRUCT"));
-    }
     let explicit_names: Vec<String> = params
         .options
         .iter()
@@ -6739,6 +6841,9 @@ enum StaticMapKey<'a> {
     Date(i32),
     Ts(i64),
     TsNtz(i64),
+    YearMonth(i32),
+    DayTime(i64),
+    Time(i64),
 }
 
 fn normalize_decimal(mut val: i128, mut scale: i8) -> (i128, i8) {
@@ -6773,12 +6878,11 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
             Literal::Date(d) => StaticMapKey::Date(*d),
             Literal::Timestamp(us) => StaticMapKey::Ts(*us),
             Literal::LocalTimestamp(us) | Literal::TimestampNtz(us) => StaticMapKey::TsNtz(*us),
-            Literal::Null(_)
-            | Literal::Float(_)
-            | Literal::Double(_)
-            | Literal::YearMonthInterval { .. }
-            | Literal::DayTimeInterval { .. }
-            | Literal::Time { .. } => return false,
+            // Every key shares one type here, so equal literals are exactly the duplicates.
+            Literal::YearMonthInterval { months, .. } => StaticMapKey::YearMonth(*months),
+            Literal::DayTimeInterval { micros, .. } => StaticMapKey::DayTime(*micros),
+            Literal::Time { nanos, .. } => StaticMapKey::Time(*nanos),
+            Literal::Null(_) | Literal::Float(_) | Literal::Double(_) => return false,
         };
         if keys.contains(&key) {
             return false;
@@ -6789,9 +6893,6 @@ pub(crate) fn map_keys_statically_safe(a: &[Expr]) -> bool {
 }
 
 fn bind_map(d: FuncDef, mut a: Vec<Expr>, mut params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
-        return Err(unsupported("type", "interval/time inside MAP"));
-    }
     if a.len() % 2 != 0 {
         return Err(plain_analysis(
             "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
@@ -7098,6 +7199,35 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
             // column or cast expression) to BOOLEAN in Legacy GetMapValue.
             let legacy_str_lit_to_bool =
                 !ansi && *k_ty == T::Boolean && matches!(a[1].kind, Kind::Lit(Literal::String(_)));
+            // Outside ANSI mode only a string literal is proven to cast to a TIME or interval
+            // key, and a TIME or interval looked up in a string-keyed map is not proven at all.
+            if !ansi
+                && ((a[1].ty == T::String
+                    && types::is_temporal_foundation(&k_ty)
+                    && !matches!(a[1].kind, Kind::Lit(Literal::String(_))))
+                    || (*k_ty == T::String && types::is_temporal_foundation(&a[1].ty)))
+            {
+                return Err(unsupported("type", "interval/time map key coerced with a string"));
+            }
+            // Spark casts TIME implicitly to and from a DATE or TIMESTAMP key in both modes,
+            // and a nested key wherever its nullability allows; neither cast is proven here.
+            // A nested key that Spark provably refuses falls through to the mismatch below.
+            let time_with_datetime = matches!(
+                (&a[1].ty, k_ty.as_ref()),
+                (T::Time(_), other) | (other, T::Time(_)) if is_datetime(other)
+            );
+            let nested_temporal = a[1].ty != *k_ty
+                && types::is_complex(&a[1].ty)
+                && types::is_complex(&k_ty)
+                && (types::contains_temporal_foundation(&a[1].ty)
+                    || types::contains_temporal_foundation(&k_ty))
+                && key_implicit_cast(&a[1].ty, &k_ty, ansi);
+            if time_with_datetime || nested_temporal {
+                return Err(unsupported(
+                    "cast-pair",
+                    format!("implicit cast of map key {:?} to {:?}", a[1].ty, k_ty),
+                ));
+            }
             if !legacy_str_lit_to_bool && !can_implicit_cast_to(&a[1].ty, &k_ty, ansi) {
                 return Err(mismatch("[]", &a[1], 1, &types::spark_sql_type(&k_ty)));
             }
@@ -7147,9 +7277,6 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
 }
 
 fn bind_get(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
-        return Err(unsupported("type", "interval/time inside complex accessor"));
-    }
     let ansi = ctx.mode == Mode::Ansi;
     let (elem, contains_null) = match &a[0].ty {
         T::Array(e, cn) => ((**e).clone(), *cn),
@@ -7168,9 +7295,6 @@ fn bind_get(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
 }
 
 fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a.iter().any(|x| types::contains_temporal_foundation(&x.ty)) {
-        return Err(unsupported("type", "interval/time inside complex accessor"));
-    }
     let is_try = d.id == Func::TryElementAt;
     let ansi = ctx.mode == Mode::Ansi;
     match a[0].ty.clone() {
@@ -7206,7 +7330,12 @@ fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
         T::Map(k_ty, v_ty, _) => {
             // Spark `collectionOperations.scala:2868-2871` ALWAYS uses
             // `TypeCoercion.findTightestCommonType` (where Float + Int -> Float even in ANSI).
-            let Some(common) = find_tightest_common_type(&k_ty, &a[1].ty, false) else {
+            // Spark then casts the map and the key implicitly to that type and keeps a side it
+            // cannot cast as it is, so the two key types still differ and the pair is rejected.
+            let common = find_tightest_common_type(&k_ty, &a[1].ty, false).filter(|common| {
+                key_implicit_cast(&k_ty, common, ansi) && key_implicit_cast(&a[1].ty, common, ansi)
+            });
+            let Some(common) = common else {
                 return Err(analysis(
                     "DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES",
                     [
@@ -7221,8 +7350,14 @@ fn bind_element_at(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             if *k_ty != T::Null && common != *k_ty {
                 // Widening the map key type without rewriting the map is only lossless when the
                 // Variant physical encoding is identical (Integral->Integral or Float->Double).
+                // Spark's cast truncates a TIME key to the target precision, and a Connect
+                // literal may carry digits beyond its declared one, so a temporal key stays
+                // as it is only where the recursive widening is a proven no-op (TIME(9)).
                 let same_variant_encoding = (is_integral(&k_ty) && is_integral(&common))
-                    || (*k_ty == T::Float && common == T::Double);
+                    || (*k_ty == T::Float && common == T::Double)
+                    || (types::contains_temporal_foundation(&k_ty)
+                        && types::complex_widen_node(&k_ty, &common, true)
+                            .is_some_and(|node| node.is_noop()));
                 if !same_variant_encoding {
                     return Err(unsupported(
                         "cast-pair",
@@ -7272,9 +7407,6 @@ fn bind_array_size(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Resul
 }
 
 fn bind_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if types::contains_temporal_foundation(&a[0].ty) {
-        return Err(unsupported("type", "interval/time inside complex accessor"));
-    }
     let T::Struct(fields) = &a[0].ty else {
         return Err(Status::internal("struct_extract requires Struct input"));
     };
@@ -7292,9 +7424,6 @@ fn bind_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
 }
 
 fn bind_array_struct_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if types::contains_temporal_foundation(&a[0].ty) {
-        return Err(unsupported("type", "interval/time inside complex accessor"));
-    }
     let T::Array(elem, elem_null) = &a[0].ty else {
         return Err(Status::internal("array_struct_extract requires Array<Struct> input"));
     };
@@ -8173,12 +8302,42 @@ fn bind_conv(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<
     d.finish(a, params, T::String, true, ctx, Fn("spark_conv", vec![Arg(0), Arg(1), Arg(2)]), fallible)
 }
 
+const DOUBLE_OR_INTERVAL: &str =
+    r#"("DOUBLE" or "INTERVAL YEAR TO MONTH" or "INTERVAL DAY TO SECOND")"#;
+
+// Spark `TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType)`: an interval
+// stays as it is, and whatever casts implicitly to DOUBLE (numeric, STRING, NULL) becomes one.
+fn is_double_or_interval(t: &T) -> bool {
+    is_numeric(t) || matches!(t, T::Null | T::String | T::YearMonthInterval(..) | T::DayTimeInterval(..))
+}
+
+fn to_double_or_interval(x: Expr, ctx: &Ctx) -> Result<Expr> {
+    if matches!(x.ty, T::Double | T::YearMonthInterval(..) | T::DayTimeInterval(..)) {
+        Ok(x)
+    } else {
+        cast(x, &T::Double, ctx)
+    }
+}
+
+// Spark `Signum`: `Math.signum` of a DOUBLE, or of an interval's months or microseconds
+// (`Number.doubleValue`). Always nullable, like every `UnaryMathExpression`.
+fn bind_signum(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if !is_double_or_interval(&a[0].ty) {
+        // Spark prints the registered name in capitals and the `sign` alias as written.
+        let what = if called_as(d) == "sign" { "sign" } else { "SIGNUM" };
+        return Err(mismatch(what, &a[0], 0, DOUBLE_OR_INTERVAL));
+    }
+    a[0] = to_double_or_interval(take(&mut a[0]), ctx)?;
+    d.finish(a, params, T::Double, true, ctx, Fn("spark_signum", vec![Arg(0)]), false)
+}
+
 fn bind_width_bucket(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
-    if a[..3]
-        .iter()
-        .any(|x| matches!(x.ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)))
-    {
-        return Err(unsupported("type", "width_bucket on interval"));
+    if let Some(idx) = (0..3).find(|&i| !is_double_or_interval(&a[i].ty)) {
+        return Err(mismatch_call(d.name, &a, idx, DOUBLE_OR_INTERVAL));
+    }
+    let interval = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
+    if a[..3].iter().any(|x| interval(&x.ty)) {
+        return bind_width_bucket_interval(d, a, params, ctx);
     }
     for idx in 0..3 {
         if a[idx].ty != T::Double {
@@ -8202,6 +8361,48 @@ fn bind_width_bucket(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) ->
         ctx,
         Fn("spark_width_bucket", vec![Arg(0), Arg(1), Arg(2), Arg(3)]),
         false,
+    )
+}
+
+// Spark `WidthBucket` over intervals: the value and both bounds must all be year-month or all
+// be day-time intervals (qualifiers may differ), and each is read as a DOUBLE count of months
+// or microseconds, so the kernel takes the physical integers as they are.
+#[inline(never)]
+fn bind_width_bucket_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    // `ExpectsInputTypes` checks all four inputs before `WidthBucket` compares the families.
+    if !can_implicit_cast_to_int(&a[3].ty) {
+        return Err(mismatch_call(d.name, &a, 3, "BIGINT"));
+    }
+    let call = a.iter().enumerate().map(|(i, x)| arg_pretty_sql(Some(i), x)).collect::<Vec<_>>();
+    for x in &mut a[..3] {
+        *x = to_double_or_interval(take(x), ctx)?;
+    }
+    let same_family = a[..3].iter().all(|x| matches!(x.ty, T::YearMonthInterval(..)))
+        || a[..3].iter().all(|x| matches!(x.ty, T::DayTimeInterval(..)));
+    if !same_family {
+        let types = a[..3].iter().map(|x| sql_type(&x.ty)).collect::<Vec<_>>();
+        return Err(analysis(
+            "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+            [
+                format!("\"{}({})\"", d.name, call.join(", ")),
+                format!("`{}`", d.name),
+                format!("({})", types.join(" or ")),
+            ],
+        ));
+    }
+    if a[3].ty != T::Long {
+        a[3] = cast(take(&mut a[3]), &T::Long, ctx)?;
+    }
+    // Fallible: `(numBucket.toDouble * ratio).toLong + 1` wraps once the product reaches 2^63,
+    // and the kernel refuses that row (`U-overflow`) rather than return Spark's negative bucket.
+    d.finish(
+        a,
+        params,
+        T::Long,
+        true,
+        ctx,
+        Fn("spark_width_bucket", vec![Arg(0), Arg(1), Arg(2), Arg(3)]),
+        true,
     )
 }
 

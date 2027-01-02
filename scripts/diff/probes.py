@@ -85,6 +85,8 @@ REJECTIONS = {
     "U-legacy-narrowing": legacy_narrowing,
     "U-literal": "SELECT DATE '999999-03-18'",
     "U-named-arg": proto_named_arg,
+    "U-overflow": "SELECT width_bucket(INTERVAL '0' SECOND, make_dt_interval(0, 0, 0, -9007199254.740992), "
+                  "INTERVAL '0.000001' SECOND, 9223372036854775806)",
     "U-peer-limit": "SELECT 10 DIV id FROM range(4) ORDER BY id % 2 LIMIT 1",
     "U-regexp": "SELECT rlike('ab', '(?=b)\\\\w+')",
     "U-round-double-range": "SELECT round(1e16, -1)",

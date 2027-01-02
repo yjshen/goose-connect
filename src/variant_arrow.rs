@@ -13,14 +13,15 @@
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
-    Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder, NullBufferBuilder,
-    StringBuilder, TimestampMicrosecondBuilder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, DurationMicrosecondBuilder,
+    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
+    IntervalYearMonthBuilder, NullBufferBuilder, StringBuilder, Time64NanosecondBuilder,
+    TimestampMicrosecondBuilder,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ListArray, MapArray, NullArray, StructArray};
 use arrow_buffer::OffsetBuffer;
-use arrow_schema::{DataType as ArrowType, Field, TimeUnit};
+use arrow_schema::{DataType as ArrowType, Field, IntervalUnit, TimeUnit};
 use goose_variant::VariantRef;
 use tonic::Status;
 
@@ -305,6 +306,71 @@ fn build_arrow_array(
                     }
                     Some(VariantRef::TimestampMicros(us)) => b.append_value(*us),
                     Some(_) => return Err(decode_err("expected VariantRef::TimestampMicros")),
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        // Spark `TimeType(p)`: nanoseconds of day. The precision lives in the field metadata;
+        // the codec only validates the day range and never truncates.
+        ArrowType::Time64(TimeUnit::Nanosecond) => {
+            let mut b = Time64NanosecondBuilder::with_capacity(n);
+            for r in rows {
+                match r {
+                    None if parent_masked && !nullable => b.append_value(0),
+                    None | Some(VariantRef::JsonNull) => {
+                        if !nullable {
+                            return Err(decode_err("unexpected NULL for non-nullable Time64"));
+                        }
+                        b.append_null();
+                    }
+                    Some(VariantRef::Int(v)) => {
+                        if !(0..86_400_000_000_000).contains(v) {
+                            return Err(decode_err(format!("Time64 nanos of day out of range: {v}")));
+                        }
+                        b.append_value(*v);
+                    }
+                    Some(_) => return Err(decode_err("expected VariantRef::Int for Time64")),
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        // Spark `YearMonthIntervalType`: signed months.
+        ArrowType::Interval(IntervalUnit::YearMonth) => {
+            let mut b = IntervalYearMonthBuilder::with_capacity(n);
+            for r in rows {
+                match r {
+                    None if parent_masked && !nullable => b.append_value(0),
+                    None | Some(VariantRef::JsonNull) => {
+                        if !nullable {
+                            return Err(decode_err("unexpected NULL for non-nullable Interval"));
+                        }
+                        b.append_null();
+                    }
+                    Some(VariantRef::Int(v)) => {
+                        let v = i32::try_from(*v).map_err(|_| {
+                            decode_err(format!("YearMonth interval out of range: {v}"))
+                        })?;
+                        b.append_value(v);
+                    }
+                    Some(_) => return Err(decode_err("expected VariantRef::Int for Interval")),
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        // Spark `DayTimeIntervalType`: signed microseconds, on the wire as `Duration`.
+        ArrowType::Duration(TimeUnit::Microsecond) => {
+            let mut b = DurationMicrosecondBuilder::with_capacity(n);
+            for r in rows {
+                match r {
+                    None if parent_masked && !nullable => b.append_value(0),
+                    None | Some(VariantRef::JsonNull) => {
+                        if !nullable {
+                            return Err(decode_err("unexpected NULL for non-nullable Duration"));
+                        }
+                        b.append_null();
+                    }
+                    Some(VariantRef::Int(v)) => b.append_value(*v),
+                    Some(_) => return Err(decode_err("expected VariantRef::Int for Duration")),
                 }
             }
             Ok(Arc::new(b.finish()))

@@ -1844,15 +1844,46 @@ fn validate_map_sort_node(node: &MapSortNode, depth: usize) -> Result<(), String
     }
 }
 
-fn validate_complex_widen_node(node: &ComplexWidenNode, depth: usize) -> Result<(), String> {
+// A truncating or rounding node inside a map key could merge two keys into one (DECIMAL
+// 9007199254740992 and 9007199254740993 are the same DOUBLE), so a payload that carries one
+// there is refused, however deep the key nests.
+fn validate_complex_widen_node(
+    node: &ComplexWidenNode,
+    depth: usize,
+    in_map_key: bool,
+) -> Result<(), String> {
     if depth > MAX_COMPLEX_TREE_DEPTH {
         return Err(format!("complex_widen tree depth exceeds {MAX_COMPLEX_TREE_DEPTH}"));
+    }
+    if in_map_key
+        && matches!(
+            node,
+            ComplexWidenNode::TimeTruncate(_)
+                | ComplexWidenNode::YmTruncateToYear
+                | ComplexWidenNode::DtTruncate(_)
+                | ComplexWidenNode::DecimalToFloat64
+        )
+    {
+        return Err("complex_widen lossy conversion inside a map key".into());
     }
     match node {
         ComplexWidenNode::Pass
         | ComplexWidenNode::IntToFloat32
         | ComplexWidenNode::IntToFloat64
-        | ComplexWidenNode::DecimalToFloat64 => Ok(()),
+        | ComplexWidenNode::DecimalToFloat64
+        | ComplexWidenNode::YmTruncateToYear => Ok(()),
+        ComplexWidenNode::DtTruncate(end) => {
+            if *end > 2 {
+                return Err(format!("invalid DtTruncate end field {end}"));
+            }
+            Ok(())
+        }
+        ComplexWidenNode::TimeTruncate(p) => {
+            if *p > 9 {
+                return Err(format!("invalid TimeTruncate precision {p}"));
+            }
+            Ok(())
+        }
         ComplexWidenNode::IntToDecimal(s) => {
             if !(0..=38).contains(s) {
                 return Err(format!("invalid IntToDecimal scale {s}"));
@@ -1868,16 +1899,16 @@ fn validate_complex_widen_node(node: &ComplexWidenNode, depth: usize) -> Result<
             }
             Ok(())
         }
-        ComplexWidenNode::Array(e) => validate_complex_widen_node(e, depth + 1),
+        ComplexWidenNode::Array(e) => validate_complex_widen_node(e, depth + 1, in_map_key),
         ComplexWidenNode::Struct(fs) => {
             for f in fs {
-                validate_complex_widen_node(f, depth + 1)?;
+                validate_complex_widen_node(f, depth + 1, in_map_key)?;
             }
             Ok(())
         }
         ComplexWidenNode::Map { key, value } => {
-            validate_complex_widen_node(key, depth + 1)?;
-            validate_complex_widen_node(value, depth + 1)
+            validate_complex_widen_node(key, depth + 1, true)?;
+            validate_complex_widen_node(value, depth + 1, in_map_key)
         }
     }
 }
@@ -2097,6 +2128,7 @@ impl UdfState for SparkMapSortState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ComplexWidenNode {
     Pass,
     IntToFloat32,
@@ -2104,6 +2136,13 @@ pub enum ComplexWidenNode {
     IntToDecimal(i8),
     DecimalToDecimal { from_scale: i8, to_scale: i8 },
     DecimalToFloat64,
+    /// `TIME(p1) -> TIME(p)` with `p < 9`: Spark's cast truncates to `p` fractional digits.
+    TimeTruncate(u8),
+    /// Year-month interval to a qualifier ending in `YEAR`: truncates to whole years.
+    YmTruncateToYear,
+    /// Day-time interval to a qualifier ending in this field (`0` day, `1` hour, `2` minute):
+    /// truncates to it.
+    DtTruncate(u8),
     Array(Box<ComplexWidenNode>),
     Struct(Vec<ComplexWidenNode>),
     Map {
@@ -2113,6 +2152,13 @@ pub enum ComplexWidenNode {
 }
 
 impl ComplexWidenNode {
+    /// Rewrites one value the way the kernel rewrites each row, after the checks the kernel
+    /// applies to a restored payload.
+    pub fn widen(&self, value: VariantRef<'_>, out: &mut VariantBuilder) -> Result<(), String> {
+        validate_complex_widen_node(self, 0, false)?;
+        widen_variant(value, self, false, out).map_err(|e| format!("{e:?}"))
+    }
+
     pub fn is_noop(&self) -> bool {
         match self {
             Self::Pass => true,
@@ -2125,6 +2171,7 @@ impl ComplexWidenNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComplexWidenPayload {
     pub tree: ComplexWidenNode,
 }
@@ -2156,9 +2203,24 @@ fn decimal_to_f64(val: i128, scale: i8) -> f64 {
     text.parse::<f64>().unwrap_or(val as f64 / 10f64.powi(i32::from(scale)))
 }
 
+// Every integer up to 2^24 is an exact FLOAT and every one up to 2^53 an exact DOUBLE. Past
+// that two integer map keys can round to the same float (16777216 and 16777217), so a key
+// outside the range is refused rather than merged, even one that happens to be exact itself
+// (a larger power of two such as `i64::MIN`).
+fn exact_float_map_key(i: i64, bits: u32, in_map_key: bool) -> Result<(), UdfError> {
+    if in_map_key && i.unsigned_abs() > 1u64 << bits {
+        return Err(UdfFatalError::ContractViolation(format!(
+            "complex_widen map key {i} is outside the guaranteed-exact float range"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn widen_variant(
     vref: VariantRef<'_>,
     node: &ComplexWidenNode,
+    in_map_key: bool,
     builder: &mut VariantBuilder,
 ) -> Result<(), UdfError> {
     if matches!(vref, VariantRef::JsonNull) {
@@ -2179,6 +2241,7 @@ fn widen_variant(
                 )
                 .into());
             };
+            exact_float_map_key(i, 24, in_map_key)?;
             builder.add_f32(i as f32);
             Ok(())
         }
@@ -2189,6 +2252,7 @@ fn widen_variant(
                 )
                 .into());
             };
+            exact_float_map_key(i, 53, in_map_key)?;
             builder.add_f64(i as f64);
             Ok(())
         }
@@ -2246,6 +2310,51 @@ fn widen_variant(
             builder.add_f64(decimal_to_f64(v, s));
             Ok(())
         }
+        ComplexWidenNode::TimeTruncate(_)
+        | ComplexWidenNode::YmTruncateToYear
+        | ComplexWidenNode::DtTruncate(_) => {
+            let VariantRef::Int(i) = vref else {
+                return Err(UdfFatalError::ContractViolation(
+                    "complex_widen temporal truncation expected Variant::Int".into(),
+                )
+                .into());
+            };
+            let out = match node {
+                ComplexWidenNode::TimeTruncate(p) => {
+                    // Checked before truncating: integer division would turn a negative
+                    // value into a valid midnight.
+                    if !(0..super::time::NANOS_PER_DAY).contains(&i) {
+                        return Err(UdfFatalError::ContractViolation(format!(
+                            "complex_widen TIME nanos of day out of range: {i}"
+                        ))
+                        .into());
+                    }
+                    super::time::truncate_time_to_precision(i, *p)
+                }
+                ComplexWidenNode::YmTruncateToYear => {
+                    let months = i32::try_from(i).map_err(|_| {
+                        UdfFatalError::ContractViolation(
+                            "complex_widen year-month interval outside Int32".into(),
+                        )
+                    })?;
+                    i64::from(super::interval::truncate_ym(
+                        months,
+                        super::interval::YearMonthField::Year,
+                    ))
+                }
+                ComplexWidenNode::DtTruncate(end) => {
+                    let end = super::interval::DayTimeField::from_u8(*end).ok_or_else(|| {
+                        UdfFatalError::ContractViolation(
+                            "complex_widen invalid day-time end field".into(),
+                        )
+                    })?;
+                    super::interval::truncate_dt(i, end)
+                }
+                _ => unreachable!(),
+            };
+            builder.add_i64(out);
+            Ok(())
+        }
         ComplexWidenNode::Array(elem_node) => {
             let VariantRef::Array(arr) = vref else {
                 return Err(UdfFatalError::ContractViolation(
@@ -2255,7 +2364,7 @@ fn widen_variant(
             };
             builder.begin_array();
             for elem in arr.iter() {
-                widen_variant(elem, elem_node, builder)?;
+                widen_variant(elem, elem_node, in_map_key, builder)?;
             }
             builder
                 .end_array()
@@ -2277,7 +2386,7 @@ fn widen_variant(
             }
             builder.begin_array();
             for (elem, fnode) in arr.iter().zip(field_nodes) {
-                widen_variant(elem, fnode, builder)?;
+                widen_variant(elem, fnode, in_map_key, builder)?;
             }
             builder
                 .end_array()
@@ -2306,8 +2415,8 @@ fn widen_variant(
                     .into());
                 }
                 builder.begin_array();
-                widen_variant(pair.get(0).unwrap(), knode, builder)?;
-                widen_variant(pair.get(1).unwrap(), vnode, builder)?;
+                widen_variant(pair.get(0).unwrap(), knode, true, builder)?;
+                widen_variant(pair.get(1).unwrap(), vnode, in_map_key, builder)?;
                 builder
                     .end_array()
                     .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
@@ -2352,7 +2461,7 @@ impl ScalarUdf for SparkComplexWidenUdf {
         }
         let cfg = ComplexWidenPayload::decode(payload)
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
-        validate_complex_widen_node(&cfg.tree, 0)
+        validate_complex_widen_node(&cfg.tree, 0, false)
             .map_err(|e| UdfError::Fatal(UdfFatalError::InvalidPayload(e)))?;
         let facts = UdfFacts {
             return_type: DataType::Variant,
@@ -2403,7 +2512,7 @@ impl UdfState for SparkComplexWidenState {
             out.try_reserve_row(est_bytes, est_entries)
                 .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
             self.builder.clear();
-            widen_variant(vref, &self.tree, &mut self.builder)?;
+            widen_variant(vref, &self.tree, false, &mut self.builder)?;
             out.try_append_builder(&mut self.builder)
                 .map_err(|e| UdfFatalError::ResourceExhausted(e.to_string()))?;
         }

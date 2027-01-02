@@ -1068,9 +1068,7 @@ fn set_column_type(
         match &ty {
             // Only exact decimal widening; never reduce scale at precision 38.
             T::Decimal(..) if types::can_upcast(&l.ty, &ty) && types::can_upcast(&r.ty, &ty) => {}
-            _ if types::is_temporal_foundation(&ty)
-                && types::can_upcast(&l.ty, &ty)
-                && types::can_upcast(&r.ty, &ty) => {}
+            _ if types::temporal_widens_to(&l.ty, &ty) && types::temporal_widens_to(&r.ty, &ty) => {}
             _ if types::is_numeric(&ty)
                 && !matches!(l.ty, T::Decimal(..))
                 && !matches!(r.ty, T::Decimal(..)) => {}
@@ -2873,8 +2871,7 @@ impl Binder<'_> {
                             | (T::Map(..), T::Map(..))
                             | (T::Struct(_), T::Struct(_))
                     );
-                    let temporal_compat =
-                        types::is_temporal_foundation(&t) && types::can_upcast(&row[i].ty, &t);
+                    let temporal_compat = types::temporal_widens_to(&row[i].ty, &t);
                     if !decimal
                         && !complex_compat
                         && !temporal_compat
@@ -4288,9 +4285,6 @@ impl Binder<'_> {
             E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
             }
-            E::Literal(L::Null(ty)) if types::is_complex(ty) && types::contains_temporal_foundation(ty) => {
-                return Err(unsupported("type", "interval/time inside complex types"));
-            }
             E::Literal(l) => {
                 let name = match l {
                     L::Timestamp(us) => {
@@ -4678,7 +4672,7 @@ impl Binder<'_> {
                     ("unary_plus" | "positive", [a]) => format!("(+ {a})"),
                     ("ceil", [a]) => format!("CEIL({a})"),
                     ("floor", [a]) => format!("FLOOR({a})"),
-                    ("sec" | "csc" | "cot", [a]) => format!("{}({a})", name.to_uppercase()),
+                    ("sec" | "csc" | "cot" | "signum", [a]) => format!("{}({a})", name.to_uppercase()),
                     ("bround", [a]) => format!("bround({a}, 0)"),
                     ("mask" | "to_json" | "from_json" | "schema_of_json", [_, ..]) => {
                         json_mask_label(&name, &names, &args)
@@ -5494,13 +5488,28 @@ fn expand(
             let any_temporal = a.iter().any(|x| types::is_temporal_foundation(&x.ty));
             let full_set_incompatible =
                 types::spark_multi_type_compat(&all_types, ansi) == types::SparkMultiTypeCompat::Incompatible;
+            // Whether Spark finds a common type through a string where ours does not. Spark's
+            // `In` coercion folds the whole list with `findWiderCommonType` in both modes, so
+            // one string-coercible pair does not hide a mismatch elsewhere in the list. Legacy
+            // folds the operands holding a string (directly or in nested arrays, never in a
+            // struct) first, and `stringPromotion` leaves BOOLEAN and BINARY out.
+            let spark_coerces_with_string =
+                scalar::collection_wider_common_type(&all_types, ansi).is_some();
+            // `In.checkInputDataTypes` accepts differing struct field names only when every
+            // operand already has the same type; it never combines that with widening.
+            let same_ignoring_names =
+                a.iter().all(|x| types::same_type_ignore_names(&a[0].ty, &x.ty));
             let ty = a.iter().try_fold(T::Null, |t, x| {
                 let common = if types::is_complex(&t) || types::is_complex(&x.ty) {
-                    // Spark `InConversion` uses `findWiderTypeWithoutStringPromotion` (which
-                    // includes Decimal widening, e.g. `array(1.1) IN (array(1.10))`), plus
-                    // positional sameType for identical struct element types.
-                    types::compare_type(&t, &x.ty, ansi)
-                        .or_else(|| types::common_type(&t, &x.ty, ansi))
+                    // Spark `InConversion` uses `findWiderCommonType` over all operands (which
+                    // includes Decimal widening, e.g. `array(1.1) IN (array(1.10))`, and needs
+                    // matching struct field names).
+                    if same_ignoring_names {
+                        types::compare_type(&t, &x.ty, ansi)
+                    } else {
+                        types::tightest_common_type(&t, &x.ty, ansi)
+                            .or_else(|| types::common_type(&t, &x.ty, ansi))
+                    }
                 } else if ansi {
                     types::compare_type(&t, &x.ty, true)
                 } else {
@@ -5519,7 +5528,8 @@ fn expand(
                             [format!("\"{call_label}\""), "`in`".into(), format!("[{list}]")],
                         ))
                     }
-                    None if any_complex && types::spark_would_coerce_with_string(&t, &x.ty, ansi) => {
+                    // Legacy `array(TIME) IN (array(1), array('x'))` compares as ARRAY<STRING>.
+                    None if any_complex && spark_coerces_with_string => {
                         Err(unsupported("cast-pair", "IN list complex string coercion"))
                     }
                     None if any_complex => {
