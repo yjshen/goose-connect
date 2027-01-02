@@ -5,6 +5,7 @@ from decimal import Decimal
 import unittest
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -13,8 +14,8 @@ import time
 
 import runner
 
-from extract import ANSI, blocks, config, select
-from golden import ansi_off, classify, encode, hive, ordered
+from extract import ANSI, blocks, config, select, single_row
+from golden import ansi_off, classify, compare_rows, encode, hive, ordered
 
 
 def block(query, schema="struct<>", output=""):
@@ -106,7 +107,7 @@ class GoldenTest(unittest.TestCase):
         case["query"] += " ORDER /* x */ BY x"
         self.assertEqual(classify(case, result, {})[0], "mismatch")
         self.assertEqual(classify(case, observed("bigint", [1, 2, 1]), {})[0], "mismatch")
-        self.assertEqual(classify(reference("binary", []), observed("binary", []), {})[0], "unsupported-type")
+        self.assertEqual(classify(reference("variant", []), observed("variant", []), {})[0], "unsupported-type")
 
     def test_typed_null_tab_and_nullability(self):
         null = reference("string", ["NULL"])
@@ -281,6 +282,240 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(hive(encode({(1,): 2}), "map<struct<a:int>,int>"), '{{"a":1}:2}')
         self.assertEqual(hive(encode({float("nan"): 2}), "map<double,int>"), "{NaN:2}")
         self.assertEqual(hive(encode({Decimal("0.0000001"): 2}), "map<decimal(10,7),int>"), "{0.0000001:2}")
+
+    def test_binary_hive_formatting_and_classify(self):
+        from golden import java_utf8
+
+        # encode() accepts bytes (collect() under binaryAsBytes=true, the 4.3.0 default) and bytearray.
+        self.assertEqual(encode([bytearray(b"\x00A"), b"", None]), [{"binary": "0041"}, {"binary": ""}, None])
+        self.assertEqual(hive(encode(b""), "binary"), "")
+        self.assertEqual(hive(encode(b"string"), "binary"), "string")
+        self.assertEqual(hive(encode("\u5927\u5343".encode()), "binary"), "\u5927\u5343")
+        self.assertEqual(hive(None, "binary"), "NULL")
+        # HiveResult decodes via new String(bytes, UTF_8). Vectors confirmed on JDK 17 and 22;
+        # the ED A0 .. vectors differ from Python's bytes.decode("utf-8", "replace").
+        for data, text in ((b"\x23\x79\xac\xfe", "#y\ufffd\ufffd"),  # literals.sql.out X'2379ACFe'
+                           (b"\xff", "\ufffd"), (b"\x0a\xbc", "\n\ufffd"), (b"\xc0\xaf", "\ufffd\ufffd"),
+                           (b"\xe0\x80", "\ufffd\ufffd"), (b"\xe0\xa0\x41", "\ufffdA"),
+                           (b"\xf0\x9f\x98\x80", "\U0001f600"), (b"\xf0\x9f\x98", "\ufffd"),
+                           (b"\xf4\x90\x80\x80", "\ufffd" * 4), (b"\xf0\x90\x80\x41", "\ufffdA"),
+                           (b"\xed\xa0\x80", "\ufffd"), (b"\xed\xa0", "\ufffd"), (b"\xed\xa0\x41", "\ufffdA"),
+                           (b"\xe0\x80\x80", "\ufffd" * 3), (b"\xf0\x80\x80\x80", "\ufffd" * 4),
+                           (b"\xf4\x8f\xbf\xbf", "\U0010ffff"), (b"A\xc2", "A\ufffd"),
+                           (b"\xef\xbf\xbd", "\ufffd")):
+            self.assertEqual(java_utf8(data), text, data)
+        for lead in range(0xF5, 0x100):
+            self.assertEqual(java_utf8(bytes([lead, 0x80, 0x80, 0x80])), "\ufffd" * 4, lead)
+        # Nested binary is unquoted (no nested case in toHiveStringDefault); nested NULL is null.
+        self.assertEqual(hive(encode([b"A", b"\xff", None, b""]), "array<binary>"), "[A,\ufffd,null,]")
+        self.assertEqual(hive(encode([b"AB", None]), "struct<a:binary,b:binary>"), '{"a":AB,"b":null}')
+        # Map entries sort like Scala Strings (UTF-16 code units): U+1F600 precedes U+E000.
+        self.assertEqual(hive(encode({b"\xee\x80\x80": 2, b"\xf0\x9f\x98\x80": 1}), "map<binary,int>"),
+                         "{\U0001f600:1,\ue000:2}")
+        self.assertEqual(hive(encode({"\ue000": 2, "\U0001f600": 1}), "map<string,int>"),
+                         '{"\U0001f600":1,"\ue000":2}')
+        for bad, typ in (("abc", "binary"), ({"binary": " "}, "binary"), ({"binary": "4"}, "binary"),
+                         ({"binary": "0g"}, "binary"), ({"A": 1}, "map<binary,int>"),
+                         ({"[A]": 1}, "map<array<binary>,int>")):
+            with self.assertRaises(ValueError, msg=bad):
+                hive(bad, typ)
+        self.assertEqual(hive({"map": [[{"binary": "41"}, 1]]}, "map<binary,int>"), "{A:1}")
+
+        # Extraction keeps a single-row SELECT's binary row, even when empty or spanning LF, but
+        # never collapses rows of a FROM, JOIN, pipe or generator call (backticked too). A
+        # generator name used as an alias is not a call.
+        text = (block("select try_to_binary('', 'base64')", "struct<x:binary>")
+                + block("select try_to_binary('abc', 'Hex')", "struct<x:binary>", "\n\ufffd")
+                + block("SELECT X'610A62' AS json_tuple", "struct<json_tuple:binary>", "a\nb")
+                + block("select x from t", "struct<x:binary>", "a\nb")
+                + block("SELECT X'61' AS x |> CROSS JOIN (VALUES (1))", "struct<x:binary>", "a\nb")
+                + block("SELECT `explode_outer`(array(X'61', X'62'))", "struct<col:binary>", "a\nb")
+                + "".join(block(f"SELECT {g}(array(X'61', X'62')) AS x", "struct<x:binary>", "a\nb")
+                          for g in ("explode_outer", "posexplode_outer", "inline_outer", "stack")))
+        self.assertEqual([b[3] for b in blocks(text)],
+                         [{"rows": [""]}, {"rows": ["\n\ufffd"]}, {"rows": ["a\nb"]}]
+                         + [{"rows": ["a", "b"]}] * 7)
+        # Spark 4.3.0 also accepts a single-character | pipe, told from bitwise OR by the next
+        # token (isOperatorPipeStart). |> is always a pipe. || is concat.
+        pipes = ("SELECT X'61' AS x | TABLESAMPLE (0 ROWS)",
+                 "SELECT X'61' AS a, X'62' AS b | UNPIVOT (x FOR k IN (a, b)) | SELECT x",
+                 "SELECT X'61' AS x | WHERE false", "SELECT X'61' as | TABLESAMPLE (0 ROWS)",
+                 "SELECT X'61' AS as |> TABLESAMPLE (0 ROWS)", "SELECT X'61' as |>")
+        # AS may itself be an alias or a column, and then the next word is a clause.
+        clauses = ("SELECT '' AS as WHERE false", "SELECT X'61' AS as LIMIT 0", "SELECT X'61' as FROM t",
+                   "SELECT as FROM VALUES (X'61'), (X'62') AS t(as)")
+        for query in pipes + clauses:
+            self.assertFalse(single_row(query), query)
+        for query in ("SELECT X'61' || X'62'", "SELECT (1 | 2)", "SELECT 1 | 2", "SELECT '' AS as",
+                      "SELECT '' AS from, '' AS where"):
+            self.assertTrue(single_row(query), query)
+        # A word after AS is an alias, not a clause, and | 2 is bitwise OR: each yields one empty string.
+        for query in [f"SELECT '' AS {alias}" for alias in ("qualify", "group", "minus", "from", "join")] + [
+                f"SELECT '' AS {alias} ORDER BY 1" for alias in ("qualify", "group", "where")] + [
+                "SELECT CASE WHEN 1 | 2 = 3 THEN '' ELSE 'z' END AS x", "SELECT array('')[0] AS qualify",
+                "SELECT (SELECT '' AS limit)"]:
+            self.assertTrue(single_row(query), query)
+            self.assertEqual(next(blocks(block(query, "struct<x:string>")))[3], {"rows": [""]})
+            case = reference("string", [""], query)
+            self.assertEqual(classify(case, observed("string", [""]), {})[0], "equal", query)
+            self.assertEqual(classify(case, observed("string", []), {})[0], "mismatch", query)
+        query = "SELECT '' AS as WHERE false"
+        self.assertEqual(next(blocks(block(query, "struct<x:string>")))[3], {"rows": []})
+        self.assertEqual(classify(reference("string", [], query), observed("string", [""]), {})[0], "mismatch")
+
+        def check(rows, values, query="SELECT x"):
+            return classify(reference("binary", rows, query), observed("binary", values), {})[0]
+
+        for query in pipes + clauses:
+            for values in ([], [b""], [b"a"], [b"a", b"b"], [b"a\nb"]):
+                self.assertEqual(check(["a", "b"], values, query), "unsupported-type", (query, values))
+        # Observations are validated before any Hive text refusal.
+        refused = reference("binary", ["a"], "SELECT x FROM t")
+        self.assertEqual(classify(refused, dict(observed("binary", [None]), fields=[["x", "binary", False]]),
+                                  {})[0], "mismatch")
+        with self.assertRaises(ValueError):
+            classify(refused, dict(observed("binary", [b"a"]), rows=[[{"binary": "61"}, 1]]), {})
+
+        self.assertEqual(check(["string"], [bytearray(b"string")]), "equal")
+        self.assertEqual(check(["#y\ufffd\ufffd"], [b"\x23\x79\xac"]), "mismatch")
+        self.assertEqual(check([""], [b""]), "equal")
+        self.assertEqual(check(["NULL"], [None]), "equal")
+        self.assertEqual(check(["NULL"], [b"NULL"]), "mismatch")
+        self.assertEqual(check(["a\nb"], [b"a\nb"]), "equal")
+        # A single-row SELECT yields exactly one row, checked before any text refusal.
+        for values in ([b"a", b"b"], [], [b"  ", b"  "], [b"\xff", b"\xff"]):
+            self.assertEqual(check(["a\nb"], values), "mismatch", values)
+        self.assertEqual(check([""], [b"  ", b"  "]), "mismatch")
+        self.assertEqual(check(["\ufffd"], [b"\xff", b"\xff"]), "mismatch")
+        self.assertEqual(check([""], []), "mismatch")
+        # Elsewhere an LF in a value or an empty value hides the row count, so Hive text is refused.
+        for query, rows in (("SELECT explode_outer(array(X'610A62'))", ["a", "b"]),
+                            ("SELECT explode_outer(array(X''))", []), ("SELECT x FROM t", ["a", "b"])):
+            for values in ([b"a\nb"], [b"a", b"b"], [b""], [], [b"zzz"]):
+                self.assertEqual(check(rows, values, query), "unsupported-type", (query, values))
+        # U+FFFD is many-to-one (any invalid sequence, or a literal EF BF BD): equal text cannot pin bytes.
+        for data in (b"\x23\x79\xac\xfe", b"\x23\x79\xac\xff", b"\x23\x79\xef\xbf\xbd\xfe"):
+            self.assertEqual(check(["#y\ufffd\ufffd"], [data]), "unsupported-type", data)
+        self.assertEqual(check(["\ufffd"], [b"\xef\xbf\xbd"]), "unsupported-type")  # Valid UTF-8, truth FF.
+        self.assertEqual(check(["\n\ufffd"], [b"\n\xbc"]), "unsupported-type")
+        self.assertEqual(check(["#y\ufffd\ufffd"], [b"#z\xff\xff"]), "mismatch")
+        # normalizeTestResults strips trailing \s from the output. A text that still differs after
+        # stripping is a mismatch; only one that stripping makes equal is refused.
+        self.assertEqual(check([""], [b"  "]), "unsupported-type")
+        self.assertEqual(check(["a"], [b"a\t"]), "unsupported-type")
+        self.assertEqual(check([""], [b"wrong "]), "mismatch")
+        self.assertEqual(check(["a"], [b"zzz "]), "mismatch")
+        # Only the last column loses trailing whitespace.
+        case = {"query": "SELECT x, y", "schema": "struct<x:binary,y:int>", "expected": {"rows": ["a \t1"]}}
+        pair = {"schema": case["schema"], "fields": [["x", "binary", True], ["y", "int", True]],
+                "rows": encode([[b"a ", 1]])}
+        self.assertEqual(classify(case, pair, {})[0], "equal")
+        # A non-final binary cell spanning LF is rejoined from the extractor's split.
+        case["expected"]["rows"] = ["a", "b\t1"]
+        self.assertEqual(classify(case, dict(pair, rows=encode([[b"a\nb", 1]])), {})[0], "equal")
+        self.assertEqual(classify(case, dict(pair, rows=encode([[b"a", 1], [b"b", 1]])), {})[0], "mismatch")
+        # Nested binary is unquoted, so [a,b] may be [b"a,b"] or [b"a", b"b"]: refuse its Hive text.
+        for typ, text, values in (("array<binary>", "[a,b]", [[b"a,b"]]), ("array<binary>", "[a,b]", [[b"a", b"b"]]),
+                                  ("array<binary>", "[null]", [[b"null"]]),
+                                  ("struct<a:binary>", '{"a":x}', [[b"x"]]),
+                                  ("map<int,binary>", "{1:x}", [{1: b"x"}])):
+            self.assertEqual(classify(reference(typ, [text]), observed(typ, values), {})[0], "unsupported-type", typ)
+        with self.assertRaises(ValueError):
+            classify(reference("binary", ["abc"]), observed("binary", ["abc"]), {})
+
+        # A typed ANSI witness compares raw bytes at every depth, with no Hive text refusal.
+        error = {"exception": "org.apache.spark.SparkRuntimeException", "errorClass": "CONVERSION_INVALID_INPUT",
+                 "sqlState": "22018", "parameters": {}}
+        for typ, witness, actual, verdict in (
+                ("binary", [b"\xff"], [b"\xfe"], "mismatch"),
+                ("binary", [b"\xff"], [b"\xff"], "B-verified"),
+                ("binary", [b"a "], [b"a "], "B-verified"),
+                ("binary", [b"a "], [b"a"], "mismatch"),
+                ("array<binary>", [[b"\xff", None]], [[b"\xfe", None]], "mismatch"),
+                ("array<binary>", [[b"a ", None]], [[b"a ", None]], "B-verified"),
+                ("struct<a:binary,b:int>", [(b"\xff", 1)], [(b"\xfe", 1)], "mismatch"),
+                ("map<binary,binary>", [{b"\xff": b"a ", b"k": b"v"}], [{b"k": b"v", b"\xff": b"a "}], "B-verified"),
+                ("map<binary,binary>", [{b"\xff": b"a "}], [{b"\xfe": b"a "}], "mismatch"),
+                ("map<string,binary>", [{"k": b"\xff"}], [{"k": b"\xfe"}], "mismatch")):
+            query = "SELECT x"
+            wit = dict(observed(typ, witness), query=query, conf={ANSI: "true"})
+            case = {"query": query, "schema": f"struct<x:{typ}>", "expected": error, "conf": {ANSI: "true"}}
+            self.assertEqual(classify(case, observed(typ, actual), {}, wit)[0], verdict, (typ, witness, actual))
+        # An empty typed witness is still typed, never Hive text.
+        query = "SELECT x FROM t WHERE false"
+        wit = dict(observed("binary", []), query=query, conf={ANSI: "true"})
+        case = {"query": query, "schema": "struct<x:binary>", "expected": error, "conf": {ANSI: "true"}}
+        self.assertEqual(classify(case, observed("binary", []), {}, wit)[0], "B-verified")
+        self.assertEqual(classify(case, observed("binary", [b""]), {}, wit)[0], "mismatch")
+        with self.assertRaises(ValueError):  # Typed rows are never read as Hive text.
+            compare_rows(dict(wit, expected={"rows": [[{"binary": "61"}]]}), observed("binary", [b"a"]))
+
+    def test_binary_trailing_space_strict_gate(self):
+        # g_try_string_functions_16 is try_to_binary('  ', 'utf8'); its Hive text golden is "".
+        compare = Path(__file__).with_name("compare")
+        cases = list(map(json.loads, compare.with_name("cases.jsonl").read_text().splitlines()))
+        name = "g_try_string_functions_16"
+        case = next(c for c in cases if c["case"] == name)
+        self.assertEqual(case["expected"], {"rows": [""]})
+        plan = {"grpc_code": "UNIMPLEMENTED", "reason": "UNIMPLEMENTED", "domain": "goose-connect",
+                "rejection_id": "U-type"}
+        typ = case["schema"][7:-1].rpartition(":")
+        with TemporaryDirectory() as tmp:
+            actual, caps, ledger = (Path(tmp) / f for f in ("actual", "caps", "ledger"))
+            caps.write_text(json.dumps({"U-type": len(cases) - 1}))
+            ledger.write_text(f"| M-golden-binary | unsupported-type | t | t | t | {name} |\n")
+            # b"  " cannot be pinned; b"" passes the text but trips the stale ledger; b"wrong " is wrong.
+            for value, code, issue in ((b"  ", 0, None), (b"", 1, f"{name}: stale ledger (equal)"),
+                                       (b"wrong ", 1, f"{name}: blocking mismatch")):
+                with actual.open("w") as out:
+                    for c in cases:
+                        record = dict(plan, case=c["case"])
+                        if c["case"] == name:
+                            record = {"case": name, "schema": case["schema"],
+                                      "fields": [[typ[0], typ[2], True]], "rows": encode([[value]])}
+                        print(json.dumps(record), file=out)
+                result = subprocess.run([sys.executable, "-B", str(compare), str(actual), "--strict",
+                                         "--min-pass", "0", "--ratchet", str(caps), "--ledger", str(ledger)],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, (value, result.stdout[-500:], result.stderr))
+                if issue:
+                    self.assertIn(issue, result.stdout)
+
+    def test_binary_ledger_row_count_strict_gate(self):
+        # Each M-golden-binary case, observed as one row its text cannot pin, is refused and ledgered;
+        # the same value in two rows is a blocking mismatch.
+        compare = Path(__file__).with_name("compare")
+        root = compare.parents[2]
+        cases = {c["case"]: c for c in map(json.loads, compare.with_name("cases.jsonl").read_text().splitlines())}
+        refused = {"g_literals_42": b"#y\xac\xfe", "g_nonansi_literals_42": b"#y\xac\xfe",
+                   "g_try_string_functions_3": b"i\xb7\x1d", "g_try_string_functions_4": b"i\xb7",
+                   "g_try_string_functions_16": b"  ", "g_try_string_functions_21": b"\xff",
+                   "g_try_string_functions_29": b"\n\xbc"}
+        ledger = next(line for line in (root / "docs/divergences.md").read_text().splitlines()
+                      if line.startswith("| M-golden-binary |"))
+        self.assertEqual(set(re.findall(r"\bg_\w+\b", ledger)), refused.keys())
+        plan = {"grpc_code": "UNIMPLEMENTED", "reason": "UNIMPLEMENTED", "domain": "goose-connect",
+                "rejection_id": "U-type"}
+        with TemporaryDirectory() as tmp:
+            actual, caps, rows = (Path(tmp) / f for f in ("actual", "caps", "ledger"))
+            caps.write_text(json.dumps({"U-type": len(cases) - len(refused)}))
+            rows.write_text(ledger + "\n")  # The real row, without the other ledger entries.
+            for copies, code in ((1, 0), (2, 1)):
+                with actual.open("w") as out:
+                    for name, case in cases.items():
+                        record = dict(plan, case=name)
+                        if name in refused:
+                            col, _, typ = case["schema"][7:-1].rpartition(":")
+                            record = {"case": name, "schema": case["schema"], "fields": [[col, typ, True]],
+                                      "rows": encode([[refused[name]]] * copies)}
+                        print(json.dumps(record), file=out)
+                result = subprocess.run([sys.executable, "-B", str(compare), str(actual), "--strict",
+                                         "--min-pass", "0", "--ratchet", str(caps),
+                                         "--ledger", str(rows)],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, (copies, result.stdout[-800:], result.stderr))
+                for name in refused:
+                    self.assertEqual(f"{name}: blocking mismatch" in result.stdout, copies == 2, name)
 
     def test_temporal_interval_and_time_hive_formatting_and_classify(self):
         from golden import compare_rows, parse_type, type_supported

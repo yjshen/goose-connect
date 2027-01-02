@@ -11,6 +11,11 @@ TAG = "v4.3.0"
 ROOT = "sql/core/src/test/resources/sql-tests/"
 CASES = Path(__file__).with_name("cases.jsonl")
 ANSI = "spark.sql.ansi.enabled"
+# Row-generating functions in Spark v4.3.0 FunctionRegistry (expressions and table generators).
+GENERATORS = {
+    "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
+    "stack", "json_tuple", "collations", "sql_keywords", "variant_explode", "variant_explode_outer",
+}
 EXCLUDED = {
     "udf", "udaf", "udtf", "postgreSQL", "typeCoercion", "timestampNTZ",
     "subquery", "scripting", "variant",
@@ -59,14 +64,11 @@ def blocks(text):
         else:
             rows = output.split("\n") if output else []
             # HiveResult does not escape embedded LF or distinguish an empty
-            # string from no rows. Preserve a scalar SELECT's literal output.
-            if schema.endswith(":string>") and (not output or "\n" in schema):
-                words = list(tokens(query))
-                if words[:1] == ["select"] and not set(words) & {
-                    "from", "where", "having", "limit", "offset", "union", "except",
-                    "intersect", "explode", "posexplode", "inline", "stack",
-                }:
-                    rows = [output]
+            # string or binary from no rows. Preserve a scalar SELECT's literal
+            # output. Binary bytes are never escaped, so LF may appear anywhere.
+            if (schema.endswith(":string>") and (not output or "\n" in schema)
+                    or schema.endswith(":binary>")) and single_row(query):
+                rows = [output]
             expected = {"rows": rows}
         yield ordinal, query, schema, expected
 
@@ -75,7 +77,7 @@ def blocks(text):
 # relations, commands, parentheses or ORDER BY. Block comments may be nested.
 TOKEN = re.compile(
     r"""--[^\n]*|/\*|[rR]'[^']*'|[rR]"[^"]*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*" """
-    r"|`(?:``|[^`])*`|[\w$]+|\S", re.S | re.X,
+    r"|`(?:``|[^`])*`|[\w$]+|\|[|>]|\S", re.S | re.X,  # SqlBaseLexer: || concat, |> and | pipes.
 )
 COMMENT = re.compile(r"/\*|\*/")
 
@@ -104,6 +106,46 @@ def tokens(sql, *, keep_strings=False):
 
 def identifier(word):
     return word.strip("`").replace("``", "`")
+
+
+# Clauses that can make a FROM-less SELECT yield other than exactly one row.
+MULTI_ROW = {"from", "join", "where", "group", "having", "qualify", "limit", "offset",
+             "union", "except", "minus", "intersect"}
+
+
+# SqlBaseParser.isOperatorPipeStart(): a | followed by one of these is a pipe, else bitwise OR.
+PIPE_START = {"select", "extend", "set", "drop", "as", "where", "pivot", "unpivot", "tablesample",
+              "inner", "cross", "left", "right", "full", "natural", "semi", "anti", "asof", "join",
+              "union", "except", "minus", "intersect", "order", "cluster", "distribute", "sort",
+              "limit", "offset", "aggregate", "window", "lateral", "bin"}
+
+
+def single_row(query):
+    """A FROM-less SELECT with no filter, grouping, set operation, pipe or generator call
+    yields exactly one row. A generator name counts only in call position.
+
+    With default keyword behavior every keyword is a legal alias, so the word after an AS
+    keyword is skipped only when it is a name and the end of the query, a comma, a closing
+    parenthesis or an ORDER/SORT/DISTRIBUTE/CLUSTER BY follows it: no clause can end there.
+    An AS keyword follows an expression, and is not itself an alias or a column.
+    """
+    words = list(tokens(query))
+    if words[:1] != ["select"]:
+        return False
+    depth, alias = 0, False
+    for prev, word, nxt, nxt2 in zip([None] + words, words, words[1:] + [None], words[2:] + [None, None]):
+        depth += (word == "(") - (word == ")")
+        keyword = (word == "as" and not alias and prev not in ("select", "distinct", "all")
+                   and (prev in (")", "]", "''") or re.match(r"[\w$`]", prev)))
+        if alias and re.match(r"[\w$`]", word) and (
+                nxt in (None, ",", ")") or nxt in ("order", "sort", "distribute", "cluster") and nxt2 == "by"):
+            alias = False
+            continue
+        alias = keyword
+        if (word in MULTI_ROW or nxt == "(" and identifier(word) in GENERATORS
+                or not depth and (word == "|>" or word == "|" and nxt in PIPE_START)):
+            return False
+    return True
 
 
 def created(words):

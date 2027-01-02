@@ -8,12 +8,12 @@ import math
 import re
 import struct
 
-from extract import ANSI, identifier, tokens
+from extract import ANSI, identifier, single_row, tokens
 
 CLASSES = ("equal", "equivalent-error", "plan", "D8", "B-verified", "B-unverifiable", "error-class", "mismatch", "unsupported-type")
 REJECTION = re.compile(r"(?:U|D\d+)-[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
 SCALARS = {"void", "boolean", "tinyint", "smallint", "int", "bigint", "float", "double",
-           "string", "date", "timestamp", "timestamp_ntz"}
+           "string", "binary", "date", "timestamp", "timestamp_ntz"}
 YM_INTERVAL_TYPES = {
     "interval year",
     "interval month",
@@ -165,6 +165,14 @@ def type_supported(parsed):
     return False
 
 
+def has_scalar(parsed, scalar):
+    if parsed[0] == "scalar":
+        return parsed[1] == scalar
+    if parsed[0] == "struct":
+        return any(has_scalar(ft, scalar) for _, ft in parsed[1])
+    return any(has_scalar(p, scalar) for p in parsed[1:])
+
+
 def format_type(parsed):
     kind = parsed[0]
     if kind == "scalar":
@@ -242,6 +250,77 @@ def format_time_ns(nanos):
     return f"{base}.{frac}"
 
 
+def java_utf8(data):
+    """Port of JDK 17 String.decodeUTF8_UTF16 with replacement, i.e. new String(bytes, UTF_8).
+
+    HiveResult formats BinaryType through UTF8String.toString. Java's replacement
+    boundaries differ from Python's errors="replace" (surrogates, truncated tails).
+    """
+    out = []
+    i, n = 0, len(data)
+
+    def cont(j):
+        return j < n and data[j] & 0xC0 == 0x80
+
+    while i < n:
+        b1 = data[i]
+        i += 1
+        if b1 < 0x80:
+            out.append(chr(b1))
+        elif 0xC2 <= b1 <= 0xDF:
+            if i == n:
+                out.append("\ufffd")
+                break
+            if cont(i):
+                out.append(chr((b1 & 0x1F) << 6 | data[i] & 0x3F))
+                i += 1
+            else:
+                out.append("\ufffd")
+        elif 0xE0 <= b1 <= 0xEF:
+            if i + 1 < n:
+                bad2 = b1 == 0xE0 and data[i] & 0xE0 == 0x80 or not cont(i)
+                if bad2 or not cont(i + 1):
+                    out.append("\ufffd")
+                    i += 0 if bad2 else 1
+                else:
+                    cp = (b1 & 0x0F) << 12 | (data[i] & 0x3F) << 6 | data[i + 1] & 0x3F
+                    out.append("\ufffd" if 0xD800 <= cp <= 0xDFFF else chr(cp))
+                    i += 2
+                continue
+            out.append("\ufffd")
+            if i < n and (b1 == 0xE0 and data[i] & 0xE0 == 0x80 or not cont(i)):
+                continue
+            break
+        elif 0xF0 <= b1 <= 0xF7:
+            bad2 = i < n and (b1 > 0xF4 or b1 == 0xF0 and not 0x90 <= data[i] <= 0xBF
+                              or b1 == 0xF4 and data[i] & 0xF0 != 0x80 or not cont(i))
+            if i + 2 < n:
+                cp = ((b1 & 0x07) << 18 | (data[i] & 0x3F) << 12
+                      | (data[i + 1] & 0x3F) << 6 | data[i + 2] & 0x3F)
+                if cont(i) and cont(i + 1) and cont(i + 2) and 0x10000 <= cp <= 0x10FFFF:
+                    out.append(chr(cp))
+                    i += 3
+                else:
+                    out.append("\ufffd")
+                    i += 0 if bad2 else 1 if not cont(i + 1) else 2
+                continue
+            out.append("\ufffd")
+            if b1 > 0xF4 or bad2:
+                continue
+            i += 1
+            if i < n and not cont(i):
+                continue
+            break
+        else:
+            out.append("\ufffd")
+    return "".join(out)
+
+
+def java_order(text):
+    """Scala's String ordering compares UTF-16 code units, not code points."""
+    return text.encode("utf-16-be", "surrogatepass")
+
+
 def hive(value, typ, nested=False):
     """Format JSON values as in HiveResult.toHiveString, except floating point spelling."""
     if value is None:
@@ -264,13 +343,15 @@ def hive(value, typ, nested=False):
         if isinstance(value, dict) and "map" in value and len(value) == 1 and isinstance(value["map"], list):
             pairs = value["map"]
             entries = sorted(
-                f"{hive(k, k_parsed, True)}:{hive(v, v_parsed, True)}"
-                for k, v in pairs
+                (f"{hive(k, k_parsed, True)}:{hive(v, v_parsed, True)}"
+                 for k, v in pairs),
+                key=java_order,
             )
-        elif isinstance(value, dict):
+        elif isinstance(value, dict) and not has_scalar(k_parsed, "binary"):
             entries = sorted(
-                f"{hive_map_key(str(k), k_parsed)}:{hive(v, v_parsed, True)}"
-                for k, v in value.items()
+                (f"{hive_map_key(str(k), k_parsed)}:{hive(v, v_parsed, True)}"
+                 for k, v in value.items()),
+                key=java_order,
             )
         else:
             raise ValueError(f"expected map object, got {type(value).__name__}")
@@ -288,11 +369,40 @@ def hive(value, typ, nested=False):
         if not (isinstance(value, dict) and set(value.keys()) == {"time_ns"}):
             raise ValueError(f"expected time_ns observation, got {value!r}")
         return format_time_ns(value["time_ns"])
+    if scalar == "binary":
+        # Unquoted even when nested (HiveResult.toHiveStringDefault has no nested case).
+        if not (isinstance(value, dict) and set(value.keys()) == {"binary"} and isinstance(value["binary"], str)
+                and re.fullmatch(r"(?:[0-9a-fA-F]{2})*", value["binary"])):
+            raise ValueError(f"expected binary observation, got {value!r}")
+        return java_utf8(bytes.fromhex(value["binary"]))
     if scalar == "string" and nested:
         return '"' + value + '"'
     if scalar == "boolean":
         return "true" if value else "false"
     return str(value)
+
+
+def exact(value, typ):
+    """Typed identity for typed references: raw bytes for binary at any depth, not lossy text."""
+    parsed = parse_type(typ)
+    hive(value, parsed)  # Validates the observation shape.
+
+    def raw(v, p):
+        if v is None:
+            return None
+        if p[0] == "array":
+            return tuple(raw(x, p[1]) for x in v)
+        if p[0] == "struct":
+            return tuple(raw(x, ft) for (_, ft), x in zip(p[1], v))
+        if p[0] == "map":
+            if set(v) == {"map"} and isinstance(v["map"], list):
+                items = [(raw(k, p[1]), raw(x, p[2])) for k, x in v["map"]]
+            else:
+                items = [(hive_map_key(str(k), p[1]), raw(x, p[2])) for k, x in v.items()]
+            return tuple(sorted(items, key=repr))
+        return bytes.fromhex(v["binary"]) if p[1] == "binary" else hive(v, p, True)
+
+    return raw(value, parsed)
 
 
 def scalar_type(typ):
@@ -353,7 +463,8 @@ def null_literals(query, width):
              or len(item) == 3 and item[1] == "as")}
 
 
-def compare_rows(case, actual):
+def compare_rows(case, actual, typed=False):
+    """typed: the reference is a trusted observation (rows of values), not Hive text."""
     fields = actual["fields"]
     if not fields or any(len(f) != 3 or not isinstance(f[0], str) or not isinstance(f[1], str)
                          or type(f[2]) is not bool for f in fields):
@@ -370,17 +481,14 @@ def compare_rows(case, actual):
     # Only typed witnesses or explicit string literals can disambiguate
     # the unquoted HiveResult NULL token. Never stringify observed nulls.
     strings = null_literals(case["query"], len(fields))
-    expected = []
-    for row in case["expected"]["rows"]:
-        if isinstance(row, list):
-            values = row  # Typed reference, including literal strings and SQL nulls.
-            expected.append(tuple(cell(v, t) for v, t in zip(values, types, strict=True)))
-            continue
-        values = row.split("\t") if len(types) > 1 else [row]
-        if len(values) != len(types):
-            return "unsupported-type"
-        expected.append(tuple(None if v == "NULL" and i not in strings else cell(v, t, True)
-                              for i, (v, t) in enumerate(zip(values, types))))
+    binary = {i for i, t in enumerate(types) if has_scalar(parse_type(t), "binary")}
+    rows = case["expected"]["rows"]
+    if any(isinstance(row, list) != typed for row in rows):
+        raise ValueError("reference rows do not match the typed flag")
+
+    def value(i, v):
+        return exact(v, types[i]) if typed and i in binary else cell(v, types[i])
+
     observed = []
     for row in actual["rows"]:
         if not isinstance(row, list) or len(row) != len(fields):
@@ -388,11 +496,32 @@ def compare_rows(case, actual):
         if any(v is None and not field[2] for v, field in zip(row, fields)):
             return "mismatch"
         try:
-            observed.append(tuple(cell(v, t) for v, t in zip(row, types)))
+            observed.append(tuple(value(i, v) for i, v in enumerate(row)))
         except ValueError as e:
             if "struct width mismatch" in str(e):
                 return "mismatch"
             raise
+    if binary and not typed:
+        # Hive text renders binary raw, so an LF inside a value is a row boundary and an
+        # empty value is indistinguishable from no row. Nested binary is also unquoted:
+        # [a,b] may be one value or two. Only a single-row SELECT of scalar binary has an
+        # unambiguous text, and then any other observed row count is wrong.
+        if any(parse_type(types[i])[0] != "scalar" for i in binary) or not single_row(case["query"]):
+            return "unsupported-type"
+        if len(observed) != 1:
+            return "mismatch"
+        rows = ["\n".join(rows)]  # Rejoin lines the extractor split when binary is not last.
+
+    expected = []
+    for row in rows:
+        if typed:  # Typed reference, including literal strings and SQL nulls.
+            expected.append(tuple(value(i, v) for i, (v, _) in enumerate(zip(row, types, strict=True))))
+            continue
+        values = row.split("\t") if len(types) > 1 else [row]
+        if len(values) != len(types):
+            return "unsupported-type"
+        expected.append(tuple(None if v == "NULL" and i not in strings else cell(v, t, True)
+                              for i, (v, t) in enumerate(zip(values, types))))
     keys = order_keys(case["query"], fields)
     same = Counter(expected) == Counter(observed)
     if keys:
@@ -401,7 +530,34 @@ def compare_rows(case, actual):
         same = same and sequence(expected) == sequence(observed)
     elif keys is not None:
         same = expected == observed
-    return "equal" if same else "mismatch"
+    if typed or not binary:
+        return "equal" if same else "mismatch"
+    return binary_text_verdict(rows[0], types, binary, observed[0], same)
+
+
+JAVA_SPACE = " \t\n\x0b\f\r"  # java.util.regex \s
+
+
+def binary_text_verdict(fixture, types, binary, row, same):
+    """Hive text of the one row of a scalar SELECT, binary decoded by new String(bytes, UTF_8).
+
+    The text cannot pin bytes when SQLQueryTestHelper.normalizeTestResults stripped
+    trailing \\s from the output, or when U+FFFD stands for any invalid sequence (or a
+    literal EF BF BD). A provable text difference is a mismatch, never a refusal.
+    """
+    last = len(types) - 1
+    stripped = last in binary and isinstance(row[last], str) and row[last] != row[last].rstrip(JAVA_SPACE)
+    if same:
+        replaced = any(isinstance(row[i], str) and "\ufffd" in row[i] for i in binary)
+        return "unsupported-type" if stripped or replaced else "equal"
+    if not stripped:
+        return "mismatch"
+    if any(has_scalar(parse_type(t), s) for t in types for s in ("float", "double")):
+        # ponytail: no exact float spelling to render, so refuse instead of guessing.
+        # No manifest case reaches this; compare stripped cells if one ever does.
+        return "unsupported-type"
+    text = "\t".join("NULL" if v is None else v for v in row)
+    return "unsupported-type" if fixture == text.rstrip(JAVA_SPACE) else "mismatch"
 
 
 def ansi_off(cases):
@@ -490,7 +646,7 @@ def classify(case, actual, oracles, witness=None):
             and witness.get("query") == case["query"] and "rows" in witness):
         ref = {"expected": {"rows": witness["rows"]}, "fields": witness["fields"],
                "schema": witness["schema"], "query": case["query"]}
-        return ("B-verified" if compare_rows(ref, actual) == "equal" else "mismatch"), None
+        return ("B-verified" if compare_rows(ref, actual, typed=True) == "equal" else "mismatch"), None
     other = oracles.get(case["query"])
     if other and compare_rows(other, actual) == "mismatch":
         return "mismatch", None
