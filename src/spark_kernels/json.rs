@@ -45,7 +45,15 @@ use super::dt_format::{
     has_unsupported_dt_field, parse_date_with_compiled, parse_with_compiled_zoned,
     pattern_error_to_udf, pattern_has_era,
 };
+use super::interval::{
+    DayTimeField, IntervalParseErr, YearMonthField, cast_string_to_dt_interval,
+    cast_string_to_ym_interval, format_dt_ansi, format_ym_ansi,
+};
 use super::string::encode_base64_spark;
+use super::time::{
+    NANOS_PER_DAY, format_time_elems, format_time_nanos, parse_spark_time_str,
+    parse_time_with_pattern, time_pattern_supported, truncate_time_to_precision,
+};
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
 /// Jackson 2.21 `StreamReadConstraints` defaults used by Spark 4.3.0.
@@ -63,6 +71,8 @@ const MAX_SAFE_RECURSION_DEPTH: usize = 128;
 const DEFAULT_DATE_FORMAT: &str = "yyyy-MM-dd";
 const DEFAULT_TIMESTAMP_FORMAT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXXXX]";
 const DEFAULT_TIMESTAMP_NTZ_FORMAT: &str = "yyyy-MM-dd'T'HH:mm:ss[.SSS]";
+/// `TimeFormatter.defaultPattern`.
+const DEFAULT_TIME_FORMAT: &str = "HH:mm:ss";
 
 pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionError> {
     builder.register_scalar(Arc::new(SparkJsonArrayLengthUdf))?;
@@ -78,6 +88,7 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum JsonTypeNode {
     #[serde(rename = "n")]
     Null,
@@ -107,6 +118,28 @@ pub enum JsonTypeNode {
     Timestamp,
     #[serde(rename = "tn")]
     TimestampNtz,
+    /// `TIME(p)`: nanoseconds of day.
+    #[serde(rename = "tm")]
+    Time {
+        #[serde(rename = "p")]
+        precision: u8,
+    },
+    /// ANSI year-month interval: months, with `YearMonthField` codes for its qualifier.
+    #[serde(rename = "ym")]
+    YearMonthInterval {
+        #[serde(rename = "s")]
+        start: u8,
+        #[serde(rename = "e")]
+        end: u8,
+    },
+    /// ANSI day-time interval: microseconds, with `DayTimeField` codes for its qualifier.
+    #[serde(rename = "dt")]
+    DayTimeInterval {
+        #[serde(rename = "s")]
+        start: u8,
+        #[serde(rename = "e")]
+        end: u8,
+    },
     #[serde(rename = "a")]
     Array(Box<JsonTypeNode>),
     #[serde(rename = "m")]
@@ -125,6 +158,17 @@ impl JsonTypeNode {
                 if *p == 0 || *p > 38 || *s < 0 || i16::from(*s) > i16::from(*p) {
                     return Err(format!("invalid decimal precision/scale ({p}, {s})"));
                 }
+            }
+            Self::Time { precision } => {
+                if *precision > 9 {
+                    return Err(format!("invalid TIME precision {precision}"));
+                }
+            }
+            Self::YearMonthInterval { start, end } => {
+                ym_fields(*start, *end)?;
+            }
+            Self::DayTimeInterval { start, end } => {
+                dt_fields(*start, *end)?;
             }
             Self::Array(e) => e.validate(depth + 1, require_string_map_keys)?,
             Self::Map(k, v) => {
@@ -164,11 +208,48 @@ impl JsonTypeNode {
     }
 }
 
+/// Decodes a `to_json` or `from_json` payload. The schema nodes with named fields (`tm`, `ym`
+/// and `dt`) travel as objects; serde alone would also take their fields as a positional array.
+fn decode_payload<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    fn named_nodes_are_objects(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(items) => items.iter().all(named_nodes_are_objects),
+            // Field names sit in arrays, so every object key in a schema tree is a node tag.
+            serde_json::Value::Object(members) => members.iter().all(|(tag, inner)| {
+                !(matches!(tag.as_str(), "tm" | "ym" | "dt") && inner.is_array())
+                    && named_nodes_are_objects(inner)
+            }),
+            _ => true,
+        }
+    }
+    if !named_nodes_are_objects(&serde_json::from_slice(bytes)?) {
+        return Err(serde::de::Error::custom("schema node fields written as an array"));
+    }
+    serde_json::from_slice(bytes)
+}
+
+/// The three year-month qualifiers: `YEAR`, `MONTH`, `YEAR TO MONTH`.
+fn ym_fields(start: u8, end: u8) -> Result<(YearMonthField, YearMonthField), String> {
+    match (YearMonthField::from_u8(start), YearMonthField::from_u8(end)) {
+        (Some(s), Some(e)) if s <= e => Ok((s, e)),
+        _ => Err(format!("invalid year-month interval fields ({start}, {end})")),
+    }
+}
+
+/// The ten day-time qualifiers: every `start TO end` with `start <= end`.
+fn dt_fields(start: u8, end: u8) -> Result<(DayTimeField, DayTimeField), String> {
+    match (DayTimeField::from_u8(start), DayTimeField::from_u8(end)) {
+        (Some(s), Some(e)) if s <= e => Ok((s, e)),
+        _ => Err(format!("invalid day-time interval fields ({start}, {end})")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Parameterized Jackson-compatible streaming JSON scanner
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JsonScannerOpts {
     #[serde(default = "default_true", rename = "sq")]
     pub allow_single_quotes: bool,
@@ -1370,6 +1451,23 @@ fn catalyst_key_to_string(
         (JsonTypeNode::Timestamp | JsonTypeNode::TimestampNtz, VariantRef::TimestampMicros(us)) => {
             let _ = write!(out, "{us}");
         }
+        // Nanoseconds, months and microseconds: the Catalyst value, whatever `timeFormat`
+        // says, under the range checks of the same types written as values.
+        (JsonTypeNode::Time { .. }, VariantRef::Int(nanos)) => {
+            if !(0..NANOS_PER_DAY).contains(&nanos) {
+                return Err(json_value_refusal("TIME value outside the day range"));
+            }
+            let _ = write!(out, "{nanos}");
+        }
+        (JsonTypeNode::YearMonthInterval { .. }, VariantRef::Int(months)) => {
+            let months = i32::try_from(months).map_err(|_| {
+                UdfFatalError::ContractViolation("to_json year-month interval out of range".into())
+            })?;
+            let _ = write!(out, "{months}");
+        }
+        (JsonTypeNode::DayTimeInterval { .. }, VariantRef::Int(micros)) => {
+            let _ = write!(out, "{micros}");
+        }
         (JsonTypeNode::Struct(fields), VariantRef::Array(arr)) => {
             out.push('[');
             for (idx, (_, fty)) in fields.iter().enumerate() {
@@ -1472,6 +1570,7 @@ fn json_value_refusal(msg: &str) -> UdfError {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToJsonPayload {
     #[serde(rename = "t")]
     pub ty: JsonTypeNode,
@@ -1485,7 +1584,6 @@ pub struct ToJsonPayload {
     pub timestamp_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "nf")]
     pub timestamp_ntz_format: Option<String>,
-    /// Only validated: no TIME value reaches this kernel.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mf")]
     pub time_format: Option<String>,
     #[serde(default, rename = "p")]
@@ -1499,7 +1597,7 @@ impl ToJsonPayload {
         serde_json::to_vec(self).map_err(|e| format!("serialize to_json payload: {e}"))
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid to_json payload: {e}"))
+        decode_payload(bytes).map_err(|e| format!("invalid to_json payload: {e}"))
     }
 }
 
@@ -1558,11 +1656,22 @@ fn compile_to_json_formatter(
     Ok(compiled)
 }
 
+/// `JacksonGenerator.timeFormatter`.
+enum TimeWriteFormat {
+    /// No `timeFormat`, or exactly `HH:mm:ss`: `FractionTimeFormatter`.
+    Fraction,
+    Pattern(CompiledPattern),
+    /// A pattern Java accepts but that names a field a TIME does not have. Spark fails on the
+    /// first TIME value with a raw `DateTimeException`, or prints an optional section short.
+    Unsupported,
+}
+
 struct ToJsonFormatters {
     zone: SparkZone,
     date: CompiledPattern,
     ts: CompiledPattern,
     ntz: CompiledPattern,
+    time: TimeWriteFormat,
 }
 
 /// JDK 17 `Double.toString` is not shortest-repr for subnormal doubles (`5e-323` prints as
@@ -1660,8 +1769,8 @@ struct SparkToJsonState {
 }
 
 impl SparkToJsonState {
-    /// `JSONOptions` (time zone) first, then the generator's timestamp, TIMESTAMP_NTZ and date
-    /// formatters, in Spark's construction order.
+    /// `JSONOptions` (time zone) first, then the generator's timestamp, TIMESTAMP_NTZ, date and
+    /// time formatters, in Spark's construction order.
     fn build_formatters(&self) -> Result<ToJsonFormatters, UdfError> {
         let cfg = &self.cfg;
         let zone = resolve_json_zone(&cfg.tz).ok_or_else(|| {
@@ -1679,17 +1788,25 @@ impl SparkToJsonState {
             cfg.date_format.as_deref().unwrap_or(DEFAULT_DATE_FORMAT),
             JsonFormatterKind::Date,
         )?;
-        // `TimeFormatter(pattern)` validates like the TIMESTAMP_NTZ formatter.
-        if let Some(pattern) = &cfg.time_format
-            && let Err(err) = compile_dt_pattern(pattern, false)
-        {
-            let err = match err {
-                PatternError::UnsupportedLength => err,
-                _ => PatternError::Unrecognized(pattern.clone()),
-            };
-            return Err(pattern_error_to_udf(&err).into());
-        }
-        Ok(ToJsonFormatters { zone, date, ts, ntz })
+        // `TimeFormatter(pattern, isParsing = false)` reports every pattern Java rejects as
+        // `INVALID_DATETIME_PATTERN.WITH_SUGGESTION`, even when no TIME value is written.
+        let time = match cfg.time_format.as_deref() {
+            None | Some(DEFAULT_TIME_FORMAT) => TimeWriteFormat::Fraction,
+            Some(pattern) => match compile_dt_pattern(pattern, false) {
+                Ok(compiled) if time_pattern_supported(&compiled) => {
+                    TimeWriteFormat::Pattern(compiled)
+                }
+                Ok(_) => TimeWriteFormat::Unsupported,
+                Err(PatternError::UnsupportedLength) => {
+                    return Err(pattern_error_to_udf(&PatternError::UnsupportedLength).into());
+                }
+                Err(_) => {
+                    let err = PatternError::Unrecognized(pattern.to_owned());
+                    return Err(pattern_error_to_udf(&err).into());
+                }
+            },
+        };
+        Ok(ToJsonFormatters { zone, date, ts, ntz, time })
     }
 
     fn formatters(&self) -> Result<&ToJsonFormatters, UdfError> {
@@ -1830,6 +1947,43 @@ impl SparkToJsonState {
                     &mut tmp,
                 );
                 write_json_escaped_str(&tmp, self.escape_non_ascii, out);
+            }
+            (JsonTypeNode::Time { .. }, VariantRef::Int(nanos)) => {
+                if !(0..NANOS_PER_DAY).contains(&nanos) {
+                    return Err(json_value_refusal("TIME value outside the day range"));
+                }
+                let mut tmp = String::with_capacity(32);
+                match &self.formatters()?.time {
+                    TimeWriteFormat::Fraction => tmp.push_str(&format_time_nanos(nanos)),
+                    TimeWriteFormat::Pattern(compiled) => {
+                        format_time_elems(&compiled.elems, nanos, &mut tmp);
+                    }
+                    TimeWriteFormat::Unsupported => {
+                        return Err(refusal_error(
+                            "U-datetime-pattern",
+                            "timeFormat with a field a TIME value does not have",
+                        )
+                        .into());
+                    }
+                }
+                write_json_escaped_str(&tmp, self.escape_non_ascii, out);
+            }
+            // `IntervalUtils.toYearMonthIntervalString` / `toDayTimeIntervalString` in ANSI
+            // style: the literal keeps the declared qualifier and the sign of the value.
+            (JsonTypeNode::YearMonthInterval { start, end }, VariantRef::Int(months)) => {
+                let (start, end) = ym_fields(*start, *end).map_err(UdfFatalError::ContractViolation)?;
+                let months = i32::try_from(months).map_err(|_| {
+                    UdfFatalError::ContractViolation("to_json year-month interval out of range".into())
+                })?;
+                out.push('"');
+                out.push_str(&format_ym_ansi(months, start, end));
+                out.push('"');
+            }
+            (JsonTypeNode::DayTimeInterval { start, end }, VariantRef::Int(micros)) => {
+                let (start, end) = dt_fields(*start, *end).map_err(UdfFatalError::ContractViolation)?;
+                out.push('"');
+                out.push_str(&format_dt_ansi(micros, start, end));
+                out.push('"');
             }
             (JsonTypeNode::Array(elem_ty), VariantRef::Array(arr)) => {
                 let len = arr.len();
@@ -1987,6 +2141,7 @@ impl UdfState for SparkToJsonState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FromJsonPayload {
     #[serde(rename = "s")]
     pub schema: JsonTypeNode,
@@ -1998,6 +2153,8 @@ pub struct FromJsonPayload {
     pub timestamp_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "nf")]
     pub timestamp_ntz_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "mf")]
+    pub time_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "cc")]
     pub corrupt_col: Option<String>,
     #[serde(default, rename = "o")]
@@ -2018,7 +2175,7 @@ impl FromJsonPayload {
         serde_json::to_vec(self).map_err(|e| format!("serialize from_json payload: {e}"))
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid from_json payload: {e}"))
+        decode_payload(bytes).map_err(|e| format!("invalid from_json payload: {e}"))
     }
 }
 
@@ -2157,6 +2314,56 @@ impl LazyParseFormatter {
                 Err(FieldParseErr::Fatal(pattern_error_to_udf(err).into()))
             }
             Err(_) => Err(FieldParseErr::ConversionFailed),
+        }
+    }
+}
+
+/// `JacksonParser.timeFormatter`, built when the first non-empty TIME string is read.
+struct LazyTimeParseFormatter {
+    pattern: Option<String>,
+    /// `Some(None)`: Java rejects the pattern, so every TIME string fails to convert.
+    compiled: Option<Option<CompiledPattern>>,
+}
+
+impl LazyTimeParseFormatter {
+    /// `Ok(None)` without a `timeFormat`: the string is read like `CAST(... AS TIME)`.
+    /// `TimeFormatter` raises no `SparkUpgradeException`, so a rejected pattern is an
+    /// ordinary field conversion failure.
+    fn get(&mut self) -> Result<Option<&CompiledPattern>, FieldParseErr> {
+        let Some(pattern) = &self.pattern else {
+            return Ok(None);
+        };
+        if self.compiled.is_none() {
+            // A parsing pattern with an `S` anywhere in it is built by Spark's
+            // `createBuilderWithVarLengthSecondFraction`, which splits the pattern on
+            // every `'` instead of reading quotes the way Java does (a trailing `''` is
+            // dropped, and an unclosed quote can be accepted) and matches the pieces with
+            // a regex that stops at a line break. Neither is modeled, so this is checked
+            // before the pattern is compiled the way Java reads it.
+            if pattern.contains('S') && pattern.contains(['\'', '\n', '\r']) {
+                return Err(FieldParseErr::Fatal(
+                    refusal_error(
+                        "U-datetime-pattern",
+                        "timeFormat with a fraction field and a quote or line break",
+                    )
+                    .into(),
+                ));
+            }
+            self.compiled = Some(match compile_dt_pattern(pattern, true) {
+                Ok(compiled) if time_pattern_supported(&compiled) => Some(compiled),
+                // Java parses a TIME out of a pattern with date or zone fields as well.
+                Ok(_) | Err(PatternError::UnsupportedLength) => {
+                    return Err(FieldParseErr::Fatal(
+                        refusal_error("U-datetime-pattern", "unsupported timeFormat pattern")
+                            .into(),
+                    ));
+                }
+                Err(_) => None,
+            });
+        }
+        match self.compiled.as_ref() {
+            Some(Some(compiled)) => Ok(Some(compiled)),
+            _ => Err(FieldParseErr::ConversionFailed),
         }
     }
 }
@@ -2304,6 +2511,10 @@ impl BoundUdf for SparkFromJsonBound {
             date_fmt: LazyParseFormatter::new(self.cfg.date_format.clone(), false),
             ts_fmt: LazyParseFormatter::new(self.cfg.timestamp_format.clone(), false),
             ntz_fmt: LazyParseFormatter::new(self.cfg.timestamp_ntz_format.clone(), true),
+            time_fmt: LazyTimeParseFormatter {
+                pattern: self.cfg.time_format.clone(),
+                compiled: None,
+            },
             map_struct_checked: false,
             budget: 0,
             batch_budget: 0,
@@ -2322,6 +2533,7 @@ struct SparkFromJsonState {
     date_fmt: LazyParseFormatter,
     ts_fmt: LazyParseFormatter,
     ntz_fmt: LazyParseFormatter,
+    time_fmt: LazyTimeParseFormatter,
     map_struct_checked: bool,
     /// Bytes the current row may still allocate for parsed values.
     budget: usize,
@@ -2457,12 +2669,27 @@ impl SparkFromJsonState {
     }
 
     fn read_text(&mut self, sc: &mut JsonScanner<'_>) -> Result<String, FieldParseErr> {
+        // Whatever an earlier token left behind says nothing about this string.
+        sc.lone_surrogate = false;
         self.check_string_token(sc)?;
         let mut s = String::new();
         if !sc.parse_string(Some(&mut s), None) {
             return Err(self.scan_err(sc));
         }
         Ok(s)
+    }
+
+    /// Java keeps an unpaired surrogate escape as its own UTF-16 unit, which no pattern
+    /// literal matches; the text `read_text` decoded holds a `?` in its place, which a
+    /// literal `?` would match. Checked once a `dateFormat`, `timestampFormat`,
+    /// `timestampNTZFormat` or `timeFormat` pattern is about to parse that text.
+    fn check_pattern_text(sc: &JsonScanner<'_>) -> Result<(), FieldParseErr> {
+        if sc.lone_surrogate {
+            return Err(FieldParseErr::Fatal(json_value_refusal(
+                "unpaired UTF-16 surrogate escape in a string read with a datetime pattern",
+            )));
+        }
+        Ok(())
     }
 
     /// Spark's bad-record row: every field NULL except the corrupt-record column.
@@ -2809,6 +3036,56 @@ impl SparkFromJsonState {
         }
     }
 
+    /// `Cast(Literal(text), intervalType)`. A string Spark's cast rejects is an ordinary
+    /// conversion failure. Two shapes are refused instead, because Spark's cast accepts them
+    /// by accident:
+    /// - a `|` in a sign position, which the `[+|-]` class of Spark's patterns reads as a plus
+    ///   sign; a `|` anywhere else fails to match in Spark as well;
+    /// - a single-field value whose unchecked multiplication wraps, which `wraps` reports for
+    ///   a string the native cast rejected as out of range.
+    fn cast_interval<T>(
+        s: &str,
+        cast: impl Fn(&str) -> Result<T, IntervalParseErr>,
+        wraps: impl Fn(&str) -> bool,
+    ) -> Result<T, FieldParseErr> {
+        let refusal = || {
+            FieldParseErr::Fatal(json_value_refusal(
+                "interval string outside the verified cast rules",
+            ))
+        };
+        let err = match cast(s) {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        // What Spark reads: only a `|` standing where a sign may stand survives as a `+`.
+        let (text, err) = if s.contains('|') {
+            let text = s.replace('|', "+");
+            match cast(&text) {
+                Ok(_) => return Err(refusal()),
+                Err(err) => (text, err),
+            }
+        } else {
+            (s.to_owned(), err)
+        };
+        let out_of_range = matches!(
+            err,
+            IntervalParseErr::SparkIllegalArgument {
+                condition: "INVALID_INTERVAL_FORMAT.INTERVAL_PARSING",
+                ..
+            }
+        );
+        Err(if out_of_range && wraps(&text) { refusal() } else { FieldParseErr::ConversionFailed })
+    }
+
+    /// `INTERVAL YEAR` runs `Math.toIntExact(value.toLong * MONTHS_PER_YEAR)`: the product
+    /// wraps before it is range-checked, so a value past `Long.MaxValue / 12` can come out as
+    /// a small interval. `INTERVAL MONTH` has no multiplication. `text` has passed the shape
+    /// check of a single-field value, so its digits are the value.
+    fn year_months_wrap(text: &str) -> bool {
+        let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+        digits.parse::<i64>().is_ok_and(|years| years.checked_mul(12).is_none())
+    }
+
     /// `JacksonParser.makeConverter`. `Err(ConversionFailed)` means the scanner stands right
     /// after the complete offending value.
     fn parse_value(
@@ -2981,11 +3258,16 @@ impl SparkFromJsonState {
                     return Err(FAIL);
                 }
                 let days = match self.date_fmt.get()? {
-                    Some(compiled) => match parse_date_with_compiled(&s, compiled) {
-                        Ok(days) => days,
-                        Err(ParseDtErr::YearTooWide) => return Err(Self::wide_year_refusal()),
-                        Err(_) => return Err(FAIL),
-                    },
+                    Some(compiled) => {
+                        Self::check_pattern_text(sc)?;
+                        match parse_date_with_compiled(&s, compiled) {
+                            Ok(days) => days,
+                            Err(ParseDtErr::YearTooWide) => {
+                                return Err(Self::wide_year_refusal());
+                            }
+                            Err(_) => return Err(FAIL),
+                        }
+                    }
                     None => Self::parse_default_date(&s)?,
                 };
                 ParsedVal::Date32(days)
@@ -2998,6 +3280,7 @@ impl SparkFromJsonState {
                     }
                     match self.ts_fmt.get()? {
                         Some(compiled) => {
+                            Self::check_pattern_text(sc)?;
                             match parse_with_compiled_zoned(&s, compiled, self.zone, true) {
                                 Ok((us, _, _)) => us,
                                 Err(ParseDtErr::ZoneHorizon) => {
@@ -3042,6 +3325,7 @@ impl SparkFromJsonState {
                 // zone is rejected, while an optional zone section may simply stay unused.
                 let us = match self.ntz_fmt.get()? {
                     Some(compiled) => {
+                        Self::check_pattern_text(sc)?;
                         match parse_with_compiled_zoned(&s, compiled, SparkZone::Fixed(0), false) {
                             Ok((us, _, false)) => us,
                             Err(ParseDtErr::YearTooWide) => return Err(Self::wide_year_refusal()),
@@ -3051,6 +3335,72 @@ impl SparkFromJsonState {
                     None => parse_spark_timestamp_ntz_str_without_zone(&s).ok_or(FAIL)?,
                 };
                 ParsedVal::TimestampMicros(us)
+            }
+            JsonTypeNode::Time { precision } => {
+                if !Self::at_string(sc) {
+                    return Err(self.mismatch(sc, depth));
+                }
+                let s = self.read_text(sc)?;
+                if s.is_empty() {
+                    return Err(FAIL);
+                }
+                let nanos = match self.time_fmt.get()? {
+                    Some(compiled) => {
+                        Self::check_pattern_text(sc)?;
+                        parse_time_with_pattern(&s, compiled)
+                    }
+                    None => parse_spark_time_str(&s),
+                }
+                .ok_or(FAIL)?;
+                // Spark stores the digits past the declared precision as they were read.
+                if nanos != truncate_time_to_precision(nanos, *precision) {
+                    return Err(FieldParseErr::Fatal(json_value_refusal(
+                        "TIME string with non-zero fractional digits beyond its declared precision",
+                    )));
+                }
+                ParsedVal::Int(nanos)
+            }
+            // `Cast(Literal(text), intervalType)`: a bare value or a whole ANSI literal.
+            JsonTypeNode::YearMonthInterval { start, end } => {
+                if !Self::at_string(sc) {
+                    return Err(self.mismatch(sc, depth));
+                }
+                let s = self.read_text(sc)?;
+                let (start, end) = ym_fields(*start, *end).map_err(|e| {
+                    FieldParseErr::Fatal(UdfFatalError::ContractViolation(e).into())
+                })?;
+                let months = Self::cast_interval(
+                    &s,
+                    |text| cast_string_to_ym_interval(text, start, end),
+                    |text| end == YearMonthField::Year && Self::year_months_wrap(text),
+                )?;
+                ParsedVal::Int(i64::from(months))
+            }
+            JsonTypeNode::DayTimeInterval { start, end } => {
+                if !Self::at_string(sc) {
+                    return Err(self.mismatch(sc, depth));
+                }
+                let s = self.read_text(sc)?;
+                let (start, end) = dt_fields(*start, *end).map_err(|e| {
+                    FieldParseErr::Fatal(UdfFatalError::ContractViolation(e).into())
+                })?;
+                // `DAY`, `HOUR` and `MINUTE` multiply their value unchecked; no other
+                // out-of-range failure exists for them.
+                let micros = Self::cast_interval(
+                    &s,
+                    |text| cast_string_to_dt_interval(text, start, end),
+                    |_| start == end && end != DayTimeField::Second,
+                )?;
+                // Spark's `parseSecondNano` drops the sign of a negative `SECOND` value
+                // below one second.
+                if (start, end) == (DayTimeField::Second, DayTimeField::Second)
+                    && (-999_999..0).contains(&micros)
+                {
+                    return Err(FieldParseErr::Fatal(json_value_refusal(
+                        "negative INTERVAL SECOND string below one second",
+                    )));
+                }
+                ParsedVal::Int(micros)
             }
             JsonTypeNode::Struct(fields) => {
                 if sc.peek() != Some(b'{') {

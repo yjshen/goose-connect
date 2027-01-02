@@ -6474,12 +6474,7 @@ impl PlanBuilder<'_> {
             Func::JsonObjectKeys => ("json_object_keys", Vec::new()),
             Func::Ascii => ("ascii", Vec::new()),
             Func::ToJson => {
-                let Some(ty) = crate::types::to_json_type_node(&args[0].ty) else {
-                    return Err(crate::reject::unsupported(
-                        "type",
-                        "unsupported type in to_json",
-                    ));
-                };
+                let ty = crate::types::to_json_type_node(&args[0].ty);
                 let opt = |key: &str| {
                     bound
                         .params
@@ -6516,12 +6511,7 @@ impl PlanBuilder<'_> {
                     .target
                     .as_ref()
                     .ok_or_else(|| Status::internal("from_json missing target schema"))?;
-                let Some(schema) = crate::types::to_json_type_node(target) else {
-                    return Err(crate::reject::unsupported(
-                        "type",
-                        "unsupported type in from_json schema",
-                    ));
-                };
+                let schema = crate::types::to_json_type_node(target);
                 let opt = |key: &str| {
                     bound
                         .params
@@ -6551,6 +6541,7 @@ impl PlanBuilder<'_> {
                     date_format: opt("df"),
                     timestamp_format: opt("tf"),
                     timestamp_ntz_format: opt("nf"),
+                    time_format: opt("mf"),
                     corrupt_col: Some(opt("cc").unwrap_or_else(|| "_corrupt_record".into())),
                     scanner,
                     now_micros: bound.ctx.now,

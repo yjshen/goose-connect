@@ -6210,7 +6210,7 @@ fn expand_to_json(
                 "dateformat" => params.options.push(("df".into(), v)),
                 "timestampformat" => params.options.push(("tf".into(), v)),
                 "timestampntzformat" => params.options.push(("nf".into(), v)),
-                // No TIME value is written, but Spark still builds the formatter.
+                // Spark builds the formatter even when no TIME value is written.
                 "timeformat" => params.options.push(("mf".into(), v)),
                 // An unknown zone is reported by the kernel on the first non-NULL row.
                 "timezone" => params.options.push(("tz".into(), v)),
@@ -6390,7 +6390,7 @@ fn expand_from_json(
                 "dateformat" => params.options.push(("df".into(), v)),
                 "timestampformat" => params.options.push(("tf".into(), v)),
                 "timestampntzformat" => params.options.push(("nf".into(), v)),
-                "timeformat" => {}
+                "timeformat" => params.options.push(("mf".into(), v)),
                 // An unknown zone is reported by the kernel on the first non-NULL row.
                 "timezone" => params.options.push(("tz".into(), v)),
                 "columnnameofcorruptrecord" => {
@@ -6455,9 +6455,6 @@ fn expand_from_json(
         params
             .options
             .push(("ct".into(), format!("\"{}\"", types::spark_sql_type(&cf.ty))));
-    }
-    if types::contains_temporal_foundation(&schema_ty) {
-        return Err(unsupported("type", "temporal type in from_json schema"));
     }
     params.target = Some(schema_ty);
     Func::FromJson.definition().bind_with(a, params, ctx)

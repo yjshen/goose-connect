@@ -24,6 +24,8 @@ mod interval_arith_tests;
 #[cfg(test)]
 mod interval_d1_tests;
 #[cfg(test)]
+mod json_temporal_tests;
+#[cfg(test)]
 mod json_window_tests;
 #[cfg(test)]
 mod temporal_wave0_tests;

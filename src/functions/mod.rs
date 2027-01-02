@@ -1947,8 +1947,8 @@ impl FuncDef {
 /// that takes or returns such a value is refused unless it is listed here, and the list names
 /// only what was checked against Spark 4.3.0: the constructors, the element, key and field
 /// accessors, the NULL tests, the conditionals (whose branches widen through `bind_cast`),
-/// comparison, and the two sorts. Anything else, including a function added later, fails
-/// closed.
+/// comparison, the two sorts, and `to_json` and `from_json`. Anything else, including a
+/// function added later, fails closed.
 ///
 /// `bind_checked` applies it to the arguments as they were written, constants included, so a
 /// binder that folds to a typed NULL before looking at its inputs cannot slip past, and
@@ -1994,6 +1994,10 @@ fn check_complex_temporal(
             | Func::MapSort
             // `bind_cast` admits only the proven complex casts before it gets here.
             | Func::Cast
+            // The JSON kernels write and read all three types; their own binders and
+            // kernels refuse the options and values that are not modeled.
+            | Func::ToJson
+            | Func::FromJson
     ) {
         return Ok(());
     }
@@ -5735,12 +5739,7 @@ fn bind_to_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<E
             ],
         ));
     }
-    if types::contains_temporal_foundation(&a[0].ty) {
-        return Err(unsupported("type", "temporal type inside to_json"));
-    }
-    let Some(node) = types::to_json_type_node(&a[0].ty) else {
-        return Err(unsupported("type", "unsupported type inside to_json"));
-    };
+    let node = types::to_json_type_node(&a[0].ty);
     if node.contains_unrenderable_map_key() {
         return Err(unsupported("type", "BINARY or MAP inside a to_json map key"));
     }
@@ -5762,12 +5761,9 @@ fn bind_from_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
             ],
         ));
     }
-    if types::contains_temporal_foundation(&target) {
-        return Err(unsupported("type", "temporal type inside from_json schema"));
-    }
-    if let Some(node) = types::to_json_type_node(&target) {
-        node.validate(0, true).map_err(|msg| unsupported("json-schema", msg))?;
-    }
+    types::to_json_type_node(&target)
+        .validate(0, true)
+        .map_err(|msg| unsupported("json-schema", msg))?;
     let out_ty = types::as_nullable(&target);
     if a[0].ty == T::Null {
         return Ok(Expr::null(out_ty));

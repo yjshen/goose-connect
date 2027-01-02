@@ -188,7 +188,7 @@ impl DistributedCluster {
     }
 }
 
-fn compile_sql(sql: &str, settings: &[(&str, &str)]) -> Result<CompiledPlan, tonic::Status> {
+pub(super) fn compile_sql(sql: &str, settings: &[(&str, &str)]) -> Result<CompiledPlan, tonic::Status> {
     let mut conf = crate::default_conf();
     for (k, v) in settings {
         conf.insert((*k).into(), (*v).into());
@@ -212,7 +212,7 @@ fn compile_sql(sql: &str, settings: &[(&str, &str)]) -> Result<CompiledPlan, ton
     compile_embedded(read, &cancelled)
 }
 
-fn run_embedded(
+pub(super) fn run_embedded(
     sql: &str,
     settings: &[(&str, &str)],
 ) -> Result<(CompiledPlan, Vec<RecordBatch>), String> {
@@ -234,7 +234,7 @@ fn run_embedded(
     Ok((compiled, decoded))
 }
 
-fn first_str(batches: &[RecordBatch], col: usize) -> Option<String> {
+pub(super) fn first_str(batches: &[RecordBatch], col: usize) -> Option<String> {
     let b = batches.iter().find(|b| b.num_rows() > 0)?;
     let arr = b.column(col);
     if arr.is_null(0) {
@@ -1116,17 +1116,8 @@ fn json_fail_closed_boundaries() {
             r#"SELECT from_json('{"a":1}', 'a INT', map('allowComments', 'false', 'ALLOWCOMMENTS', 'true', 'allowSingleQuotes', 'true', 'allowNumericLeadingZeros', 'true', 'allowUnquotedFieldNames', 'true'))"#,
             "U-json-option",
         ),
-        // INTERVAL and TIME values have no JSON rendering or parsing yet, in any position.
-        ("SELECT to_json(named_struct('i', interval '1' day + interval '2' hour))", "U-type"),
-        ("SELECT to_json(array(interval '1-2' year to month))", "U-type"),
-        ("SELECT to_json(map(time '01:02:03', 1))", "U-type"),
-        (
-            "SELECT to_json(named_struct('s', s)) FROM (SELECT sum(i) AS s FROM VALUES (interval '1' day), (interval '2' day) t(i))",
-            "U-type",
-        ),
-        (r#"SELECT from_json('{"i":"1"}', 'i INTERVAL DAY')"#, "U-type"),
-        (r#"SELECT from_json('{"k":"1"}', 'MAP<STRING, INTERVAL YEAR TO MONTH>')"#, "U-type"),
-        (r#"SELECT from_json('{"t":"12:13:14"}', 't TIME')"#, "U-type"),
+        // A calendar INTERVAL has no ANSI qualifier and stays unsupported.
+        (r#"SELECT from_json('{"i":"1"}', 'i INTERVAL')"#, "U-type"),
         // Java folds supplementary characters by code point; a cased one is not modeled.
         ("SELECT schema_of_json('[{\"\u{10400}\":1},{\"\u{10428}\":2}]')", "U-json-schema"),
         // Java reads a signed year of any width; the pattern engine stops at six digits.
@@ -1477,6 +1468,7 @@ fn json_and_ascii_restore_negative_tests() {
         date_format: None,
         timestamp_format: None,
         timestamp_ntz_format: None,
+        time_format: None,
         corrupt_col: Some("_corrupt_record".into()),
         scanner: JsonScannerOpts::spark_json_default(),
         now_micros: 0,
@@ -1750,8 +1742,10 @@ async fn json_ascii_mask_two_worker_distributed_parquet_parity() {
 // 4. Live side-by-side stock Apache Spark 4.3.0 parity suite
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn json_window_ascii_mask_live_pyspark_4_3_0_parity_e2e() {
+/// Runs every query on stock PySpark 4.3.0 and on this server and asserts that schemas, rows
+/// and structured errors are identical. Skipped without a PySpark interpreter unless
+/// `GOOSE_REQUIRE_PYSPARK=1`.
+pub(super) async fn assert_live_pyspark_parity(queries: &str) {
     use std::process::Command;
     use crate::pb::spark_connect_service_server::SparkConnectServiceServer;
 
@@ -1863,6 +1857,30 @@ finally:
     remote.stop()
 "#;
 
+    let output = Command::new(&python)
+        .env("TZ", "UTC")
+        .arg("-c")
+        .arg(script)
+        .arg(format!("sc://127.0.0.1:{}", addr.port()))
+        .arg(&golden_dir)
+        .arg(queries)
+        .output()
+        .expect("spawn python parity test");
+
+    let _ = tx.send(());
+    let _ = srv_handle.await;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "live PySpark 4.3.0 parity failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(stdout.contains("LIVE_PYSPARK_PARITY_OK"), "missing marker:\n{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_window_ascii_mask_live_pyspark_4_3_0_parity_e2e() {
     // One query per line; `@conf key=value` applies to both sessions from that line on.
     // Results over literals before year 1 are aliased: Goose names such literal columns
     // differently, which is outside what this test compares.
@@ -2301,27 +2319,7 @@ SELECT schema_of_json(IF((TIME '01:00:00' - INTERVAL '1' HOUR) IS NULL, '1', '2'
             "]".repeat(levels)
         ));
     }
-
-    let output = Command::new(&python)
-        .env("TZ", "UTC")
-        .arg("-c")
-        .arg(script)
-        .arg(format!("sc://127.0.0.1:{}", addr.port()))
-        .arg(&golden_dir)
-        .arg(&queries)
-        .output()
-        .expect("spawn python parity test");
-
-    let _ = tx.send(());
-    let _ = srv_handle.await;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "live PySpark 4.3.0 parity failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-    );
-    assert!(stdout.contains("LIVE_PYSPARK_PARITY_OK"), "missing marker:\n{stdout}");
+    assert_live_pyspark_parity(&queries).await;
 }
 
 #[test]

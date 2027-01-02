@@ -366,7 +366,6 @@ fn unproven_functions_over_nested_temporal_values_fail_closed() {
         "SELECT reverse(array(TIME'01:00:00'))",
         "SELECT try_element_at(array(TIME'01:00:00'), 1)",
         "SELECT greatest(array(INTERVAL '1' YEAR), array(INTERVAL '2' MONTH))",
-        "SELECT to_json(array(INTERVAL '1' YEAR))",
         "SELECT CAST(array(INTERVAL '1' YEAR) AS STRING)",
         "SELECT CAST(array(1) AS ARRAY<INTERVAL YEAR>)",
         "SELECT CAST(array('1') AS ARRAY<INTERVAL YEAR>)",

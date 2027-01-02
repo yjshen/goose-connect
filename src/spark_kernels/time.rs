@@ -727,7 +727,7 @@ pub fn parse_time_with_pattern(input: &str, compiled: &CompiledPattern) -> Optio
     resolve_parsed_time(f)
 }
 
-fn format_time_elems(elems: &[PatternElem], nanos: i64, buf: &mut String) {
+pub(super) fn format_time_elems(elems: &[PatternElem], nanos: i64, buf: &mut String) {
     let h = (nanos / NANOS_PER_HOUR) as u32;
     let rem = nanos % NANOS_PER_HOUR;
     let m = (rem / NANOS_PER_MINUTE) as u32;

@@ -131,10 +131,9 @@ pub fn contains_time(t: &T) -> bool {
 }
 
 /// Converts a Spark logical `DataType` into a compact `JsonTypeNode` for JSON UDF payloads.
-/// Returns `None` for temporal foundation types (`Time`, `YearMonthInterval`, `DayTimeInterval`).
-pub fn to_json_type_node(ty: &T) -> Option<crate::spark_kernels::JsonTypeNode> {
+pub fn to_json_type_node(ty: &T) -> crate::spark_kernels::JsonTypeNode {
     use crate::spark_kernels::JsonTypeNode as J;
-    Some(match ty {
+    match ty {
         T::Null => J::Null,
         T::Boolean => J::Boolean,
         T::Byte => J::Byte,
@@ -149,20 +148,19 @@ pub fn to_json_type_node(ty: &T) -> Option<crate::spark_kernels::JsonTypeNode> {
         T::Date => J::Date,
         T::Timestamp => J::Timestamp,
         T::TimestampNtz => J::TimestampNtz,
-        T::Array(e, _) => J::Array(Box::new(to_json_type_node(e)?)),
-        T::Map(k, v, _) => J::Map(
-            Box::new(to_json_type_node(k)?),
-            Box::new(to_json_type_node(v)?),
-        ),
-        T::Struct(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for f in fields {
-                out.push((f.name.clone(), to_json_type_node(&f.ty)?));
-            }
-            J::Struct(out)
+        T::Time(precision) => J::Time { precision: *precision },
+        T::YearMonthInterval(start, end) => {
+            J::YearMonthInterval { start: *start as u8, end: *end as u8 }
         }
-        T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Time(..) => return None,
-    })
+        T::DayTimeInterval(start, end) => J::DayTimeInterval { start: *start as u8, end: *end as u8 },
+        T::Array(e, _) => J::Array(Box::new(to_json_type_node(e))),
+        T::Map(k, v, _) => {
+            J::Map(Box::new(to_json_type_node(k)), Box::new(to_json_type_node(v)))
+        }
+        T::Struct(fields) => J::Struct(
+            fields.iter().map(|f| (f.name.clone(), to_json_type_node(&f.ty))).collect(),
+        ),
+    }
 }
 
 /// Decimal precision/scale an integral type converts to (Spark `DecimalType.forType`).

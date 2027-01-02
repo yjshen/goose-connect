@@ -99,7 +99,7 @@ impl DayTimeField {
     }
 }
 
-fn format_ym_ansi(months: i32, start: YearMonthField, end: YearMonthField) -> String {
+pub(super) fn format_ym_ansi(months: i32, start: YearMonthField, end: YearMonthField) -> String {
     let sign = if months < 0 { "-" } else { "" };
     let abs = months.unsigned_abs();
     match (start, end) {
