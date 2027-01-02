@@ -132,8 +132,15 @@ pub fn collect(plan: &Plan, conf: &HashMap<String, String>) -> Requests {
     ) {
         use crate::ir::Expr;
         match e {
-            Expr::Literal(_) | Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. } => {}
-            Expr::Alias { expr, .. } | Expr::MultiAlias { expr, .. } | Expr::Cast { expr, .. } => {
+            Expr::Literal(_)
+            | Expr::Interval(_)
+            | Expr::Column { .. }
+            | Expr::Star { .. }
+            | Expr::LambdaVar(_) => {}
+            Expr::Alias { expr, .. }
+            | Expr::MultiAlias { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Lambda { body: expr, .. } => {
                 collect_expr(expr, ctes, conf, requests);
             }
             Expr::Function { args, filter, .. } => {

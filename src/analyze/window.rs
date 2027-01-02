@@ -24,7 +24,10 @@ pub(super) fn contains(e: &E) -> bool {
         | E::Column { .. }
         | E::Star { .. }
         | E::ScalarSubquery(_)
-        | E::Exists { .. } => false,
+        | E::Exists { .. }
+        // A lambda body is not part of the SELECT's window scope.
+        | E::Lambda { .. }
+        | E::LambdaVar(_) => false,
     }
 }
 

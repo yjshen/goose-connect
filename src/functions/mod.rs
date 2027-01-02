@@ -189,6 +189,8 @@ pub enum Func {
     Second,
     TimeExtract,
     SubtractTimes,
+    /// A higher-order call that passed analysis; see `higher_order_placeholder`.
+    HigherOrder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,7 +387,8 @@ const fn scalar(
             | Func::Array
             | Func::Struct
             | Func::Map
-            | Func::ArraysZip => (arity, usize::MAX),
+            | Func::ArraysZip
+            | Func::HigherOrder => (arity, usize::MAX),
             Func::Round
             | Func::BRound
             | Func::Ceil
@@ -468,6 +471,7 @@ const fn scalar(
             }
             Func::Rand | Func::Randn => ConstSpec::Positions(&[(0, ConstRole::Seed(Need::SparkLiteral))]),
             Func::Cast | Func::FromJson => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
+            Func::HigherOrder => ConstSpec::TailFrom(0, ConstRole::TargetType),
             _ => ConstSpec::None,
         },
         input: match id {
@@ -671,6 +675,7 @@ const fn scalar(
             Func::ToJson => &["U-datetime-pattern", "U-json-value"],
             Func::FromJson => &["U-signed-zero", "U-datetime-pattern", "U-json-value"],
             Func::SchemaOfJson => &["U-json-schema"],
+            Func::HigherOrder => &["U-hof-eval"],
             _ => &[],
         },
         null_intolerant,
@@ -981,6 +986,7 @@ const TABLE: &[FuncDef] = {
         ),
         scalar(bind_arrays_zip, F::ArraysZip, "arrays_zip", 0, false, Always, Never, &[]),
         scalar(bind_map_sort, F::MapSort, "$map_sort", 1, true, Always, Never, &[]),
+        scalar(bind_higher_order, F::HigherOrder, "$higher_order", 0, false, Always, Bound, &[]),
         scalar(bind_now, F::CurrentTimestamp, "current_timestamp", 0, false, Always, Never, &[]),
         scalar(bind_now, F::CurrentDate, "current_date", 0, false, Always, Never, &[]),
         scalar(bind_bit_count, F::BitCount, "bit_count", 1, true, Always, Never, &[]),
@@ -2887,6 +2893,7 @@ pub fn lookup(name: &str) -> Result<FuncDef> {
                     | Func::ArrayStructExtract
                     | Func::SubtractTimes
                     | Func::TimeExtract
+                    | Func::HigherOrder
             )
     }) {
         return Ok(*def);
@@ -3109,6 +3116,7 @@ impl FuncDef {
                         | Func::SchemaOfJson
                         | Func::Cast
                         | Func::Hour
+                        | Func::HigherOrder
                 ))
             || params.eval_mode.is_some()
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
@@ -5936,6 +5944,21 @@ fn bind_from_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result
     d.finish(a, params, out_ty, true, ctx, Fn("spark_from_json", vec![Arg(0)]), true)
 }
 
+/// The typed result of a higher-order call that passed analysis. It keeps the collection
+/// arguments and the lambda bodies, so that it is as volatile and as fallible as they are
+/// and refers to the same columns. The analyzer refuses the query with `U-hof-eval`, and
+/// the body repeats that refusal should such a plan ever be lowered.
+pub(crate) fn higher_order_placeholder(ty: T, nullable: bool, inputs: Vec<Expr>, ctx: &Ctx) -> Result<Expr> {
+    let options = vec![("nullable".into(), nullable.to_string())];
+    Func::HigherOrder.definition().bind_with(inputs, Params { target: Some(ty), options, ..Params::default() }, ctx)
+}
+
+fn bind_higher_order(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let ty = params.target.clone().ok_or_else(|| Status::internal("higher-order call without a type"))?;
+    let nullable = params.options.iter().any(|(k, v)| k == "nullable" && v == "true");
+    d.finish(a, params, ty, nullable, ctx, rejection("U-hof-eval"), false)
+}
+
 fn bind_schema_of_json(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
     if a[0].ty != T::String {
         return Err(mismatch(d.name, &a[0], 0, "STRING"));
@@ -6876,14 +6899,14 @@ pub fn resolve_struct_field(fields: &[crate::ir::Field], name: &str) -> Result<u
         .collect();
     match matches.as_slice() {
         [idx] => Ok(*idx),
-        [] => Err(analysis(
+        [] => Err(plain_analysis(
             "FIELD_NOT_FOUND",
             [
                 format!("`{name}`"),
                 fields.iter().map(|f| format!("`{}`", f.name)).collect::<Vec<_>>().join(", "),
             ],
         )),
-        many => Err(analysis(
+        many => Err(plain_analysis(
             "AMBIGUOUS_REFERENCE_TO_FIELDS",
             [format!("`{name}`"), many.len().to_string()],
         )),
@@ -7319,6 +7342,9 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
             match a[1].ty {
                 T::Int | T::Long => {}
                 T::Byte | T::Short | T::Null => a[1] = cast(take(&mut a[1]), &T::Int, ctx)?,
+                // A field of an array that holds no struct (`a.f`, `getField`): Spark's
+                // mismatch prints the array, whose text is not known here.
+                T::String => return Err(unsupported("field-extract", "field of an array that holds no struct")),
                 _ => return Err(mismatch("[]", &a[1], 1, "INTEGRAL")),
             }
             let (nullable, params) = compute_array_extract_nullability(
@@ -7400,7 +7426,7 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
                         _ => None,
                     })
                     .unwrap_or_else(|| types::spark_sql_type(&a[1].ty));
-                return Err(analysis("INVALID_EXTRACT_FIELD_TYPE", [format!("\"{extraction}\"")]));
+                return Err(plain_analysis("INVALID_EXTRACT_FIELD_TYPE", [format!("\"{extraction}\"")]));
             };
             let field_name = field_name.clone();
             let ord = resolve_struct_field(&fields, &field_name)?;
@@ -7415,7 +7441,7 @@ fn bind_subscript(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> Re
         }
         // Spark `ExtractValue.applyOrNull` resolves any NullType base to Literal(null, NullType).
         T::Null => Ok(Expr::null(T::Null)),
-        other => Err(analysis(
+        other => Err(plain_analysis(
             "INVALID_EXTRACT_BASE_FIELD_TYPE",
             ["\"\"".into(), format!("\"{}\"", types::spark_sql_type(&other))],
         )),

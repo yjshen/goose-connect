@@ -361,7 +361,7 @@ class Gate(unittest.TestCase):
     def test_runner_includes_standalone_probes_by_default_and_by_name(self):
         reference = diff["read"](Path(__file__).with_name("snapshots") / "local1.jsonl")
         standalone = probes.REASONS.keys() | probes.CONTROLS.keys()
-        self.assertEqual(len(standalone), 60)
+        self.assertEqual(len(standalone), 61)
         self.assertEqual(probes.REASONS["c_probe_agg_filter"], "U-agg-filter")
         self.assertNotIn("c_probe_source_root", standalone)
         with TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):

@@ -491,6 +491,81 @@ impl Drop for LitPrefixGuard {
     }
 }
 
+/// Whether the tokens after `EXISTS (`, from non-whitespace position `start`, begin a query
+/// rather than the argument list of the `exists` function.
+fn exists_query(tokens: &[sqlparser::tokenizer::TokenWithSpan], non_ws: &[usize], start: usize) -> bool {
+    use sqlparser::keywords::Keyword as K;
+    let tok = |k: usize| non_ws.get(k).map(|&j| &tokens[j].token);
+    let mut k = start;
+    while tok(k) == Some(&Token::LParen) {
+        k += 1;
+    }
+    match tok(k) {
+        Some(Token::Word(w))
+            if w.quote_style.is_none()
+                && matches!(w.keyword, K::SELECT | K::WITH | K::VALUES | K::FROM | K::TABLE) => {}
+        // An unterminated input is left to the parser.
+        None => return true,
+        Some(_) => return false,
+    }
+    if k == start {
+        return true;
+    }
+    // `((SELECT ...) ...`: a parenthesized query, unless a `,` after its closing parenthesis
+    // makes it the first argument, a scalar subquery.
+    let mut depth = 0usize;
+    for j in start.. {
+        match tok(j) {
+            Some(Token::LParen) => depth += 1,
+            Some(Token::RParen) => {
+                depth -= 1;
+                if depth == 0 {
+                    return tok(j + 1) != Some(&Token::Comma);
+                }
+            }
+            None => break,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether the `ALL` at non-whitespace position `m`, inside the body of a lambda whose
+/// parameter is named `all`, is still Spark's quantifier: after a set operator, `SELECT` or
+/// `LIKE`, and in `f(ALL expr)`, where Spark's grammar prefers the quantifier whenever an
+/// expression can follow.
+fn all_quantifier(tokens: &[sqlparser::tokenizer::TokenWithSpan], non_ws: &[usize], m: usize) -> bool {
+    use sqlparser::keywords::Keyword as K;
+    let tok = |k: Option<usize>| k.and_then(|k| non_ws.get(k)).map(|&j| &tokens[j].token);
+    let keyword = |t: Option<&Token>| match t {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.keyword),
+        _ => None,
+    };
+    let (before, opener) = (tok(m.checked_sub(1)), tok(m.checked_sub(2)));
+    if matches!(
+        keyword(before),
+        Some(K::UNION | K::INTERSECT | K::EXCEPT | K::MINUS | K::SELECT | K::LIKE | K::ILIKE)
+    ) {
+        return true;
+    }
+    let call = before == Some(&Token::LParen)
+        && matches!(opener, Some(Token::Word(_)))
+        && !matches!(keyword(opener), Some(K::IN | K::AND | K::OR | K::NOT | K::WHEN | K::THEN | K::ELSE));
+    let next = tok(Some(m + 1));
+    let continues_name = match next {
+        None => true,
+        Some(Token::Word(_)) => matches!(
+            keyword(next),
+            Some(K::IS | K::AND | K::OR | K::IN | K::LIKE | K::ILIKE | K::RLIKE | K::REGEXP | K::BETWEEN | K::DIV)
+        ),
+        Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)) => false,
+        Some(Token::LParen | Token::Minus | Token::Plus | Token::Tilde | Token::ExclamationMark) => false,
+        // Any other punctuation is an operator or delimiter after a name.
+        Some(_) => true,
+    };
+    call && !continues_name
+}
+
 fn is_interval_multi_unit(tok: &Token) -> Option<&str> {
     let Token::Word(w) = tok else { return None };
     if w.quote_style.is_some() {
@@ -1208,6 +1283,53 @@ fn spark_parser(
             w.keyword = K::NoKeyword;
         }
     }
+    let word = |t: &Token, k: K| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.keyword == k);
+    let unkeyword = |t: &mut Token, quote: Option<char>| {
+        if let Token::Word(w) = t {
+            w.quote_style = quote;
+            w.keyword = K::NoKeyword;
+        }
+    };
+    let at = |tokens: &[sqlparser::tokenizer::TokenWithSpan], k: usize| non_ws.get(k).map(|&j| tokens[j].token.clone());
+    for (n, &i) in non_ws.iter().enumerate() {
+        // `exists(array, x -> ...)` is a function call unless the parentheses hold a query.
+        if word(&tokens[i].token, K::EXISTS)
+            && at(&tokens, n + 1) == Some(Token::LParen)
+            && !exists_query(&tokens, &non_ws, n + 2)
+        {
+            unkeyword(&mut tokens[i].token, None);
+        }
+        // `all -> all * all`: a lambda parameter named `all` is an identifier throughout
+        // the lambda, which ends at the first `,` or `)` outside its own parentheses.
+        if tokens[i].token != Token::Arrow || n == 0 {
+            continue;
+        }
+        let mut first = n - 1;
+        if at(&tokens, first) == Some(Token::RParen) {
+            while first > 0 && at(&tokens, first) != Some(Token::LParen) {
+                first -= 1;
+            }
+        }
+        if !non_ws[first..n].iter().any(|&j| word(&tokens[j].token, K::ALL)) {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (m, &j) in non_ws.iter().enumerate().skip(first) {
+            let body = j > i;
+            match &tokens[j].token {
+                Token::LParen | Token::LBracket if body => depth += 1,
+                Token::Comma if body && depth == 0 => break,
+                Token::RParen | Token::RBracket if body => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => break,
+                },
+                t if word(t, K::ALL) && !(body && all_quantifier(&tokens, &non_ws, m)) => {
+                    unkeyword(&mut tokens[j].token, Some('`'));
+                }
+                _ => {}
+            }
+        }
+    }
     let (tokens, colon_to_follows) = rewrite_interval_tokens(normalized, tokens, lit_prefix)?;
     Ok((Parser::new(&Spark).with_tokens_with_locations(tokens), colon_to_follows))
 }
@@ -1673,8 +1795,58 @@ fn alias(input: Plan, a: &sql::TableAlias) -> Result<Plan, Status> {
 
 // --- expressions ---------------------------------------------------------------------
 
+// The lambda function whose body the expression being converted belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Body {
+    None,
+    /// An expression string in a Connect lambda: its names are columns.
+    Connect,
+    Sql,
+}
+
+thread_local! {
+    static LAMBDA_BODY: std::cell::Cell<Body> = const { std::cell::Cell::new(Body::None) };
+}
+
+// Restores the flag when the body is done, including on unwind.
+struct LambdaBodyGuard(Body);
+
+impl LambdaBodyGuard {
+    fn enter(body: Body) -> Self {
+        Self(LAMBDA_BODY.replace(body))
+    }
+}
+
+/// An expression string inside the body of a Connect lambda function.
+pub fn parse_expr_in_lambda(sql: &str) -> Result<Expr, Status> {
+    let _scope = LambdaBodyGuard::enter(Body::Connect);
+    parse_expr(sql)
+}
+
+impl Drop for LambdaBodyGuard {
+    fn drop(&mut self) {
+        LAMBDA_BODY.set(self.0);
+    }
+}
+
+// An operator or accessor chain is parsed and converted iteratively, but the analyzer
+// walks a lambda body recursively: there each link counts as a level of nesting.
+// Returns the depth of the innermost link, which every operand is converted below, so
+// that parentheses around a part of the chain do not start the count again.
+fn chain_in_lambda(depth: usize, links: usize) -> Result<usize, Status> {
+    if LAMBDA_BODY.get() == Body::None {
+        return Ok(depth);
+    }
+    if depth + links >= 64 {
+        return Err(syntax("expression nesting limit exceeded"));
+    }
+    Ok(depth + links)
+}
+
+// Like Spark's `AstBuilder`, every name inside a lambda body is a potential lambda
+// variable; the binder falls back to a column when no parameter matches.
 fn column(name: Vec<String>) -> Expr {
-    Expr::Column { name, plan_id: None }
+    if LAMBDA_BODY.get() == Body::Sql { Expr::LambdaVar(name) } else { Expr::Column { name, plan_id: None } }
 }
 
 fn star(target: Option<&sql::ObjectName>) -> Result<Expr, Status> {
@@ -1922,6 +2094,8 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
         E::Nested(inner) => expr(inner)?,
         E::Array(a) => call("array", a.elem.iter().map(expr).collect::<Result<_, _>>()?),
         E::CompoundFieldAccess { root, access_chain } => {
+            let depth = chain_in_lambda(depth, access_chain.len())?;
+            let expr = |e: &sql::Expr| expr_at(e, depth + 1, windows);
             let mut value = expr(root)?;
             for access in access_chain {
                 match access {
@@ -1944,6 +2118,8 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 tail.push((binary(op)?, right));
                 head = left;
             }
+            let depth = chain_in_lambda(depth, tail.len())?;
+            let expr = |e: &sql::Expr| expr_at(e, depth + 1, windows);
             // Spark's valueExpression includes comparisons. sqlparser
             // puts them outside BETWEEN at equal precedence. Regroup only
             // the unparenthesized head, never across a Boolean connective.
@@ -2179,6 +2355,22 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 }
             }
             call("struct", args)
+        }
+        E::Lambda(l) => {
+            // Spark writes one parameter bare and two or more in parentheses.
+            let bare = matches!(l.params, sql::OneOrManyWithParens::One(_));
+            if l.syntax != sql::LambdaSyntax::Arrow
+                || bare != (l.params.len() == 1)
+                || l.params.iter().any(|p| p.data_type.is_some())
+            {
+                return Err(syntax("unsupported lambda function syntax"));
+            }
+            let _scope = LambdaBodyGuard::enter(Body::Sql);
+            Expr::Lambda {
+                connect: false,
+                params: l.params.iter().map(|p| p.name.value.clone()).collect(),
+                body: Box::new(expr(&l.body)?),
+            }
         }
         E::Exists { subquery, negated } => Expr::Exists {
             subquery: Box::new(query(subquery)?),

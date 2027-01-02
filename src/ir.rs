@@ -257,6 +257,17 @@ pub enum Expr {
         name: String,
         value: Box<Expr>,
     },
+    /// `x -> body` or `(x, y) -> body`, an argument of a higher-order function.
+    Lambda {
+        params: Vec<String>,
+        body: Box<Expr>,
+        /// From a Connect `LambdaFunction` message rather than SQL text. Spark prints the
+        /// operators of the two differently while the lambda is unresolved.
+        connect: bool,
+    },
+    /// Spark's `UnresolvedNamedLambdaVariable`: the first part names a lambda parameter in
+    /// scope and the rest are nested fields; otherwise the whole name is a column.
+    LambdaVar(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

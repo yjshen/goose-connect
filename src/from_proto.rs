@@ -18,6 +18,18 @@ fn required<T>(value: Option<T>, field: &str) -> Result<T, Status> {
     value.ok_or_else(|| Status::invalid_argument(format!("missing {field}")))
 }
 
+// `SparkConnectPlanner.transformExpression` on an expression without a type.
+fn expression_type_not_set() -> Status {
+    crate::errors::invalid_plan(
+        "CONNECT_INVALID_PLAN.INVALID_ONE_OF_FIELD_NOT_SET",
+        ["spark.connect.Expression".into(), "EXPRTYPE_NOT_SET".into()],
+    )
+}
+
+fn lambda_variable_without_name() -> Status {
+    crate::errors::invalid_plan("CONNECT_INVALID_PLAN.UNRESOLVED_NAMED_LAMBDA_VARIABLE_REQUIRES_NAME_PART", [])
+}
+
 fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
     // Prost oneofs are tuple variants. Stop before formatting a child plan or IPC buffer.
     struct Name(String);
@@ -192,6 +204,8 @@ struct DecodeCtx<'a, 'b> {
     refs: std::collections::HashMap<i64, &'a pb::Relation>,
     visiting: std::collections::HashSet<i64>,
     budget: &'b mut DecodeBudget,
+    /// The lambda functions around the expression being decoded.
+    lambdas: usize,
 }
 
 impl<'a, 'b> DecodeCtx<'a, 'b> {
@@ -201,6 +215,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
             refs: std::collections::HashMap::new(),
             visiting: std::collections::HashSet::new(),
             budget,
+            lambdas: 0,
         }
     }
 
@@ -409,6 +424,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                         refs: self.refs.clone(),
                         visiting: self.visiting.clone(),
                         budget: self.budget,
+                        lambdas: self.lambdas,
                     };
                     for ref_rel in &w.references {
                         let pid = ref_rel.common.as_ref().and_then(|c| c.plan_id).ok_or_else(|| {
@@ -463,11 +479,16 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
             }
             R::Repartition(_) => return Err(crate::unsupported("repartition", "repartition by count")),
             R::RepartitionByExpression(r) => {
-                if !r.partition_exprs.iter().all(|e| {
-                    matches!(&e.expr_type,
-                    Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column())
-                }) {
-                    return Err(crate::unsupported("repartition-expr", "repartition requires plain columns"));
+                // In order, as Spark's planner converts them: an expression without a type
+                // ahead of one that is refused is the error Spark reports.
+                for e in &r.partition_exprs {
+                    match &e.expr_type {
+                        None => return Err(expression_type_not_set()),
+                        Some(expression::ExprType::UnresolvedAttribute(a)) if !a.is_metadata_column() => {}
+                        Some(_) => {
+                            return Err(crate::unsupported("repartition-expr", "repartition requires plain columns"));
+                        }
+                    }
                 }
                 Node::RepartitionByColumn {
                     input: self.input(&r.input)?,
@@ -502,7 +523,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
         use expression::ExprType as E;
         use expression::cast::{CastToType, EvalMode};
         use pb::subquery_expression::SubqueryType;
-        Ok(match required(e.expr_type.as_ref(), "expression type")? {
+        Ok(match e.expr_type.as_ref().ok_or_else(expression_type_not_set)? {
             E::Literal(l) => literal_expr(l, self.budget)?,
             E::UnresolvedExtractValue(x) => Expr::Function {
                 name: "[]".into(),
@@ -623,6 +644,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                     }
                 }
             }
+            E::ExpressionString(s) if self.lambdas > 0 => from_sql::parse_expr_in_lambda(&s.expression)?,
             E::ExpressionString(s) => from_sql::parse_expr(&s.expression)?,
             E::Alias(a) => self.alias(a)?,
             E::Cast(c) => {
@@ -643,6 +665,40 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                     },
                     keep_name: true,
                 }
+            }
+            // `SparkConnectPlanner.transformLambdaFunction` and
+            // `transformUnresolvedNamedLambdaVariable` (Spark 4.3.0).
+            E::LambdaFunction(l) => {
+                // Spark checks the argument count, then the body, then the argument names.
+                if !(1..=3).contains(&l.arguments.len()) {
+                    return Err(crate::errors::invalid_plan(
+                        "CONNECT_INVALID_PLAN.LAMBDA_FUNCTION_ARGUMENT_COUNT_INVALID",
+                        [l.arguments.len().to_string()],
+                    ));
+                }
+                self.lambdas += 1;
+                let body = self.expr(l.function.as_deref().ok_or_else(expression_type_not_set)?);
+                self.lambdas -= 1;
+                let body = body?;
+                if l.arguments.iter().any(|v| v.name_parts.is_empty()) {
+                    return Err(lambda_variable_without_name());
+                }
+                let params = l
+                    .arguments
+                    .iter()
+                    .map(|v| match v.name_parts.as_slice() {
+                        [name] => Ok(name.clone()),
+                        // Spark joins the parts into one name no reference can spell.
+                        _ => Err(crate::unsupported("proto-option", "multi-part lambda argument name")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                Expr::Lambda { params, body: Box::new(body), connect: true }
+            }
+            E::UnresolvedNamedLambdaVariable(v) => {
+                if v.name_parts.is_empty() {
+                    return Err(lambda_variable_without_name());
+                }
+                Expr::LambdaVar(v.name_parts.clone())
             }
             other => return Err(unknown_variant("expression", other)),
         })

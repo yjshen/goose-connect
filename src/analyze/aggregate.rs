@@ -36,6 +36,11 @@ struct TupleCount {
 }
 
 impl Grouping {
+    /// The output of the aggregate, in the clauses Spark plans as operators above it.
+    pub(super) fn above(&self) -> Option<&[Attr]> {
+        (self.clause != Clause::Select).then_some(&self.output)
+    }
+
     // ORDER BY resolves output names even inside a larger key expression.
     // Duplicate aliases do not mask an unambiguous grouping key.
     fn order_alias(&self, e: &E) -> Option<&Attr> {
@@ -64,9 +69,15 @@ fn function(name: &str) -> Option<AggFunc> {
     })
 }
 
+// An aggregate name applied to a lambda function is an invalid lambda call instead.
+fn is_call(e: &E) -> bool {
+    matches!(e, E::Function { name, args, .. }
+        if function(name).is_some() && !args.iter().any(|a| matches!(a, E::Lambda { .. })))
+}
+
 fn first(e: &E) -> Option<&E> {
     match e {
-        E::Function { name, .. } if function(name).is_some() => Some(e),
+        E::Function { .. } if is_call(e) => Some(e),
         E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).find_map(first),
         E::Alias { expr, .. } | E::MultiAlias { expr, .. } | E::Cast { expr, .. } => first(expr),
         E::Window { function, spec, .. } => {
@@ -141,6 +152,10 @@ fn contains_column_outside_agg(e: &E) -> bool {
         | E::NamedArg { value: expr, .. } => contains_column_outside_agg(expr),
         _ => false,
     }
+}
+
+pub(super) fn is_aggregate(name: &str) -> bool {
+    function(name).is_some()
 }
 
 pub(super) fn contains(e: &E) -> bool {
@@ -465,7 +480,45 @@ impl Binder<'_> {
     // Column identity is resolved, literal identity is bit-exact. Commute
     // only simple integral/boolean operands, never reassociate subtrees.
     fn same_key(&self, a: &E, b: &E, g: &Grouping) -> Result<bool> {
+        self.same_key_in(a, b, g, &mut vec![])
+    }
+
+    // `scopes` pairs the parameter lists of the lambdas enclosing `a` and `b` (innermost
+    // last): two lambdas are the same key whatever their parameters are called.
+    fn same_key_in<'a>(
+        &self,
+        a: &'a E,
+        b: &'a E,
+        g: &Grouping,
+        scopes: &mut Vec<(&'a [String], &'a [String])>,
+    ) -> Result<bool> {
+        // The innermost parameter a name refers to, as (scope, position), if any.
+        let param = |name: &[String], left: bool, scopes: &[(&[String], &[String])]| {
+            let first = name.first()?;
+            scopes.iter().enumerate().rev().find_map(|(depth, (l, r))| {
+                let params = if left { l } else { r };
+                Some((depth, params.iter().position(|p| p.eq_ignore_ascii_case(first))?))
+            })
+        };
         Ok(match (a, b) {
+            (E::Lambda { params, body, .. }, E::Lambda { params: p, body: other, .. }) if params.len() == p.len() => {
+                scopes.push((params, p));
+                let same = self.same_key_in(body, other, g, scopes);
+                scopes.pop();
+                same?
+            }
+            (E::LambdaVar(name), E::LambdaVar(n)) => match (param(name, true, scopes), param(n, false, scopes)) {
+                (Some(l), Some(r)) => {
+                    // A field of a map parameter is a string key, so letter case counts.
+                    l == r && name[1..] == n[1..]
+                }
+                // Outside every parameter list both are columns of the enclosing scope.
+                (None, None) => {
+                    let column = |name: &[String]| E::Column { name: name.to_vec(), plan_id: None };
+                    self.same_key(&column(name), &column(n), g)?
+                }
+                _ => false,
+            },
             (E::Column { name, plan_id }, E::Column { name: n, plan_id: p }) => {
                 if g.order_alias(a).is_some() || self.having_output(a, g) {
                     return Ok(false);
@@ -481,20 +534,20 @@ impl Binder<'_> {
                     && matches!(name.to_ascii_lowercase().as_str(), "+" | "*" | "=" | "==" | "and" | "or")
                     && self.commutable_atom(l, g)?
                     && self.commutable_atom(r, g)?
-                    && self.same_key(l, &other[1], g)?
-                    && self.same_key(r, &other[0], g)?
+                    && self.same_key_in(l, &other[1], g, scopes)?
+                    && self.same_key_in(r, &other[0], g, scopes)?
                 {
                     return Ok(true);
                 }
                 for (x, y) in args.iter().zip(other) {
-                    if !self.same_key(x, y, g)? {
+                    if !self.same_key_in(x, y, g, scopes)? {
                         return Ok(false);
                     }
                 }
                 true
             }
             (E::Cast { expr, to, mode, .. }, E::Cast { expr: x, to: t, mode: m, .. }) => {
-                to == t && mode == m && self.same_key(expr, x, g)?
+                to == t && mode == m && self.same_key_in(expr, x, g, scopes)?
             }
             (E::Literal(l), E::Literal(r)) => l == r,
             _ => false,
@@ -731,9 +784,7 @@ impl Binder<'_> {
     }
 
     pub(super) fn group_slot(&mut self, e: &E, g: &mut Grouping) -> Result<Option<(String, Expr)>> {
-        if let E::Function { name, .. } = e
-            && function(name).is_some()
-        {
+        if is_call(e) {
             return self.aggregate_slot(e, g).map(Some);
         }
         if let Some(a) = g.order_alias(e) {
@@ -742,11 +793,13 @@ impl Binder<'_> {
         if let E::Column { name, .. } = e
             && self.having_output(e, g)
         {
-            let a = lookup(&g.output, name)?.ok_or_else(|| unresolved_column(name, &g.output))?;
+            let a = lookup(&g.output, name)?.ok_or_else(|| self.unresolved(name, &g.output, !g.output.is_empty()))?;
             return Ok(Some((a.name.clone(), a.reference())));
         }
         for (key, a) in &g.keys {
             if self.same_key(e, key, g)? {
+                // The key was bound in place of this expression.
+                self.hof.reach(e);
                 // A commuted projection keeps its own Catalyst label.
                 let label = if e == key { a.name.clone() } else { self.expr(e)?.0 };
                 return Ok(Some((label, a.reference())));
@@ -858,6 +911,8 @@ impl Binder<'_> {
         plan_id: Option<i64>,
     ) -> Result<()> {
         let mut expanded_group_by_all = false;
+        // Per key of an expanded GROUP BY ALL: no other SELECT item comes before it.
+        let mut key_first = vec![];
         if select.iter().any(expr_contains_generator) {
             return Err(scalar::FuncKind::Generator.reject("generator"));
         }
@@ -875,6 +930,8 @@ impl Binder<'_> {
             } else {
                 expanded_group_by_all = true;
                 let mut expanded_keys = Vec::new();
+                // A key is ahead of the SELECT list only with no other item before it.
+                let mut leading = true;
                 let mut expanded_select = Vec::with_capacity(select.len());
                 for item in select {
                     match item {
@@ -885,6 +942,7 @@ impl Binder<'_> {
                                     plan_id: None,
                                 };
                                 expanded_keys.push(col_expr.clone());
+                                key_first.push(leading);
                                 expanded_select.push(col_expr);
                             }
                         }
@@ -900,7 +958,12 @@ impl Binder<'_> {
                                         ["Aggregate".into(), "window expression".into()],
                                     ));
                                 }
-                                expanded_keys.push(inner.clone());
+                                let key = inner.clone();
+                                self.hof.copied(inner, &key);
+                                expanded_keys.push(key);
+                                key_first.push(leading);
+                            } else {
+                                leading = false;
                             }
                             expanded_select.push(other);
                         }
@@ -927,13 +990,18 @@ impl Binder<'_> {
             E::Alias { name, .. } => Some(name.clone()),
             _ => None,
         }));
-        for original in &group {
+        // Spark checks the SELECT list first; see `higher_order::Checks`.
+        let prev_keys = std::mem::replace(&mut self.hof.keys, true);
+        for (i, original) in group.iter().enumerate() {
             let key = if group_by_all {
                 original
             } else {
-                self.group_key(original, &select, if keep { &group } else { &[] })?
+                self.group_key(original, &select, if keep { &group } else { &[] })
+                    .map_err(|e| self.hof.key_error(e, false))?
             };
-            let (mut name, x) = self.expr(key)?;
+            // The keys of GROUP BY ALL are SELECT items, bound in their order.
+            let first = if group_by_all { key_first[i] } else { select.first().map(unalias) == Some(key) };
+            let (mut name, x) = self.expr(key).map_err(|e| self.hof.key_error(e, first))?;
             if keep && let E::Alias { name: alias, .. } = original {
                 check_names([alias])?;
                 name = alias.clone();
@@ -989,6 +1057,7 @@ impl Binder<'_> {
             }
             g.keys.push((key.clone(), a));
         }
+        self.hof.keys = prev_keys;
         self.lateral.clear();
         let prev_allow_window = self.allow_window;
         let prev_pending_windows = std::mem::take(&mut self.pending_windows);
@@ -1052,9 +1121,12 @@ impl Binder<'_> {
             .filter(|a| !win_ids.contains(&a.id) && !window_item_ids.contains(&a.id))
             .cloned()
             .collect();
+        // Spark checks HAVING and ORDER BY as operators above the aggregate.
+        self.hof.begin(&having);
         g.clause = Clause::Having;
         let predicate = having.as_ref().map(|e| self.scoped_expr(e, Some(&mut g))).transpose()?;
         g.output = full_output;
+        self.hof.begin(sort.iter().flat_map(|(order, _)| order).map(|k| &k.expr));
         g.clause = Clause::Order;
         let mut order = vec![];
         let mut post_window_sort: Option<(Vec<ir::SortOrder>, bool)> = None;

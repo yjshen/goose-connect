@@ -63,6 +63,7 @@ pub enum SparkExceptionKind {
     SparkUpgrade,
     Runtime,
     SparkException,
+    InvalidPlanInput,
     Internal,
 }
 
@@ -99,8 +100,9 @@ impl SparkExceptionKind {
             SparkUpgrade => vec!["org.apache.spark.SparkUpgradeException"],
             Runtime => vec!["org.apache.spark.SparkRuntimeException"],
             SparkException | Internal => vec!["org.apache.spark.SparkException"],
+            InvalidPlanInput => vec!["org.apache.spark.sql.connect.common.InvalidPlanInput"],
         };
-        if !matches!(self, Analysis | PlainAnalysis | Parse | SparkException | Internal) {
+        if !matches!(self, Analysis | PlainAnalysis | Parse | SparkException | InvalidPlanInput | Internal) {
             classes.push("java.lang.RuntimeException");
         }
         classes.extend(["java.lang.Exception", "java.lang.Throwable", "java.lang.Object"]);
@@ -124,6 +126,7 @@ impl SparkExceptionKind {
             SparkUpgrade => "SparkUpgradeException",
             Runtime => "SparkRuntimeException",
             SparkException => "SparkException",
+            InvalidPlanInput => "InvalidPlanInput",
             Internal => "SparkException",
         }
     }
@@ -148,6 +151,7 @@ impl SparkExceptionKind {
             "SparkUpgradeException" => SparkUpgrade,
             "SparkRuntimeException" => Runtime,
             "SparkException" => SparkException,
+            "InvalidPlanInput" => InvalidPlanInput,
             _ => Runtime,
         }
     }
@@ -384,6 +388,16 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "INVALID_OPTIONS.NON_MAP_FUNCTION" => (Some("42K06"), "Invalid options: Must use the `map()` function for options.", &[]),
         "INVALID_OPTIONS.NON_STRING_TYPE" => (Some("42K06"), "Invalid options: A type of keys and values in `map()` must be string, but got <mapType>.", &["mapType"]),
         "INVALID_SCHEMA.NON_STRING_LITERAL" => (Some("42K07"), "The input schema <inputSchema> is not a valid schema string. The input expression must be string literal and not null.", &["inputSchema"]),
+        "CONNECT_INVALID_PLAN.LAMBDA_FUNCTION_ARGUMENT_COUNT_INVALID" => (Some("56K00"), "The Spark Connect plan is invalid. LambdaFunction requires 1 ~ 3 arguments, but got <got> ones!", &["got"]),
+        "CONNECT_INVALID_PLAN.UNRESOLVED_NAMED_LAMBDA_VARIABLE_REQUIRES_NAME_PART" => (Some("56K00"), "The Spark Connect plan is invalid. UnresolvedNamedLambdaVariable requires at least one name part!", &[]),
+        "CONNECT_INVALID_PLAN.INVALID_ONE_OF_FIELD_NOT_SET" => (Some("56K00"), "The Spark Connect plan is invalid. This oneOf field in <fullName> is not set: <name>", &["fullName", "name"]),
+        "INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION" => (Some("42K0D"), "Invalid lambda function call. A lambda function should only be used in a higher order function. However, its class is <class>, which is not a higher order function.", &["class"]),
+        "INVALID_LAMBDA_FUNCTION_CALL.PARAMETER_DOES_NOT_ACCEPT_LAMBDA_FUNCTION" => (Some("42K0D"), "Invalid lambda function call. You passed a lambda function to a parameter that does not accept it. Please check if lambda function argument is in the correct position.", &[]),
+        "INVALID_LAMBDA_FUNCTION_CALL.NUM_ARGS_MISMATCH" => (Some("42K0D"), "Invalid lambda function call. A higher order function expects <expectedNumArgs> arguments, but got <actualNumArgs>.", &["expectedNumArgs", "actualNumArgs"]),
+        "INVALID_LAMBDA_FUNCTION_CALL.DUPLICATE_ARG_NAMES" => (Some("42K0D"), "Invalid lambda function call. The lambda function has duplicate arguments <args>. Please, consider to rename the argument names or set <caseSensitiveConfig> to \"true\".", &["args", "caseSensitiveConfig"]),
+        "DATATYPE_MISMATCH.UNEXPECTED_RETURN_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: The <functionName> requires return <expectedType> type, but the actual is <actualType> type.", &["sqlExpr", "functionName", "expectedType", "actualType"]),
+        "DATATYPE_MISMATCH.MAP_ZIP_WITH_DIFF_TYPES" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input to the <functionName> should have been two maps with compatible key types, but it's [<leftType>, <rightType>].", &["sqlExpr", "functionName", "leftType", "rightType"]),
+        "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.HIGHER_ORDER_FUNCTION" => (Some("0A000"), "Unsupported subquery expression: Subquery expressions are not supported within higher-order functions. Please remove all subquery expressions from higher-order functions and then try the query again.", &[]),
         "DATATYPE_MISMATCH.INVALID_JSON_SCHEMA" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input schema <schema> must be a struct, an array, a map or a variant.", &["sqlExpr", "schema"]),
         "DATATYPE_MISMATCH.INVALID_JSON_MAP_KEY_TYPE" => (Some("42K09"), "Cannot resolve <sqlExpr> due to data type mismatch: Input schema <schema> can only contain STRING as a key type for a MAP.", &["sqlExpr", "schema"]),
         "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING" => (Some("0A000"), "The char/varchar type can't be used in the table schema.\nIf you want Spark treat them as string type as same as Spark 3.0 and earlier, please set \"spark.sql.legacy.charVarcharAsString\" to \"true\".", &[]),
@@ -475,6 +489,11 @@ pub fn table_not_found(parts: &[String]) -> Status {
 
 pub fn plain_analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
     SparkErrorSite::new(condition, SparkExceptionKind::PlainAnalysis).error(values.into()).into_status()
+}
+
+/// A plan Spark Connect's planner rejects before analysis (`InvalidInputErrors.scala`).
+pub fn invalid_plan(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
+    SparkErrorSite::new(condition, SparkExceptionKind::InvalidPlanInput).error(values.into()).into_status()
 }
 
 pub fn analysis(condition: &'static str, values: impl Into<Vec<String>>) -> Status {
@@ -616,6 +635,7 @@ impl SparkError {
                 }
                 "json-schema" => crate::reject::unsupported("json-schema", "runtime rejection"),
                 "json-value" => crate::reject::unsupported("json-value", "runtime rejection"),
+                "hof-eval" => crate::reject::unsupported("hof-eval", "runtime rejection"),
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);
@@ -707,6 +727,15 @@ pub(crate) fn decode_error_class_and_state(s: Status) -> (String, String) {
         info.metadata.get("errorClass").cloned().unwrap_or_default(),
         info.metadata.get("sqlState").cloned().unwrap_or_default(),
     )
+}
+
+/// The whole `ErrorInfo` of a status: (reason, domain, metadata in key order).
+#[cfg(test)]
+pub(crate) fn decode_error_info(s: &Status) -> (String, String, Vec<(String, String)>) {
+    let info = tests::decode(s.clone());
+    let mut metadata: Vec<_> = info.metadata.into_iter().collect();
+    metadata.sort();
+    (info.reason, info.domain, metadata)
 }
 
 #[cfg(test)]
@@ -1105,6 +1134,7 @@ pub(crate) mod tests {
                             | "DENSE_RANK"
                             | "PERCENT_RANK"
                             | "LAST_WIN"
+                            | "EXPRTYPE_NOT_SET"
                     ) || word.starts_with("GOOSE_CONNECT_")
                     {
                         continue;

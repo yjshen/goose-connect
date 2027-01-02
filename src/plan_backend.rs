@@ -20,6 +20,8 @@ mod gate_p2_tests;
 #[cfg(test)]
 mod gate_p3_tests;
 #[cfg(test)]
+mod hof_bind_tests;
+#[cfg(test)]
 mod interval_arith_tests;
 #[cfg(test)]
 mod interval_d1_tests;

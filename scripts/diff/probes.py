@@ -94,6 +94,7 @@ REJECTIONS = {
     "U-round-scale": "SELECT round(1.5e0, 19)",
     "U-sort-key-lazy": "SELECT id FROM (SELECT id FROM range(3) ORDER BY 1 DIV id) "
                        "WHERE CAST(CAST(id AS STRING) AS INT) > 0",
+    "U-sql-expr": "SELECT upper(x -> x, 1)",
     "U-strict-math": "SELECT ln(3e0)",
     "U-subquery": "SELECT (SELECT rand())",
     "U-to-date-input": "SELECT to_date(1, 'yyyy')",

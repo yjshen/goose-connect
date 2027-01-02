@@ -1,6 +1,7 @@
 //! Bind read plans bottom up without querying the engine or probing expressions.
 mod aggregate;
 mod facts;
+mod higher_order;
 pub mod place;
 mod simplify;
 mod window;
@@ -124,12 +125,20 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         last_had_window: false,
         last_window_refs: std::collections::HashSet::new(),
         forbid_subquery: false,
+        lambda_frames: vec![],
+        hof_pending: false,
+        hof: Default::default(),
     };
-    let analyzed = *b.analyze_stage(p, 1)?;
+    b.hof.register(&p);
+    let staged = b.analyze_stage(p, 1);
+    let analyzed = *b.hof.finish(staged)?;
     if !b.rules.ctx.time_type_enabled
         && analyzed.stage.output.iter().any(|a| types::contains_time(&a.ty))
     {
         return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
+    }
+    if b.hof_pending {
+        return Err(unsupported("hof-eval", "higher-order function evaluation"));
     }
     Ok(Read { plan: analyzed.stage, imports: b.imports, rules: b.rules, budget: b.budget })
 }
@@ -167,6 +176,7 @@ struct SavedStage {
     last_had_window: bool,
     last_window_refs: std::collections::HashSet<Id>,
     forbid_subquery: bool,
+    hof_keys: bool,
 }
 
 struct Binder<'a> {
@@ -206,6 +216,12 @@ struct Binder<'a> {
     last_had_window: bool,
     last_window_refs: std::collections::HashSet<Id>,
     forbid_subquery: bool,
+    // Parameters of the enclosing lambda functions (innermost last).
+    lambda_frames: Vec<Vec<Attr>>,
+    // A higher-order call passed analysis; see `higher_order`.
+    hof_pending: bool,
+    // The checks higher-order calls failed, and where; see `higher_order`.
+    hof: higher_order::Checks,
 }
 
 struct Analyzed {
@@ -916,6 +932,18 @@ enum Unary {
     Pass,
 }
 
+impl Unary {
+    // HAVING is an operator of its own, above the aggregate.
+    fn exprs(&self) -> Box<dyn Iterator<Item = &E> + '_> {
+        match self {
+            Unary::Project(exprs) | Unary::WithColumns(exprs) => Box::new(exprs.iter()),
+            Unary::Filter(e) | Unary::Qualify(e) => Box::new(std::iter::once(e)),
+            Unary::Aggregate(keys, items, ..) => Box::new(keys.iter().chain(items)),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+}
+
 struct Spine {
     root: ir::Plan,
     sort: Option<Sort>,
@@ -932,7 +960,17 @@ fn integral_text(stage: &Stage, id: Id) -> bool {
     })
 }
 
-fn extract_field(base: Expr, field_name: &str, ctx: &Ctx) -> Result<Expr> {
+// `fields` of `base`, one inside the other; `sql` is the Spark SQL of `base`.
+fn extract_fields(mut base: Expr, mut sql: String, fields: &[String], ctx: &Ctx) -> Result<Expr> {
+    for field in fields {
+        let map = matches!(base.ty, T::Map(..));
+        base = extract_field(base, &sql, field, ctx)?;
+        sql = if map { format!("{sql}[{field}]") } else { format!("{sql}.{field}") };
+    }
+    Ok(base)
+}
+
+fn extract_field(base: Expr, sql: &str, field_name: &str, ctx: &Ctx) -> Result<Expr> {
     match &base.ty {
         T::Struct(fields) => {
             let ord = scalar::resolve_struct_field(fields, field_name)?;
@@ -966,9 +1004,11 @@ fn extract_field(base: Expr, field_name: &str, ctx: &Ctx) -> Result<Expr> {
         T::Map(..) => Func::Subscript
             .definition()
             .bind(vec![base, Expr::lit(L::String(field_name.to_string()))?], ctx),
-        other => Err(analysis(
+        // Spark turns a field of any other array into `GetArrayItem` with a string index.
+        T::Array(..) => Err(unsupported("field-extract", "field of an array that holds no struct")),
+        other => Err(plain_analysis(
             "INVALID_EXTRACT_BASE_FIELD_TYPE",
-            ["\"\"".into(), format!("\"{}\"", types::spark_sql_type(other))],
+            [format!("\"{sql}\""), format!("\"{}\"", types::spark_sql_type(other))],
         )),
     }
 }
@@ -1146,6 +1186,7 @@ impl Binder<'_> {
         check_stage_depth(depth)?;
         let prev_depth = self.stage_depth;
         self.stage_depth = depth;
+        let outer = self.hof.enter_stage();
         let res = (|| {
             let mut spine = self.spine(p)?;
             let plan_id = spine.root.plan_id;
@@ -1177,7 +1218,7 @@ impl Binder<'_> {
             self.finish_stage(spine)
         })();
         self.stage_depth = prev_depth;
-        res
+        self.hof.leave_stage(res, outer)
     }
 
     fn save_stage(&mut self) -> SavedStage {
@@ -1201,6 +1242,8 @@ impl Binder<'_> {
             last_had_window: std::mem::replace(&mut self.last_had_window, false),
             last_window_refs: std::mem::take(&mut self.last_window_refs),
             forbid_subquery: std::mem::replace(&mut self.forbid_subquery, false),
+            // A subquery in a grouping key is not itself a key of the outer aggregate.
+            hof_keys: std::mem::replace(&mut self.hof.keys, false),
         }
     }
 
@@ -1224,6 +1267,7 @@ impl Binder<'_> {
         self.last_had_window = saved.last_had_window;
         self.last_window_refs = saved.last_window_refs;
         self.forbid_subquery = saved.forbid_subquery;
+        self.hof.keys = saved.hof_keys;
     }
 
     #[inline(never)]
@@ -1524,7 +1568,10 @@ impl Binder<'_> {
         self.outer_scopes.push(scope);
         let saved = self.save_stage();
         let sub_depth = self.stage_depth + 1;
-        let res = self.analyze_stage(plan.clone(), sub_depth);
+        let copy = plan.clone();
+        let copies = self.hof.copied_plan(plan, &copy);
+        let res = self.analyze_stage(copy, sub_depth);
+        self.hof.forget(copies);
         self.restore_stage(saved);
         let popped = self.outer_scopes.pop().expect("outer scope");
         let sub = res?.stage;
@@ -1643,7 +1690,7 @@ impl Binder<'_> {
                     let base_name = attr.name.clone();
                     let base_ty = attr.ty.clone();
                     if !matches!(base_ty, T::Struct(_) | T::Map(..) | T::Array(..)) {
-                        return Err(analysis(
+                        return Err(plain_analysis(
                             "INVALID_EXTRACT_BASE_FIELD_TYPE",
                             [
                                 format!("\"{base_name}\""),
@@ -1653,17 +1700,13 @@ impl Binder<'_> {
                     }
                     self.outer_scopes[scope_idx].captured.push((attr.id, attr.name.clone()));
                     let depth = (rev_idx + 1) as u32;
-                    let mut expr = Expr {
+                    let expr = Expr {
                         kind: Kind::OuterRef { depth, id: attr.id },
                         ty: attr.ty,
                         nullable: attr.nullable,
                     };
-                    let mut label = String::new();
-                    for f in fields {
-                        expr = extract_field(expr, f, &self.rules.ctx)?;
-                        label = f.clone();
-                    }
-                    return Ok(Some((label, expr)));
+                    let expr = extract_fields(expr, base_name, fields, &self.rules.ctx)?;
+                    return Ok(Some((fields.last().cloned().unwrap_or_default(), expr)));
                 }
             }
         }
@@ -2121,6 +2164,8 @@ impl Binder<'_> {
             self.output = visible_cols[0].iter().chain(&visible_cols[1]).cloned().collect();
             self.using_hidden = carried_hidden[0].iter().chain(&carried_hidden[1]).cloned().collect();
             if let Some(on) = on {
+                // After both children: Spark checks them before the join.
+                self.hof.begin([&on]);
                 if aggregate::contains(&on) {
                     return Err(unsupported("join", "aggregate in a join condition"));
                 }
@@ -2596,7 +2641,7 @@ impl Binder<'_> {
                     if allow_scalar_fallback {
                         return Ok((None, false));
                     }
-                    return Err(analysis(
+                    return Err(plain_analysis(
                         "INVALID_EXTRACT_BASE_FIELD_TYPE",
                         [
                             format!("\"{}\"", base.name),
@@ -2604,13 +2649,8 @@ impl Binder<'_> {
                         ],
                     ));
                 }
-                let mut expr = base.reference();
-                let mut label = String::new();
-                for f in fields {
-                    expr = extract_field(expr, f, &self.rules.ctx)?;
-                    label = f.clone();
-                }
-                return Ok((Some((label, expr)), false));
+                let expr = extract_fields(base.reference(), base.name.clone(), fields, &self.rules.ctx)?;
+                return Ok((Some((fields.last().cloned().unwrap_or_default(), expr)), false));
             }
         }
         Ok((None, false))
@@ -2830,6 +2870,7 @@ impl Binder<'_> {
         Ok(())
     }
     fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
+        self.hof.begin(rows.iter().flatten());
         let mut rows = rows
             .iter()
             .map(|r| {
@@ -2989,6 +3030,7 @@ impl Binder<'_> {
 
     fn unary(&mut self, op: Unary, id: Option<i64>, mut sort: Option<Sort>) -> Result<()> {
         let direct = matches!(op, Unary::Project(_) | Unary::Qualify(_));
+        self.hof.begin(op.exprs());
         if !matches!(op, Unary::Qualify(_)) {
             self.last_had_window = false;
             self.last_window_refs.clear();
@@ -3222,6 +3264,26 @@ impl Binder<'_> {
             }
         }
         let Some((input, group, items)) = select else { return Err(unproved()) };
+        // The columns of a lambda body are not collected below.
+        fn has_lambda(e: &E) -> bool {
+            match e {
+                E::Lambda { .. } => true,
+                E::Alias { expr, .. }
+                | E::MultiAlias { expr, .. }
+                | E::Cast { expr, .. }
+                | E::InSubquery { expr, .. }
+                | E::NamedArg { value: expr, .. } => has_lambda(expr),
+                E::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).any(has_lambda),
+                E::Window { function, spec, .. } => {
+                    has_lambda(function)
+                        || spec.partition.iter().chain(spec.order.iter().map(|o| &o.expr)).any(has_lambda)
+                }
+                _ => false,
+            }
+        }
+        if order.iter().any(|k| has_lambda(&k.expr)) {
+            return Err(unproved());
+        }
 
         fn collect_columns<'a>(e: &'a E, out: &mut Vec<(&'a [String], Option<i64>)>) {
             match e {
@@ -3483,6 +3545,7 @@ impl Binder<'_> {
         }
     }
     fn sort(&mut self, order: Vec<ir::SortOrder>, sql_ordinals: bool, direct: bool) -> Result<()> {
+        self.hof.begin(order.iter().map(|k| &k.expr));
         if !direct && sql_ordinals {
             self.order_input.clear();
         }
@@ -3853,7 +3916,7 @@ impl Binder<'_> {
                     arg_labels.push(format!("{inner_label} AS {alias_name}"));
                     bound_args.push(x);
                 }
-                E::Column { name: parts, .. } => {
+                E::Column { name: parts, .. } | E::LambdaVar(parts) => {
                     let (col_label, x) = self.scoped_expr(arg_ir, group.as_deref_mut())?;
                     let fname = parts
                         .last()
@@ -4041,7 +4104,9 @@ impl Binder<'_> {
         for (i, arg) in args.iter().enumerate() {
             let (expr_label, x) = self.scoped_expr(arg, group.as_deref_mut())?;
             let derived = match arg {
-                E::Column { name, .. } => name.last().cloned().unwrap_or_else(|| i.to_string()),
+                E::Column { name, .. } | E::LambdaVar(name) => {
+                    name.last().cloned().unwrap_or_else(|| i.to_string())
+                }
                 E::Alias { name, .. } => name.clone(),
                 E::Function { name, args: fargs, .. } if name == "$dot" && fargs.len() == 2 => {
                     match &fargs[1] {
@@ -4127,7 +4192,39 @@ impl Binder<'_> {
         Ok((format!("extract({} FROM {src_name})", field.to_ascii_uppercase()), out))
     }
 
-    fn bind_expr(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
+    /// The error of a column `name` that is in none of `scope`, the input of its operator.
+    /// A query with a higher-order call is refused unless the suggestions are Spark's
+    /// (`proven` is whether `scope` is known to be all Spark searches).
+    fn unresolved(&self, name: &[String], scope: &[Attr], proven: bool) -> Status {
+        if !self.hof.any() || proven && scope.is_empty() {
+            return unresolved_column(name, scope);
+        }
+        // See `sort`: a missing qualifier may be the hidden one of an unaliased subquery,
+        // which Spark prints unless every candidate shares it.
+        let hidden =
+            |a: &Attr| a.qualifier.as_deref().is_none_or(|q| q == "__auto_generated_subquery_name");
+        let unqualified = scope.len() == 1 && name.len() == 1 || !scope.iter().any(hidden);
+        // Spark lists an attribute once, whatever names it is projected under: candidates
+        // that differ only in case may be one attribute.
+        // Quadratic, only on this error path; sort lowered names if scopes grow.
+        let twice = |a: &Attr| scope.iter().filter(|b| b.name.eq_ignore_ascii_case(&a.name)).count() > 1;
+        let proven = proven && unqualified && !scope.iter().any(twice);
+        match similar_columns(name, scope).filter(|_| proven) {
+            Some(proposal) => {
+                analysis("UNRESOLVED_COLUMN.WITH_SUGGESTION", [format!("`{}`", name.join("`.`")), proposal])
+            }
+            None => unsupported("hof-eval", "column suggestions next to a higher-order function"),
+        }
+    }
+
+    fn bind_expr(&mut self, e: &E, group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
+        self.hof.enter(&self.output);
+        let bound = self.bind_expr_inner(e, group);
+        self.hof.leave(bound.as_ref().err());
+        bound
+    }
+
+    fn bind_expr_inner(&mut self, e: &E, mut group: Option<&mut aggregate::Grouping>) -> Result<(String, Expr)> {
         self.budget.charge(1)?;
         if let Some(g) = group.as_deref_mut()
             && let Some(slot) = self.group_slot(e, g)?
@@ -4165,7 +4262,7 @@ impl Binder<'_> {
                                     return Err(unsupported("field-extract", "nested field access"));
                                 }
                                 if !matches!(base.ty, T::Struct(_) | T::Map(..) | T::Array(..)) {
-                                    return Err(analysis(
+                                    return Err(plain_analysis(
                                         "INVALID_EXTRACT_BASE_FIELD_TYPE",
                                         [
                                             format!("\"{}\"", base.name),
@@ -4173,13 +4270,9 @@ impl Binder<'_> {
                                         ],
                                     ));
                                 }
-                                let mut expr = base.reference();
-                                let mut label = String::new();
-                                for f in fields {
-                                    expr = extract_field(expr, f, &self.rules.ctx)?;
-                                    label = f.clone();
-                                }
-                                return Ok((label, expr));
+                                let expr =
+                                    extract_fields(base.reference(), base.name.clone(), fields, &self.rules.ctx)?;
+                                return Ok((fields.last().cloned().unwrap_or_default(), expr));
                             }
                         }
                     }
@@ -4262,7 +4355,16 @@ impl Binder<'_> {
                         "reference to an earlier select-list alias",
                     ));
                 }
-                Err(unresolved_column(name, &self.output))
+                // HAVING and ORDER BY are operators above the aggregate: they see its output.
+                let above = group.as_deref().filter(|_| self.hof.any()).and_then(|g| g.above());
+                let scope = above.unwrap_or(&self.output);
+                // A query without FROM has nothing to suggest.
+                let proven = if scope.is_empty() {
+                    above.is_none()
+                } else {
+                    self.outer_scopes.is_empty() && !self.sql_order
+                };
+                Err(self.unresolved(name, scope, proven))
             }
             E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
@@ -4337,7 +4439,11 @@ impl Binder<'_> {
                 Ok((name, Func::Cast.definition().bind_with(vec![x], params, ctx)?))
             }
             E::Function { name, args, distinct: false, filter: None } => {
+                let id = higher_order::call_id(name);
                 let name = name.to_ascii_lowercase();
+                if higher_order::is_higher_order(&name) || args.iter().any(|a| matches!(a, E::Lambda { .. })) {
+                    return self.bind_higher_order(id, &name, args, group);
+                }
                 // An operand the DATE fast path below bound without using it: the general
                 // path takes it from here, since binding it again doubles the work per level
                 // of a chained `x + interval + interval ...`.
@@ -4487,7 +4593,7 @@ impl Binder<'_> {
                     let E::Literal(L::String(field_name)) = &args[1] else {
                         return Err(Status::internal("$dot expects string literal field name"));
                     };
-                    let out = extract_field(base_expr, field_name, &self.rules.ctx)?;
+                    let out = extract_field(base_expr, &base_label, field_name, &self.rules.ctx)?;
                     return Ok((format!("{base_label}.{field_name}"), out));
                 }
                 if name == "struct" {
@@ -4532,7 +4638,7 @@ impl Binder<'_> {
                 {
                     let is_add = matches!(name.as_str(), "date_add" | "dateadd" | "timestampadd");
                     let unit_opt = match &args[0] {
-                        E::Column { name: parts, plan_id: None } if parts.len() == 1 => {
+                        E::Column { name: parts, plan_id: None } | E::LambdaVar(parts) if parts.len() == 1 => {
                             let up = parts[0].to_ascii_uppercase();
                             let valid = match up.as_str() {
                                 "YEAR" | "QUARTER" | "MONTH" | "WEEK" | "DAY" | "HOUR"
@@ -4547,7 +4653,7 @@ impl Binder<'_> {
                     let Some(unit) = unit_opt else {
                         let invalid_val = match &args[0] {
                             E::Literal(L::String(s)) => format!("'{s}'"),
-                            E::Column { name: parts, .. } => parts.join("."),
+                            E::Column { name: parts, .. } | E::LambdaVar(parts) => parts.join("."),
                             _ => "invalid".into(),
                         };
                         return Err(crate::errors::frontend(
@@ -4749,6 +4855,13 @@ impl Binder<'_> {
                     }
                     _ => format!("{name}({})", names.join(", ")),
                 };
+                // `ExtractValue` on a base that holds nothing to extract, whatever the key is.
+                if name == "[]" && args.len() == 2 && args[0].ty != T::Null && !types::is_complex(&args[0].ty) {
+                    return Err(plain_analysis(
+                        "INVALID_EXTRACT_BASE_FIELD_TYPE",
+                        [format!("\"{}\"", names[0]), format!("\"{}\"", types::spark_sql_type(&args[0].ty))],
+                    ));
+                }
                 let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);
                 let x = expand_marked(&name, args, &names, &label, ctx, &mut self.budget)?;
                 drop(names_scope);
@@ -4906,6 +5019,8 @@ impl Binder<'_> {
             E::NamedArg { .. } => {
                 return Err(unsupported("named-arg", "named argument outside function call"));
             }
+            E::LambdaVar(parts) => self.bind_lambda_var(parts, group),
+            E::Lambda { .. } => Err(unsupported("sql-expr", "lambda function outside a function call")),
             E::Function { filter: Some(_), .. } => Err(unsupported("agg-filter", "FILTER outside aggregate")),
             E::Function { .. } => Err(unsupported("distinct-call", "distinct function")),
             E::MultiAlias { .. } => Err(unsupported("multi-alias", "multiple aliases")),
@@ -5782,6 +5897,8 @@ fn spark_fold(name: &str, argc: usize, time_arg: bool, ty: &T) -> SparkFold {
         // Only the `(date, time[, zone])` form is replaced.
         "make_timestamp" if argc <= 3 => SparkFold::Deferred,
         "hour" | "minute" | "second" if time_arg => SparkFold::Deferred,
+        // Higher-order functions never override `foldable`.
+        _ if higher_order::is_higher_order(name) => SparkFold::Deferred,
         _ => SparkFold::Plain,
     }
 }

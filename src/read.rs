@@ -202,10 +202,11 @@ fn plan_stats(plan: &ir::Plan) -> (usize, usize) {
             Expr::Literal(lit) => {
                 *bytes = bytes.saturating_add(literal_payload_bytes(lit));
             }
-            Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. } => {}
+            Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. } | Expr::LambdaVar(_) => {}
             Expr::Alias { expr, .. }
             | Expr::MultiAlias { expr, .. }
-            | Expr::Cast { expr, .. } => expr_stats(expr, nodes, bytes),
+            | Expr::Cast { expr, .. }
+            | Expr::Lambda { body: expr, .. } => expr_stats(expr, nodes, bytes),
             Expr::Function { args, filter, .. } => {
                 for a in args {
                     expr_stats(a, nodes, bytes);
@@ -378,7 +379,16 @@ fn resolve_views_with_expanding(
     ) -> Result<ir::Expr, Status> {
         use ir::Expr;
         Ok(match expr {
-            e @ (Expr::Literal(_) | Expr::Interval(_) | Expr::Column { .. } | Expr::Star { .. }) => e,
+            e @ (Expr::Literal(_)
+            | Expr::Interval(_)
+            | Expr::Column { .. }
+            | Expr::Star { .. }
+            | Expr::LambdaVar(_)) => e,
+            Expr::Lambda { params, body, connect } => Expr::Lambda {
+                params,
+                connect,
+                body: Box::new(expand_expr(*body, ctes, views, expanding, budget)?),
+            },
             Expr::Alias { expr, name } => Expr::Alias {
                 expr: Box::new(expand_expr(*expr, ctes, views, expanding, budget)?),
                 name,
