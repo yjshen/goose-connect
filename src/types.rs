@@ -22,6 +22,11 @@ pub(crate) fn implicit_cast(
     if x.ty == *target {
         return Ok(x);
     }
+    // No binder may add or drop a collation silently: `analyze::collation` retypes the
+    // operands of the functions it has audited itself.
+    if contains_collation(&x.ty) || contains_collation(target) {
+        return Err(crate::unsupported("collation", "implicit cast of a collated string"));
+    }
     // `CalendarIntervalType` is not atomic: legacy coercion never casts it, and the one ANSI
     // implicit cast (to STRING) is not bound, so no caller may convert the carrier silently.
     if contains_calendar_interval(&x.ty) {
@@ -152,6 +157,34 @@ pub fn contains_calendar_interval(t: &T) -> bool {
     }
 }
 
+/// Whether `t` is or holds a string with an explicit collation (`T::CollatedString`). Only
+/// the audited collation paths accept one; everything else fails closed with `U-collation`.
+pub fn contains_collation(t: &T) -> bool {
+    match t {
+        T::CollatedString(_) => true,
+        T::Array(e, _) => contains_collation(e),
+        T::Map(k, v, _) => contains_collation(k) || contains_collation(v),
+        T::Struct(fields) => fields.iter().any(|f| contains_collation(&f.ty)),
+        _ => false,
+    }
+}
+
+/// `t` with every collated string replaced by the default `STRING`: the same physical type.
+pub fn strip_collation(t: &T) -> T {
+    match t {
+        T::CollatedString(_) => T::String,
+        T::Array(e, n) => T::Array(Box::new(strip_collation(e)), *n),
+        T::Map(k, v, n) => T::Map(Box::new(strip_collation(k)), Box::new(strip_collation(v)), *n),
+        T::Struct(fields) => T::Struct(
+            fields
+                .iter()
+                .map(|f| crate::ir::Field { name: f.name.clone(), ty: strip_collation(&f.ty), nullable: f.nullable })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 pub fn contains_time(t: &T) -> bool {
     match t {
         T::Time(..) => true,
@@ -189,6 +222,8 @@ pub fn to_json_type_node(ty: &T) -> Result<crate::spark_kernels::JsonTypeNode, S
         T::Double => J::Double,
         T::Decimal(p, s) => J::Decimal(*p, *s),
         T::String => J::String,
+        // The JSON kernels read and write plain strings only.
+        T::CollatedString(_) => return Err(crate::unsupported("collation", "collated string in a JSON schema")),
         T::Binary => J::Binary,
         T::Date => J::Date,
         T::Timestamp => J::Timestamp,
@@ -551,7 +586,7 @@ pub fn goose_type(t: &T) -> Result<String, Status> {
         T::Float => "REAL".into(),
         T::Double => "DOUBLE".into(),
         T::Decimal(p, s) => format!("DECIMAL({p}, {s})"),
-        T::String => "VARCHAR".into(),
+        T::String | T::CollatedString(_) => "VARCHAR".into(),
         T::Binary => "BLOB".into(),
         T::Date => "DATE".into(),
         T::Timestamp => "TIMESTAMPTZ".into(),
@@ -578,6 +613,7 @@ pub fn spark_simple_type(t: &T) -> String {
         T::Double => "double".into(),
         T::Decimal(p, s) => format!("decimal({p},{s})"),
         T::String => "string".into(),
+        T::CollatedString(c) => format!("string collate {}", c.name()),
         T::Binary => "binary".into(),
         T::Date => "date".into(),
         T::Timestamp => "timestamp".into(),
@@ -627,6 +663,7 @@ pub fn spark_sql_type(t: &T) -> String {
         T::Double => "DOUBLE".into(),
         T::Decimal(p, s) => format!("DECIMAL({p},{s})"),
         T::String => "STRING".into(),
+        T::CollatedString(c) => format!("STRING COLLATE {}", c.name()),
         T::Binary => "BINARY".into(),
         T::Date => "DATE".into(),
         T::Timestamp => "TIMESTAMP".into(),
@@ -1005,7 +1042,8 @@ fn to_arrow_inner(t: &T, session_tz: &str, dedup_struct_fields: bool) -> Result<
         T::Float => A::Float32,
         T::Double => A::Float64,
         T::Decimal(p, s) => A::Decimal128(*p, *s),
-        T::String => A::Utf8,
+        // Spark `ArrowUtils.toArrowType`: every `StringType` is Utf8 whatever its collation.
+        T::String | T::CollatedString(_) => A::Utf8,
         T::Binary => A::Binary,
         T::Date => A::Date32,
         T::Timestamp => A::Timestamp(ATU::Microsecond, Some(session_tz.into())),

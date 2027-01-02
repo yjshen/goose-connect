@@ -55,7 +55,8 @@ fn unknown_variant(what: &str, variant: &impl fmt::Debug) -> Status {
 }
 
 /// Spark `LiteralValueProtoConverter.getProtoDataType`: a calendar interval literal takes no
-/// other explicit `data_type`, and no other non-null literal takes a calendar interval one.
+/// other explicit `data_type`, no other non-null literal takes a calendar interval one, and
+/// a string literal and a string one take only each other.
 fn check_calendar_interval_literal(l: &expression::Literal) -> Result<(), Status> {
     use expression::literal::LiteralType as L;
     use pb::data_type::Kind as K;
@@ -65,9 +66,13 @@ fn check_calendar_interval_literal(l: &expression::Literal) -> Result<(), Status
     // An explicit empty `data_type {}` has no kind (`KIND_NOT_SET`), which is not the
     // calendar interval one either; an omitted `data_type` is inferred from the literal.
     let kind = ty.kind.as_ref();
-    if matches!(literal, L::Null(_))
-        || matches!(literal, L::CalendarInterval(_)) == matches!(kind, Some(K::CalendarInterval(_)))
-    {
+    let compatible = match literal {
+        L::Null(_) => true,
+        L::String(_) => matches!(kind, Some(K::String(_))),
+        _ if matches!(kind, Some(K::String(_))) => false,
+        _ => matches!(literal, L::CalendarInterval(_)) == matches!(kind, Some(K::CalendarInterval(_))),
+    };
+    if compatible {
         return Ok(());
     }
     // The protobuf case name of a variant: `CalendarInterval` is `CALENDAR_INTERVAL`.
@@ -604,6 +609,7 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                         "expression UnresolvedFunction user-defined function",
                     ));
                 }
+                crate::analyze::check_routine(&f.function_name)?;
                 Expr::Function {
                     name: f.function_name.clone(),
                     args: self.exprs(&f.arguments)?,
@@ -611,12 +617,15 @@ impl<'a, 'b> DecodeCtx<'a, 'b> {
                     filter: None,
                 }
             }
-            E::CallFunction(f) => Expr::Function {
-                name: f.function_name.clone(),
-                args: self.exprs(&f.arguments)?,
-                distinct: false,
-                filter: None,
-            },
+            E::CallFunction(f) => {
+                crate::analyze::check_routine(&f.function_name)?;
+                Expr::Function {
+                    name: f.function_name.clone(),
+                    args: self.exprs(&f.arguments)?,
+                    distinct: false,
+                    filter: None,
+                }
+            }
             E::Window(w) => Expr::Window {
                 function: Box::new(self.expr(required(w.window_function.as_deref(), "window function")?)?),
                 spec: Box::new(WindowSpec {
@@ -881,7 +890,25 @@ fn literal_expr(l: &expression::Literal, budget: &mut DecodeBudget) -> Result<Ex
                 Box::new(Expr::Function { name: "struct".into(), args, distinct: false, filter: None });
             Ok(Expr::Cast { expr, to: st, mode: crate::ir::EvalMode::Unspecified, keep_name: true })
         }
+        // Spark types a string literal as its `data_type` says, collation included.
+        Some(LT::String(v)) => Ok(match string_literal_collation(l)? {
+            None => Expr::Literal(Literal::String(v.clone())),
+            Some(collation) => Expr::Function {
+                name: crate::analyze::TYPED_LITERAL.into(),
+                args: vec![Expr::Literal(Literal::String(v.clone())), Expr::Literal(Literal::String(collation.name()))],
+                distinct: false,
+                filter: None,
+            },
+        }),
         _ => Ok(Expr::Literal(literal(l)?)),
+    }
+}
+
+/// The collation a string literal declares in its `data_type`: `None` is the default STRING.
+fn string_literal_collation(l: &expression::Literal) -> Result<Option<crate::ir::Collation>, Status> {
+    match l.data_type.as_ref().map(data_type).transpose()? {
+        Some(DataType::CollatedString(collation)) => Ok(Some(collation)),
+        _ => Ok(None),
     }
 }
 
@@ -902,6 +929,10 @@ fn literal(l: &expression::Literal) -> Result<Literal, Status> {
         L::Float(v) => Literal::Float(*v),
         L::Double(v) => Literal::Double(*v),
         L::Decimal(d) => decimal(d)?,
+        // Only an expression carries a collated literal; see `literal_expr`.
+        L::String(_) if string_literal_collation(l)?.is_some() => {
+            return Err(crate::unsupported("collation", "collated string literal outside an expression"));
+        }
         L::String(v) => Literal::String(v.clone()),
         L::Date(v) => Literal::Date(*v),
         L::Timestamp(v) => Literal::Timestamp(*v),
@@ -1050,6 +1081,10 @@ pub fn data_type(t: &pb::DataType) -> Result<DataType, Status> {
             let (p, s) = decimal_size(d.precision.unwrap_or(10), d.scale.unwrap_or(0))?;
             T::Decimal(p, s)
         }
+        // Spark `DataTypeProtoConverter.toCatalystStringType`: only an empty name is the
+        // default STRING. PySpark names UTF8_BINARY for every `StringType()`, and Spark then
+        // answers with the explicit `string collate UTF8_BINARY` type.
+        K::String(s) if !s.collation.is_empty() => T::CollatedString(crate::ir::Collation::by_name(&s.collation)?),
         K::String(_) | K::Char(_) | K::VarChar(_) => T::String,
         K::Date(_) => T::Date,
         K::Timestamp(_) => T::Timestamp,
@@ -1147,13 +1182,18 @@ fn schema(s: &str) -> Result<Vec<Field>, Status> {
 
 fn schema_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
     // Spark's JSON for a simple type is a JSON string (`"string"`), for others an object.
-    if s.trim_start().starts_with(['{', '"']) {
+    let ty = if s.trim_start().starts_with(['{', '"']) {
         let json = serde_json::from_str(s)
             .map_err(|e| Status::invalid_argument(format!("invalid JSON schema: {e}")))?;
-        json_type(&json, provider)
+        json_type(&json, provider)?
     } else {
-        ddl_type(s, provider)
+        ddl_type(s, provider)?
+    };
+    // No source or local relation is read under a collation.
+    if crate::types::contains_collation(&ty) {
+        return Err(crate::unsupported("collation", "collated string in a relation schema"));
     }
+    Ok(ty)
 }
 
 fn ddl_type(s: &str, provider: Option<&dyn Provider>) -> Result<DataType, Status> {
@@ -1182,6 +1222,10 @@ fn json_type(v: &Value, provider: Option<&dyn Provider>) -> Result<DataType, Sta
                     && let Some(error) = provider.and_then(|p| p.schema_error("explicit field metadata"))
                 {
                     return Err(error);
+                }
+                // Spark's own JSON names a field's collations in its metadata.
+                if f.get("metadata").is_some_and(|m| m.get("__COLLATIONS").is_some()) {
+                    return Err(crate::unsupported("collation", "collated string in a relation schema"));
                 }
                 fields.push(Field {
                     name: required(f["name"].as_str(), "field name")?.into(),

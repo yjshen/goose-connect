@@ -239,6 +239,58 @@ def extract_arrow_table(table, schema, zone=None):
     return rows
 
 
+def observe_explicit_utf8_binary():
+    """Keep an explicitly collated UTF8_BINARY string apart from the default STRING.
+
+    Spark Connect names the collation of an explicit `STRING COLLATE UTF8_BINARY` on the
+    wire and leaves it empty for the default, and Spark's goldens print the former as
+    `string collate UTF8_BINARY`. PySpark's StringType erases the difference, so the
+    schema converter is wrapped to keep it.
+    """
+    from pyspark.sql.connect import types
+    from pyspark.sql.types import StringType
+
+    class ExplicitUtf8Binary(StringType):
+        def simpleString(self):
+            return "string collate UTF8_BINARY"
+
+    convert = types.proto_schema_to_pyspark_data_type
+    if getattr(convert, "observes_collation", False):
+        return
+
+    def observing(schema):
+        if schema.HasField("string") and schema.string.collation == "UTF8_BINARY":
+            return ExplicitUtf8Binary()
+        return convert(schema)
+
+    observing.observes_collation = True
+    types.proto_schema_to_pyspark_data_type = observing
+
+
+def collect_collated(frame, schema):
+    """The rows of a collated result, from the one execution whose schema is checked.
+
+    A collation travels only in the schema, so ExecutePlan must send the very schema that
+    AnalyzePlan did: names, types with their collations, and nullability. `collect()` would
+    run the plan a second time, unchecked.
+    """
+    from pyspark.sql.conversion import ArrowTableToRowsConversion
+    from pyspark.sql.pandas.types import from_arrow_schema
+
+    table, exec_schema = frame._to_table()
+    # Equality reads an explicit UTF8_BINARY string as the default one from the plain side
+    # (see `observe_explicit_utf8_binary`), so the rendered types are compared as well.
+    if (exec_schema is None or exec_schema != schema or schema != exec_schema
+            or exec_schema.simpleString() != schema.simpleString()):
+        raise ValueError(
+            f"AnalyzePlan schema {schema.simpleString()} != ExecutePlan schema "
+            f"{exec_schema and exec_schema.simpleString()} (or their nullability differs)"
+        )
+    # The rest is `DataFrame.collect`, which also has the Arrow types verified.
+    from_arrow_schema(table.schema, prefer_timestamp_ntz=True)
+    return ArrowTableToRowsConversion.convert(table, exec_schema, binary_as_bytes=frame._get_binary_as_bytes())
+
+
 def run(target, case):
     from pyspark.errors import PySparkException
     from pyspark.sql.connect.session import SparkSession
@@ -265,7 +317,8 @@ def run(target, case):
                     )
                 rows = extract_arrow_table(table, schema, conf[TIME_ZONE])
             else:
-                rows = encode(frame.collect())
+                rows = encode(collect_collated(frame, schema) if "string collate " in schema.simpleString()
+                              else frame.collect())
         except PySparkException as exc:
             return error(exc)
         # Spark's simpleString does not escape delimiters in expression names.
@@ -287,6 +340,7 @@ def main():
         cases = {c["case"]: c for c in map(json.loads, source)}
     if len(args.names) != len(set(args.names)) or set(args.names) - cases.keys():
         parser.error("duplicate or unknown case names")
+    observe_explicit_utf8_binary()
     with open(args.out, "w", encoding="utf-8") as out:
         for name in args.names or cases:
             print(name, file=sys.stderr, flush=True)

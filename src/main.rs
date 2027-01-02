@@ -349,6 +349,9 @@ pub(crate) fn spark_type_from_ir(t: &ir::DataType) -> pb::DataType {
             type_variation_reference: 0,
         }),
         T::String => K::String(Default::default()),
+        // Spark `DataTypeProtoConverter`: the name travels only for an explicit collation,
+        // an explicit UTF8_BINARY included.
+        T::CollatedString(c) => K::String(dt::String { collation: c.name(), type_variation_reference: 0 }),
         T::Binary => K::Binary(Default::default()),
         T::Date => K::Date(Default::default()),
         T::Timestamp => K::Timestamp(Default::default()),

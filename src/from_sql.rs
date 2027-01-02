@@ -23,6 +23,14 @@ use crate::ir::{FrameBound, WindowFrame, WindowSpec};
 #[derive(Debug)]
 struct Spark;
 
+fn collatable_type(parser: &mut Parser) -> Result<sql::DataType, sqlparser::parser::ParserError> {
+    let data_type = parser.parse_data_type()?;
+    if parser.parse_keyword(K::COLLATE) {
+        return Ok(sql::DataType::Collate(Box::new(data_type), parser.parse_object_name(false)?));
+    }
+    Ok(data_type)
+}
+
 macro_rules! delegate {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         $(fn $name(&self, $($arg: $ty),*) -> $ret { SparkSqlDialect.$name($($arg),*) })*
@@ -66,8 +74,36 @@ impl Dialect for Spark {
         match parser.peek_token_ref().token {
             // Spark binds <<, >>, >>> looser than +/- (30) and tighter than & (23).
             Token::ShiftLeft | Token::ShiftRight => Some(Ok(25)),
+            // A COLLATE after a postfix operator, `x :: STRING COLLATE <name>` above all:
+            // sqlparser's own infix rule takes it once it has a precedence. See `expr_at`.
+            Token::Word(ref w) if w.keyword == K::COLLATE => {
+                Some(Ok(SparkSqlDialect.prec_value(sqlparser::dialect::Precedence::DoubleColon)))
+            }
             _ => SparkSqlDialect.get_next_precedence(parser),
         }
+    }
+
+    // Spark's `dataType` rule takes `STRING COLLATE <name>`, which sqlparser reads only in a
+    // struct field: CAST and TRY_CAST parse their target type here.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<sql::Expr, sqlparser::parser::ParserError>> {
+        let kind = match &parser.peek_token_ref().token {
+            Token::Word(w) if w.keyword == K::CAST => sql::CastKind::Cast,
+            Token::Word(w) if w.keyword == K::TRY_CAST => sql::CastKind::TryCast,
+            _ => return None,
+        };
+        if parser.peek_nth_token_ref(1).token != Token::LParen {
+            return None;
+        }
+        Some((|| {
+            parser.next_token();
+            parser.expect_token(&Token::LParen)?;
+            let expr = parser.parse_expr()?;
+            parser.expect_keyword_is(K::AS)?;
+            let data_type = collatable_type(parser)?;
+            let format = parser.parse_optional_cast_format()?;
+            parser.expect_token(&Token::RParen)?;
+            Ok(sql::Expr::Cast { kind, expr: Box::new(expr), data_type, format })
+        })())
     }
 
     fn parse_infix(
@@ -115,6 +151,10 @@ impl Dialect for Spark {
     }
 
     fn supports_interval_options(&self) -> bool {
+        true
+    }
+
+    fn supports_data_type_collation(&self) -> bool {
         true
     }
 
@@ -1991,7 +2031,9 @@ fn function(f: &sql::Function, depth: usize, windows: &Windows) -> Result<Expr, 
         ),
         Args::List(_) => return Err(unsup("function argument clause")),
     };
-    let name = single_name(&f.name)?.to_ascii_lowercase();
+    let name = single_name(&f.name)?;
+    crate::analyze::check_routine(&name)?;
+    let name = name.to_ascii_lowercase();
     if name == "interval" {
         return Err(frontend(
             PlainAnalysis,
@@ -2081,6 +2123,11 @@ fn cast_target_type(data_type: &sql::DataType) -> Result<DataType, Status> {
             Ok(DataType::TimestampNtz)
         }
         sql::DataType::Timestamp(None, sql::TimezoneInfo::WithTimeZone) => Ok(DataType::Timestamp),
+        // Spark's grammar collates only STRING, CHAR and VARCHAR; its syntax error for any
+        // other type is not ported.
+        sql::DataType::Collate(base, _) if !matches!(**base, sql::DataType::String(None)) => {
+            Err(crate::unsupported("collation", "COLLATE on a type other than STRING"))
+        }
         _ => ir::parse_ddl(&data_type.to_string()),
     }
 }
@@ -2304,6 +2351,35 @@ fn expr_at(e: &sql::Expr, depth: usize, windows: &Windows) -> Result<Expr, Statu
                 args.push(expr(other)?);
             }
             call("when", args)
+        }
+        // Spark `visitCollate`: the name goes to `collate` as the multipart identifier it is.
+        E::Collate { expr: x, collation } => {
+            // Spark's `::` takes the COLLATE into a string target type; sqlparser reads the
+            // collation of a cast, and parentheses around the cast stay an `E::Nested`.
+            if let E::Cast { kind: sql::CastKind::DoubleColon, expr: inner, data_type, format: None } = &**x
+                && matches!(
+                    data_type,
+                    sql::DataType::String(_)
+                        | sql::DataType::Char(_)
+                        | sql::DataType::Character(_)
+                        | sql::DataType::Varchar(_)
+                )
+            {
+                let target = sql::DataType::Collate(Box::new(data_type.clone()), collation.clone());
+                return Ok(Expr::Cast {
+                    expr: Box::new(expr(inner)?),
+                    to: cast_target_type(&target)?,
+                    mode: ir::EvalMode::Unspecified,
+                    keep_name: false,
+                });
+            }
+            let parts = collation
+                .0
+                .iter()
+                .map(|p| p.as_ident().map(|i| format!("`{}`", i.value.replace('`', "``"))))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| unsup("collation name"))?;
+            call("collate", vec![expr(x)?, Expr::Literal(Literal::String(parts.join(".")))])
         }
         E::Cast { kind, expr: x, data_type, format } => {
             if format.is_some() || *kind == sql::CastKind::SafeCast {

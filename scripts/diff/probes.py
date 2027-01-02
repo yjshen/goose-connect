@@ -65,6 +65,7 @@ REJECTIONS = {
     "U-agg-filter": "SELECT lag(id) FILTER (WHERE id > 0) OVER (ORDER BY id) FROM range(3)",
     "U-aggregate-call": "SELECT COUNT(id + 9223372036854775807) FROM range(2)",
     "U-binary-operator": "SELECT abs(expr := 1)",
+    "U-collation": "SELECT 'a' COLLATE UTF8_LCASE = 'A'",
     "U-constant-fold": "SELECT id FROM range(3) WHERE 1 DIV id > 0 AND (lower('A') = 'b')",
     "U-expansion": "SELECT '" + "x" * (1 << 20) + "'",
     "U-star": "SELECT count(t.*) FROM range(2) t",

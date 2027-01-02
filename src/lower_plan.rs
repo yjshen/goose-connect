@@ -54,6 +54,7 @@ use crate::spark_kernels::{
     FromJsonPayload, JsonInferOptions, JsonScannerOpts, SchemaOfJsonPayload, ToJsonPayload,
     UnixEpochPayload, UnixEpochUnit, format_raise_param, resolve_spark_zone,
 };
+use crate::spark_kernels::{CollationKeyPayload, KeyCollation};
 use crate::types::Phys;
 
 /// Query-wide cap on `LocalRelation` raw Arrow IPC bytes, matching the per-upload cap.
@@ -151,7 +152,7 @@ fn phys_type_tag(ty: &T) -> PhysTypeTag {
         T::Float => PhysTypeTag::Float32,
         T::Double => PhysTypeTag::Float64,
         T::Decimal(p, s) => PhysTypeTag::Decimal(*p, *s),
-        T::String => PhysTypeTag::Utf8,
+        T::String | T::CollatedString(_) => PhysTypeTag::Utf8,
         T::Binary | T::CalendarInterval => PhysTypeTag::Binary,
         T::Date => PhysTypeTag::Date32,
         T::Timestamp | T::TimestampNtz => PhysTypeTag::TimestampMicros,
@@ -171,7 +172,7 @@ pub fn physical(ty: &T) -> Phys {
         T::Float => Phys::Float32,
         T::Double => Phys::Float64,
         T::Decimal(p, s) => Phys::Decimal(*p, *s),
-        T::String => Phys::Utf8,
+        T::String | T::CollatedString(_) => Phys::Utf8,
         T::Binary | T::CalendarInterval => Phys::Binary,
         T::Date => Phys::Date32,
         T::Timestamp | T::TimestampNtz => Phys::TimestampMicros,
@@ -4965,6 +4966,24 @@ impl PlanBuilder<'_> {
         })
     }
 
+    // Out of line: `lower_call` recurses once per nesting level.
+    #[inline(never)]
+    fn lower_collation_key(&mut self, arg: ExprId, ty: &T) -> Result<ExprId, Status> {
+        let collation = match ty {
+            T::CollatedString(crate::ir::Collation::Utf8BinaryRtrim) => KeyCollation::Utf8BinaryRtrim,
+            other => return Err(Status::internal(format!("no collation key for {other:?}"))),
+        };
+        self.push_expr(ExprNode::ExternalScalar {
+            func: PlanExternalFunc {
+                namespace: SPARK_NAMESPACE.into(),
+                name: "collation_key".into(),
+                version: KERNEL_VERSION,
+                payload: CollationKeyPayload { collation }.encode().map_err(Status::internal)?,
+            },
+            args: vec![arg],
+        })
+    }
+
     #[inline(never)]
     fn lower_call(
         &mut self,
@@ -6339,6 +6358,12 @@ impl PlanBuilder<'_> {
                     },
                     args: vec![a0, a1],
                 })
+            }
+            // Only the type changes: a collated string is the same Utf8 value.
+            Func::Collate => self.lower_call_arg(bound, args, 0, env),
+            Func::CollationKey => {
+                let a0 = self.lower_call_arg(bound, args, 0, env)?;
+                self.lower_collation_key(a0, &args[0].ty)
             }
             Func::Reverse => {
                 let a0 = self.lower_call_arg(bound, args, 0, env)?;
@@ -7814,7 +7839,7 @@ fn lower_type(ty: &T) -> Result<PlanType, Status> {
             precision: *precision,
             scale: *scale,
         },
-        T::String => PlanType::Utf8,
+        T::String | T::CollatedString(_) => PlanType::Utf8,
         // A calendar interval is its 16-byte little-endian carrier.
         T::Binary | T::CalendarInterval => PlanType::Binary,
         T::Date => PlanType::Date32,

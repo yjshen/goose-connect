@@ -59,6 +59,156 @@ impl DayTimeField {
     }
 }
 
+/// A Spark 4.3.0 collation whose name resolves without the ICU locale table: the four UTF8
+/// collations and the `UNICODE` (ICU root locale) family. Only `Utf8Binary` and
+/// `Utf8BinaryRtrim` have an execution path; the others are metadata tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Collation {
+    /// An explicit `UTF8_BINARY`. Spark compares it equal to the default `STRING` but prints
+    /// `string collate UTF8_BINARY` and sends the name over Connect.
+    Utf8Binary,
+    Utf8BinaryRtrim,
+    Utf8Lcase,
+    Utf8LcaseRtrim,
+    Unicode { ci: bool, ai: bool, rtrim: bool },
+}
+
+/// Spark `CollationFactory.collationInvalidNameException` (a `SparkException`).
+fn collation_invalid_name(name: &str, proposals: String) -> Status {
+    crate::errors::frontend(
+        crate::errors::SparkExceptionKind::SparkException,
+        "COLLATION_INVALID_NAME",
+        [name.to_string(), proposals],
+    )
+}
+
+fn levenshtein(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (diagonal + usize::from(x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+            diagonal = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+impl Collation {
+    /// Spark's normalized collation name (`CollationSpec.normalizedCollationName`).
+    pub fn name(self) -> String {
+        match self {
+            Self::Utf8Binary => "UTF8_BINARY".into(),
+            Self::Utf8BinaryRtrim => "UTF8_BINARY_RTRIM".into(),
+            Self::Utf8Lcase => "UTF8_LCASE".into(),
+            Self::Utf8LcaseRtrim => "UTF8_LCASE_RTRIM".into(),
+            Self::Unicode { ci, ai, rtrim } => format!(
+                "UNICODE{}{}{}",
+                if ci { "_CI" } else { "" },
+                if ai { "_AI" } else { "" },
+                if rtrim { "_RTRIM" } else { "" }
+            ),
+        }
+    }
+
+    /// Spark `CollationFactory.resolveFullyQualifiedName` followed by `collationNameToId`:
+    /// one part, or `SYSTEM.BUILTIN.<name>` in any case.
+    pub fn resolve(parts: &[String]) -> Result<Self, Status> {
+        // Java's `equalsIgnoreCase` and `toUpperCase` fold some non-ASCII letters to ASCII.
+        if parts.iter().any(|p| !p.is_ascii()) {
+            return Err(crate::unsupported("collation", "non-ASCII collation name"));
+        }
+        match parts {
+            [name] => Self::by_name(name),
+            [catalog, schema, name]
+                if catalog.eq_ignore_ascii_case("SYSTEM") && schema.eq_ignore_ascii_case("BUILTIN") =>
+            {
+                Self::by_name(name)
+            }
+            _ => Self::invalid(parts.last().map_or("", String::as_str)),
+        }
+    }
+
+    /// Spark `CollationFactory.collationNameToId` for one case-insensitive name.
+    pub fn by_name(name: &str) -> Result<Self, Status> {
+        if !name.is_ascii() {
+            return Err(crate::unsupported("collation", "non-ASCII collation name"));
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("UTF8_") {
+            return match upper.as_str() {
+                "UTF8_BINARY" => Ok(Self::Utf8Binary),
+                "UTF8_BINARY_RTRIM" => Ok(Self::Utf8BinaryRtrim),
+                "UTF8_LCASE" => Ok(Self::Utf8Lcase),
+                "UTF8_LCASE_RTRIM" => Ok(Self::Utf8LcaseRtrim),
+                _ => Self::invalid(name),
+            };
+        }
+        // `UNICODE` is the longest locale name any name starting with it can match, so the
+        // specifiers after it decide validity without the ICU locale table.
+        let Some(rest) = upper.strip_prefix("UNICODE") else {
+            return Err(crate::unsupported("collation", "ICU locale collation name"));
+        };
+        if rest.is_empty() {
+            return Ok(Self::Unicode { ci: false, ai: false, rtrim: false });
+        }
+        let Some(rest) = rest.strip_prefix('_') else {
+            return Self::invalid(name);
+        };
+        // Java `String.split` on an underscore: an empty input is one empty specifier, and trailing empty
+        // specifiers are dropped.
+        let mut specifiers: Vec<&str> = rest.split('_').collect();
+        while specifiers.len() > 1 && specifiers.last() == Some(&"") {
+            specifiers.pop();
+        }
+        if !rest.is_empty() && specifiers == [""] {
+            specifiers.clear();
+        }
+        let (mut case, mut accent, mut rtrim) = (None, None, false);
+        for specifier in specifiers {
+            let slot = match specifier {
+                "CI" | "CS" => &mut case,
+                "AI" | "AS" => &mut accent,
+                "RTRIM" if !rtrim => {
+                    rtrim = true;
+                    continue;
+                }
+                _ => return Self::invalid(name),
+            };
+            if slot.replace(specifier).is_some() {
+                return Self::invalid(name);
+            }
+        }
+        Ok(Self::Unicode { ci: case == Some("CI"), ai: accent == Some("AI"), rtrim })
+    }
+
+    /// Spark `CollationFactory.getClosestSuggestionsOnInvalidName`. Only a name that starts
+    /// with a case-sensitive `UTF8_` draws its proposals from the two UTF8 names; every other
+    /// name needs the ICU locale table, which is not modeled.
+    fn invalid(name: &str) -> Result<Self, Status> {
+        if !name.starts_with("UTF8_") {
+            return Err(crate::unsupported("collation", "invalid collation name whose proposals need the ICU locales"));
+        }
+        let upper = name.to_ascii_uppercase();
+        let mut root = upper.as_str();
+        let mut rtrim = "";
+        while let Some(stripped) = root.strip_suffix("_RTRIM") {
+            root = stripped;
+            rtrim = "_RTRIM";
+        }
+        let mut roots = ["UTF8_BINARY", "UTF8_LCASE"];
+        // `Arrays.sort` is stable.
+        roots.sort_by_key(|r| levenshtein(r.as_bytes(), root.as_bytes()));
+        let second = format!("{}{rtrim}", roots[1]);
+        if levenshtein(second.as_bytes(), upper.as_bytes()) < 3 {
+            // Spark then reads a third root name that does not exist.
+            return Err(crate::unsupported("collation", "invalid collation name with two close proposals"));
+        }
+        Err(collation_invalid_name(name, format!("{}{rtrim}", roots[0])))
+    }
+}
+
 /// Spark data types (Spark's names, not Arrow's).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
@@ -72,6 +222,9 @@ pub enum DataType {
     Double,
     Decimal(u8, i8),
     String,
+    /// `STRING COLLATE <name>`: a `StringType` with an explicit collation. The value is the
+    /// same UTF-8 text as `String`.
+    CollatedString(Collation),
     Binary,
     Date,
     /// TIMESTAMP (session time zone, Spark's TimestampType).
@@ -728,7 +881,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, Status> {
                 it.next();
             }
             out.push(Tok::Word(v));
-        } else if "<>(),:".contains(ch) {
+        } else if "<>(),:.".contains(ch) {
             out.push(Tok::P(ch));
             it.next();
         } else {
@@ -901,12 +1054,26 @@ impl DdlParser<'_> {
                     T::Decimal(10, 0)
                 }
             }
-            "string" => T::String,
+            "string" => {
+                if self.eat_word("COLLATE") {
+                    // `collateClause: COLLATE multipartIdentifier`.
+                    let mut parts = vec![self.ident()?];
+                    while self.eat_p('.') {
+                        parts.push(self.ident()?);
+                    }
+                    T::CollatedString(Collation::resolve(&parts)?)
+                } else {
+                    T::String
+                }
+            }
             "varchar" | "char" | "character" => {
                 self.has_annotations = true;
                 self.expect_p('(')?;
                 self.num()?;
                 self.expect_p(')')?;
+                if self.eat_word("COLLATE") {
+                    return Err(crate::unsupported("collation", "collated CHAR or VARCHAR type"));
+                }
                 T::String
             }
             "binary" => T::Binary,
@@ -1233,7 +1400,10 @@ mod tests {
             ("a timestamp(-1)", "PARSE_SYNTAX_ERROR"),
             ("a timestamp(10)", "INVALID_TIMESTAMP_PRECISION"),
             ("a timestamp_ltz(5)", "INVALID_TIMESTAMP_PRECISION"),
-            ("string collate UTF8_BINARY", "PARSE_SYNTAX_ERROR"),
+            ("string collate", "PARSE_SYNTAX_ERROR"),
+            ("string collate UTF8_BS", "COLLATION_INVALID_NAME"),
+            ("string collate en_US", "U-collation"),
+            ("a char(3) collate UTF8_LCASE", "U-collation"),
         ] {
             let err = parse_ddl_type(ddl).unwrap_err();
             assert!(err.message().contains(&format!("[{condition}]")), "{ddl}: {err}");

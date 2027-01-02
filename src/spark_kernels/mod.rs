@@ -14,6 +14,8 @@ mod arith;
 mod bitwise;
 mod calendar_interval;
 mod cast;
+mod collation;
+pub use collation::{CollationKeyPayload, KeyCollation, rtrim_space};
 mod complex;
 pub use complex::{float32_name, float_name, is_valid_decimal_precision};
 mod datetime;
@@ -126,6 +128,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     bitwise::register(builder)?;
     calendar_interval::register(builder)?;
     cast::register(builder)?;
+    collation::register(builder)?;
     complex::register(builder)?;
     datetime::register(builder)?;
     datetime_interval::register(builder)?;

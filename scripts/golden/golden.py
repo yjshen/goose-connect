@@ -16,6 +16,8 @@ CLASSES = ("equal", "equivalent-error", "plan", "D8", "B-verified", "B-unverifia
 REJECTION = re.compile(r"(?:U|D\d+)-[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
 SCALARS = {"void", "boolean", "tinyint", "smallint", "int", "bigint", "float", "double",
            "string", "binary", "date", "timestamp", "timestamp_ntz"}
+# `StringType.typeName` of an explicitly collated string, e.g. `string collate sr_Cyrl_SRB_CI`.
+COLLATED_STRING_RE = re.compile(r"string collate [A-Za-z][A-Za-z0-9_]*")
 YM_INTERVAL_TYPES = {
     "interval year",
     "interval month",
@@ -177,12 +179,17 @@ def parse_type(typ):
     return ("scalar", typ)
 
 
+def is_string(typ):
+    return typ == "string" or bool(COLLATED_STRING_RE.fullmatch(typ))
+
+
 def type_supported(parsed):
     kind = parsed[0]
     if kind == "scalar":
         t = parsed[1]
         return (
             t in SCALARS
+            or is_string(t)
             or t == "interval"
             or t in YM_INTERVAL_TYPES
             or t in DT_INTERVAL_TYPES
@@ -226,7 +233,7 @@ def format_type(parsed):
 def hive_map_key(key_str, k_parsed):
     if k_parsed[0] == "scalar":
         kt = k_parsed[1]
-        if kt == "string":
+        if is_string(kt):
             return '"' + key_str + '"'
         if kt == "boolean":
             return key_str.lower()
@@ -537,7 +544,7 @@ def hive(value, typ, nested=False, zone=None):
                 and re.fullmatch(r"(?:[0-9a-fA-F]{2})*", value["binary"])):
             raise ValueError(f"expected binary observation, got {value!r}")
         return java_utf8(bytes.fromhex(value["binary"]))
-    if scalar == "string" and nested:
+    if is_string(scalar) and nested:
         return '"' + value + '"'
     if scalar == "boolean":
         return "true" if value else "false"
@@ -599,7 +606,7 @@ def cell(value, typ, reference=False, zone=None):
         return float_key(value, scalar)
     if not reference and typ in {"tinyint", "smallint", "int", "bigint"} and type(value) is not int:
         raise ValueError("non-integral observation")
-    if not reference and typ == "string" and not isinstance(value, str):
+    if not reference and is_string(typ) and not isinstance(value, str):
         raise ValueError("non-string observation")
     if not reference and typ == "boolean" and type(value) is not bool:
         raise ValueError("non-boolean observation")
@@ -625,10 +632,18 @@ def null_literals(query, width):
         items[-1].append(word)
     if len(items) != width:
         return set()
-    return {i for i, item in enumerate(items)
-            if item and item[0] in ("'NULL'", '"NULL"') and
-            (len(item) == 1 or len(item) == 2 and re.fullmatch(r"\w+|`.*`", item[1])
-             or len(item) == 3 and item[1] == "as")}
+    def bare(item):
+        # A COLLATE clause keeps the literal a string: `'NULL' COLLATE [catalog.schema.]name`.
+        rest = item[1:]
+        if rest[:1] == ["collate"] and len(rest) > 1:
+            end = 2
+            while rest[end:end + 1] == ["."] and len(rest) > end + 1:
+                end += 2
+            rest = rest[end:]
+        return (not rest or len(rest) == 1 and re.fullmatch(r"\w+|`.*`", rest[0])
+                or len(rest) == 2 and rest[0] == "as")
+
+    return {i for i, item in enumerate(items) if item and item[0] in ("'NULL'", '"NULL"') and bare(item)}
 
 
 def compare_rows(case, actual, typed=False, zone=None):

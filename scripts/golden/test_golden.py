@@ -124,6 +124,24 @@ class GoldenTest(unittest.TestCase):
                 "rows": [[None, "NULL"]]}
         self.assertEqual(classify(mixed, pair, {})[0], "equal")
         self.assertEqual(classify(mixed, dict(pair, rows=[["NULL", None]]), {})[0], "mismatch")
+        # A COLLATE clause keeps the literal a string.
+        from golden import null_literals
+        for query, found in (
+            ("SELECT 'NULL' COLLATE UTF8_BINARY AS c", {0}),
+            ("SELECT 'NULL' collate utf8_lcase", {0}),
+            ("SELECT 'NULL' COLLATE system.builtin.UNICODE_CI c", {0}),
+            ("SELECT 1, 'NULL' COLLATE `UTF8_LCASE` AS c FROM t", {1}),
+            ("SELECT 'NULL' COLLATE UTF8_LCASE || 'x' AS c", set()),
+            ("SELECT NULL COLLATE UTF8_LCASE AS c", set()),
+            ("SELECT upper('NULL' COLLATE UTF8_LCASE)", set()),
+        ):
+            self.assertEqual(null_literals(query, 2 if query.startswith("SELECT 1,") else 1), found, query)
+        collated = "string collate UTF8_BINARY"
+        literal = {"case": "g_null", "query": "SELECT 'NULL' COLLATE UTF8_BINARY AS c",
+                   "schema": f"struct<c:{collated}>", "expected": {"rows": ["NULL"]}}
+        seen = lambda rows: {"schema": literal["schema"], "fields": [["c", collated, True]], "rows": rows}
+        self.assertEqual(classify(literal, seen([["NULL"]]), {})[0], "equal")
+        self.assertEqual(classify(literal, seen([[None]]), {})[0], "mismatch")
         tab = reference("string", ["x\ty"])
         self.assertEqual(classify(tab, observed("string", ["x\ty"]), {})[0], "equal")
         tab["fields"] = [["x","string",False]]
@@ -319,6 +337,112 @@ class GoldenTest(unittest.TestCase):
         self.assertEqual(hive(encode({(1,): 2}), "map<struct<a:int>,int>"), '{{"a":1}:2}')
         self.assertEqual(hive(encode({float("nan"): 2}), "map<double,int>"), "{NaN:2}")
         self.assertEqual(hive(encode({Decimal("0.0000001"): 2}), "map<decimal(10,7),int>"), "{0.0000001:2}")
+
+    def test_collated_string_types_formatting_and_classify(self):
+        from golden import compare_rows, format_type, hive, parse_type, type_supported
+
+        for typ in (
+            "string collate UTF8_BINARY",
+            "string collate UTF8_BINARY_RTRIM",
+            "string collate UTF8_LCASE",
+            "string collate UNICODE_CI_AI_RTRIM",
+            "string collate sr_Cyrl_SRB_CI",
+            "array<string collate UTF8_LCASE>",
+            "map<string collate UNICODE,array<string collate UTF8_BINARY>>",
+            "struct<x:string collate UTF8_LCASE_RTRIM,y:int>",
+        ):
+            self.assertTrue(type_supported(parse_type(typ)), typ)
+            self.assertEqual(format_type(parse_type(typ)), typ)
+        # Only `StringType.typeName` with a collation name is a collated string.
+        for bad in ("string collate", "string collate ", "string  collate UNICODE", "string collate UTF8 LCASE",
+                    "string collate UNICODE;", "STRING COLLATE UNICODE", "int collate UNICODE",
+                    "varchar(3) collate UNICODE", "array<string collate>"):
+            self.assertFalse(type_supported(parse_type(bad)), bad)
+
+        # A collated string renders like any other string, quoted only when nested.
+        self.assertEqual(hive("a b ", "string collate UTF8_BINARY_RTRIM"), "a b ")
+        self.assertEqual(hive(["a", None], "array<string collate UTF8_LCASE>"), '["a",null]')
+        self.assertEqual(hive({"map": [["k", "v"]]}, "map<string collate UNICODE,string collate UNICODE>"), '{"k":"v"}')
+        self.assertEqual(hive(["a", 1], "struct<x:string collate UTF8_LCASE,y:int>"), '{"x":"a","y":1}')
+
+        def case(typ, rows):
+            return {"case": "g_collated", "query": "SELECT c", "schema": f"struct<c:{typ}>", "expected": {"rows": rows}}
+
+        def seen(typ, rows):
+            return {"schema": f"struct<c:{typ}>", "fields": [["c", typ, False]], "rows": rows}
+
+        lcase = "string collate UTF8_LCASE"
+        self.assertEqual(compare_rows(case(lcase, ["aaa"]), seen(lcase, [["aaa"]])), "equal")
+        self.assertEqual(compare_rows(case(lcase, ["aaa"]), seen(lcase, [["AAA"]])), "mismatch")
+        with self.assertRaisesRegex(ValueError, "non-string observation"):
+            compare_rows(case(lcase, ["1"]), seen(lcase, [[1]]))
+        nested = "array<string collate UNICODE>"
+        self.assertEqual(compare_rows(case(nested, ['["b","a"]']), seen(nested, [[["b", "a"]]])), "equal")
+        # A dropped, added or different collation is a schema mismatch, explicit UTF8_BINARY included.
+        for expected, observed in (
+            (lcase, "string"),
+            ("string", lcase),
+            (lcase, "string collate UNICODE"),
+            ("string collate UTF8_BINARY", "string"),
+            ("string", "string collate UTF8_BINARY"),
+            (nested, "array<string>"),
+        ):
+            self.assertEqual(compare_rows(case(expected, ["a"]), seen(observed, [["a"]])), "mismatch", (expected, observed))
+
+    def test_runner_observes_explicit_utf8_binary_on_the_wire(self):
+        import types as module_types
+
+        class StringType:
+            def __init__(self, collation="UTF8_BINARY"):
+                self.collation = collation
+
+            def simpleString(self):
+                # PySpark 4.3.0: an explicit UTF8_BINARY prints like the default STRING.
+                return "string" if self.collation == "UTF8_BINARY" else f"string collate {self.collation}"
+
+        class ArrayType:
+            def __init__(self, elementType):
+                self.elementType = elementType
+
+            def simpleString(self):
+                return f"array<{self.elementType.simpleString()}>"
+
+        def wire(collation=None, element=None):
+            proto = Mock()
+            proto.HasField = lambda name: (name == "string") == (element is None)
+            proto.string.collation = collation
+            proto.element = element
+            return proto
+
+        connect_types = module_types.ModuleType("pyspark.sql.connect.types")
+
+        def convert(proto):
+            if proto.HasField("string"):
+                return StringType(proto.string.collation or "UTF8_BINARY")
+            # Like PySpark, nested types convert through the module attribute.
+            return ArrayType(connect_types.proto_schema_to_pyspark_data_type(proto.element))
+
+        connect_types.proto_schema_to_pyspark_data_type = convert
+        sql_types = module_types.ModuleType("pyspark.sql.types")
+        sql_types.StringType = StringType
+        connect = module_types.ModuleType("pyspark.sql.connect")
+        connect.types = connect_types
+        modules = {"pyspark": module_types.ModuleType("pyspark"), "pyspark.sql": module_types.ModuleType("pyspark.sql"),
+                   "pyspark.sql.connect": connect, "pyspark.sql.connect.types": connect_types,
+                   "pyspark.sql.types": sql_types}
+        for name in ("pyspark", "pyspark.sql", "pyspark.sql.connect"):
+            modules[name].__path__ = []
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(convert(wire("UTF8_BINARY")).simpleString(), "string")
+            runner.observe_explicit_utf8_binary()
+            observing = connect_types.proto_schema_to_pyspark_data_type
+            runner.observe_explicit_utf8_binary()
+            self.assertIs(connect_types.proto_schema_to_pyspark_data_type, observing)
+            for collation, text in (("", "string"), ("UTF8_BINARY", "string collate UTF8_BINARY"),
+                                    ("UTF8_LCASE", "string collate UTF8_LCASE")):
+                self.assertEqual(observing(wire(collation)).simpleString(), text)
+                self.assertEqual(observing(wire(element=wire(collation))).simpleString(), f"array<{text}>")
+            self.assertIsInstance(observing(wire("UTF8_BINARY")), StringType)
 
     def test_binary_hive_formatting_and_classify(self):
         from golden import java_utf8
@@ -1033,10 +1157,52 @@ class GoldenTest(unittest.TestCase):
         builder.remote.return_value.create.side_effect = Session
         fake = Mock(SparkSession=Mock(builder=builder), PySparkException=type("PySparkException", (Exception,), {}))
         modules = dict.fromkeys(["pyspark", "pyspark.errors", "pyspark.sql", "pyspark.sql.connect",
-                                 "pyspark.sql.connect.session"], fake)
+                                 "pyspark.sql.connect.session", "pyspark.sql.conversion", "pyspark.sql.pandas",
+                                 "pyspark.sql.pandas.types"], fake)
         with patch.dict(sys.modules, modules):
             runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "true"}})
             runner.run("sc://localhost:1", {"query": "SELECT 1", "conf": {ANSI: "false", TIME_ZONE: "UTC"}})
+            # A collated result is read from one execution, whose schema must be the analyzed one.
+            class Schema:
+                fields = []
+                __iter__ = lambda self: iter(self.fields)
+
+                def __init__(self, typ, nullable=False):
+                    self.typ, self.nullable = typ, nullable
+
+                def simpleString(self):
+                    return f"struct<c:{self.typ}>"
+
+                # PySpark's own equality: an explicit UTF8_BINARY string equals a plain one
+                # from the plain side only.
+                def __eq__(self, other):
+                    return self.nullable == other.nullable and (
+                        self.typ == other.typ or self.typ == "string" and other.typ == "string collate UTF8_BINARY")
+
+            def collated(analyzed, executed, frames):
+                def sql(self, query):
+                    frame = Mock(schema=Schema(analyzed), collect=Mock(side_effect=AssertionError("a second execution")))
+                    frame._to_table.return_value = (table, executed and Schema(*executed))
+                    frames.append(frame)
+                    return frame
+                return sql
+
+            case = {"query": "SELECT 'a' COLLATE UTF8_LCASE AS c", "conf": {}}
+            lcase, binary = "string collate UTF8_LCASE", "string collate UTF8_BINARY"
+            table = Mock()
+            fake.ArrowTableToRowsConversion.convert.return_value = [["a"]]
+            for typ in (lcase, binary):
+                frames = []
+                with patch.object(Session, "sql", collated(typ, (typ,), frames)):
+                    self.assertEqual(runner.run("sc://localhost:1", case)["rows"], [["a"]])
+                frames[0]._to_table.assert_called_once_with()
+                self.assertIs(fake.ArrowTableToRowsConversion.convert.call_args.args[0], table)
+            for analyzed, executed in ((lcase, ("string",)), (lcase, (binary,)), (binary, ("string",)), (lcase, None),
+                                       (lcase, (lcase, True))):
+                with patch.object(Session, "sql", collated(analyzed, executed, [])):
+                    with self.assertRaisesRegex(ValueError, "ExecutePlan schema"):
+                        runner.run("sc://localhost:1", case)
+            del sessions[2:]
         nanos = {runner.NANOS_FLAG: "true"}
         self.assertEqual([s.settings for s in sessions],
                          [{TIME_ZONE: SESSION_ZONE, ANSI: "true", **nanos}, {TIME_ZONE: "UTC", ANSI: "false", **nanos}])

@@ -304,6 +304,12 @@ fn definition(condition: &str) -> Option<(Option<&'static str>, &'static str, &'
         "NEGATIVE_SCALE_DISALLOWED" => (Some("0A000"), "Negative scale is not allowed: '<scale>'. Set the config <sqlConf> to \"true\" to allow it.", &["scale", "sqlConf"]),
         "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION" => (Some("22003"), "Decimal precision <precision> exceeds max precision <maxPrecision>.", &["precision", "maxPrecision"]),
         "UNSUPPORTED_DATATYPE" => (Some("0A000"), "Unsupported data type <typeName>.", &["typeName"]),
+        "INVALID_ATTRIBUTE_NAME_SYNTAX" => (Some("42601"), "Syntax error in the attribute name: <name>. Check that backticks appear in pairs, a quoted string is a complete name part and use a backtick only inside quoted name parts.", &["name"]),
+        "COLLATION_INVALID_NAME" => (Some("42704"), "The value <collationName> does not represent a correct collation name. Suggested valid collation names: [<proposals>].", &["collationName", "proposals"]),
+        "COLLATION_MISMATCH.EXPLICIT" => (Some("42P21"), "Could not determine which collation to use for string functions and operators. Error occurred due to the mismatch between explicit collations: [<explicitTypes>]. Decide on a single explicit collation and remove others.", &["explicitTypes"]),
+        "INDETERMINATE_COLLATION_IN_EXPRESSION" => (Some("42P22"), "Data type of <expr> has indeterminate collation. Use COLLATE clause to set the collation explicitly.", &["expr"]),
+        "INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE" => (Some("42000"), "Invalid inline table. Found incompatible types in the column <colName> for inline table.", &["colName"]),
+        "UNEXPECTED_INPUT_TYPE" => (Some("42K09"), "Parameter <paramIndex> of function <functionName> requires the <requiredType> type, however <inputSql> has the type <inputType>.", &["paramIndex", "functionName", "requiredType", "inputSql", "inputType"]),
         "UNSUPPORTED_TIME_PRECISION" => (Some("0A001"), "The seconds precision <precision> of the TIME data type is out of the supported range [0, 9].", &["precision"]),
         "UNSUPPORTED_TIME_TYPE" => (Some("0A000"), "The data type TIME is not supported.", &[]),
         "INVALID_TIMESTAMP_PRECISION" => (Some("22023"), "The seconds precision <precision> of <type> is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless <type> for the standard microsecond type.", &["precision", "type"]),
@@ -1151,6 +1157,15 @@ pub(crate) mod tests {
                             | "LAST_WIN"
                             | "EXPRTYPE_NOT_SET"
                             | "KIND_NOT_SET"
+                            | "UTF8_"
+                            | "UTF8_BINARY"
+                            | "UTF8_BINARY_RTRIM"
+                            | "UTF8_LCASE"
+                            | "UTF8_LCASE_RTRIM"
+                            | "_RTRIM"
+                            | "_CI"
+                            | "_AI"
+                            | "__COLLATIONS"
                     ) || word.starts_with("GOOSE_CONNECT_")
                     {
                         continue;

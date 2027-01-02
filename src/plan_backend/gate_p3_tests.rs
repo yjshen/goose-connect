@@ -2321,8 +2321,18 @@ fn spark_simple_type(dt: &ArrowType) -> String {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn track_a_tier2_distinct_udafs_and_pushdown_embedded_distributed_and_pyspark_parity() {
+// On its own thread: this future and the binder's unoptimized frames together pass the
+// 2 MiB stack of a test thread.
+#[test]
+fn track_a_tier2_distinct_udafs_and_pushdown_embedded_distributed_and_pyspark_parity() {
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        runtime.block_on(tier2_distinct_udafs_and_pushdown());
+    };
+    std::thread::Builder::new().stack_size(8 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+async fn tier2_distinct_udafs_and_pushdown() {
     let tmp = TempDir::new("tier2");
     let parquet_dir = tmp.path().join("t_nums");
     fs::create_dir_all(&parquet_dir).unwrap();

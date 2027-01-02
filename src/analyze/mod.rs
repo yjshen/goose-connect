@@ -1,5 +1,6 @@
 //! Bind read plans bottom up without querying the engine or probing expressions.
 mod aggregate;
+mod collation;
 mod facts;
 mod higher_order;
 pub mod place;
@@ -293,6 +294,7 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         hof_pending: false,
         hof: Default::default(),
         random_errors: None,
+        inline_names: vec![],
     };
     b.hof.register(&p);
     let staged = b.analyze_stage(p, 1);
@@ -303,6 +305,7 @@ pub fn analyze(p: ir::Plan, conf: &Snapshot, evidence: &EvidenceMap) -> Result<R
         return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
     }
     calendar_interval::check_plan(&analyzed.stage)?;
+    collation::check_plan(&analyzed.stage)?;
     calendar_interval::check_arrow_output(&analyzed.stage)?;
     if b.hof_pending {
         return Err(unsupported("hof-eval", "higher-order function evaluation"));
@@ -397,6 +400,8 @@ struct Binder<'a> {
     /// While a SELECT list or an aggregate binds: the first deferred `rand` / `randn` seed
     /// error (see `Binder::deferring`).
     random_errors: Option<Option<Status>>,
+    // The column aliases of the inline table being bound; see `collation::inline_table_type`.
+    inline_names: Vec<String>,
 }
 
 struct Analyzed {
@@ -406,6 +411,7 @@ struct Analyzed {
 }
 
 pub(crate) use crate::spark_kernels::{float32_name, float_name};
+pub(crate) use collation::{TYPED_LITERAL, check_routine};
 
 fn unresolved_frame(name: &[String]) -> Status {
     analysis("CANNOT_RESOLVE_DATAFRAME_COLUMN", [format!("\"{}\"", name.join("."))])
@@ -1189,7 +1195,8 @@ fn extract_field(base: Expr, sql: &str, field_name: &str, ctx: &Ctx) -> Result<E
 }
 
 fn set_scalar(ty: &T) -> bool {
-    aggregate::groupable_key_type(ty) || matches!(ty, T::Null | T::Binary)
+    // A collated string is a set column only between equal types; see `collation`.
+    aggregate::groupable_key_type(ty) || matches!(ty, T::Null | T::Binary | T::CollatedString(_))
 }
 
 fn set_ordinal(idx: usize) -> String {
@@ -1224,6 +1231,9 @@ fn set_column_type(
     mode: Mode,
 ) -> Result<T> {
     let (l, r) = (&left.output[i], &right.output[i]);
+    if let Some(t) = collation::set_column_type(op, i, &l.ty, &r.ty)? {
+        return Ok(t);
+    }
     if types::contains_calendar_interval(&l.ty) || types::contains_calendar_interval(&r.ty) {
         return Err(unsupported("type", "INTERVAL in a set operation"));
     }
@@ -1391,12 +1401,24 @@ impl Binder<'_> {
                 Node::View { input, name, schema, conf } => {
                     self.view(*input, name, schema, conf, depth, plan_id, spine.sort.take())?;
                 }
-                node => self.source(node, plan_id, spine.sort.take())?,
+                node => {
+                    self.note_inline_names(&node, &spine);
+                    self.source(node, plan_id, spine.sort.take())?
+                }
             }
             self.finish_stage(spine)
         })();
         self.stage_depth = prev_depth;
         self.hof.leave_stage(res, outer)
+    }
+
+    // Spark names an inline table's columns before it types them.
+    #[inline(never)]
+    fn note_inline_names(&mut self, node: &Node, spine: &Spine) {
+        self.inline_names = match (node, spine.ops.last()) {
+            (Node::Values(_), Some((_, Unary::Alias(_, columns), _))) => columns.clone(),
+            _ => vec![],
+        };
     }
 
     fn save_stage(&mut self) -> SavedStage {
@@ -1988,6 +2010,7 @@ impl Binder<'_> {
         let types = (0..left.output.len())
             .map(|i| set_column_type(&left, &right, i, op, false, self.rules.ctx.mode))
             .collect::<Result<Vec<_>>>()?;
+        types.iter().try_for_each(|t| collation::check_key(t, op))?;
         if types.iter().any(|t| !place::join_key_type(t)) {
             return Err(unsupported("multi", "set or CTE"));
         }
@@ -3048,6 +3071,8 @@ impl Binder<'_> {
         Ok(())
     }
     fn values(&mut self, rows: Vec<Vec<E>>) -> Result<()> {
+        // Taken before the cells bind: a subquery in one names its own inline tables.
+        let inline_names = std::mem::take(&mut self.inline_names);
         self.hof.begin(rows.iter().flatten());
         let mut rows = rows
             .iter()
@@ -3084,10 +3109,15 @@ impl Binder<'_> {
         }
         let mut attrs = vec![];
         for i in 0..width {
-            let t = rows.iter().try_fold(T::Null, |t, r| {
-                scalar::collection_common_type(&t, &r[i].ty, false)
-                    .ok_or_else(|| unsupported("local", "VALUES types"))
-            })?;
+            let cells: Vec<&T> = rows.iter().map(|r| &r[i].ty).collect();
+            let column = inline_names.get(i).cloned().unwrap_or_else(|| format!("col{}", i + 1));
+            let t = match collation::inline_table_type(&cells, &column)? {
+                Some(t) => t,
+                None => rows.iter().try_fold(T::Null, |t, r| {
+                    scalar::collection_common_type(&t, &r[i].ty, false)
+                        .ok_or_else(|| unsupported("local", "VALUES types"))
+                })?,
+            };
             for row in &mut rows {
                 if row[i].ty == T::Null {
                     row[i] = Expr::null(t.clone())
@@ -3795,6 +3825,19 @@ impl Binder<'_> {
                 };
                 (id, x_ty, label)
             };
+            let id = if types::contains_collation(&key_ty) {
+                let key = Expr { kind: Kind::Ref(id), ty: key_ty.clone(), nullable: true };
+                match collation::sort_key(key, &self.rules.ctx)? {
+                    Some(key) => {
+                        let id = self.budget.id()?;
+                        lets.push(Op::slot(id, key));
+                        id
+                    }
+                    None => id,
+                }
+            } else {
+                id
+            };
             // Here rather than only in `check_plan`: an unused CTE or a `typeof` argument is
             // dropped from the plan before the final walk sees its sort.
             if types::contains_calendar_interval(&key_ty) {
@@ -4237,6 +4280,11 @@ impl Binder<'_> {
         let mut val_exprs = Vec::with_capacity(args.len() / 2);
         for i in (0..all_exprs.len()).step_by(2) {
             let k = &all_exprs[i];
+            // Spark takes any foldable string as a field name; one under a collation is not
+            // evaluated here.
+            if matches!(k.ty, T::CollatedString(_)) {
+                return Err(unsupported("collation", "collated string in a named_struct field name"));
+            }
             if !k.foldable() || k.ty != T::String {
                 bad.push(format!("\"{}\"", all_labels[i]));
             } else if matches!(k.kind, Kind::Lit(L::Null(_))) && null_key.is_none() {
@@ -4949,13 +4997,14 @@ impl Binder<'_> {
                 }
                 // An unsupported aggregate or generator owns its argument
                 // scope. Do not diagnose its inputs as ungrouped scalars.
-                if group.is_some() && !expanded(&name) {
+                if group.is_some() && !expanded(&name) && !collation::unlisted(&name) {
                     let def = scalar::lookup(canonical_name(&name))?;
                     if def.kind != scalar::FuncKind::Scalar {
                         return Err(def.kind.reject(def.name));
                     }
                 }
                 let mut names = vec![];
+                let ir_args = args;
                 let mut args = args
                     .iter()
                     .enumerate()
@@ -4972,6 +5021,10 @@ impl Binder<'_> {
                 if let Some((pos, value)) = scalar::decimal_threshold(&name, &args)? {
                     names[pos] = value.to_string();
                     args[pos] = Expr::lit(L::Long(value))?;
+                }
+                let mut coerced = collation::Coerced::Unchanged;
+                if let Some(done) = collation::prepare(&name, ir_args, &mut args, &mut names, &mut coerced, ctx) {
+                    return collation::finished(done);
                 }
                 let label = match (name.as_str(), names.as_slice()) {
                     ("!=" | "<>", [l, r]) => format!("(NOT ({l} = {r}))"),
@@ -5144,7 +5197,7 @@ impl Binder<'_> {
                     return random::bind(&name, args, names, ctx, &mut self.budget, self.random_errors.as_mut());
                 }
                 let names_scope = scalar::ArgSqlScope::enter(&name, &args, &names);
-                let x = expand_marked(&name, args, &names, &label, ctx, &mut self.budget)?;
+                let x = expand_marked(&name, args, &names, &label, coerced, ctx, &mut self.budget)?;
                 drop(names_scope);
                 let label = if name == "from_json" && matches!(x.ty, T::Map(..)) {
                     "entries".into()
@@ -5570,14 +5623,16 @@ fn expand_marked(
     args: Vec<Expr>,
     arg_names: &[String],
     call_label: &str,
+    coerced: collation::Coerced,
     ctx: &Ctx,
     budget: &mut Budget,
 ) -> Result<Expr> {
+    coerced.check(call_label)?;
     let time_arg = matches!(args.first(), Some(Expr { ty: T::Time(..), .. }));
     let inherited = inherited_spark_fold(name, &args);
     let x = expand(name, args, arg_names, call_label, ctx, budget)?;
     let fold = spark_fold(name, arg_names.len(), time_arg, &x.ty).max(inherited);
-    apply_spark_fold(x, fold, ctx)
+    coerced.apply(apply_spark_fold(x, fold, ctx)?, ctx)
 }
 
 fn expand(
@@ -6773,6 +6828,10 @@ fn expand_from_json(
                 format!("\"{}\"", types::spark_sql_type(&schema_ty)),
             ],
         ));
+    }
+    // Spark accepts a map key of any string type; the JSON kernels read plain strings only.
+    if types::contains_collation(&schema_ty) {
+        return Err(unsupported("collation", "collated string in a JSON schema"));
     }
     if schema_has_non_string_map_key(&schema_ty) {
         return Err(analysis(

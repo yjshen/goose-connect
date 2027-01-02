@@ -193,6 +193,11 @@ pub enum Func {
     Second,
     TimeExtract,
     SubtractTimes,
+    /// Spark `Collate`, and the hidden retyping of `CollationTypeCoercion`: the value passes
+    /// through and only the collation of its type changes. See `analyze::collation`.
+    Collate,
+    /// Spark `CollationKey`: a plain STRING whose bytes compare like the collated value.
+    CollationKey,
     /// A higher-order call that passed analysis; see `higher_order_placeholder`.
     HigherOrder,
 }
@@ -486,7 +491,7 @@ const fn scalar(
                 (0, ConstRole::Literal(Need::LoweringRequired)),
                 (1, ConstRole::Seed(Need::SparkLiteral)),
             ]),
-            Func::Cast | Func::FromJson => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
+            Func::Cast | Func::FromJson | Func::Collate => ConstSpec::Positions(&[(1, ConstRole::TargetType)]),
             Func::HigherOrder => ConstSpec::TailFrom(0, ConstRole::TargetType),
             _ => ConstSpec::None,
         },
@@ -513,6 +518,7 @@ const fn scalar(
         can_fold: matches!(
             id,
             Func::Add
+                | Func::Collate
                 | Func::Sub
                 | Func::Mul
                 | Func::Div
@@ -793,6 +799,8 @@ const TABLE: &[FuncDef] = {
         scalar(bind_unary, F::Positive, "unary_plus", 1, true, Always, Never, &[]),
         scalar(bind_rand, F::Rand, "rand", 0, false, Always, Never, &[]),
         scalar(bind_convert, F::Cast, "cast", 1, true, Always, Conversion, CAST_ERRORS),
+        scalar(bind_collate, F::Collate, "collate", 1, false, Always, Never, &[]),
+        scalar(bind_collation_key, F::CollationKey, "$collation_key", 1, true, Always, Never, &[]),
         scalar(bind_abs, F::Abs, "abs", 1, true, Always, AnsiIntegral, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
         scalar(bind_round, F::Round, "round", 1, true, Always, Bound, &[("ARITHMETIC_OVERFLOW", Ex::Arithmetic)]),
         scalar(bind_log, F::Ln, "ln", 1, true, Always, Never, &[]),
@@ -2319,7 +2327,73 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
     Ok(out)
 }
 
+// Spark `Collate`: `params.target` differs from the operand's type only in collations, and
+// the option records the collation strength of its strings.
+fn bind_collate(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let target = params.target.clone().ok_or_else(|| Status::internal("collate without a target type"))?;
+    if types::strip_collation(&a[0].ty) != types::strip_collation(&target)
+        || !matches!(params.options.as_slice(), [(k, _)] if k == COLLATION_STRENGTH)
+    {
+        return Err(Status::internal("invalid collate call"));
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, target, nullable, ctx, Arg(0), false)
+}
+
+/// The option of a `Func::Collate` call that holds the collation strength of its strings:
+/// `E`xplicit, `I`mplicit or `D`efault.
+pub(crate) const COLLATION_STRENGTH: &str = "collation_strength";
+
+// Spark `CollationFactory.getCollationKey`. Only UTF8_BINARY_RTRIM has a kernel.
+fn bind_collation_key(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if a[0].ty != T::CollatedString(crate::ir::Collation::Utf8BinaryRtrim) {
+        return Err(unsupported("collation", "collation key outside UTF8_BINARY_RTRIM"));
+    }
+    let nullable = a[0].nullable;
+    d.finish(a, params, T::String, nullable, ctx, Fn("spark_collation_key", vec![Arg(0)]), false)
+}
+
+// A cast that reads or produces a collated string. Spark converts to a `StringType` the same
+// way whatever its collation, and a cast between two string collations never changes the
+// value; `UpCastRule` makes it an up-cast, so TRY_CAST keeps the operand's nullability.
+fn bind_collation_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    let refuse = unsupported("collation", format!("cast {:?} to {t:?}", x.ty));
+    if !params.options.is_empty() {
+        return Err(refuse);
+    }
+    if matches!(x.kind, Kind::Lit(Literal::Null(T::Null))) {
+        return Ok(Expr::null(t.clone()));
+    }
+    if types::strip_collation(&x.ty) == types::strip_collation(t) {
+        let nullable = x.nullable;
+        return Func::Cast.definition().finish(vec![x], params, t.clone(), nullable, ctx, Arg(0), false);
+    }
+    if !matches!(t, T::CollatedString(_)) || types::contains_collation(&x.ty) || types::is_complex(&x.ty) {
+        return Err(refuse);
+    }
+    // Any analysis error of the inner cast would name STRING instead of the collated type.
+    let plain = Func::Cast
+        .definition()
+        .bind_with(vec![x], Params { target: Some(T::String), ..params }, ctx)
+        .map_err(|e| if e.message().starts_with("UNIMPLEMENTED [U-") { e } else { refuse })?;
+    collate(plain, t.clone(), "D", ctx)
+}
+
+/// Retypes `x` to `target`, which differs only in collations. `strength` is `E`xplicit,
+/// `I`mplicit or `D`efault.
+pub(crate) fn collate(x: Expr, target: T, strength: &str, ctx: &Ctx) -> Result<Expr> {
+    let params = Params {
+        target: Some(target),
+        options: vec![(COLLATION_STRENGTH.into(), strength.into())],
+        ..Params::default()
+    };
+    Func::Collate.definition().bind_with(vec![x], params, ctx)
+}
+
 fn bind_cast_as_written(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
+    if types::contains_collation(&x.ty) || types::contains_collation(t) {
+        return bind_collation_cast(x, t, params, ctx);
+    }
     // A complex cast that touches TIME or an ANSI interval is proven only as an identity, a
     // typed NULL, or the recursive widening whose leaves truncate like Spark's own cast.
     if (types::is_complex(&x.ty) || types::is_complex(t))
@@ -3224,6 +3298,7 @@ impl FuncDef {
                         | Func::FromJson
                         | Func::SchemaOfJson
                         | Func::Cast
+                        | Func::Collate
                         | Func::Hour
                         | Func::HigherOrder
                         | Func::UnixTimestamp
@@ -3238,6 +3313,17 @@ impl FuncDef {
                 && !matches!(self.id, Func::Cast | Func::Add | Func::Sub | Func::Mul | Func::Div | Func::Rem)
         {
             return Err(Status::internal("invalid scalar parameters"));
+        }
+        // A collated string is read only by the calls listed here. Any other binder would
+        // type-check it as something that is not a STRING or cast it to a plain one, so the
+        // call fails closed before an implicit cast or a binder runs. `analyze::collation`
+        // strips or keys the operands of the functions it has audited before they get here.
+        if !matches!(self.id, Func::Cast | Func::Collate | Func::CollationKey | Func::IsNull | Func::IsNotNull)
+            && (a.iter().any(|x| types::contains_collation(&x.ty))
+                || params.target.as_ref().is_some_and(types::contains_collation)
+                || params.literals.iter().any(|(_, l)| matches!(l, Literal::Null(t) if types::contains_collation(t))))
+        {
+            return Err(unsupported("collation", format!("collated string in {}", self.name)));
         }
         // Only CAST and the NULL tests are audited for the nanosecond timestamp types: every
         // other function would read the DECIMAL(22, 0) carrier as a number. This runs before

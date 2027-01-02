@@ -173,6 +173,8 @@ pub(super) fn key_type(t: &T) -> bool {
             t,
             T::Boolean
                 | T::String
+                // Native Utf8 equality, order and hashing are exactly UTF8_BINARY.
+                | T::CollatedString(crate::ir::Collation::Utf8Binary)
                 | T::Date
                 | T::Timestamp
                 | T::YearMonthInterval(..)
@@ -693,6 +695,7 @@ impl Binder<'_> {
             if types::contains_calendar_interval(&a.ty) {
                 return Err(unsupported("type", "INTERVAL in GROUP BY or DISTINCT"));
             }
+            super::collation::check_key(&a.ty, "DISTINCT")?;
             if !orderable_key_type(&a.ty) {
                 return Err(unsupported("aggregate-call", "DISTINCT key type"));
             }
@@ -1261,6 +1264,7 @@ impl Binder<'_> {
             if types::contains_calendar_interval(&x.ty) {
                 return Err(unsupported("type", "INTERVAL in GROUP BY or DISTINCT"));
             }
+            super::collation::check_key(&x.ty, "GROUP BY")?;
             if !groupable_key_type(&x.ty) || x.produces_draw() {
                 return Err(unsupported("aggregate-call", "unsupported grouping key"));
             }
