@@ -1222,11 +1222,6 @@ fn wave0_type_isolation_and_fail_closed_guards() {
             "[U-type]",
         ),
         (
-            "TIME + DT (deferred to E2)",
-            pb_project(None, vec![pb_fn("+", vec![tm.clone(), dt.clone()])]),
-            "[U-type]",
-        ),
-        (
             "LocalRelation with TIME",
             pb::Relation {
                 rel_type: Some(pb::relation::RelType::LocalRelation(pb::LocalRelation {

@@ -16,6 +16,7 @@ mod cast;
 mod complex;
 pub use complex::{float32_name, float_name, is_valid_decimal_precision};
 mod datetime;
+mod datetime_interval;
 mod decimal;
 mod dt_format;
 mod interval;
@@ -37,13 +38,17 @@ pub use cast::{
     CastDateTsPayload, CastStrDecPayload, CastStrTsPayload, CastTsTzPayload, LegacyNarrowPayload,
     SparkZone, ZoneConvError, is_safe_date_to_ts_day, parse_spark_date_str,
     parse_spark_decimal_str, parse_spark_int_str, parse_spark_timestamp_ntz_str,
-    parse_spark_timestamp_str, resolve_spark_zone, safe_date_literal_to_fixed_ts_micros,
+    parse_spark_timestamp_str, parse_spark_timestamp_str_checked, resolve_spark_zone, safe_date_literal_to_fixed_ts_micros,
 };
 pub use complex::{
     ArrayExtractMode, ArrayExtractPayload, ArrayInsertPayload, ArrayStructExtractPayload,
     CollectionSizePayload, ComplexWidenNode, ComplexWidenPayload, CreateMapPayload,
     MapExtractPayload, MapSortNode, MapSortPayload, PhysTypeTag, SortArrayPayload,
     StructExtractPayload,
+};
+pub use datetime_interval::{
+    DatetimeIntervalOp, DatetimeIntervalPayload, TsSource, subtract_timestamps, time_add_interval,
+    time_add_interval_precision, timestamp_add_day_time, timestamp_add_months,
 };
 pub use datetime::{
     AnsiPayload, DatePartField, DatePartPayload, civil_from_days, date_add_months,
@@ -104,6 +109,7 @@ pub fn register_spark_kernels(builder: &mut UdfRegistryBuilder) -> Result<(), Fu
     cast::register(builder)?;
     complex::register(builder)?;
     datetime::register(builder)?;
+    datetime_interval::register(builder)?;
     dt_format::register(builder)?;
     interval::register(builder)?;
     json::register(builder)?;

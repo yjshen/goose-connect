@@ -657,7 +657,6 @@ fn time_e1_literals_config_guard_restore_validation_and_fallible_nulls() {
         for sql in [
             "SELECT make_timestamp(DATE '2100-07-01', TIME '00:00:00')",
             "SELECT make_timestamp(date_from_unix_date(100000000), TIME '00:00:00')",
-            "SELECT CAST(TIMESTAMP '2100-07-01 00:00:00' AS TIME(6))",
             "SELECT time_diff('HOUR', TIME '00:00:00', CAST(CAST(4118108400L AS TIMESTAMP) AS TIMESTAMP_NTZ))",
         ] {
             let c = compile_sql(sql, &conf_la).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -668,6 +667,10 @@ fn time_e1_literals_config_guard_restore_validation_and_fallible_nulls() {
                 "LA post-horizon date must fail closed with U-literal-zone: {sql} -> {err}"
             );
         }
+        // A post-horizon local-time literal is refused where it is parsed, during planning.
+        let sql = "SELECT CAST(TIMESTAMP '2100-07-01 00:00:00' AS TIME(6))";
+        let err = compile_sql(sql, &conf_la).err().unwrap_or_else(|| panic!("{sql} must be refused"));
+        assert!(err.to_string().contains("U-literal-zone"), "{sql}: {err}");
     }
 
     // 4d. Structured error parameters: CAST_OVERFLOW preserves precision > 6, strips <= 6;

@@ -3886,21 +3886,31 @@ impl Binder<'_> {
             }
             E::Alias { name, expr } => Ok((name.clone(), self.bind_expr(expr, group)?.1)),
             E::Literal(L::LocalTimestamp(us)) => {
-                use chrono::TimeZone;
-                let tz =
-                    self.rules.ctx.tz.parse::<chrono_tz::Tz>().map_err(|_| {
-                        unsupported("literal-zone", "unknown session zone for timestamp literal")
-                    })?;
+                use crate::spark_kernels::{SparkZone, ZoneConvError, resolve_spark_zone};
+                let zone = resolve_spark_zone(&self.rules.ctx.tz).ok_or_else(|| {
+                    unsupported("literal-zone", "unknown session zone for timestamp literal")
+                })?;
                 let local = chrono::DateTime::from_timestamp_micros(*us)
                     .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?
                     .naive_utc();
-                let instant = tz
-                    .from_local_datetime(&local)
-                    .earliest()
-                    .ok_or_else(|| unsupported("literal-zone", "timestamp in a daylight saving gap"))?;
+                // A local time needs the zone rules: refuse what they cannot prove (an IANA
+                // zone past its transition horizon) rather than guess an offset.
+                let (y, m, d, h, min, sec, micro) = SparkZone::Fixed(0).utc_micros_to_local(*us);
+                let instant = zone.local_to_utc_micros_checked(y, m, d, h, min, sec, micro).map_err(|e| {
+                    unsupported(
+                        "literal-zone",
+                        match e {
+                            ZoneConvError::UnsupportedIanaRange => "timestamp outside the zone transition horizon",
+                            ZoneConvError::Overflow => "timestamp outside timezone range",
+                        },
+                    )
+                })?;
+                if zone.utc_micros_to_local_checked(instant).ok() != Some((y, m, d, h, min, sec, micro)) {
+                    return Err(unsupported("literal-zone", "timestamp in a daylight saving gap"));
+                }
                 let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
                 let label = wall.trim_end_matches('0').trim_end_matches('.');
-                Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant.timestamp_micros()))?))
+                Ok((format!("TIMESTAMP '{label}'"), Expr::lit(L::Timestamp(instant))?))
             }
             E::Literal(L::Null(ty)) if !self.rules.ctx.time_type_enabled && types::contains_time(ty) => {
                 return Err(plain_analysis("UNSUPPORTED_TIME_TYPE", []));
@@ -3911,15 +3921,14 @@ impl Binder<'_> {
             E::Literal(l) => {
                 let name = match l {
                     L::Timestamp(us) => {
-                        let tz = self
-                            .rules
-                            .ctx
-                            .tz
-                            .parse::<chrono_tz::Tz>()
-                            .map_err(|_| unsupported("literal-zone", "unknown timestamp zone"))?;
-                        let local = chrono::DateTime::from_timestamp_micros(*us)
-                            .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?
-                            .with_timezone(&tz);
+                        // Only the column label depends on the zone here; the instant is exact.
+                        let zone = crate::spark_kernels::resolve_spark_zone(&self.rules.ctx.tz)
+                            .ok_or_else(|| unsupported("literal-zone", "unknown timestamp zone"))?;
+                        let (y, m, d, h, min, sec, micro) = zone.utc_micros_to_local(*us);
+                        let local = crate::spark_kernels::SparkZone::Fixed(0)
+                            .local_to_utc_micros(y, m, d, h, min, sec, micro)
+                            .and_then(chrono::DateTime::from_timestamp_micros)
+                            .ok_or_else(|| unsupported("literal-zone", "timestamp outside timezone range"))?;
                         let wall = local.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
                         format!("TIMESTAMP '{}'", wall.trim_end_matches('0').trim_end_matches('.'))
                     }
@@ -3956,6 +3965,10 @@ impl Binder<'_> {
             }
             E::Function { name, args, distinct: false, filter: None } => {
                 let name = name.to_ascii_lowercase();
+                // An operand the DATE fast path below bound without using it: the general
+                // path takes it from here, since binding it again doubles the work per level
+                // of a chained `x + interval + interval ...`.
+                let mut prebound: Option<(usize, String, Expr)> = None;
                 if matches!(name.as_str(), "+" | "-")
                     && args.len() == 2
                     && (matches!(
@@ -4084,6 +4097,8 @@ impl Binder<'_> {
                                 }
                             };
                         }
+                        let index = usize::from(!std::ptr::eq(date_ir, &args[0]));
+                        prebound = Some((index, date_name, date_expr));
                     }
                 }
                 // Named function arguments (`param => expr`) rearrange into positional order
@@ -4200,8 +4215,12 @@ impl Binder<'_> {
                 let mut names = vec![];
                 let mut args = args
                     .iter()
-                    .map(|e| {
-                        let (n, x) = self.scoped_expr(e, group.as_deref_mut())?;
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let (n, x) = match prebound.take_if(|p| p.0 == i) {
+                            Some((_, n, x)) => (n, x),
+                            None => self.scoped_expr(e, group.as_deref_mut())?,
+                        };
                         names.push(n);
                         Ok(x)
                     })
@@ -4225,15 +4244,45 @@ impl Binder<'_> {
                     ("random", _) => format!("rand({})", names.join(", ")),
                     ("div", [l, r]) => format!("({l} div {r})"),
                     ("==" | "=", [l, r]) => format!("({l} = {r})"),
-                    ("+", [l, r]) => match (&args[0].ty, &args[1].ty) {
-                        (T::Date, T::Byte | T::Short | T::Int) => format!("date_add({l}, {r})"),
-                        (T::Byte | T::Short | T::Int, T::Date) => format!("date_add({r}, {l})"),
-                        (T::Date, T::Null) | (T::Time(..), T::Null) => format!("{l} + {r}"),
-                        (T::Null, T::Date) | (T::Null, T::Time(..)) => format!("{r} + {l}"),
-                        _ => format!("({l} + {r})"),
-                    },
+                    // Spark names the node each datetime form is rewritten to: `DateAdd`,
+                    // `TimestampAddInterval` / `DateAddYMInterval` / `TimeAddInterval`
+                    // (datetime first, no parentheses) and `DatetimeSub`.
+                    ("+", [l, r]) => {
+                        use ir::DayTimeField::Day;
+                        let iv = |t: &T| matches!(t, T::YearMonthInterval(..) | T::DayTimeInterval(..));
+                        let dt = |t: &T| matches!(t, T::Date | T::Timestamp | T::TimestampNtz | T::Time(..));
+                        match (&args[0].ty, &args[1].ty) {
+                            (T::Date, T::Byte | T::Short | T::Int) => format!("date_add({l}, {r})"),
+                            (T::Byte | T::Short | T::Int, T::Date) => format!("date_add({r}, {l})"),
+                            (T::Date, T::DayTimeInterval(Day, Day)) => {
+                                format!("date_add({l}, extractansiintervaldays({r}))")
+                            }
+                            (T::DayTimeInterval(Day, Day), T::Date) => {
+                                format!("date_add({r}, extractansiintervaldays({l}))")
+                            }
+                            (a, T::Null) if dt(a) => format!("{l} + {r}"),
+                            (T::Null, b) if dt(b) => format!("{r} + {l}"),
+                            (a, b) if !iv(a) && *a != T::Null && iv(b) => format!("{l} + {r}"),
+                            (a, b) if iv(a) && !iv(b) && *b != T::Null => format!("{r} + {l}"),
+                            _ => format!("({l} + {r})"),
+                        }
+                    }
                     ("-", [l, r]) if matches!((&args[0].ty, &args[1].ty), (T::Date, T::Byte | T::Short | T::Int)) => {
                         format!("date_sub({l}, {r})")
+                    }
+                    ("-", [l, r])
+                        if matches!(
+                            (&args[0].ty, &args[1].ty),
+                            (T::Date, T::DayTimeInterval(ir::DayTimeField::Day, ir::DayTimeField::Day))
+                        ) =>
+                    {
+                        format!("date_add({l}, (- extractansiintervaldays({r})))")
+                    }
+                    ("-", [l, r])
+                        if !matches!(args[0].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..) | T::Null)
+                            && matches!(args[1].ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
+                    {
+                        format!("{l} - {r}")
                     }
                     ("-", [l, r])
                         if matches!(
@@ -5232,6 +5281,8 @@ fn expand(
                     x.ty,
                     T::String
                         | T::Date
+                        | T::Timestamp
+                        | T::TimestampNtz
                         | T::Time(..)
                         | T::YearMonthInterval(..)
                         | T::DayTimeInterval(..)

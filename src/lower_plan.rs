@@ -4906,6 +4906,63 @@ impl PlanBuilder<'_> {
                         args: vec![lhs, rhs],
                     });
                 }
+                if let Tpl::Fn("spark_datetime_interval", _) = &bound.body {
+                    use crate::ir::DayTimeField::Day;
+                    use crate::spark_kernels::DatetimeIntervalOp as Op;
+                    // `x - interval` is Spark's `x + UnaryMinus(interval)`.
+                    let negate = bound.def.id == Func::Sub;
+                    let zone = |t: &T| if *t == T::TimestampNtz { "UTC".into() } else { bound.ctx.tz.to_string() };
+                    let op = match (&args[0].ty, &args[1].ty) {
+                        (T::Date, T::YearMonthInterval(..)) => Op::DateAddYm { negate },
+                        (T::Date, T::DayTimeInterval(Day, Day)) => Op::DateAddDays { negate },
+                        (T::Date, T::DayTimeInterval(..)) => Op::DateAddDt { negate, tz: zone(&T::Timestamp) },
+                        (t @ (T::Timestamp | T::TimestampNtz), T::YearMonthInterval(..)) => {
+                            Op::TimestampAddYm { negate, tz: zone(t) }
+                        }
+                        (t @ (T::Timestamp | T::TimestampNtz), T::DayTimeInterval(..)) => {
+                            Op::TimestampAddDt { negate, tz: zone(t) }
+                        }
+                        (T::Date, T::Date) if negate => Op::SubtractDates {},
+                        // Mixed operands reach the common timestamp type inside the kernel.
+                        (
+                            l @ (T::Date | T::Timestamp | T::TimestampNtz),
+                            r @ (T::Date | T::Timestamp | T::TimestampNtz),
+                        ) if negate => {
+                            use crate::spark_kernels::TsSource;
+                            let src = |t: &T| match t {
+                                T::Date => TsSource::Date,
+                                T::Timestamp => TsSource::Ltz,
+                                _ => TsSource::Ntz,
+                            };
+                            let ltz = *l == T::Timestamp || *r == T::Timestamp;
+                            Op::SubtractTimestamps {
+                                tz: zone(if ltz { &T::Timestamp } else { &T::TimestampNtz }),
+                                left: src(l),
+                                right: src(r),
+                            }
+                        }
+                        (T::Time(p), T::DayTimeInterval(_, end)) => {
+                            Op::TimeAddDt { negate, precision: *p, end: *end as u8 }
+                        }
+                        (l, r) => {
+                            return Err(Status::internal(format!("datetime_interval operands {l:?}, {r:?}")));
+                        }
+                    };
+                    let payload = crate::spark_kernels::DatetimeIntervalPayload { op, try_mode: mode == Mode::Try }
+                        .encode()
+                        .map_err(Status::internal)?;
+                    let lhs = self.lower_call_arg(bound, args, 0, env)?;
+                    let rhs = self.lower_call_arg(bound, args, 1, env)?;
+                    return self.push_expr(ExprNode::ExternalScalar {
+                        func: PlanExternalFunc {
+                            namespace: SPARK_NAMESPACE.into(),
+                            name: "datetime_interval".into(),
+                            version: KERNEL_VERSION,
+                            payload,
+                        },
+                        args: vec![lhs, rhs],
+                    });
+                }
                 if let Some(kernel_name) = spark_arith_kernel(bound.def.id, mode, ret_ty, args) {
                     let (lhs, rhs) = if matches!(ret_ty, T::Decimal(..)) {
                         (

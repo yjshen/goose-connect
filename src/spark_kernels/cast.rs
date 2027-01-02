@@ -31,6 +31,7 @@ use crate::errors::{ANSI, SparkErrorSite, SparkExceptionKind};
 
 use super::datetime::{AnsiPayload, civil_from_days, days_from_civil};
 use super::decimal::MAX_DECIMAL_U128;
+use super::interval::plain_arithmetic_error;
 use super::{KERNEL_VERSION, SPARK_NAMESPACE};
 
 const MICROS_PER_SEC: i64 = 1_000_000;
@@ -199,7 +200,61 @@ fn iana_lmt_offset_secs(tz: chrono_tz::Tz) -> i32 {
     tz.from_utc_datetime(&ref_dt).offset().fix().local_minus_utc()
 }
 
+// Offsets (seconds east of UTC) in force before and after the gap that contains local `ndt`.
+fn gap_offsets(tz: Tz, ndt: &NaiveDateTime) -> Option<(i32, i32)> {
+    let offset_near = |delta: chrono::Duration| match tz.from_local_datetime(&ndt.checked_add_signed(delta)?) {
+        chrono::offset::LocalResult::Single(d) | chrono::offset::LocalResult::Ambiguous(d, _) => {
+            Some(d.offset().fix().local_minus_utc())
+        }
+        chrono::offset::LocalResult::None => None,
+    };
+    let (mut before, mut after) = (None, None);
+    for hrs in [2i64, 24, 36, 48] {
+        before = before.or_else(|| offset_near(chrono::Duration::hours(-hrs)));
+        after = after.or_else(|| offset_near(chrono::Duration::hours(hrs)));
+    }
+    Some((before?, after?))
+}
+
 impl SparkZone {
+    /// Spark `daysToMicros`: `LocalDate.atStartOfDay(zone)`. A midnight inside a gap resolves
+    /// to the first valid local time after the transition. That differs from the
+    /// `ZonedDateTime.ofLocal` shift (midnight plus the gap length) when the gap starts before
+    /// midnight, e.g. `America/Toronto` 1919-03-30 23:30 -> 00:30.
+    pub fn start_of_day_micros_checked(self, days: i32) -> Result<i64, ZoneConvError> {
+        let (y, m, d) = civil_from_days(i64::from(days));
+        if let SparkZone::Iana(tz) = self
+            && (IANA_PRE_TRANSITION_YEAR..IANA_TRANSITION_HORIZON_YEAR).contains(&y)
+            && let Some(ndt) = NaiveDate::from_ymd_opt(y as i32, m, d).and_then(|nd| nd.and_hms_opt(0, 0, 0))
+            && matches!(tz.from_local_datetime(&ndt), chrono::offset::LocalResult::None)
+        {
+            let (ob, oa) = gap_offsets(tz, &ndt).ok_or(ZoneConvError::UnsupportedIanaRange)?;
+            let offset_at = |secs: i64| {
+                chrono::DateTime::from_timestamp(secs, 0)
+                    .map(|t| tz.offset_from_utc_datetime(&t.naive_utc()).fix().local_minus_utc())
+            };
+            // The transition instant `t` satisfies `midnight - oa < t <= midnight - ob`:
+            // bisect for the first second at which the later offset is in force.
+            let midnight = ndt.and_utc().timestamp();
+            let (mut lo, mut hi) = (midnight - i64::from(oa), midnight - i64::from(ob));
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if offset_at(mid).ok_or(ZoneConvError::UnsupportedIanaRange)? == oa {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            // `hi` must be the transition itself. Probed offsets that belong to another
+            // transition break that, so refuse rather than return an unproven instant.
+            if hi <= lo || offset_at(hi) != Some(oa) || offset_at(hi - 1) == Some(oa) {
+                return Err(ZoneConvError::UnsupportedIanaRange);
+            }
+            return hi.checked_mul(MICROS_PER_SEC).ok_or(ZoneConvError::Overflow);
+        }
+        self.local_to_utc_micros_checked(y, m, d, 0, 0, 0, 0)
+    }
+
     /// Checked local date-time to UTC epoch microseconds conversion that never silently falls back
     /// to UTC offset 0 or a frozen post-transition DST offset for IANA zones.
     pub fn local_to_utc_micros_checked(
@@ -211,6 +266,24 @@ impl SparkZone {
         min: u32,
         sec: u32,
         micro: u32,
+    ) -> Result<i64, ZoneConvError> {
+        self.local_to_utc_micros_checked_prefer(year, month, day, hour, min, sec, micro, None)
+    }
+
+    /// `local_to_utc_micros_checked` with Java `ZonedDateTime.ofLocal(local, zone, preferred)`
+    /// overlap resolution: a local time inside a DST fall-back overlap keeps
+    /// `preferred_offset_secs` when it is one of the two valid offsets, else the earlier one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_to_utc_micros_checked_prefer(
+        self,
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+        micro: u32,
+        preferred_offset_secs: Option<i32>,
     ) -> Result<i64, ZoneConvError> {
         if !(1..=12).contains(&month)
             || day < 1
@@ -236,7 +309,12 @@ impl SparkZone {
             }
             SparkZone::Iana(tz) => {
                 if year >= IANA_TRANSITION_HORIZON_YEAR {
-                    return Err(ZoneConvError::UnsupportedIanaRange);
+                    // The offset past the horizon is unknown, but none (at most 18h) brings a
+                    // local time this far beyond the `i64` micros range back into it: the
+                    // overflow is certain whatever the future rules are.
+                    let wall = i128::from(days_from_civil(year, month, day)) * i128::from(MICROS_PER_DAY) + time_us;
+                    let certain = wall - 18 * 3600 * i128::from(MICROS_PER_SEC) > i128::from(i64::MAX);
+                    return Err(if certain { ZoneConvError::Overflow } else { ZoneConvError::UnsupportedIanaRange });
                 }
                 if year < IANA_PRE_TRANSITION_YEAR {
                     // Before earliest IANA transition (1844-12-31): exact initial LMT offset
@@ -255,45 +333,27 @@ impl SparkZone {
                 {
                     let dt = match tz.from_local_datetime(&ndt) {
                         chrono::offset::LocalResult::Single(dt) => dt,
-                        chrono::offset::LocalResult::Ambiguous(early, _late) => early,
-                        chrono::offset::LocalResult::None => {
-                            let mut off_before = None;
-                            let mut off_after = None;
-                            for hrs in [2i64, 24, 36, 48] {
-                                if off_before.is_none()
-                                    && let Some(before) =
-                                        ndt.checked_sub_signed(chrono::Duration::hours(hrs))
-                                    && let chrono::offset::LocalResult::Single(d)
-                                    | chrono::offset::LocalResult::Ambiguous(d, _) =
-                                        tz.from_local_datetime(&before)
-                                {
-                                    off_before = Some(d.offset().fix().local_minus_utc());
-                                }
-                                if off_after.is_none()
-                                    && let Some(after) =
-                                        ndt.checked_add_signed(chrono::Duration::hours(hrs))
-                                    && let chrono::offset::LocalResult::Single(d)
-                                    | chrono::offset::LocalResult::Ambiguous(d, _) =
-                                        tz.from_local_datetime(&after)
-                                {
-                                    off_after = Some(d.offset().fix().local_minus_utc());
-                                }
-                                if off_before.is_some() && off_after.is_some() {
-                                    break;
-                                }
+                        chrono::offset::LocalResult::Ambiguous(early, late) => {
+                            if preferred_offset_secs == Some(late.offset().fix().local_minus_utc()) {
+                                late
+                            } else {
+                                early
                             }
-                            let (Some(ob), Some(oa)) = (off_before, off_after) else {
-                                return Err(ZoneConvError::Overflow);
-                            };
+                        }
+                        chrono::offset::LocalResult::None => {
+                            // A gap this code cannot walk is an engine limit, not a Spark
+                            // overflow: refuse it instead of reporting `long overflow`.
+                            let (ob, oa) =
+                                gap_offsets(tz, &ndt).ok_or(ZoneConvError::UnsupportedIanaRange)?;
                             let gap = i64::from(oa - ob).max(0);
-                            let Some(shifted) = ndt.checked_add_signed(chrono::Duration::seconds(gap)) else {
-                                return Err(ZoneConvError::Overflow);
-                            };
+                            let shifted = ndt
+                                .checked_add_signed(chrono::Duration::seconds(gap))
+                                .ok_or(ZoneConvError::UnsupportedIanaRange)?;
                             match tz.from_local_datetime(&shifted) {
                                 chrono::offset::LocalResult::Single(d)
                                 | chrono::offset::LocalResult::Ambiguous(d, _) => d,
                                 chrono::offset::LocalResult::None => {
-                                    return Err(ZoneConvError::Overflow);
+                                    return Err(ZoneConvError::UnsupportedIanaRange);
                                 }
                             }
                         }
@@ -941,6 +1001,30 @@ pub fn parse_spark_timestamp_str_with_now(
     )
 }
 
+/// `parse_spark_timestamp_str_with_now` that refuses a local time whose IANA offset is not
+/// proven (`Err`) instead of guessing it. `Ok(None)` is an unparsable or out-of-range string.
+pub fn parse_spark_timestamp_str_checked(
+    s: &str,
+    session_zone: SparkZone,
+    now_micros: i64,
+) -> Result<Option<i64>, ZoneConvError> {
+    let Some(p) = parse_spark_ts_segments(s) else {
+        return Ok(None);
+    };
+    let zone = p.zone.unwrap_or(session_zone);
+    let (year, month, day) = if p.just_time {
+        let (y, m, d, _, _, _, _) = zone.utc_micros_to_local_checked(now_micros)?;
+        (y, m, d)
+    } else {
+        (p.year, p.month, p.day)
+    };
+    match zone.local_to_utc_micros_checked(year, month, day, p.hour, p.min, p.sec, p.micro) {
+        Ok(us) => Ok(Some(us)),
+        Err(ZoneConvError::Overflow) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn parse_spark_timestamp_str(s: &str, session_zone: SparkZone, now_days: i32) -> Option<i64> {
     // Convert `now_days` (session local date) to a UTC instant in `session_zone` first,
     // so negative-offset zones do not roll back to the previous calendar day.
@@ -1412,7 +1496,8 @@ impl ScalarUdf for SparkCastStrToTimestampUdf {
         let facts = UdfFacts {
             return_type: DataType::TimestampMicros,
             volatility: Volatility::Immutable,
-            fallibility: if cfg.ansi { Fallibility::Fallible } else { Fallibility::Infallible },
+            // A zoned string can name an IANA region past the transition horizon in any mode.
+            fallibility: if cfg.ansi || !cfg.ntz { Fallibility::Fallible } else { Fallibility::Infallible },
             nullable: true,
             null_handling: NullHandling::Strict,
         };
@@ -1482,7 +1567,9 @@ impl UdfState for SparkCastStrToTimestampState {
             let parsed = if self.ntz {
                 parse_spark_timestamp_ntz_str(s)
             } else {
-                parse_spark_timestamp_str_with_now(s, self.zone, self.now_micros)
+                // Never NULL: the refusal is an engine limit, not a Spark parse failure.
+                parse_spark_timestamp_str_checked(s, self.zone, self.now_micros)
+                    .map_err(|_| iana_horizon_udf_error())?
             };
             match parsed {
                 Some(us) => out.push(us),
@@ -2001,7 +2088,7 @@ pub fn safe_date_literal_to_fixed_ts_micros(days: i32, tz: &str, ntz: bool) -> O
     zone.local_to_utc_micros_checked(y, mo, d, 0, 0, 0, 0).ok()
 }
 
-fn iana_horizon_udf_error() -> UdfError {
+pub(super) fn iana_horizon_udf_error() -> UdfError {
     UdfValueError::Structured {
         code: ErrorCode::UserError,
         message: "UNIMPLEMENTED [U-literal-zone]: IANA timezone date outside supported transition horizon"
@@ -2110,33 +2197,15 @@ impl UdfState for SparkCastDateToTimestampState {
                 nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 continue;
             }
-            let (y, mo, d) = civil_from_days(i64::from(values[i]));
-            match self.zone.local_to_utc_micros_checked(y, mo, d, 0, 0, 0, 0) {
+            match self.zone.start_of_day_micros_checked(values[i]) {
                 Ok(us) => out.push(us),
                 Err(ZoneConvError::UnsupportedIanaRange) => return Err(iana_horizon_udf_error()),
                 Err(ZoneConvError::Overflow) if self.try_mode => {
                     out.push(0);
                     nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 }
-                Err(ZoneConvError::Overflow) => {
-                    let spark = SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::DateTime)
-                        .error(vec!["cast date to timestamp".into()]);
-                    return Err(UdfValueError::Structured {
-                        code: ErrorCode::Overflow,
-                        message: spark.to_string(),
-                        detail: UserErrorDetail {
-                            error_class: "DATETIME_OVERFLOW".into(),
-                            sqlstate: Some("22008".into()),
-                            exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
-                            parameters: spark
-                                .params
-                                .into_iter()
-                                .map(|(k, v)| (k.into_owned(), v))
-                                .collect(),
-                        },
-                    }
-                    .into());
-                }
+                // Spark: `Math.*Exact` in `daysToMicros` / `instantToMicros`.
+                Err(ZoneConvError::Overflow) => return Err(plain_arithmetic_error("long overflow").into()),
             }
         }
         Ok(Vector::Flat(FlatVector::TimestampMicros {
@@ -2265,25 +2334,8 @@ impl UdfState for SparkCastTsTzConvertState {
                     out.push(0);
                     nulls.get_or_insert_with(|| MutableBitmap::new_all_set(n)).unset(i);
                 }
-                Err(ZoneConvError::Overflow) => {
-                    let spark = SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::DateTime)
-                        .error(vec!["convert timestamp timezone".into()]);
-                    return Err(UdfValueError::Structured {
-                        code: ErrorCode::Overflow,
-                        message: spark.to_string(),
-                        detail: UserErrorDetail {
-                            error_class: "DATETIME_OVERFLOW".into(),
-                            sqlstate: Some("22008".into()),
-                            exception_kind: Some(SparkExceptionKind::DateTime.wire_name().into()),
-                            parameters: spark
-                                .params
-                                .into_iter()
-                                .map(|(k, v)| (k.into_owned(), v))
-                                .collect(),
-                        },
-                    }
-                    .into());
-                }
+                // Spark: `Math.*Exact` in `daysToMicros` / `instantToMicros`.
+                Err(ZoneConvError::Overflow) => return Err(plain_arithmetic_error("long overflow").into()),
             }
         }
         Ok(Vector::Flat(FlatVector::TimestampMicros {

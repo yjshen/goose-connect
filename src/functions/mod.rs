@@ -1783,10 +1783,23 @@ impl FuncDef {
                     {
                         checked_cast
                     }
-                    Func::Add | Func::Sub | Func::Mul
-                        if matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) =>
-                    {
+                    Func::Mul if matches!(ty, T::YearMonthInterval(..) | T::DayTimeInterval(..)) => {
                         mode != Mode::Try && checked_cast
+                    }
+                    // Interval and datetime binders pass their exact fallibility: TRY is
+                    // infallible except for an IANA-zone horizon refusal.
+                    Func::Add | Func::Sub
+                        if matches!(
+                            ty,
+                            T::YearMonthInterval(..)
+                                | T::DayTimeInterval(..)
+                                | T::Date
+                                | T::Timestamp
+                                | T::TimestampNtz
+                                | T::Time(..)
+                        ) =>
+                    {
+                        checked_cast
                     }
                     _ => false,
                 };
@@ -2411,7 +2424,10 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                     crate::spark_kernels::resolve_spark_zone(&ctx.tz),
                     Some(crate::spark_kernels::SparkZone::Iana(_))
                 );
-            let nullable = x.nullable || (mode == Mode::Try && can_overflow);
+            // `Cast.forceNullable(DATE, TIMESTAMP_NTZ)`, which a TRY cast does not consult.
+            let nullable = x.nullable
+                || (mode != Mode::Try && *t == T::TimestampNtz)
+                || (mode == Mode::Try && can_overflow);
             let can_fail_overflow = can_overflow && mode != Mode::Try;
             let fallible = can_fail_overflow || iana_horizon;
             return Func::Cast.definition().finish(
@@ -2472,7 +2488,8 @@ fn bind_cast(x: Expr, t: &T, params: Params, ctx: &Ctx) -> Result<Expr> {
                 true,
                 ctx,
                 Fn("spark_cast_str_to_timestamp", vec![Arg(0)]),
-                ansi,
+                // A zoned string can name an IANA region past the transition horizon.
+                ansi || *t == T::Timestamp,
             );
         }
         (T::String, T::Decimal(..)) => {
@@ -2895,14 +2912,16 @@ fn mark_try_eval(x: &mut Expr) -> Result<()> {
 // Whether a `TryEval` argument can raise an error that Spark's `TryEval` would catch.
 // `TRY_CAST(String AS Float/Double)` (inserted for `try_multiply`/`try_divide`) lowers to a
 // non-throwing cast although `Fallibility::Conversion` conservatively tags it; only its
-// input counts, so a rebind does not falsely reject it.
+// input counts, so a rebind does not falsely reject it. `TRY_CAST(String AS TIMESTAMP)`
+// (inserted for a timestamp difference) raises nothing but the IANA horizon refusal, which
+// `TryEval` must not catch anyway.
 pub(crate) fn fallible_under_try(e: &Expr) -> bool {
     if let Kind::Call(b, cargs) = &e.kind
         && b.def.id == Func::Cast
         && b.params.mode(&b.ctx) == Mode::Try
         && cargs.len() == 1
         && cargs[0].ty == T::String
-        && is_fractional(&e.ty)
+        && (is_fractional(&e.ty) || e.ty == T::Timestamp)
     {
         return cargs[0].fallible();
     }
@@ -3298,7 +3317,20 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                 if !a[0].fallible() && !a[1].fallible() {
                     return Ok(Expr::null(T::Time(prec)));
                 }
-                return Err(unsupported("type", "fallible time + null"));
+                // The NULL is an `INTERVAL DAY TO SECOND` (`DayTimeIntervalType.DEFAULT`).
+                let i = usize::from(a[0].ty == T::Null);
+                let dt = T::DayTimeInterval(crate::ir::DayTimeField::Day, crate::ir::DayTimeField::Second);
+                a[1 - i] = cast(take(&mut a[1 - i]), &dt, ctx)?;
+                if i == 1 {
+                    a.swap(0, 1);
+                }
+                return finish_datetime_interval(d, a, params, ctx, T::Time(prec));
+            }
+            // `SubtractTimestamps(timestamp, time)` rejects its second input.
+            ("-", T::Timestamp | T::TimestampNtz, T::Time(..)) => {
+                let sql_expr =
+                    format!("\"({} - {})\"", arg_pretty_sql(Some(0), &a[0]), arg_pretty_sql(Some(1), &a[1]));
+                return Err(mismatch_sql(sql_expr, &a[1], 1, ANY_TIMESTAMP));
             }
             ("-", T::Time(..), T::Timestamp | T::TimestampNtz) => {
                 let lhs_sql = match &a[0].kind {
@@ -3528,20 +3560,38 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             _ => {}
         }
 
-        let valid_in_spark = match (n, &a[0].ty, &a[1].ty) {
-            ("-", T::Time(..), T::Time(..))
-            | ("+" | "-", T::Time(..), T::DayTimeInterval(..))
-            | ("+", T::DayTimeInterval(..), T::Time(..)) => true,
-            ("+" | "-", l, r) if is_dt_or_ts(l) && is_interval(r) => true,
-            ("+", l, r) if is_interval(l) && is_dt_or_ts(r) => true,
-            // Spark DateTimeOperations coerces STRING +/- DayTimeInterval via TimestampAddInterval.
-            ("+" | "-", T::String, T::DayTimeInterval(..))
-            | ("+", T::DayTimeInterval(..), T::String) => true,
-            ("-" | "+", T::Time(..), T::Null) | ("-" | "+", T::Null, T::Time(..)) => true,
+        // Datetime ± ANSI interval (`BinaryArithmeticWithDatetimeResolver`); `interval + x`
+        // commutes, `x - interval` is `x + (- interval)`.
+        let addable = |x: &T, iv: &T| match (x, iv) {
+            (T::Date | T::Timestamp | T::TimestampNtz, _) => is_interval(iv),
+            (T::Time(..), T::DayTimeInterval(..)) => true,
             _ => false,
         };
-        if valid_in_spark {
+        // `STRING ± DayTimeInterval` is `Cast(TimestampAddInterval(Cast(s AS TIMESTAMP), i) AS
+        // STRING)`, which needs the unsupported TIMESTAMP -> STRING cast.
+        if matches!(
+            (n, &a[0].ty, &a[1].ty),
+            ("+" | "-", T::String, T::DayTimeInterval(..)) | ("+", T::DayTimeInterval(..), T::String)
+        ) {
             return Err(unsupported("type", format!("temporal arithmetic ({n})")));
+        }
+        let swapped = n == "+" && addable(&a[1].ty, &a[0].ty);
+        if swapped || (matches!(n, "+" | "-") && addable(&a[0].ty, &a[1].ty)) {
+            use crate::ir::DayTimeField::Day;
+            if swapped {
+                a.swap(0, 1);
+            }
+            let ret = match (&a[0].ty, &a[1].ty) {
+                // `DateAdd(d, ExtractANSIIntervalDays(i))` and `DateAddYMInterval`.
+                (T::Date, T::DayTimeInterval(Day, Day) | T::YearMonthInterval(..)) => T::Date,
+                // `TimestampAddInterval(Cast(d AS TIMESTAMP), i)`, whatever the interval value.
+                (T::Date, _) => T::Timestamp,
+                (T::Time(p), T::DayTimeInterval(_, end)) => {
+                    T::Time(crate::spark_kernels::time_add_interval_precision(*p, *end as u8))
+                }
+                (t, _) => t.clone(),
+            };
+            return finish_datetime_interval(d, a, params, ctx, ret);
         }
         // `sqlExpr` follows the Spark node each form is rewritten to: BinaryArithmetic,
         // SubtractDates/Timestamps, MultiplyInterval and DivideInterval parenthesize;
@@ -3643,8 +3693,11 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
             [op_sql, expected.into(), sql_type(&a[0].ty)],
         ));
     }
-    promote_decimal(&mut a, ctx)?;
     let mode = params.mode(ctx);
+    if let Some(x) = bind_datetime_difference(d, &mut a, &params, ctx)? {
+        return Ok(x);
+    }
+    promote_decimal(&mut a, ctx)?;
     // Date +/- Byte|Short|Int -> Spark DateAdd / DateSub (including try_add(date, int)).
     if n == "+" {
         match (&a[0].ty, &a[1].ty) {
@@ -3660,9 +3713,6 @@ fn bind_arithmetic(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx) -> R
                 }
                 a.swap(0, 1);
                 return Func::DateAdd.definition().bind(a, ctx);
-            }
-            (T::Date, T::Null) | (T::Null, T::Date) => {
-                return Ok(Expr::null(T::Timestamp));
             }
             (T::Date, T::Float | T::Double | T::Decimal(..) | T::Long) => {
                 return Err(mismatch("date_add", &a[1], 1, "(\"INT\" or \"SMALLINT\" or \"TINYINT\")"));
@@ -4271,6 +4321,145 @@ fn bind_time_extract(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Res
         _ => return Err(Status::internal("invalid time_extract field")),
     };
     d.finish(a, params, ret, true, ctx, Fn("spark_time_part", vec![Arg(0)]), false)
+}
+
+const ANY_TIMESTAMP: &str = "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")";
+
+// Binds `spark.datetime_interval@1` over coerced operands; lowering derives the operation
+// from the operand types. Spark errors are recoverable under TRY, but a session IANA zone
+// can still refuse a date outside its proven transition horizon.
+fn finish_datetime_interval(d: FuncDef, mut a: Vec<Expr>, params: Params, ctx: &Ctx, ret: T) -> Result<Expr> {
+    use crate::ir::DayTimeField::Day;
+    use crate::spark_kernels::{SparkZone, resolve_spark_zone};
+    let mode = params.mode(ctx);
+    // `TimestampAddInterval(Cast(d AS TIMESTAMP), i)`: outside TRY the cast is its own
+    // expression, so it is evaluated, and can fail, before the right operand is. Under TRY
+    // the kernel casts instead, which keeps that failure recoverable.
+    if mode != Mode::Try && a[0].ty == T::Date && ret == T::Timestamp {
+        a[0] = cast(take(&mut a[0]), &T::Timestamp, ctx)?;
+    }
+    let zoned = ret == T::Timestamp || a.iter().any(|x| x.ty == T::Timestamp);
+    let iana = zoned
+        && matches!(
+            resolve_spark_zone(&ctx.tz).ok_or_else(|| unsupported("literal-zone", "unknown session zone"))?,
+            SparkZone::Iana(_)
+        );
+    // `DateAdd` wraps and never fails.
+    let wraps = matches!((&a[0].ty, &a[1].ty), (T::Date, T::DayTimeInterval(Day, Day)));
+    let fallible = !wraps && (mode != Mode::Try || iana);
+    // `TimeAddInterval` is a nullable `StaticInvoke`.
+    let nullable = mode == Mode::Try || matches!(ret, T::Time(_)) || a.iter().any(|x| x.nullable);
+    d.finish(a, params, ret, nullable, ctx, Fn("spark_datetime_interval", vec![Arg(0), Arg(1)]), fallible)
+}
+
+// `SubtractTimestamps`, `SubtractDates` and `datetime + NULL` (whose NULL is an
+// `INTERVAL DAY TO SECOND`). Returns `None` for every other operand pair.
+fn bind_datetime_difference(d: FuncDef, a: &mut Vec<Expr>, params: &Params, ctx: &Ctx) -> Result<Option<Expr>> {
+    use crate::ir::DayTimeField::{Day, Second};
+    let (n, mode, ansi) = (d.name, params.mode(ctx), ctx.mode == Mode::Ansi);
+    let is_ts = |t: &T| matches!(t, T::Timestamp | T::TimestampNtz);
+    let quiet = !a[0].fallible() && !a[1].fallible();
+    let coerce = |x: &mut Expr, t: &T| -> Result<()> {
+        if x.ty != *t {
+            // `TryEval` also recovers the implicit string cast.
+            let eval_mode = (mode == Mode::Try && x.ty == T::String).then_some(Mode::Try);
+            *x = Func::Cast.definition().bind_with(
+                vec![take(x)],
+                Params { target: Some(t.clone()), eval_mode, ..Params::default() },
+                ctx,
+            )?;
+        }
+        Ok(())
+    };
+    if n == "+" {
+        let Some(i) = (0..2).find(|&i| {
+            matches!(a[i].ty, T::Date | T::Timestamp | T::TimestampNtz) && a[1 - i].ty == T::Null
+        }) else {
+            return Ok(None);
+        };
+        let ret = if a[i].ty == T::Date { T::Timestamp } else { a[i].ty.clone() };
+        if quiet {
+            return Ok(Some(Expr::null(ret)));
+        }
+        coerce(&mut a[1 - i], &T::DayTimeInterval(Day, Second))?;
+        if i == 1 {
+            a.swap(0, 1);
+        }
+        return finish_datetime_interval(d, take_all(a), params.clone(), ctx, ret).map(Some);
+    }
+    if n != "-" {
+        return Ok(None);
+    }
+    let sql_expr = format!("\"({} - {})\"", arg_pretty_sql(Some(0), &a[0]), arg_pretty_sql(Some(1), &a[1]));
+    let (target, ret) = if is_ts(&a[0].ty) || is_ts(&a[1].ty) {
+        // LTZ with NTZ subtracts as NTZ; DATE, NULL and (ANSI) STRING follow the timestamp side.
+        let target = match (&a[0].ty, &a[1].ty) {
+            (l, r) if is_ts(l) && is_ts(r) && l != r => T::TimestampNtz,
+            (l, r) => if is_ts(l) { l.clone() } else { r.clone() },
+        };
+        for i in 0..2 {
+            let ok = match a[i].ty {
+                T::Timestamp | T::TimestampNtz | T::Date | T::Null => true,
+                T::String => ansi,
+                _ => false,
+            };
+            if !ok {
+                return Err(mismatch_sql(sql_expr, &a[i], i, ANY_TIMESTAMP));
+            }
+        }
+        (target, T::DayTimeInterval(Day, Second))
+    } else if a[1].ty == T::Date {
+        // `SubtractDates` implicitly casts a STRING or NULL left operand in both modes.
+        if !matches!(a[0].ty, T::Date | T::String | T::Null) {
+            return Err(mismatch_sql(sql_expr, &a[0], 0, "DATE"));
+        }
+        (T::Date, T::DayTimeInterval(Day, Day))
+    } else if a[0].ty == T::Date && a[1].ty == T::Null {
+        (T::Date, T::DayTimeInterval(Day, Day))
+    } else if a[0].ty == T::Date && a[1].ty == T::String {
+        if !ansi {
+            // Legacy promotes the string to DOUBLE, which `DateSub` rejects.
+            return Err(analysis(
+                "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+                [
+                    format!(
+                        "\"date_sub({}, {})\"",
+                        arg_pretty_sql(Some(0), &a[0]),
+                        arg_pretty_sql(Some(1), &a[1])
+                    ),
+                    "second".into(),
+                    "(\"INT\" or \"SMALLINT\" or \"TINYINT\")".into(),
+                    format!("\"{}\"", arg_pretty_sql(Some(1), &a[1])),
+                    "\"DOUBLE\"".into(),
+                ],
+            ));
+        }
+        (T::Date, T::DayTimeInterval(Day, Day))
+    } else {
+        return Ok(None);
+    };
+    if quiet && a.iter().any(is_null_lit) {
+        return Ok(Some(Expr::null(ret)));
+    }
+    // Spark's `CAST(DATE AS TIMESTAMP_NTZ)` is nullable, and so is the difference built on it.
+    let date_as_ntz = target == T::TimestampNtz && a.iter().any(|x| x.ty == T::Date);
+    for x in a.iter_mut() {
+        // Under TRY the kernel casts a DATE or the other timestamp type of a timestamp
+        // difference itself, which keeps the cast recoverable. Otherwise the cast is its own
+        // expression (Spark's `SubtractTimestamps(Cast(l), r)`), evaluated before a fallible
+        // right operand.
+        if mode == Mode::Try && is_ts(&target) && matches!(x.ty, T::Date | T::Timestamp | T::TimestampNtz) {
+            continue;
+        }
+        coerce(x, &target)?;
+    }
+    let mut out = finish_datetime_interval(d, take_all(a), params.clone(), ctx, ret)?;
+    out.nullable |= date_as_ntz;
+    Ok(Some(out))
+}
+
+fn take_all(a: &mut Vec<Expr>) -> Vec<Expr> {
+    std::mem::take(a)
 }
 
 fn bind_subtract_times(d: FuncDef, a: Vec<Expr>, params: Params, ctx: &Ctx) -> Result<Expr> {

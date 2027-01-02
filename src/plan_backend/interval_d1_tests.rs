@@ -729,7 +729,7 @@ async fn d1_distributed_two_worker_constructors_casts_comparisons_and_relational
 }
 
 #[test]
-fn d1_sql_literal_grammar_errors_type_isolation_and_d2_deferrals() {
+fn d1_sql_literal_grammar_errors_type_isolation_and_calendar_interval_refusals() {
     let views = HashMap::new();
     let conf = crate::default_conf();
     let db = Database::open(
@@ -1579,11 +1579,8 @@ fn d1_sql_literal_grammar_errors_type_isolation_and_d2_deferrals() {
         assert_eq!(rows_lazy, vec![vec!["date:0".to_string()]]);
     }
 
-    // 3. Deferred temporal-interval arithmetic & CalendarInterval features stay cleanly UNIMPLEMENTED
+    // 3. CalendarInterval features stay cleanly UNIMPLEMENTED
     for sql in [
-        "SELECT DATE '2024-01-01' + INTERVAL '1' HOUR",
-        "SELECT TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '1' HOUR",
-        "SELECT TIME '08:00:00' + INTERVAL '1' HOUR",
         "SELECT make_interval(1, 2)",
         "SELECT CAST('1 second' AS INTERVAL)",
     ] {

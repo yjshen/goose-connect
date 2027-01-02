@@ -113,7 +113,7 @@ fn format_ym_ansi(months: i32, start: YearMonthField, end: YearMonthField) -> St
     }
 }
 
-fn format_dt_ansi(micros: i64, start: DayTimeField, end: DayTimeField) -> String {
+pub(super) fn format_dt_ansi(micros: i64, start: DayTimeField, end: DayTimeField) -> String {
     const US_PER_SEC: u64 = 1_000_000;
     const US_PER_MIN: u64 = 60 * US_PER_SEC;
     const US_PER_HOUR: u64 = 60 * US_PER_MIN;
@@ -1390,7 +1390,7 @@ fn cast_string_to_dt_interval_inner(
 // Structured Spark errors for interval kernels
 // ---------------------------------------------------------------------------
 
-fn interval_overflow_error() -> UdfValueError {
+pub(super) fn interval_overflow_error() -> UdfValueError {
     let spark = SparkErrorSite::new(
         "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION",
         SparkExceptionKind::Arithmetic,
@@ -2348,7 +2348,7 @@ impl IntervalFamily {
     }
 }
 
-fn encode_bounded<T: Serialize>(v: &T, label: &str) -> Result<Vec<u8>, String> {
+pub(super) fn encode_bounded<T: Serialize>(v: &T, label: &str) -> Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec(v).map_err(|e| format!("serialize {label}: {e}"))?;
     if bytes.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
         return Err(format!(
@@ -2360,7 +2360,7 @@ fn encode_bounded<T: Serialize>(v: &T, label: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn decode_bounded<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> Result<T, UdfError> {
+pub(super) fn decode_bounded<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> Result<T, UdfError> {
     if bytes.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
         return Err(UdfFatalError::InvalidPayload(format!(
             "{label} size {} exceeds maximum {}",
@@ -2556,7 +2556,7 @@ fn interval_div_overflow_error() -> UdfValueError {
     )
 }
 
-fn plain_arithmetic_error(msg: impl Into<String>) -> UdfValueError {
+pub(super) fn plain_arithmetic_error(msg: impl Into<String>) -> UdfValueError {
     UdfValueError::Structured {
         code: ErrorCode::Overflow,
         message: msg.into(),

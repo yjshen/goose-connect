@@ -209,7 +209,7 @@ fn date_out_of_bounds_error(range_msg: String) -> UdfValueError {
     }
 }
 
-fn epoch_days_overflow_error() -> UdfValueError {
+pub(super) fn epoch_days_overflow_error() -> UdfValueError {
     let spark = SparkErrorSite::new("ARITHMETIC_OVERFLOW", SparkExceptionKind::Arithmetic)
         .error(vec!["overflow".into(), String::new(), ANSI.into()]);
     UdfValueError::Structured {

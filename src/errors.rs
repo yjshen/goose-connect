@@ -597,6 +597,7 @@ impl SparkError {
                 }
                 "regexp" => crate::reject::unsupported("regexp", "runtime rejection"),
                 "signed-zero" => crate::reject::unsupported("signed-zero", "runtime rejection"),
+                "literal-zone" => crate::reject::unsupported("literal-zone", "runtime rejection"),
                 _ => return Status::internal(format!("unknown runtime rejection [U-{id}]")),
             };
             return crate::reject::runtime(rejection);

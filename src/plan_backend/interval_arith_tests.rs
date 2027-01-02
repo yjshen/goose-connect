@@ -53,10 +53,10 @@ use crate::spark_kernels::{
     interval_mul_decimal_to_signed_u128, spark_udf_registry,
 };
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "gc-interval-arith-{prefix}-{}-{}",
@@ -67,7 +67,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -114,7 +114,7 @@ impl Drop for HttpServerGuard {
     }
 }
 
-struct DistributedCluster {
+pub(super) struct DistributedCluster {
     http: HttpServerGuard,
     _workers: Vec<WorkerNode>,
     worker_addrs: Vec<String>,
@@ -122,7 +122,7 @@ struct DistributedCluster {
 }
 
 impl DistributedCluster {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let registry = spark_udf_registry();
         let mut cfg = ControlPlaneConfig {
             num_threads: 2,
@@ -170,7 +170,7 @@ impl DistributedCluster {
         resp.json::<Value>().await.expect("decode job record")
     }
 
-    async fn execute_and_assert_two_workers(
+    pub(super) async fn execute_and_assert_two_workers(
         &self,
         compiled: &CompiledPlan,
         label: &str,
@@ -217,14 +217,14 @@ impl DistributedCluster {
             .collect()
     }
 
-    async fn execute_expect_err(&self, compiled: &CompiledPlan, label: &str) -> String {
+    pub(super) async fn execute_expect_err(&self, compiled: &CompiledPlan, label: &str) -> String {
         match self.client.execute_plan_job_mode(&compiled.envelope).await {
             Ok(_) => panic!("[{label}] expected distributed execution error, got Ok"),
             Err(e) => e.to_string(),
         }
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         drop(self._workers);
         self.http.stop().await;
     }
@@ -259,7 +259,7 @@ fn write_agg_parquet(
     writer.close().expect("close");
 }
 
-fn embedded_db() -> Arc<Database> {
+pub(super) fn embedded_db() -> Arc<Database> {
     Database::open(
         ":memory:",
         DatabaseOptions::new().with_udf_registry(spark_udf_registry()),
@@ -273,7 +273,7 @@ fn make_conf(ansi: bool) -> HashMap<String, String> {
     c
 }
 
-fn parquet_view(files: &[PathBuf]) -> Plan {
+pub(super) fn parquet_view(files: &[PathBuf]) -> Plan {
     Plan {
         plan_id: None,
         node: Node::Files(Arc::new(RawScan {
@@ -320,7 +320,7 @@ fn compile_sql(sql: &str, conf: HashMap<String, String>) -> Result<CompiledPlan,
     compile_sql_with_views(sql, &HashMap::new(), conf)
 }
 
-fn compile_sql_with_views(
+pub(super) fn compile_sql_with_views(
     sql: &str,
     views: &HashMap<String, Plan>,
     conf: HashMap<String, String>,
@@ -347,7 +347,7 @@ fn compile_sql_with_views(
     compile_embedded(read, &cancelled)
 }
 
-fn run_embedded(db: &Arc<Database>, compiled: &CompiledPlan) -> Result<Vec<RecordBatch>, String> {
+pub(super) fn run_embedded(db: &Arc<Database>, compiled: &CompiledPlan) -> Result<Vec<RecordBatch>, String> {
     let session = db.session(SessionOptions::default()).expect("session");
     let raw = execute_plan_embedded(&session, &compiled.envelope).map_err(|e| e.to_string())?;
     raw.into_iter()

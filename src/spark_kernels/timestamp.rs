@@ -54,7 +54,7 @@ pub(super) fn register(builder: &mut UdfRegistryBuilder) -> Result<(), FunctionE
 // Structured Spark errors
 // ---------------------------------------------------------------------------
 
-fn datetime_overflow_error(operation: String) -> UdfValueError {
+pub(super) fn datetime_overflow_error(operation: String) -> UdfValueError {
     let spark =
         SparkErrorSite::new("DATETIME_OVERFLOW", SparkExceptionKind::Arithmetic).error(vec![operation]);
     UdfValueError::Structured {
